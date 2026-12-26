@@ -223,15 +223,22 @@ pub async fn handle_models_fetch(ctx: &ServerContext, params: Value) -> Result<V
     Ok(models_catalog::fetch_models(&ctx.config.data_home, &params, &cancel).await)
 }
 
-pub async fn handle_pricing_backfill(ctx: &ServerContext) -> Result<Value, RpcError> {
-    let cancel = ctx.peer.shutdown_child_token();
-    let result = models_catalog::backfill_missing_pricing(&ctx.config.data_home, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    if result.get("updated").and_then(Value::as_u64).unwrap_or(0) > 0 {
+pub async fn handle_pricing_backfill(
+    ctx: &ServerContext,
+    cancel: &peer_runtime::CancellationToken,
+    deadline: Instant,
+) -> Result<Value, RpcError> {
+    let mut updated = 0;
+    let (stored, changed) = ctx.dedicated_directory_edit(cancel, deadline, |snap| {
+        let (doc, count) =
+            models_catalog::plan_offline_backfill(&snap.value).map_err(map_crud_error)?;
+        updated = count;
+        Ok(doc)
+    })?;
+    if changed {
         notify_providers_changed(ctx, "pricing_backfill", None).await;
     }
-    Ok(result)
+    Ok(json!({"updated":updated,"examined":stored.value["models"].as_array().map_or(0,Vec::len)}))
 }
 
 pub async fn handle_account_usage(

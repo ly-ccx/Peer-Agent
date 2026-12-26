@@ -21,6 +21,12 @@ impl ServerContext {
                 peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET => {
                     classic_usage::handle_save_channel_budget(self, params, &cancel, deadline)
                 }
+                "classic.llm.pricing.backfill" => {
+                    if !params.as_object().is_some_and(|o| o.is_empty()) {
+                        return Err(RpcError::invalid_params("INVALID_BACKFILL_REQUEST"));
+                    }
+                    classic_llm::handle_pricing_backfill(self, &cancel, deadline).await
+                }
                 _ => self.directory_rpc(method, params, &cancel, deadline).await,
             }
         })
@@ -371,7 +377,6 @@ impl ServerContext {
                 Box::pin(classic_llm::handle_models_list(self, params))
             }
             "classic.llm.models.fetch" => Box::pin(classic_llm::handle_models_fetch(self, params)),
-            "classic.llm.pricing.backfill" => Box::pin(classic_llm::handle_pricing_backfill(self)),
             "classic.llm.account_usage" => {
                 Box::pin(classic_llm::handle_account_usage(self, params))
             }

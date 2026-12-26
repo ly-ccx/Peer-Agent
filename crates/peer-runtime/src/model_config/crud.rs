@@ -616,91 +616,6 @@ fn retired_binding_code_in(doc: &NormalizedConfig, id: &str) -> Option<&'static 
     ch_map.get(id).and_then(|c| retired_model_config_code(c))
 }
 
-fn build_v2_document(
-    previous: &NormalizedConfig,
-    items: &[Value],
-    channels_override: Option<&[Value]>,
-) -> Value {
-    let mut channel_order: Vec<String> = Vec::new();
-    let mut channel_map: HashMap<String, Value> = HashMap::new();
-    let base_channels = channels_override.unwrap_or(&previous.channels);
-    for ch in base_channels {
-        let gid = group_key(ch);
-        if !channel_map.contains_key(&gid) {
-            channel_order.push(gid.clone());
-        }
-        channel_map.insert(gid, ch.clone());
-    }
-    for item in items {
-        let gid = group_key(item);
-        let existing = channel_map.get(&gid);
-        let updated = channel_from_item(item, existing);
-        if !channel_map.contains_key(&gid) {
-            channel_order.push(gid.clone());
-        }
-        channel_map.insert(gid, updated);
-    }
-
-    let mut models: Vec<Value> = items
-        .iter()
-        .map(|item| {
-            let gid = group_key(item);
-            let mut m = item.as_object().cloned().unwrap_or_default();
-            if let Some(ch_obj) = channel_map.get(&gid).and_then(Value::as_object) {
-                for field in ch_obj.keys() {
-                    if field == "wireOverride"
-                        && m.get("wireOverride") != ch_obj.get("wireOverride")
-                    {
-                        continue;
-                    }
-                    if field != "id" && field != "groupId" {
-                        m.remove(field);
-                    }
-                }
-            }
-            m.remove("spendBudget");
-            m.remove("apiKey");
-            m.remove("oauthTokens");
-            for field in LEGACY_OAUTH_CLIENT_FIELDS {
-                m.remove(*field);
-            }
-            if let Some(id) = item.get("id").cloned() {
-                m.insert("id".into(), id);
-            }
-            m.insert("groupId".into(), json!(gid));
-            Value::Object(m)
-        })
-        .collect();
-
-    // Preserve original retired rows untouched on writes to unrelated models.
-    let prev_ch_map: HashMap<String, &Value> = previous
-        .channels
-        .iter()
-        .map(|ch| (group_key(ch), ch))
-        .collect();
-    for m in &previous.models {
-        let is_retired = retired_model_config_code(m).is_some()
-            || prev_ch_map
-                .get(&group_key(m))
-                .is_some_and(|c| retired_model_config_code(c).is_some());
-        if is_retired {
-            models.push(m.clone());
-        }
-    }
-
-    let channels: Vec<Value> = channel_order
-        .into_iter()
-        .filter_map(|gid| channel_map.remove(&gid))
-        .collect();
-
-    let mut root = previous.root.as_object().cloned().unwrap_or_default();
-    root.remove("providers");
-    root.insert("version".into(), json!(2));
-    root.insert("channels".into(), Value::Array(channels));
-    root.insert("models".into(), Value::Array(models));
-    Value::Object(root)
-}
-
 pub fn to_view(home: &Path, item: &Value) -> Value {
     let legacy_inline = has_legacy_inline_secret(item);
     let now = now_ms();
@@ -1370,46 +1285,26 @@ pub(crate) async fn commit_oauth_login(
     Err("DIRECTORY_ISOLATION_REQUIRED".into())
 }
 
-/// Apply pricing/capability backfill patches under a single guarded transaction.
-pub(crate) async fn commit_backfill_items(
-    home: &Path,
-    updater: impl Fn(&Value) -> (Value, bool),
-    cancel: &CancellationToken,
-) -> Result<(usize, usize), String> {
-    super::require_direct_writer().map_err(|e| e.code.to_owned())?;
-    let guard = super::transaction(home, cancel)
-        .await
-        .map_err(|e| e.code.to_owned())?;
-    let expected = guard.snapshot().source_revision.clone();
-    let normalized = normalize_document(guard.snapshot().value.clone())?;
-    let examined = normalized.items.len();
-    let mut updated = 0usize;
-    let next_items: Vec<Value> = normalized
-        .items
-        .iter()
-        .map(|item| {
-            let (filled, changed) = updater(item);
-            if changed {
-                updated += 1;
-            }
-            filled
-        })
-        .collect();
-    if updated == 0 {
-        let _ = guard.finish();
-        return Ok((0, examined));
-    }
-    let doc = build_v2_document(&normalized, &next_items, None);
-    guard
-        .commit(&expected, &doc, None)
-        .map_err(|e| format!("model_config_commit_failed:{e:?}"))?;
-    Ok((updated, examined))
-}
-
 #[cfg(test)]
 mod default_target_tests {
     use super::*;
 
+    #[test]
+    fn effective_header_order_and_signed_numbers_are_not_ordinary_object_order() {
+        let scope = Uuid::new_v4();
+        let v = json!({"meta":{"a":1,"b":0.0},"customHeaders":{"X-Probe":"a","x-probe":"b","X-Number":0.0}});
+        for kind in ["rename", "address"] {
+            let stamp = |item: &Value| edit_stamp(scope, item, "source", kind);
+            let mut next = v.clone();
+            next["meta"] = json!({"b":-0.0,"a":1});
+            assert_eq!(stamp(&v), stamp(&next));
+            next["customHeaders"] = json!({"x-probe":"b","X-Probe":"a","X-Number":0.0});
+            assert_ne!(stamp(&v), stamp(&next));
+            next = v.clone();
+            next["customHeaders"]["X-Number"] = json!(-0.0);
+            assert_ne!(stamp(&v), stamp(&next));
+        }
+    }
     #[test]
     fn edit_conditions_ignore_only_key_order_and_the_unedited_sibling() {
         let scope = Uuid::new_v4();

@@ -43,6 +43,8 @@ struct ActiveOAuthSession {
 }
 
 pub struct LlmCoordinator {
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
     refresh_in_flight: Arc<AtomicBool>,
     backfill_in_flight: Arc<AtomicBool>,
     refresh_cooldowns: Arc<Mutex<HashMap<String, (Instant, String)>>>,
@@ -56,8 +58,14 @@ impl Default for LlmCoordinator {
 }
 
 impl LlmCoordinator {
+    #[cfg(test)]
+    pub(crate) fn maintenance_attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
     pub fn new() -> Self {
         Self {
+            #[cfg(test)]
+            attempts: Default::default(),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             backfill_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_cooldowns: Arc::new(Mutex::new(HashMap::new())),
@@ -82,6 +90,8 @@ impl LlmCoordinator {
         hub: Arc<PeerHub>,
         shutdown: CancellationToken,
     ) {
+        #[cfg(test)]
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         if shutdown.is_cancelled() || peer_runtime::model_config::require_direct_writer().is_err() {
             return;
         }
@@ -177,6 +187,8 @@ impl LlmCoordinator {
         hub: Arc<PeerHub>,
         shutdown: CancellationToken,
     ) {
+        #[cfg(test)]
+        self.attempts.fetch_add(1, Ordering::SeqCst);
         if shutdown.is_cancelled() || peer_runtime::model_config::require_direct_writer().is_err() {
             return;
         }

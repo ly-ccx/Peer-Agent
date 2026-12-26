@@ -842,3 +842,202 @@ async fn dedicated_default_and_budget_share_owner_and_invalidate_previous_condit
     assert_eq!(after, cold(&engine));
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn directory_compatibility_reads_and_well_formed_legacy_writes() {
+    use peer_contract::{RpcEndpoint, registry::*};
+    fn params<E: RpcEndpoint>(v: Value) -> (&'static str, Value) {
+        let _: E::Request = serde_json::from_value(v.clone()).expect("valid legacy request");
+        (E::METHOD, v)
+    }
+    let (engine, mut a, mut b) = start(&fixture()).await;
+    let path = engine.config.data_home.join("llm-providers.json");
+    let evidence = || {
+        let owner = engine.directory.0.lock().unwrap();
+        let owner = owner.as_ref().unwrap();
+        (
+            fs::read(&path).unwrap(),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            cold(&engine).0,
+            owner.revision.clone(),
+            owner.count(),
+            owner.isolation.empty_vault(),
+            owner.frozen,
+            engine.llm.maintenance_attempts(),
+            engine.llm.pending_oauth(),
+        )
+    };
+    let v = a.read().await;
+    let baseline = evidence();
+    for method in [CLASSIC_LLM_PROVIDERS_LIST, CLASSIC_LLM_PROVIDERS_GROUPS] {
+        let result = a.request(method, json!({})).await;
+        assert_eq!(result["result"].as_array().unwrap().len(), 3);
+        assert_eq!(baseline, evidence());
+        assert_eq!(a.events, 0);
+        println!("{method} bytes+mtime+revision+authorizations unchanged; maintenance=0 events=0");
+    }
+    let edit = a.request(PROVIDER_DIRECTORY_READ, json!({})).await;
+    let expected = &edit["result"]["conditions"]["g"]["rename"];
+    assert!(expected.is_string());
+    for (method, p) in [
+        params::<ClassicLlmProvidersAdd>(
+            json!({"name":"new","channelId":"openai-compatible","provider":"openai","baseUrl":"https://a.invalid/v1","authMethod":"api_key","model":"x"}),
+        ),
+        params::<ClassicLlmProvidersAddModel>(json!({"groupId":"g","patch":{"model":"x"}})),
+        params::<ClassicLlmProvidersUpdate>(
+            json!({"id":"g","patch":{"name":"New","baseUrl":"https://b.invalid/v1"}}),
+        ),
+        params::<ProviderApply>(
+            json!({"selection":{"id":"g","groupId":"g","expected":expected},"name":"New"}),
+        ),
+        params::<ClassicLlmProvidersRemove>(json!({"id":"g"})),
+        params::<ClassicLlmProvidersRemoveGroup>(json!({"groupId":"g"})),
+        params::<ClassicLlmProvidersSetDefault>(json!({"id":"n"})),
+        ("classic.llm.providers.duplicate", json!({"id":"g"})),
+        ("classic.llm.providers.duplicate_model", json!({"id":"g"})),
+    ] {
+        let res = a.request(method, p).await;
+        assert_eq!(res["error"]["code"], -32600, "{method} {res}");
+        assert_eq!(res["error"]["message"], "CONDITIONAL_EDIT_REQUIRED");
+        assert_eq!(baseline, evidence());
+        assert_eq!(a.events, 0);
+        println!("{method} requests=1 conditional edit required, file+mtime unchanged events=0");
+    }
+    b.request(CLASSIC_LLM_PROVIDERS_LIST, json!({})).await;
+    assert_eq!(b.events, 0);
+    assert_eq!(baseline, evidence());
+    assert_eq!(
+        a.edit(
+            &v,
+            &v["groups"][0]["conditions"]["rename"],
+            json!({"action":"rename","name":"permitted"})
+        )
+        .await["status"],
+        "committed"
+    );
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn directory_connection_pinned_transport_commits_once_and_rejects_replay() {
+    let (engine, mut b, _) = start(&fixture()).await;
+    let (srv, cli) = tokio::io::duplex(65536);
+    let (r, w) = tokio::io::split(srv);
+    tokio::spawn(serve_connection(engine.clone(), r, w));
+    let (r, w) = tokio::io::split(cli);
+    let cfg =
+        crate::LocalCoreClientConfig::new(&engine.config.data_home).with_heartbeat_interval(None);
+    let client = crate::LocalCoreClient::connect_io(r, w, cfg).await.unwrap();
+    let crate::ConnectionState::Connected { generation, .. } = client.state() else {
+        panic!()
+    };
+    let view = client.read_directory(generation).await.unwrap();
+    let req = request(&view, Change::Rename { name: "P".into() }, |g| {
+        &g.conditions.rename
+    });
+    let send = |epoch| client.mutate_directory(epoch, &req, CancellationToken::new());
+    assert!(send(generation + 1).await.is_err());
+    assert_eq!(cold(&engine).1, fixture());
+    let res = send(generation).await.unwrap();
+    assert!(matches!(res.outcome, Outcome::Committed { .. }));
+    let after = cold(&engine);
+    assert_eq!(after.1["channels"][0]["name"], "P");
+    assert_eq!(
+        send(generation).await.unwrap().outcome,
+        Outcome::Rejected {
+            reason: Reason::Sequence
+        }
+    );
+    b.read().await;
+    assert_eq!(b.events, 1);
+    assert_eq!(after, cold(&engine));
+    let _ = client.shutdown(false).await;
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test]
+async fn directory_explicit_local_backfill_is_idempotent_and_invalidates_old_edits() {
+    let mut doc = fixture();
+    doc["models"][0]["model"] = json!("gpt-5.4");
+    let (engine, mut a, mut b) = start(&doc).await;
+    let v = b.read().await;
+    let before = cold(&engine);
+    let method = "classic.llm.pricing.backfill";
+    let reply = a.request(method, json!({})).await;
+    let after = cold(&engine);
+    assert_eq!(reply["result"]["updated"], 1, "{reply}");
+    assert_ne!(after.0, before.0);
+    assert_eq!(after.1["channels"], doc["channels"]);
+    assert_eq!(after.1["models"][1], doc["models"][1]);
+    assert_eq!(a.request(method, json!({})).await["result"]["updated"], 0);
+    let old = b
+        .edit(
+            &v,
+            &v["groups"][0]["conditions"]["address"],
+            json!({"action":"address","baseUrl":"https://b.invalid/v1"}),
+        )
+        .await;
+    assert_eq!(old["reason"], "stale");
+    assert_eq!(after, cold(&engine));
+    a.read().await;
+    assert_eq!((a.events, b.events), (1, 1));
+    engine.shutdown_and_drain().await;
+}
+
+#[test]
+fn directory_partial_snapshots_invalid_successor_and_wrong_origins() {
+    for case in [
+        "override",
+        "disabled-default-successor",
+        "duplicate-row",
+        "duplicate-group",
+        "orphan",
+        "partial",
+        "empty",
+        "retired",
+        "double-default",
+        "oauth",
+    ] {
+        let mut doc = fixture();
+        match case {
+            "override" => doc["models"][0]["baseUrl"] = json!("https://other.invalid"),
+            "disabled-default-successor" => doc["models"][0]["enabled"] = json!(false),
+            "duplicate-row" => doc["models"][1]["id"] = json!("g"),
+            "duplicate-group" => doc["channels"][1]["id"] = json!("g"),
+            "orphan" => doc["models"][0]["groupId"] = json!("missing"),
+            "partial" => {
+                doc["channels"].as_array_mut().unwrap().pop();
+            }
+            "empty" => doc["models"][0]["model"] = json!(""),
+            "retired" => doc["models"][1]["provider"] = json!("qoder"),
+            "double-default" => doc["models"][1]["isDefault"] = json!(true),
+            "oauth" => doc["channels"][0]["authMethod"] = json!("oauth_chatgpt"),
+            _ => unreachable!(),
+        }
+        let (o, _) = owner(&doc);
+        let home = o.isolation.home().to_owned();
+        let file = home.join("llm-providers.json");
+        let service = Directory(Mutex::new(Some(o)));
+        let token = CancellationToken::new();
+        let c = caller(&home, &token);
+        match service.read(&c) {
+            Ok(v @ DirectoryView::Conditional { .. }) => {
+                assert_eq!(case, "disabled-default-successor");
+                let DirectoryView::Conditional { groups, .. } = &v else {
+                    unreachable!()
+                };
+                let mut req = request(&v, Change::RemoveGroup {}, |g| &g.conditions.complete);
+                req.target = groups[1].conditions.complete.clone().unwrap();
+                assert_eq!(
+                    service.mutate(&c, &req).outcome,
+                    Outcome::Rejected {
+                        reason: Reason::Stale
+                    }
+                );
+            }
+            Ok(DirectoryView::ReadOnly { .. }) => assert_eq!(case, "oauth"),
+            Err(_) => {}
+        }
+        assert_eq!(doc.to_string(), fs::read_to_string(file).unwrap());
+    }
+}

@@ -26,6 +26,7 @@ pub(super) fn handles(method: &str) -> bool {
             method,
             peer_contract::registry::PROVIDER_SELECT
                 | peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET
+                | "classic.llm.pricing.backfill"
         )
 }
 const MAX_REFS: usize = 32_768;
@@ -480,6 +481,11 @@ impl ServerContext {
         else {
             return Err(RpcError::internal_error("DIRECTORY_COMMIT_UNKNOWN"));
         };
+        if owner.validate(&c, authority).is_err() {
+            owner.freeze();
+            self.input_prediction().preempt();
+            return Err(RpcError::internal_error("DIRECTORY_COMMIT_UNKNOWN"));
+        }
         owner.revision = stored.source_revision.clone();
         for session in owner.sessions.values_mut() {
             session.refs.clear();

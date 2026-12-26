@@ -188,6 +188,64 @@ impl ModelConfigTransaction {
 mod tests {
     use super::*;
     #[test]
+    fn directory_late_revocation_and_lock_loss_before_replacement() {
+        for lose_lock in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("llm-providers.json");
+            let bytes = br#"{"version":2,"channels":[],"models":[]}"#;
+            std::fs::write(&source, bytes).unwrap();
+            let store = ModelConfigStore::new(root.path());
+            let guard = store.begin(Duration::ZERO, None).unwrap();
+            let rev = guard.snapshot().source_revision.clone();
+            let mut doc = guard.snapshot().value.clone();
+            doc["new"] = json!(true);
+            let mut count = 0;
+            let result = guard.commit_checked(&rev, &doc, None, || {
+                count += 1;
+                if count == 2 {
+                    if !lose_lock {
+                        return Err(StoreError::Cancelled);
+                    }
+                    let lock = root.path().join("llm-providers.json.lock");
+                    std::fs::rename(&lock, root.path().join("previous")).unwrap();
+                    std::fs::create_dir(&lock).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(count, 2);
+            if lose_lock {
+                assert!(matches!(result, Err(StoreError::LockOwnershipChanged)));
+            } else {
+                assert!(matches!(result, Err(StoreError::Cancelled)));
+            }
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        }
+    }
+    #[test]
+    fn directory_read_only_does_not_migrate_or_guess_at_duplicate_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("llm-providers.json");
+        let store = ModelConfigStore::new(root.path());
+        assert!(store.read_existing().is_err());
+        assert!(!source.exists());
+        for (raw, legacy) in [
+            (r#"[]"#, true),
+            (r#"{"providers":[]}"#, true),
+            (r#"{"version":12,"providers":[]}"#, false),
+            (r#"{"providers":[],"providers":[]}"#, false),
+            (
+                r#"{"version":2,"channels":[],"models":[],"models":[]}"#,
+                false,
+            ),
+        ] {
+            std::fs::write(&source, raw).unwrap();
+            assert!(store.read_existing().is_err());
+            assert_eq!(store.read_legacy().is_ok(), legacy);
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), raw);
+        }
+    }
+
+    #[test]
     fn guarded_external_operations_detect_changed_source_and_preserve_replacement_lock_owners() {
         let root = tempfile::tempdir().unwrap();
         let store = ModelConfigStore::new(root.path());
