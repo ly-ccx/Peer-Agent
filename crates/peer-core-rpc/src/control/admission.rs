@@ -36,7 +36,7 @@ pub(crate) fn authorize(ctx: &ServerContext, ws: &str, write: bool) -> Result<u6
     let policy = PolicyStore::new(host.data_home())
         .read_existing(ws)
         .map_err(|_| deny())?;
-    if policy.revision != revision || access["policy"]["conversationId"] != policy.conversation_id {
+    if policy.revision != revision || access["policy"] != json!(policy) {
         return Err(deny());
     }
     Ok(revision)

@@ -2,103 +2,49 @@ use crate::{StoreError, files, valid_id};
 use peer_protocol::{BotAccessPolicy, JsonLimits, LocalAccessLevel, decode_json_bounded};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::{
-    cell::RefCell,
-    collections::HashMap,
-    fs,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, RwLock},
-    time::{Duration, UNIX_EPOCH},
+    time::Duration,
 };
 
 mod initialize;
+mod reader;
 pub mod vault_rules;
 pub(crate) mod vault_store;
 pub use initialize::PolicyInitialization;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-type DbKey = (u64, u64);
-type MainStamp = (u64, u128);
-type ProfileStamp = (u64, u64, u64, u128, i128);
-
-struct CachedPolicyEntry {
-    profile_stamp: ProfileStamp,
-    policy: Arc<BotAccessPolicy>,
+struct ProfileSource {
+    path: PathBuf,
+    identity: files::FileIdentity,
+    conversation: String,
+    #[cfg(windows)]
+    bytes: Vec<u8>,
 }
-
-struct CachedDbPolicies {
-    data_version: i64,
-    main_stamp: MainStamp,
-    entries: HashMap<String, CachedPolicyEntry>,
-}
-
-struct CachedRoConn {
-    conn: Connection,
-    data_version: i64,
-    main_stamp: MainStamp,
-}
-
-fn policy_cache() -> &'static RwLock<HashMap<DbKey, CachedDbPolicies>> {
-    static CACHE: OnceLock<RwLock<HashMap<DbKey, CachedDbPolicies>>> = OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-thread_local! {
-    static POLICY_RO_CONNS: RefCell<HashMap<DbKey, CachedRoConn>> = RefCell::new(HashMap::new());
-}
-
-fn profile_stamp(path: &Path) -> Result<ProfileStamp, StoreError> {
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            StoreError::NotFound
-        } else {
-            StoreError::PolicyUnavailable
+impl ProfileSource {
+    fn check(&self) -> Result<(), StoreError> {
+        if files::raw_identity(&self.path)?.as_ref() != Some(&self.identity) {
+            return Err(StoreError::VersionChanged);
         }
-    })?;
-    if !meta.is_file() {
-        return Err(StoreError::NotFound);
-    }
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let ctime_ns =
-            i128::from(meta.ctime()).saturating_mul(1_000_000_000) + i128::from(meta.ctime_nsec());
-        Ok((meta.dev(), meta.ino(), meta.len(), mtime_ns, ctime_ns))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok((0, 0, meta.len(), mtime_ns, 0))
+        #[cfg(windows)]
+        if files::read(&self.path, 1_048_576)?.as_ref() != Some(&self.bytes) {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok(())
     }
 }
 
-fn read_data_version(conn: &Connection) -> Result<i64, StoreError> {
-    conn.prepare_cached("PRAGMA data_version")
-        .map_err(policy_sql_error)?
-        .query_row([], |r| r.get(0))
-        .map_err(policy_sql_error)
+fn sqlite_error(err: crate::sqlite_file::SqliteFileError) -> StoreError {
+    use crate::sqlite_file::SqliteFileError::*;
+    match err {
+        Busy => StoreError::LockBusy,
+        Changed => StoreError::VersionChanged,
+        Unavailable => StoreError::PolicyUnavailable,
+    }
 }
 
-fn is_corrupt_error(err: &rusqlite::Error) -> bool {
-    matches!(
-        err.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
-    )
-}
-
-/// Releases cached SQLite page memory on the calling thread's persistent policy
-/// read connection (ADR 170 §3.5).
 pub fn shrink_policy_reader_memory() {
-    POLICY_RO_CONNS.with(|slot| {
-        for entry in slot.borrow().values() {
-            let _ = entry.conn.execute_batch("PRAGMA shrink_memory;");
-        }
-    });
+    reader::shrink();
 }
 
 pub struct PolicyStore {
@@ -184,6 +130,10 @@ impl PolicyStore {
     }
 
     fn profile(&self, workspace_id: &str) -> Result<String, StoreError> {
+        Ok(self.profile_source(workspace_id)?.conversation)
+    }
+
+    fn profile_source(&self, workspace_id: &str) -> Result<ProfileSource, StoreError> {
         if !valid_id(workspace_id, true) {
             return Err(StoreError::InvalidInput);
         }
@@ -192,7 +142,17 @@ impl PolicyStore {
             .join("projects")
             .join(workspace_id)
             .join("profile.json");
-        let bytes = files::read(&path, 1_048_576)?.ok_or(StoreError::NotFound)?;
+        use std::io::Read;
+        let (file, identity) = files::open(&path, 1_048_576)?.ok_or(StoreError::NotFound)?;
+        let mut bytes = Vec::with_capacity(identity.size as usize);
+        file.take(1_048_577)
+            .read_to_end(&mut bytes)
+            .map_err(|_| StoreError::ReadFailed)?;
+        if bytes.len() as u64 != identity.size
+            || files::raw_identity(&path)?.as_ref() != Some(&identity)
+        {
+            return Err(StoreError::VersionChanged);
+        }
         let profile = decode_json_bounded(
             &bytes,
             JsonLimits {
@@ -213,32 +173,35 @@ impl PolicyStore {
         {
             return Err(StoreError::NotFound);
         }
-        profile["agentConversationId"]
+        let conversation = profile["agentConversationId"]
             .as_str()
             .filter(|id| valid_id(id, false))
             .map(str::to_owned)
-            .ok_or(StoreError::NotFound)
+            .ok_or(StoreError::NotFound)?;
+        Ok(ProfileSource {
+            path,
+            identity,
+            conversation,
+            #[cfg(windows)]
+            bytes,
+        })
+    }
+
+    fn policy_file(&self) -> Result<crate::sqlite_file::SqliteFile, StoreError> {
+        crate::sqlite_file::SqliteFile::existing(
+            &self.home.join("project-runtime/bot-access.sqlite"),
+        )
+        .map_err(sqlite_error)
     }
 
     fn open_existing(&self, write: bool) -> Result<Connection, StoreError> {
-        let file = crate::sqlite_file::SqliteFile::existing(
-            &self.home.join("project-runtime/bot-access.sqlite"),
-        )
-        .map_err(|err| match err {
-            crate::sqlite_file::SqliteFileError::Busy => StoreError::LockBusy,
-            crate::sqlite_file::SqliteFileError::Changed => StoreError::VersionChanged,
-            crate::sqlite_file::SqliteFileError::Unavailable => StoreError::PolicyUnavailable,
-        })?;
-        let opened = if write {
+        let file = self.policy_file()?;
+        if write {
             file.open(true, Duration::from_secs(3))
         } else {
             file.open_policy_read(Duration::from_secs(3))
-        };
-        opened.map_err(|err| match err {
-            crate::sqlite_file::SqliteFileError::Busy => StoreError::LockBusy,
-            crate::sqlite_file::SqliteFileError::Changed => StoreError::VersionChanged,
-            crate::sqlite_file::SqliteFileError::Unavailable => StoreError::PolicyUnavailable,
-        })
+        }
+        .map_err(sqlite_error)
     }
 
     fn connect(&self, write: bool) -> Result<Connection, StoreError> {
@@ -256,128 +219,9 @@ impl PolicyStore {
         Ok(connection)
     }
 
-    /// Reads an existing initialized policy using a persistent per-thread read-only
-    /// connection, one-time schema validation, `PRAGMA data_version` cross-process
-    /// invalidation, and a write-through in-process cache.
-    ///
-    /// Never runs `PRAGMA quick_check`, `sqlite_schema`, or `PRAGMA table_info` on
-    /// the hot path; `quick_check` runs only on cold first open or upon catching
-    /// `SQLITE_CORRUPT` / `SQLITE_NOTADB`.
+    /// A current, non-creating observation, never an execution grant.
     pub fn read_existing(&self, workspace_id: &str) -> Result<BotAccessPolicy, StoreError> {
-        if !valid_id(workspace_id, true) {
-            return Err(StoreError::InvalidInput);
-        }
-        let p_path = self
-            .home
-            .join("projects")
-            .join(workspace_id)
-            .join("profile.json");
-        let p_stamp = profile_stamp(&p_path)?;
-        let db_path = self.home.join("project-runtime/bot-access.sqlite");
-        let db_key =
-            crate::sqlite_file::database_identity(&db_path).ok_or(StoreError::PolicyUnavailable)?;
-        let main_stamp =
-            crate::sqlite_file::main_file_stamp(&db_path).ok_or(StoreError::PolicyUnavailable)?;
-
-        let dv = POLICY_RO_CONNS.with(|slot| -> Result<i64, StoreError> {
-            let mut map = slot.borrow_mut();
-            let needs_open = map.get(&db_key).is_none_or(|c| c.main_stamp != main_stamp);
-            if needs_open {
-                let conn = self.open_existing(false)?;
-                // Verify schema once on cold open or main-file replacement, never per read.
-                initialize::require_initialized(&conn)?;
-                let dv = read_data_version(&conn)?;
-                if map.len() > 64 {
-                    map.clear();
-                }
-                map.insert(
-                    db_key,
-                    CachedRoConn {
-                        conn,
-                        data_version: dv,
-                        main_stamp,
-                    },
-                );
-                return Ok(dv);
-            }
-            let entry = map.get_mut(&db_key).ok_or(StoreError::PolicyUnavailable)?;
-            match read_data_version(&entry.conn) {
-                Ok(dv) => {
-                    entry.data_version = dv;
-                    Ok(dv)
-                }
-                Err(_) => {
-                    map.remove(&db_key);
-                    if let Ok(mut cache) = policy_cache().write() {
-                        cache.remove(&db_key);
-                    }
-                    crate::sqlite_file::invalidate_quick_check(&db_path);
-                    Err(StoreError::PolicyUnavailable)
-                }
-            }
-        })?;
-
-        if let Ok(cache) = policy_cache().read()
-            && let Some(db_entry) = cache.get(&db_key)
-            && db_entry.data_version == dv
-            && db_entry.main_stamp == main_stamp
-            && let Some(cached) = db_entry.entries.get(workspace_id)
-            && cached.profile_stamp == p_stamp
-        {
-            return Ok((*cached.policy).clone());
-        }
-
-        // Single profile read (eliminates historical double `self.profile()`).
-        let conversation = self.profile(workspace_id)?;
-        let policy = POLICY_RO_CONNS.with(|slot| -> Result<BotAccessPolicy, StoreError> {
-            let mut map = slot.borrow_mut();
-            let entry = map.get(&db_key).ok_or(StoreError::PolicyUnavailable)?;
-            match current_cached(&entry.conn, workspace_id) {
-                Ok(Some(policy)) => Ok(policy),
-                Ok(None) => Err(StoreError::PolicyUnavailable),
-                Err((err, corrupt)) => {
-                    if corrupt {
-                        let _ = entry
-                            .conn
-                            .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0));
-                        map.remove(&db_key);
-                        if let Ok(mut cache) = policy_cache().write() {
-                            cache.remove(&db_key);
-                        }
-                        crate::sqlite_file::invalidate_quick_check(&db_path);
-                    }
-                    Err(err)
-                }
-            }
-        })?;
-        if policy.conversation_id != conversation {
-            return Err(StoreError::OutOfScope);
-        }
-        if profile_stamp(&p_path).ok() == Some(p_stamp)
-            && let Ok(mut cache) = policy_cache().write()
-        {
-            if cache.len() > 64 {
-                cache.clear();
-            }
-            let db_entry = cache.entry(db_key).or_insert_with(|| CachedDbPolicies {
-                data_version: dv,
-                main_stamp,
-                entries: HashMap::new(),
-            });
-            if db_entry.data_version != dv || db_entry.main_stamp != main_stamp {
-                db_entry.entries.clear();
-                db_entry.data_version = dv;
-                db_entry.main_stamp = main_stamp;
-            }
-            db_entry.entries.insert(
-                workspace_id.to_owned(),
-                CachedPolicyEntry {
-                    profile_stamp: p_stamp,
-                    policy: Arc::new(policy.clone()),
-                },
-            );
-        }
-        Ok(policy)
+        self.observe(workspace_id)
     }
 
     /// Local policy administration port; not a Tool Call or PermissionGrant.
@@ -392,14 +236,17 @@ impl PolicyStore {
         if expected_revision == 0 || expected_revision >= MAX_SAFE_INTEGER {
             return Err(StoreError::InvalidInput.into());
         }
-        let conversation = self.profile(workspace_id)?;
+        let profile = self.profile_source(workspace_id)?;
+        let conversation = &profile.conversation;
+        let source = self.policy_file()?;
         let mut connection = self.connect(true)?;
+        source.check_current().map_err(sqlite_error)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError::PolicyUnavailable)?;
         initialize::require_initialized(&transaction)?;
         let before = current(&transaction, workspace_id)?;
-        if before.conversation_id != conversation || self.profile(workspace_id)? != conversation {
+        if &before.conversation_id != conversation || &self.profile(workspace_id)? != conversation {
             return Err(StoreError::OutOfScope.into());
         }
         if before.revision != expected_revision {
@@ -419,22 +266,19 @@ impl PolicyStore {
                 )
                 .map_err(|_| StoreError::PolicyUnavailable)?;
         }
+        profile.check()?;
+        source.check_current().map_err(sqlite_error)?;
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
         finish_write(&connection)?;
-        let db_path = self.home.join("project-runtime/bot-access.sqlite");
-        if let Some(db_key) = crate::sqlite_file::database_identity(&db_path)
-            && let Ok(mut cache) = policy_cache().write()
-        {
-            // Force refresh through the persistent RO connection on the next read
-            // so `data_version` and any concurrent cross-process updates stay exact.
-            cache.remove(&db_key);
-        }
         if before.access_level != level {
             crate::authority_events::policy_committed(&self.home, workspace_id);
         }
-        self.read_existing(workspace_id).map_err(Into::into)
+        let current = self.read_existing(workspace_id)?;
+        source.check_current().map_err(sqlite_error)?;
+        profile.check()?;
+        Ok(current)
     }
 }
 
@@ -463,41 +307,6 @@ pub(super) fn policy_sql_error(err: rusqlite::Error) -> StoreError {
 
 fn current(connection: &Connection, workspace_id: &str) -> Result<BotAccessPolicy, StoreError> {
     current_optional(connection, workspace_id)?.ok_or(StoreError::PolicyUnavailable)
-}
-fn current_cached(
-    connection: &Connection,
-    workspace_id: &str,
-) -> Result<Option<BotAccessPolicy>, (StoreError, bool)> {
-    let mut stmt = connection
-        .prepare_cached(
-            "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source FROM access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1",
-        )
-        .map_err(|e| {
-            let corrupt = is_corrupt_error(&e);
-            (policy_sql_error(e), corrupt)
-        })?;
-    let row: Option<(String, String, i64, String, String, String)> = stmt
-        .query_row([workspace_id], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        })
-        .optional()
-        .map_err(|e| {
-            let corrupt = is_corrupt_error(&e);
-            (policy_sql_error(e), corrupt)
-        })?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    decode_policy_row(workspace_id, row)
-        .map(Some)
-        .map_err(|e| (e, false))
 }
 fn decode_policy_row(
     workspace_id: &str,
@@ -530,8 +339,8 @@ fn current_optional(
     connection: &Connection,
     workspace_id: &str,
 ) -> Result<Option<BotAccessPolicy>, StoreError> {
-    let row: Option<(String, String, i64, String, String, String)> = connection.query_row(
-        "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source FROM access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1",
+    let row: Option<(String, String, i64, String, String, String)> = connection.prepare_cached(
+        "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source FROM main.access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1").map_err(policy_sql_error)?.query_row(
         [workspace_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional()
         .map_err(policy_sql_error)?;
     row.map(|row| decode_policy_row(workspace_id, row))
@@ -601,6 +410,7 @@ impl PolicyStore {
 #[cfg(test)]
 mod r43_tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn r43_policy_sql_error_distinguishes_busy_and_policy_read_handles_wal() {

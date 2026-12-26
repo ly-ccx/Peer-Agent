@@ -618,10 +618,12 @@ pub(crate) fn read_workspace_access_policy(data_home: &Path, workspace_id: &str)
     else {
         return ok_fail("NOT_FOUND");
     };
-    if let Err(code) = ensure_policy_db_exists(data_home) {
-        return ok_fail(code);
-    }
-    match PolicyStore::new(data_home).read_or_register(workspace_id, &now_iso()) {
+    // Initialization and first registration are commands. In particular a
+    // control/preview recheck must never resurrect an absent policy.
+    match PolicyStore::new(data_home).read_existing(workspace_id) {
+        Ok(policy) if Some(&policy.conversation_id) != profile.agent_conversation_id.as_ref() => {
+            ok_fail("OUT_OF_SCOPE")
+        }
         Ok(policy) => json!({
             "ok": true,
             "policy": policy,
@@ -1502,6 +1504,34 @@ fn list_direct_turn_approval_cards(ctx: &ServerContext, params: &Value) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_observation_does_not_bootstrap_or_register() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let ws = "test-workspace";
+        let store = PolicyStore::new(home);
+        let read = || read_workspace_access_policy(home, ws);
+        assert_eq!(read()["code"], "NOT_FOUND");
+        BotProfileStore::new(home)
+            .create(&peer_project_agent::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "First",
+                managed: false,
+                agent_conversation_id: "conversation",
+                avatar_salt: "",
+            })
+            .unwrap();
+        assert_eq!(read()["code"], "POLICY_UNAVAILABLE");
+        assert!(!home.join("project-runtime/bot-access.sqlite").exists());
+        let now = now_iso();
+        store
+            .initialize(LocalAccessLevel::AskBeforeLocal, &now, None)
+            .unwrap();
+        let saved = store.read_existing(ws).unwrap();
+        assert_eq!(read()["policy"], json!(saved));
+        assert_eq!(read()["policy"], json!(saved));
+    }
 
     #[test]
     fn base64_encoder_matches_rfc4648_vectors() {

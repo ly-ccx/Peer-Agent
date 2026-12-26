@@ -77,7 +77,11 @@ impl GroupAccess {
         let p = service.profile(&self.actor).ok_or_else(deny)?;
         if p.registration_id.as_ref() != Some(&self.registration)
             || sha256_json(&json!([self.actor, p.agent_conversation_id])) != self.principal
-            || crate::verifier::delegated_access(&service.home, &self.actor)?.snapshot()?
+            || peer_runtime::conversation_host::ConversationAccess::for_bot(
+                &service.home,
+                &self.actor,
+            )?
+            .snapshot()?
                 != self.policy
         {
             return Err(deny());

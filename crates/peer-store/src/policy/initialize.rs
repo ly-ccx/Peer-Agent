@@ -288,14 +288,17 @@ impl PolicyStore {
         if updated_at.is_empty() || updated_at.len() > 1024 {
             return Err(StoreError::InvalidInput);
         }
-        let conversation = self.profile(workspace_id)?;
+        let profile = self.profile_source(workspace_id)?;
+        let conversation = &profile.conversation;
+        let source = self.policy_file()?;
         let mut connection = self.connect(true)?;
+        source.check_current().map_err(super::sqlite_error)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError::PolicyUnavailable)?;
         require_initialized(&transaction)?;
         if current_optional(&transaction, workspace_id)?.is_none() {
-            if self.profile(workspace_id)? != conversation {
+            if &self.profile(workspace_id)? != conversation {
                 return Err(StoreError::OutOfScope);
             }
             transaction
@@ -306,13 +309,18 @@ impl PolicyStore {
                 .map_err(|_| StoreError::PolicyUnavailable)?;
         }
         let policy = current(&transaction, workspace_id)?;
-        if policy.conversation_id != conversation || self.profile(workspace_id)? != conversation {
+        if &policy.conversation_id != conversation || &self.profile(workspace_id)? != conversation {
             return Err(StoreError::OutOfScope);
         }
+        profile.check()?;
+        source.check_current().map_err(super::sqlite_error)?;
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
         finish_write(&connection)?;
-        self.read_existing(workspace_id)
+        let current = self.read_existing(workspace_id)?;
+        source.check_current().map_err(super::sqlite_error)?;
+        profile.check()?;
+        Ok(current)
     }
 }

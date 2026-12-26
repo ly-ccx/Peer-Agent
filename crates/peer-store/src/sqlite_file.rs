@@ -1,4 +1,5 @@
 //! Shared local SQLite file admission. Never creates or repairs a database.
+pub(crate) mod read_pool;
 use rusqlite::{Connection, OpenFlags, config::DbConfig, limits::Limit};
 use std::{
     collections::HashMap,

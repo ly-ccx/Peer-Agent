@@ -245,3 +245,52 @@ fn oversized_sqlite_values_and_malformed_known_tables_fail_without_rebuild() {
     ));
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
+
+#[test]
+fn new_reader_never_inherits_a_stale_policy_or_initialization_marker() {
+    use rusqlite::Connection;
+    let root = tempfile::tempdir().unwrap();
+    let s = PolicyStore::new(root.path());
+    s.initialize(LocalAccessLevel::FullLocal, AT, None).unwrap();
+    profile(root.path(), "w", "bot");
+    let db = Connection::open(root.path().join("project-runtime/bot-access.sqlite")).unwrap();
+    let revision = || {
+        db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = revision();
+    assert_eq!(s.read_existing("w"), Err(StoreError::PolicyUnavailable));
+    assert_eq!(revision(), before);
+    let first = s.read_or_register("w", AT).unwrap();
+    let after = revision();
+    assert_eq!(first, s.read_or_register("w", AT).unwrap());
+    assert_eq!(first, s.read_existing("w").unwrap());
+    assert_eq!(after, revision());
+    let fresh = || std::thread::scope(|t| t.spawn(|| s.read_existing("w")).join().unwrap());
+    db.execute_batch("BEGIN IMMEDIATE; DELETE FROM access_policy; ROLLBACK;")
+        .unwrap();
+    assert_eq!(fresh().unwrap(), first);
+    db.execute_batch(
+        "UPDATE access_policy SET accessLevel='restricted_local'; PRAGMA wal_checkpoint(PASSIVE)",
+    )
+    .unwrap();
+    assert_eq!(
+        fresh().unwrap().access_level,
+        LocalAccessLevel::RestrictedLocal
+    );
+    db.execute_batch("DELETE FROM access_meta").unwrap();
+    assert_eq!(fresh(), Err(StoreError::PolicyUnavailable));
+    db.execute_batch("INSERT INTO access_meta VALUES('migrated','1'); DELETE FROM access_policy")
+        .unwrap();
+    assert_eq!(fresh(), Err(StoreError::PolicyUnavailable));
+    db.execute_batch(
+        "INSERT INTO access_policy VALUES('w','bot',1,'session_local','same','new_bot')",
+    )
+    .unwrap();
+    assert_eq!(
+        fresh().unwrap().access_level,
+        LocalAccessLevel::SessionLocal
+    );
+    profile(root.path(), "w", "new");
+    assert_eq!(s.read_existing("w"), Err(StoreError::OutOfScope));
+}

@@ -2126,3 +2126,48 @@ async fn delegated_missing_directory_continues_without_git_or_cancellation() {
     );
     assert!(!json!(results).to_string().contains("git_path_not_found"));
 }
+
+#[test]
+fn bot_owned_access_observes_external_downgrade_on_first_thread_read() {
+    const WS: &str = "ws-external";
+    if std::env::var_os("PEER_TEST_CHILD_POLICY_DOWNGRADE").is_some() {
+        let path = std::env::current_dir().unwrap();
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("external-policy-fixture-")
+        );
+        peer_store::PolicyStore::new(path)
+            .update_existing(WS, 1, LocalAccessLevel::AskBeforeLocal, POLICY_AT)
+            .unwrap();
+        return;
+    }
+    let fixture = tempfile::Builder::new()
+        .prefix("external-policy-fixture-")
+        .tempdir()
+        .unwrap();
+    seed_bot_policy(&fixture, WS, LocalAccessLevel::FullLocal);
+    let root = fixture.path();
+    let access = ConversationAccess::for_bot(root, WS).unwrap();
+    access.remember_session_approval(1, "op".into()).unwrap();
+    let fresh = || std::thread::scope(|s| s.spawn(|| access.snapshot()).join().unwrap().unwrap());
+    assert_eq!(fresh(), (LocalAccessLevel::FullLocal, 1));
+    let name = std::thread::current().name().unwrap().to_owned();
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env("PEER_TEST_CHILD_POLICY_DOWNGRADE", "1")
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fresh(), (LocalAccessLevel::AskBeforeLocal, 2));
+    assert!(!access.has_session_approval(1, "op").unwrap());
+    assert_eq!(
+        access.snapshot().unwrap(),
+        (LocalAccessLevel::AskBeforeLocal, 2)
+    );
+}
