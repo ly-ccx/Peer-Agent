@@ -16,7 +16,7 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 static BRIDGE: std::sync::Mutex<Option<Arc<RuntimeBridge>>> = std::sync::Mutex::new(None);
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[component]
 fn ConversationHarness() -> impl IntoElement {
     peer_shell_with_bridge(
@@ -30,7 +30,7 @@ fn ConversationHarness() -> impl IntoElement {
 fn mount(raw: serde_json::Value, height: f32) -> (Headless, Arc<RuntimeBridge>, String) {
     mount_with(raw, height, RuntimeBridge::new_isolated())
 }
-fn mount_with(
+pub(crate) fn mount_with(
     raw: serde_json::Value,
     height: f32,
     b: Arc<RuntimeBridge>,

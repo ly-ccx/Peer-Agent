@@ -52,6 +52,7 @@ fn view(groups: Vec<DirectoryGroup>, next: u32) -> Value {
             Action::RemoveRow,
             Action::Create,
             Action::CopyRow,
+            Action::ChangeModel,
             Action::CopyNew
         ],
         groups
@@ -673,4 +674,450 @@ async fn cancellation_before_send_wizard_and_credential_combinations_do_not_allo
     f.check(1, 0);
     assert_eq!(row.name, "New");
     assert!(f.bridge.snapshot().providers.is_empty());
+}
+
+#[test]
+fn held_reply_keeps_the_next_input_in_the_real_settings_form() {
+    use crate::ui::conversation_tests::{SERIAL, mount_with};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut peer = Peer::default();
+    let mut g = group();
+    peer.read(vec![g.clone()], 1);
+    for (i, name) in ["First", "Second"].into_iter().enumerate() {
+        g.name = name.into();
+        peer.committed(edited(&g, Action::Rename, &format!("commit{i}"), true));
+        issue(&mut g, &format!("view{i}"), None, true);
+        peer.read(vec![g.clone()], i as u32 + 2);
+    }
+    let mut f = rt.block_on(Fixture::start(peer));
+    let initial = f.bridge.snapshot();
+    let (mut app, b, _) = mount_with(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":"设置"}]}),
+        1280.,
+        f.bridge.clone(),
+    );
+    b.update_snapshot(|s| {
+        s.providers = initial.providers;
+        s.edits = initial.edits;
+        s.generation = initial.generation;
+        s.locale = "zh".into()
+    });
+    b.send_ui_command(AppCommand::OpenSettingsSection(
+        crate::rpc::SettingsSection::Providers,
+    ));
+    app.wait_for("保存渠道").unwrap();
+    let mut worker = b.test_worker();
+    app.clear("provider-name").unwrap();
+    app.type_text("provider-name", "First").unwrap();
+    app.press("保存渠道").unwrap();
+    let first = worker.try_recv().unwrap();
+    app.clear("provider-name").unwrap();
+    app.type_text("provider-name", "Second").unwrap();
+    assert_eq!(
+        app.screen().input_text("provider-name").unwrap(),
+        Some("Second")
+    );
+    rt.block_on(handle_wave4_worker_command(&f.rpc, &b, first));
+    app.wait(Duration::from_millis(120)).unwrap();
+    assert_eq!(b.snapshot().providers[0].name, "First");
+    assert_eq!(
+        app.screen().input_text("provider-name").unwrap(),
+        Some("Second")
+    );
+    app.press("保存渠道").unwrap();
+    rt.block_on(handle_wave4_worker_command(
+        &f.rpc,
+        &b,
+        worker.try_recv().unwrap(),
+    ));
+    app.wait(Duration::from_millis(120)).unwrap();
+    assert_eq!(b.snapshot().providers[0].name, "Second");
+    app.press("保存渠道").unwrap();
+    assert!(worker.try_recv().is_err());
+    let calls = f.check(2, 2);
+    assert_eq!(calls[1]["target"], "commit0-group-n");
+}
+
+#[tokio::test]
+async fn sibling_changes_never_replace_the_unedited_leaf_or_its_origin() {
+    for action in [Action::Rename, Action::Address] {
+        let mut peer = Peer::default();
+        let old = group();
+        peer.read(vec![old.clone()], 1);
+        let mut g = old.clone();
+        g.name = "Other".into();
+        g.base_url = "https://b.invalid/v1".into();
+        peer.committed(edited(&g, action, "issued", false));
+        issue(&mut g, "fresh", None, true);
+        peer.read(vec![g.clone()], 2);
+        let mut f = Fixture::start(peer).await;
+        let (mut draft, edit) = f.edit("first");
+        if action == Action::Rename {
+            draft.name.clone_from(&g.name)
+        } else {
+            draft.base_url.clone_from(&g.base_url)
+        }
+        assert!(
+            f.run(AppCommand::SaveProvider(Box::new(draft.clone()), edit))
+                .await
+        );
+        let s = f.bridge.snapshot();
+        let Outcome::Confirmed(next) = &s.edits.providers.results["g"].1 else {
+            panic!("missing receipt")
+        };
+        assert_eq!((&next.name, &next.url), (&draft.name, &draft.base_url));
+        assert_eq!(
+            (&s.providers[0].name, &s.providers[0].base_url),
+            (&g.name, &g.base_url)
+        );
+        let basis = next.catalog.as_ref().unwrap().group("g").unwrap();
+        assert!(basis.conditions.complete.is_none());
+        let (untouched, expected) = if action == Action::Rename {
+            (&basis.conditions.address, &old.conditions.address)
+        } else {
+            (&basis.conditions.rename, &old.conditions.rename)
+        };
+        assert_eq!(untouched, expected);
+        assert!(Intent::bind(next, None, Change::RemoveGroup {}).is_none());
+        f.check(1, 1);
+    }
+}
+
+fn other() -> DirectoryGroup {
+    let mut d = group();
+    d.name = "Destination".into();
+    d.id = "dest".into();
+    d.rows.truncate(1);
+    d.rows[0].id = "row-d".into();
+    d.rows[0].model = "dest-model".into();
+    issue(&mut d, "dest", None, true);
+    d
+}
+
+#[tokio::test]
+async fn delete_last_keeps_empty_group_and_default_successor_only_when_proven() {
+    for case in ["last", "cross", "wrong", "empty", "disabled"] {
+        let mut peer = Peer::default();
+        let mut g = group();
+        g.rows.truncate(1);
+        g.rows[0].is_default = true;
+        let mut d = other();
+        if case == "empty" {
+            g.rows.clear()
+        }
+        let cross = matches!(case, "cross" | "wrong" | "disabled");
+        if case == "disabled" {
+            d.rows[0].id = "tail".into()
+        }
+        peer.read(
+            if cross {
+                vec![g.clone(), d.clone()]
+            } else {
+                vec![g.clone()]
+            },
+            1,
+        );
+        let mut reply = effects(None);
+        reply.removed = g.rows.iter().map(|r| r.id.clone()).collect();
+        let actual = if cross {
+            d.rows[0].is_default = true;
+            reply.defaults = vec![d.rows[0].id.clone()];
+            if case != "wrong" {
+                reply.changed = reply.defaults.clone()
+            }
+            vec![d]
+        } else if case == "last" {
+            g.rows.clear();
+            issue(&mut g, "after", None, true);
+            reply.group = Some(g.clone());
+            vec![g]
+        } else {
+            vec![]
+        };
+        peer.committed(reply);
+        peer.read(actual.clone(), 2);
+        let mut f = Fixture::start(peer).await;
+        let (draft, edit) = f.edit("delete");
+        let cmd = if case == "last" {
+            AppCommand::RemoveProviderModel {
+                provider_id: "g".into(),
+                edit,
+            }
+        } else {
+            AppCommand::RemoveProvider(edit)
+        };
+        assert!(f.run(cmd).await);
+        let s = f.bridge.snapshot();
+        assert_eq!(
+            s.edits.uncertain,
+            matches!(case, "wrong" | "disabled"),
+            "{case}"
+        );
+        assert_eq!(s.providers.len(), actual.len());
+        if case == "last" {
+            assert!(s.providers[0].model_entries.is_empty());
+            assert_eq!(s.providers[0].group_id, "g")
+        }
+        if case == "cross" {
+            assert!(s.providers[0].is_default)
+        }
+        assert_eq!(draft.name, "Original");
+        f.check(1, 1);
+    }
+}
+
+#[tokio::test]
+async fn full_actions_check_each_row_fresh_references_and_both_copy_ends() {
+    for case in [
+        "copy",
+        "copyNew",
+        "stale-src",
+        "stale-dst",
+        "wrong-src",
+        "change",
+        "add",
+        "replace",
+        "add-empty",
+        "create",
+        "old-ref",
+    ] {
+        let mut peer = Peer::default();
+        let mut src = group();
+        if case == "add-empty" {
+            src.rows.clear()
+        }
+        let mut dest = other();
+        let to_new = matches!(case, "copyNew" | "create");
+        let copy = matches!(
+            case,
+            "copy" | "copyNew" | "stale-src" | "stale-dst" | "wrong-src"
+        );
+        let start = if case == "create" {
+            vec![]
+        } else if copy && !to_new {
+            vec![src.clone(), dest.clone()]
+        } else {
+            vec![src.clone()]
+        };
+        peer.read(start, 1);
+        let mut f = Fixture::start(peer).await;
+        let (mut draft, mut edit) = if case == "create" {
+            let p = decode_providers_list(
+                &serde_json::from_value::<peer_contract::responses::ProviderDirectory>(selection(
+                    &[src.clone()],
+                ))
+                .unwrap()
+                .providers,
+            )
+            .remove(0);
+            let s = f.bridge.snapshot();
+            let old = ProviderBaseline::capture(&p, s.edits.catalog, true);
+            (
+                p,
+                ProviderSave {
+                    source: s.edits.source,
+                    operation: case.into(),
+                    original: Some(old),
+                },
+            )
+        } else {
+            f.edit(case)
+        };
+        let stale = case.starts_with("stale");
+        let model = if copy { "model-g" } else { "new-model" };
+        let dest_target = dest.conditions.complete.clone().unwrap();
+        if to_new {
+            dest.id = "new-group".into();
+            dest.name = "New".into();
+            dest.rows.clear()
+        }
+        let target = if copy || to_new { &mut dest } else { &mut src };
+        let mut reply = effects(None);
+        reply.group_id.clone_from(&target.id);
+        if case == "change" {
+            target.rows[1].model = model.into();
+            reply.changed.push("tail".into());
+        } else if !stale {
+            let new_id = if case == "replace" { "tail" } else { "new-id" };
+            reply.added.push(new_id.into());
+            let first = matches!(case, "create" | "add-empty");
+            if first {
+                reply.defaults = reply.added.clone()
+            }
+            target.rows.push(DirectoryRow {
+                id: new_id.into(),
+                model: model.into(),
+                is_default: first,
+                conditions: Default::default(),
+            });
+        }
+        issue(target, "commit", None, true);
+        reply.group = Some(target.clone());
+        if case == "old-ref" {
+            reply.group.as_mut().unwrap().conditions.complete = Some("g-c".into());
+        }
+        issue(target, "read", None, true);
+        if case == "stale-src" || case == "wrong-src" {
+            src.rows[0].model = "changed".into();
+        }
+        if case == "stale-dst" {
+            dest.name = "changed".into();
+        }
+        let actual = if case == "create" {
+            vec![dest]
+        } else if copy {
+            vec![src, dest]
+        } else {
+            vec![src]
+        };
+        {
+            let mut peer = f.peer.lock().unwrap();
+            if stale {
+                peer.replies
+                    .push_back((json!({"status":"rejected","reason":"stale"}), false))
+            } else {
+                peer.committed(reply)
+            }
+            peer.read(actual.clone(), 2);
+        }
+        if copy || case == "change" {
+            // No extra UI command for actions which have no existing control.
+            let (row, change) = match case {
+                "change" => (
+                    "tail",
+                    Change::ChangeModel {
+                        model: model.into(),
+                    },
+                ),
+                "copyNew" => ("g", Change::CopyNew { name: "New".into() }),
+                _ => (
+                    "g",
+                    Change::CopyRow {
+                        destination: dest_target.clone(),
+                    },
+                ),
+            };
+            let intent = Intent::bind(edit.original.as_ref().unwrap(), Some(row), change).unwrap();
+            f.bridge
+                .update_snapshot(|s| assert!(Writes::start(s, &edit, Some(&intent), false)));
+            edit.send(&f.rpc, &f.bridge, Some(intent)).await;
+        } else if case == "create" {
+            draft.name = "New".into();
+            draft.models = vec![model.into()];
+            edit.operation = "create".into();
+            assert!(
+                f.run(AppCommand::SaveProvider(Box::new(draft.clone()), edit))
+                    .await
+            );
+        } else {
+            assert!(
+                f.run(AppCommand::AddProviderModel {
+                    edit,
+                    model: model.into(),
+                    label: None
+                })
+                .await
+            );
+        }
+        let s = f.bridge.snapshot();
+        let calls = f.check(1, usize::from(!stale));
+        if copy && !to_new {
+            assert_eq!(calls[0]["target"], "r-g-c");
+            assert_eq!(calls[0]["change"]["destination"], dest_target);
+        }
+        let outcome = &s.edits.providers.results["g"].1;
+        if stale {
+            assert_eq!(outcome, &Outcome::Rejected);
+            assert_eq!(s.command_error.as_deref(), Some(changed(&s)));
+            assert_eq!(draft.name, "Original");
+        } else if matches!(case, "wrong-src" | "old-ref" | "replace") {
+            assert_eq!(outcome, &Outcome::Unknown, "{case}");
+            assert!(s.settings_saved.is_none());
+        } else {
+            let (Outcome::ModelAdded(next) | Outcome::Confirmed(next)) = outcome else {
+                panic!("{case}: {outcome:?}")
+            };
+            let g = next.catalog.as_ref().unwrap();
+            assert!(g.create.is_empty());
+            assert_eq!(next.group, actual.last().unwrap().id);
+            assert_eq!(
+                g.group(&next.group).unwrap().conditions.complete.as_deref(),
+                Some("commit-group-c")
+            );
+            assert_eq!(
+                s.providers
+                    .last()
+                    .unwrap()
+                    .model_entries
+                    .last()
+                    .unwrap()
+                    .model,
+                model
+            );
+            assert!(s.settings_saved.is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_cas_verifies_amount_and_discards_an_older_ticket() {
+    for case in ["ok", "amount", "revision", "stale", "readonly"] {
+        let mut peer = Peer::default();
+        peer.read(vec![group()], 1);
+        let budget = |r: &str, amount: &str| json!({"periodKey":"2026-12","revision":r,"config":{"enabled":true,"monthlyLimitUsd":amount}});
+        peer.budgets
+            .push_back(budget(if case == "stale" { "r0" } else { "r1" }, "10.00"));
+        peer.budgets.push_back(json!({"revision":"r2"}));
+        peer.budgets.push_back(budget(
+            if case == "revision" { "r3" } else { "r2" },
+            if case == "amount" { "999.00" } else { "102.00" },
+        ));
+        let mut f = Fixture::start(peer).await;
+        f.bridge.update_snapshot(|s| {
+            s.providers[0].budget_revision = "r1".into();
+            s.providers[0].monthly_budget_limit = Some("10.00".into());
+            if case == "readonly" {
+                s.edits.catalog = None
+            }
+        });
+        let (draft, edit) = f.edit(case);
+        let ticket = edits::Read::issue(&f.rpc, &f.bridge, false, false);
+        let cmd = AppCommand::SaveChannelBudget {
+            edit,
+            provider_id: "g".into(),
+            monthly_limit: "102".into(),
+            currency: "USD".into(),
+            calibration_note: None,
+        };
+        assert_eq!(f.run(cmd).await, case != "readonly");
+        if case != "readonly" {
+            edits::budgets(&f.rpc, &f.bridge, ticket).await
+        }
+        let s = f.bridge.snapshot();
+        assert_eq!(
+            s.settings_saved.is_some(),
+            case == "ok",
+            "{case}: {:?}",
+            s.command_error
+        );
+        assert_eq!(
+            s.providers[0].budget_revision,
+            if case == "ok" { "r2" } else { "r1" }
+        );
+        assert_eq!(draft.budget_revision, "r1");
+        assert_eq!(
+            f.count(CLASSIC_USAGE_SAVE_CHANNEL_BUDGET),
+            usize::from(!matches!(case, "stale" | "readonly"))
+        );
+        assert_eq!(
+            f.count(CLASSIC_USAGE_CHANNEL_BUDGET),
+            match case {
+                "stale" => 1,
+                "readonly" => 0,
+                _ => 2,
+            }
+        );
+        f.check(0, 0);
+    }
 }

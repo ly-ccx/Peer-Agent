@@ -1224,4 +1224,4 @@ mod tests {
 }
 
 #[cfg(test)]
-mod conversation_tests;
+pub(crate) mod conversation_tests;
