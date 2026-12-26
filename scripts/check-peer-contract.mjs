@@ -32,7 +32,7 @@ const ui = sources(desktop);
 const server = sources(core);
 const rpcs = entries.filter((m) => m[4].includes("=>"));
 const notices = entries.filter((m) => !m[4].includes("=>"));
-assert.equal(rpcs.length, 197, "unexpected RPC inventory");
+assert.equal(rpcs.length, 199, "unexpected RPC inventory");
 assert.equal(notices.length, 48, "unexpected notification inventory");
 assert(!/\bReceipt\b/.test(source), "generic Receipt response");
 
@@ -80,10 +80,17 @@ function typedSites(files, operation, methods) {
   }
   return sites;
 }
-const calls = typedSites(ui, "call|call_control|checked_request|edit_request", rpcs);
+// The connection-pinned directory adapter owns these two typed calls.
+// Keep every existing NSH call mandatory during the staged client migration.
+const directory = rpcs.filter(m => ["ReadDirectory","MutateDirectory"].includes(m[1]));
+assert.equal(directory.length, 2);
+const calls = typedSites(ui, "call|call_control|checked_request|edit_request", rpcs.filter(m => !directory.includes(m)));
+const pinned = typedSites(server.filter(([p]) => p === "local_client/directory.rs"), "directory_request", directory);
+assert.equal(calls.size, 197);
+for (const [marker, paths] of pinned) calls.set(marker, paths);
 const emissions = typedSites(server, "emit|emit_caller", notices);
 const decodes = typedSites(ui, "decode_notification", notices);
-console.log("NSH typed RPC " + calls.size + "/197, Receipt 0");
+console.log("NSH and local client typed RPC " + calls.size + "/199, Receipt 0");
 console.log("Core typed emit " + emissions.size + "/48, NSH typed decode " + decodes.size + "/48");
 if (process.argv.includes("--inventory")) {
   console.log("\n| 方法 | 契约 | 关联类型 | 调用或发射 | 接收 |\n|---|---|---|---|---|");
@@ -119,7 +126,7 @@ assert.equal(open.size, 0, "stale open field exceptions");
 const values = readdirSync(desktop + "/rpc", { recursive: true })
   .filter((p) => p.endsWith(".rs"))
   .reduce((n, p) => n + (read(desktop + "/rpc/" + p).match(/\bValue\b/g)?.length ?? 0), 0);
-assert(values <= 18, "NSH RPC Value count rose to " + values);
+assert(values <= 17, "NSH RPC Value count rose to " + values);
 console.log("NSH RPC Value references " + values);
 
 if (process.env.NODE_TEST_CONTEXT) {
@@ -142,6 +149,7 @@ if (process.env.NODE_TEST_CONTEXT) {
       }
     });
   }
+  rejects("missing pinned directory call", core + "/local_client/directory.rs", s => s.replace("directory_request::<MutateDirectory>", "missing::<MutateDirectory>"), /orphan registration MutateDirectory/);
   rejects("generic response", registry, s => s.replace("=> Vec<ConversationMeta>;", "=> Receipt;"), /generic Receipt response/);
   rejects("untyped emit", core + "/server.rs", s => "peer.notify(peer_contract::registry::BUS_EVENT, json!({}));\n" + s, /Unregistered call or emission/);
   rejects("raw JSON envelope", core + "/server.rs", s => 'writer.send_value(&json!({"method":peer_contract::registry::BUS_EVENT,"params":{}}));\n' + s, /raw method constant/);

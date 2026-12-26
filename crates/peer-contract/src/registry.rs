@@ -34,6 +34,7 @@ macro_rules! notifications {
         })*
     }
 }
+use crate::directory::*;
 use crate::matter::*;
 use crate::params::*;
 endpoints! {
@@ -46,6 +47,8 @@ ClassicLlmOauthPending CLASSIC_LLM_OAUTH_PENDING "classic.llm.oauth.pending" Emp
 ClassicLlmOauthStart CLASSIC_LLM_OAUTH_START "classic.llm.oauth.start" ClassicLlmOauthStartParams => OAuthEvent;
 ClassicLlmProvidersAdd CLASSIC_LLM_PROVIDERS_ADD "classic.llm.providers.add" ClassicLlmProvidersAddParams => Provider;
 ClassicLlmProvidersAddModel CLASSIC_LLM_PROVIDERS_ADD_MODEL "classic.llm.providers.add_model" ClassicLlmProvidersAddModelParams => Vec<Provider>;
+ReadDirectory READ_DIRECTORY "classic.llm.providers.readDirectory" DirectoryRead => DirectoryView;
+MutateDirectory MUTATE_DIRECTORY "classic.llm.providers.mutateDirectory" DirectoryMutation => DirectoryResult;
 ProviderDirectoryRead PROVIDER_DIRECTORY_READ "classic.llm.providers.readForEdit" Empty => ProviderDirectory;
 ProviderSelect PROVIDER_SELECT "classic.llm.providers.select" ProviderSelection => Vec<Provider>;
 ProviderApply PROVIDER_APPLY "classic.llm.providers.applyChanges" ProviderChanges => Provider;

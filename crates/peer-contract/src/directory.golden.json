@@ -1,0 +1,7 @@
+{
+ "read": {"version":"v1"},
+ "view":{"version":"v1","access":"conditional","scope":"s","nextOperation":1,"actions":["rename","address","editChannel","removeRow","removeGroup","create","addModel","changeModel","copyRow","copyNew"],"create":"c","groups":[{"id":"g","name":"N","baseUrl":"https://a.invalid/v1","channelId":"openai-compatible","authMethod":"api_key","conditions":{"rename":"gn","address":"ga","complete":"gc"},"rows":[{"id":"m","model":"one","isDefault":false,"conditions":{"rename":"mn","address":"ma","complete":"mc"}}]}]},
+ "write":{"version":"v1","scope":"s","target":"mc","operation":1,"change":{"action":"removeRow"}},
+ "result":{"version":"v1","scope":"s","target":"mc","operation":1,"action":"removeRow","outcome":{"status":"committed","effects":{"groupId":"g","added":[],"removed":["m"],"changed":[],"defaults":[],"group":{"id":"g","name":"N","baseUrl":"https://a.invalid/v1","channelId":"openai-compatible","authMethod":"api_key","conditions":{"rename":"gn2","address":"ga2","complete":"gc2"},"rows":[]},"compensation":null}}},
+ "locked":{"version":"v1","access":"readOnly","reason":"isolationRequired","groups":[]}
+}
