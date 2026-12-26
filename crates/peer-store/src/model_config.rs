@@ -21,8 +21,13 @@ pub struct ModelConfigTransaction {
     lock: DirectoryLock,
     snapshot: ModelConfigSnapshot,
 }
-fn decode(bytes: &[u8]) -> Result<Value, StoreError> {
-    let value = peer_protocol::decode_json_bounded(
+fn decode(bytes: &[u8], binding: bool) -> Result<Value, StoreError> {
+    let decoder = if binding {
+        peer_protocol::decode_operation_bounded
+    } else {
+        peer_protocol::decode_json_bounded
+    };
+    let value = decoder(
         bytes,
         peer_protocol::JsonLimits {
             bytes: MAX_BYTES,
@@ -51,6 +56,9 @@ impl ModelConfigStore {
         }
     }
     pub fn read(&self) -> Result<ModelConfigSnapshot, StoreError> {
+        self.read_snapshot(false)
+    }
+    fn read_snapshot(&self, binding: bool) -> Result<ModelConfigSnapshot, StoreError> {
         let before = files::identity(&self.file)?;
         let raw = files::read(&self.file, MAX_BYTES)?;
         if files::identity(&self.file)? != before {
@@ -58,7 +66,7 @@ impl ModelConfigStore {
         }
         let value = match &raw {
             None => json!({"version":2,"channels":[],"models":[]}),
-            Some(bytes) => decode(bytes)?,
+            Some(bytes) => decode(bytes, binding)?,
         };
         let revision = format!(
             "{}:{:x}",
@@ -75,10 +83,26 @@ impl ModelConfigStore {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelConfigTransaction, StoreError> {
+        self.begin_snapshot(timeout, cancel, false)
+    }
+    /// Credential operations reject ambiguous raw configuration before projecting it.
+    pub fn begin_binding(
+        &self,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<ModelConfigTransaction, StoreError> {
+        self.begin_snapshot(timeout, cancel, true)
+    }
+    fn begin_snapshot(
+        &self,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        binding: bool,
+    ) -> Result<ModelConfigTransaction, StoreError> {
         let home = durable_jsonl::directory(self.file.parent().ok_or(StoreError::InvalidInput)?)?;
         let store = Self::new(home);
         let lock = DirectoryLock::acquire_recoverable(&store.file, timeout, cancel)?;
-        let snapshot = store.read()?;
+        let snapshot = store.read_snapshot(binding)?;
         Ok(ModelConfigTransaction {
             store,
             lock,
@@ -112,7 +136,7 @@ impl ModelConfigTransaction {
             return Err(StoreError::VersionChanged);
         }
         let bytes = serde_json::to_vec_pretty(value).map_err(|_| StoreError::InvalidInput)?;
-        decode(&bytes)?;
+        decode(&bytes, false)?;
         durable_jsonl::check_cancel(cancel)?;
         self.lock.check_owned()?;
         durable_jsonl::replace_checked(&self.store.file, &bytes, cancel, || {

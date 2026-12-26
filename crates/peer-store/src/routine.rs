@@ -363,11 +363,19 @@ impl RoutineTransaction<'_> {
     }
 
     pub fn operation(&self, key: &str) -> Result<Option<Value>> {
-        read_one(
-            self.connection,
-            "SELECT data FROM operation WHERE operation_key=?1",
-            [key],
-        )
+        self.connection
+            .query_row(
+                "SELECT data FROM operation WHERE operation_key=?1",
+                [key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(store_error)?
+            .map(|raw| {
+                peer_protocol::decode_operation_json(raw.as_bytes(), raw.len())
+                    .map_err(|_| StoreError::HistoryCorrupt)
+            })
+            .transpose()
     }
 
     pub fn save_operation(&self, key: &str, data: &Value) -> Result<()> {

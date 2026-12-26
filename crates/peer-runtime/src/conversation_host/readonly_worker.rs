@@ -55,7 +55,22 @@ pub(super) struct Worker {
     pub format_repair: bool,
     expires: tokio::time::Instant,
     access_revision: u64,
-    seen_observations: VecDeque<String>,
+    seen_observations: Observations,
+}
+
+#[derive(Default)]
+struct Observations(VecDeque<String>);
+
+impl Observations {
+    fn record(&mut self, fact: String, expires: &mut tokio::time::Instant) {
+        if !self.0.contains(&fact) {
+            if self.0.len() == VERIFIER_PROGRESS_HISTORY {
+                self.0.pop_front();
+            }
+            self.0.push_back(fact);
+            *expires = tokio::time::Instant::now() + VERIFIER_IDLE;
+        }
+    }
 }
 
 impl Worker {
@@ -74,12 +89,8 @@ impl Worker {
     }
 
     pub(super) fn observe(&mut self, fact: String) {
-        if self.lease.is_verifier() && !self.seen_observations.contains(&fact) {
-            if self.seen_observations.len() == VERIFIER_PROGRESS_HISTORY {
-                self.seen_observations.pop_front();
-            }
-            self.seen_observations.push_back(fact);
-            self.expires = tokio::time::Instant::now() + VERIFIER_IDLE;
+        if self.lease.is_verifier() {
+            self.seen_observations.record(fact, &mut self.expires);
         }
     }
 
@@ -125,7 +136,7 @@ impl Host<'_> {
             format_repair: false,
             expires,
             access_revision,
-            seen_observations: VecDeque::new(),
+            seen_observations: Observations::default(),
         });
         self.readonly_worker_turn(mission, max_turns).await
     }
@@ -343,4 +354,69 @@ impl Host<'_> {
         }
         Ok(observed)
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn semantic_observations_do_not_renew_or_move_duplicates() {
+    use super::tool::verifier_observation;
+    use crate::providers::EffectOutcome;
+    use tokio::time::{Instant, advance};
+    let mut seen = Observations::default();
+    let mut expires = Instant::now();
+    let args = json!({"path":"note.txt","start_line":1,"end_line":1});
+    let cap = "local.file.read";
+    let mut out = EffectOutcome::failed("failed");
+    assert!(verifier_observation(cap, &args, &out).unwrap().is_none());
+    out.status = "success";
+    out.error = None;
+    out.output = json!({"lines":[{"x":1,"y":null},2],"time":1});
+    out.not_dispatched = true;
+    assert!(verifier_observation(cap, &args, &out).unwrap().is_none());
+    out.not_dispatched = false;
+    out.ended = false;
+    assert!(verifier_observation(cap, &args, &out).unwrap().is_none());
+    out.ended = true;
+    let fact = |cap: &str, args: &Value, out: &EffectOutcome| {
+        verifier_observation(cap, args, out).unwrap().unwrap()
+    };
+    let first = fact(cap, &args, &out);
+    seen.record(first.clone(), &mut expires);
+    let initial = expires;
+    assert_eq!(initial - Instant::now(), Duration::from_secs(600));
+    advance(Duration::from_secs(599)).await;
+    seen.record(first.clone(), &mut expires);
+    let reordered = json!({"end_line":1,"path":"note.txt","start_line":1});
+    seen.record(fact(cap, &reordered, &out), &mut expires);
+    out.output = json!({"time":1,"lines":[{"y":null,"x":1},2]});
+    let raw = out.output.to_string();
+    seen.record(fact(cap, &args, &out), &mut expires);
+    assert_eq!(expires, initial);
+    assert_eq!(seen.0.len(), 1);
+    assert_eq!(out.output.to_string(), raw);
+    assert_ne!(fact("other", &args, &out), first);
+    assert_ne!(fact(cap, &json!({"path":"other"}), &out), first);
+    for v in [
+        json!({"time":1,"lines":[2,{"x":1,"y":null}]}),
+        json!({"time":1,"lines":[{"x":1},2]}),
+        json!({"time":2,"lines":[{"x":1,"y":null},2]}),
+    ] {
+        out.output = v;
+        assert_ne!(fact(cap, &args, &out), first);
+    }
+    for n in 1..512 {
+        seen.record(fact(cap, &json!({"n":n}), &out), &mut expires);
+    }
+    assert_eq!(seen.0.len(), 512);
+    assert_eq!(seen.0.front(), Some(&first));
+    assert_eq!(expires - Instant::now(), Duration::from_secs(600));
+    advance(Duration::from_secs(1)).await;
+    let before = expires;
+    seen.record(first.clone(), &mut expires);
+    assert_eq!(expires, before);
+    seen.record(fact(cap, &json!({"n":512}), &out), &mut expires);
+    assert!(!seen.0.contains(&first));
+    assert_eq!(seen.0.len(), 512);
+    advance(Duration::from_secs(600)).await;
+    assert_eq!(expires, Instant::now());
 }

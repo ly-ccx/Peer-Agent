@@ -178,7 +178,7 @@ async fn fetch_windows(
     stamp: Option<&str>,
 ) -> Result<SubscriptionObservation, &'static str> {
     let target = find_quota_target(home, provider_id).ok_or("subscription_unavailable")?;
-    let config = model_config::read(&home.join("llm-providers.json"))
+    let config = model_config::read_binding(&home.join("llm-providers.json"))
         .map_err(|_| "account_state_unavailable")?;
     let binding = model_config::ModelBinding::new(
         home,

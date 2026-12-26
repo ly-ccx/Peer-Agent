@@ -2671,8 +2671,13 @@ where
 
         // The ordinary compatibility decoder permits duplicate members. Check
         // command material against the original bytes before using its Value.
-        if projection_command(method)
-            && peer_protocol::decode_unique_json(
+        let explicit = operation_command(method, &decoded["params"]);
+        if (projection_command(method) || explicit)
+            && (if explicit {
+                peer_protocol::decode_operation_bounded
+            } else {
+                peer_protocol::decode_unique_json
+            })(
                 &frame,
                 JsonLimits {
                     bytes: MAX_FRAME_BYTES,
@@ -2686,7 +2691,12 @@ where
             let id = reply_id.flatten().unwrap_or(Value::Null);
             if let Err(err) = client_writer
                 .send_value(
-                    &RpcError::invalid_params("Ambiguous projection command").to_response(id),
+                    &RpcError::invalid_params(if explicit {
+                        "Ambiguous operation"
+                    } else {
+                        "Ambiguous projection command"
+                    })
+                    .to_response(id),
                 )
                 .await
             {
@@ -3190,6 +3200,26 @@ mod worker_stream_tests {
     }
 }
 
+fn operation_command(method: &str, params: &Value) -> bool {
+    matches!(
+        method,
+        "routine.set_runtime_paused"
+            | "routine.create"
+            | "routine.create_compatibility"
+            | "routine.update"
+            | "routine.update_compatibility"
+            | "routine.toggle"
+            | "routine.delete"
+            | "routine.cancel"
+            | "routine.cancel_compatibility"
+            | "routine.run_now"
+            | "routine.run_now_compatibility"
+            | "routine.retry_run_compatibility"
+            | "routine.proposal.act"
+    ) || (method == peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL
+        && crate::project_bot_live::explicit_vault_choice(params))
+}
+
 fn projection_command(method: &str) -> bool {
     use peer_contract::registry::*;
     matches!(
@@ -3200,4 +3230,94 @@ fn projection_command(method: &str) -> bool {
             | PROJECT_BOT_REOPEN_FINALIZATION
             | PROJECT_BOT_ANSWER_DECISION_GATE
     )
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn semantic_operation_frames_reject_duplicates_before_dispatch() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    for daemon in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let (reader, writer) = tokio::io::split(server);
+        let engine = CoreEngine::new(
+            CoreServerConfig::new("fixture", home.path().into()),
+            CancellationToken::new(),
+            daemon.then(|| DaemonRuntimeMeta {
+                transport: "unix".into(),
+                endpoint: "test".into(),
+                auth_token: "test-token".into(),
+            }),
+        )
+        .unwrap();
+        let serve = tokio::spawn(serve_connection(engine.clone(), reader, writer));
+        let mut client = tokio::io::BufReader::new(client);
+        async fn call(
+            client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+            frame: &str,
+            id: u64,
+        ) -> Value {
+            client
+                .get_mut()
+                .write_all(format!("{frame}\n").as_bytes())
+                .await
+                .unwrap();
+            for _ in 0..16 {
+                let mut line = String::new();
+                assert!(client.read_line(&mut line).await.unwrap() > 0);
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v["id"] == id {
+                    return v;
+                }
+            }
+            panic!("request did not return");
+        }
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"core.initialize","params":{"protocolVersion":crate::PROTOCOL_VERSION,"authToken":"test-token","client":{"name":"fixture","version":"0.0.0"}}});
+        let initialized = call(&mut client, &init.to_string(), 1).await;
+        assert!(initialized["result"].is_object(), "{initialized}");
+        for method in [
+            "routine.set_runtime_paused",
+            "routine.create_compatibility",
+            "routine.update",
+            "routine.cancel",
+            peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL,
+        ] {
+            for fragment in [
+                r#""x":1,"x":2"#,
+                r#""rows":[{"x":1,"\u0078":1}]"#,
+                r#""n":18446744073709551616"#,
+            ] {
+                let frame = format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"method":"{method}","params":{{"operationId":"op","paused":true,"decision":"deny",{fragment}}}}}"#
+                );
+                let v = call(&mut client, &frame, 2).await;
+                assert_eq!(v["error"]["code"], -32602, "{method} {fragment} {v}");
+                assert_eq!(v["error"]["message"], "Ambiguous operation");
+            }
+        }
+        let pause = r#"{"jsonrpc":"2.0","id":3,"method":"routine.set_runtime_paused","params":{"operationId":"op","paused":true,"rows":[{"x":1,"y":2}]}}"#;
+        let accepted = call(&mut client, pause, 3).await;
+        if daemon {
+            assert_eq!(accepted["result"]["globallyPaused"], true, "{accepted}");
+            assert_eq!(
+                call(
+                    &mut client,
+                    &pause.replace(r#""x":1,"y":2"#, r#""y":2,"x":1"#),
+                    3
+                )
+                .await,
+                accepted
+            );
+            let changed = call(&mut client, &pause.replace("true", "false"), 3).await;
+            assert_eq!(
+                changed["result"]["code"], "OPERATION_ID_CONFLICT",
+                "{changed}"
+            );
+        } else {
+            assert_eq!(accepted["result"]["code"], "DAEMON_REQUIRED");
+        }
+        drop(client);
+        serve.await.unwrap().unwrap();
+        engine.shutdown_and_drain().await;
+    }
 }

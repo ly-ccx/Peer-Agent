@@ -847,3 +847,24 @@ mod tests {
         assert_eq!(encoded["input"][0]["content"][1]["type"], "input_image");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn semantic_binding_matches_effective_custom_header_order_and_numeric_bytes() {
+    let sent = |flat: &Value| {
+        let rendered = headers(&json!({}), flat, Wire::Chat, false, "api_key", false).unwrap();
+        rendered.get("x-test").unwrap().as_bytes().to_vec()
+    };
+    let positive = json!({"customHeaders":{"X-Test":0.0,"x-test":"tail"}});
+    let negative = json!({"customHeaders":{"X-Test":-0.0,"x-test":"tail"}});
+    let reversed = json!({"customHeaders":{"x-test":"tail","X-Test":0.0}});
+    assert_eq!(sent(&positive), b"0.0, tail");
+    assert_eq!(sent(&negative), b"-0.0, tail");
+    assert_eq!(sent(&reversed), b"tail, 0.0");
+    for other in [negative, reversed] {
+        assert_eq!(
+            peer_protocol::same_model_config(&positive, &other),
+            Ok(false)
+        );
+    }
+}

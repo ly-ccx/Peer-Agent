@@ -24,7 +24,7 @@ mod transaction;
 #[cfg(test)]
 mod wave1a_tests;
 pub(crate) use binding::ModelBinding;
-pub(crate) use transaction::acquire as transaction;
+pub(crate) use transaction::{acquire as transaction, acquire_binding as binding_transaction};
 /// Legacy stored rows may still carry retired identifiers. Never resolve those rows as custom API keys.
 pub(crate) fn check_retired_model(row: &Value) -> Result<(), ModelError> {
     let matches = |fields: &[&str], value: &str| {
@@ -58,6 +58,12 @@ pub(crate) fn account_auth(channel: &Value) -> Result<String, ModelError> {
     channel::account_auth(channel)
 }
 pub(crate) fn read(path: &Path) -> Result<Value, ModelError> {
+    read_config(path, false)
+}
+pub(crate) fn read_binding(path: &Path) -> Result<Value, ModelError> {
+    read_config(path, true)
+}
+fn read_config(path: &Path, binding: bool) -> Result<Value, ModelError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -101,7 +107,12 @@ pub(crate) fn read(path: &Path) -> Result<Value, ModelError> {
             return Err(ModelError::new("model_config_changed"));
         }
     }
-    decode_json_bounded(
+    let decoder = if binding {
+        peer_protocol::decode_operation_bounded
+    } else {
+        decode_json_bounded
+    };
+    decoder(
         &bytes,
         JsonLimits {
             bytes: 1024 * 1024,
@@ -190,7 +201,7 @@ fn exact_entry<'a>(config: &'a Value, selected: &Value) -> Result<ModelEntry<'a>
 /// Never overwrite a recorded identity. load_model validates it again at use time.
 pub fn complete_frozen_selection(home: &Path, selected: &mut Value) -> Result<(), ModelError> {
     if selected["providerId"].is_null() || selected["family"].is_null() {
-        let config = read(&home.join("llm-providers.json"))?;
+        let config = read_binding(&home.join("llm-providers.json"))?;
         let ModelEntry {
             model,
             channel,
@@ -389,7 +400,7 @@ async fn load_prepared(
         }
         return Ok(model.with_provider_id(selected["modelProviderId"].as_str()));
     }
-    let config = read(&home.join("llm-providers.json"))
+    let config = read_binding(&home.join("llm-providers.json"))
         .map_err(|e| classify(e, FailureFacts::new(S::Config, C::ConfigReadFailed)))?;
     let mut resolved = resolve_with_context(&config, selected, context)
         .map_err(|e| classify(e, FailureFacts::new(S::Selection, C::BindingInvalid)))?;

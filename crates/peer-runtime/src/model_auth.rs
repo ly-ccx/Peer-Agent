@@ -44,7 +44,7 @@ impl Account {
         {
             return Err(ModelError::new("model_account_id_invalid"));
         }
-        let config = crate::model_config::read(&home.join("llm-providers.json"))?;
+        let config = crate::model_config::read_binding(&home.join("llm-providers.json"))?;
         let channel = Self::channel(&config, id)?;
         if ["apiKey", "oauthTokens", "oauthClientSecret"]
             .iter()
@@ -85,16 +85,12 @@ impl Account {
         Ok(channel.clone())
     }
     fn validate(&self) -> Result<(), ModelError> {
-        let config = crate::model_config::read(&self.home.join("llm-providers.json"))?;
+        let config = crate::model_config::read_binding(&self.home.join("llm-providers.json"))?;
         self.validate_value(&config)
     }
     fn validate_value(&self, config: &Value) -> Result<(), ModelError> {
         let current = Self::channel(config, &self.id)?;
-        if peer_protocol::model_config_binding(&current)
-            .ok()
-            .zip(peer_protocol::model_config_binding(&self.channel).ok())
-            .is_none_or(|(a, b)| a != b)
-        {
+        if peer_protocol::same_model_config(&current, &self.channel) != Ok(true) {
             return Err(ModelError::new("model_configuration_changed"));
         }
         Ok(())
@@ -103,7 +99,7 @@ impl Account {
         &self,
         cancel: &CancellationToken,
     ) -> Result<peer_store::ModelConfigTransaction, ModelError> {
-        let guard = crate::model_config::transaction(&self.home, cancel).await?;
+        let guard = crate::model_config::binding_transaction(&self.home, cancel).await?;
         self.validate_value(&guard.snapshot().value)?;
         Ok(guard)
     }
@@ -451,7 +447,7 @@ pub async fn refresh_channel_oauth(
     if !matches!(auth_method, "oauth_chatgpt" | "oauth_grok") {
         return Err(ModelError::new("native_model_auth_unsupported"));
     }
-    let config = crate::model_config::read(&home.join("llm-providers.json"))?;
+    let config = crate::model_config::read_binding(&home.join("llm-providers.json"))?;
     let channel = Account::channel(&config, group_id)?;
     let before_expires = channel["oauthExpires"].as_u64();
     let binding = crate::model_config::ModelBinding::for_catalog(home, &channel);
@@ -459,7 +455,7 @@ pub async fn refresh_channel_oauth(
     let oauth =
         crate::model_oauth::ModelOAuth::load(home, &key, auth_method, binding, cancel).await?;
     let _ = oauth.access(cancel).await?;
-    let after = crate::model_config::read(&home.join("llm-providers.json")).ok();
+    let after = crate::model_config::read_binding(&home.join("llm-providers.json")).ok();
     let after_expires = after
         .as_ref()
         .and_then(|cfg| Account::channel(cfg, group_id).ok())
@@ -608,5 +604,51 @@ impl Account {
             return Ok(ModelMetadataState::CommitUnknown);
         }
         crate::model_oauth::projection::persist(guard, &self.id, &self.auth, Some(&token), cancel)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn semantic_account_binding_rechecks_the_locked_channel() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let cfg = json!({"version":2,"channels":[{"id":"g","authMethod":"oauth_chatgpt","customHeaders":{"X-Key":"a","x-key":"b"},"extra":[{"x":1,"y":2}]}],"models":[]});
+    let account = Account {
+        home: home.into(),
+        channel: Account::channel(&cfg, "g").unwrap(),
+        id: "g".into(),
+        auth: "oauth_chatgpt".into(),
+        key: "fixture".into(),
+        helper: HelperClient::new(&home.join("unused"), home, Duration::from_secs(1)).unwrap(),
+    };
+    let path = home.join("llm-providers.json");
+    let mut now = cfg.clone();
+    now["channels"][0]["extra"][0] = json!({"y":2,"x":1});
+    now["channels"][0]["oauthAccountId"] = json!("hint");
+    std::fs::write(&path, now.to_string()).unwrap();
+    account.validate().unwrap();
+    account
+        .transaction(&CancellationToken::new())
+        .await
+        .unwrap()
+        .finish()
+        .unwrap();
+    for (key, value) in [
+        ("customHeaders", json!({"x-key":"b","X-Key":"a"})),
+        ("authMethod", json!("api_key")),
+        ("source", json!("changed")),
+        ("extra", json!([{"x":1.0,"y":2}])),
+    ] {
+        let mut changed = cfg.clone();
+        changed["channels"][0][key] = value;
+        std::fs::write(&path, changed.to_string()).unwrap();
+        assert!(account.validate().is_err());
+        assert!(
+            account
+                .transaction(&CancellationToken::new())
+                .await
+                .is_err()
+        );
     }
 }

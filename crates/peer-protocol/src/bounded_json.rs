@@ -52,6 +52,63 @@ pub fn decode_unique_json(
 ) -> Result<DecodedJson, JsonDecodeError> {
     decode(bytes, limits, true)
 }
+/// Stored operation bodies and offline answers require lossless integer admission.
+/// serde_json promotes an overflowing integer token to f64, so the decoded
+/// Value alone cannot distinguish it from an allowed floating-point literal.
+pub fn decode_operation_json(bytes: &[u8], max_bytes: usize) -> Result<Value, JsonDecodeError> {
+    decode_operation_bounded(
+        bytes,
+        JsonLimits {
+            bytes: max_bytes,
+            depth: 64,
+            nodes: 65_536,
+            string_bytes: max_bytes,
+        },
+    )
+    .map(|decoded| decoded.value)
+}
+
+/// Preserve the caller's original resource budget at raw identity boundaries.
+pub fn decode_operation_bounded(
+    bytes: &[u8],
+    limits: JsonLimits,
+) -> Result<DecodedJson, JsonDecodeError> {
+    let decoded = decode_unique_json(bytes, limits)?;
+    // The bounded parser already checked JSON syntax, UTF-8 and escaping.
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < bytes.len()
+                    && matches!(bytes[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    i += 1;
+                }
+                if i - start >= 19 {
+                    let token = std::str::from_utf8(&bytes[start..i])
+                        .map_err(|_| JsonDecodeError::InvalidJson)?;
+                    if !token.contains(['.', 'e', 'E'])
+                        && token.parse::<i64>().is_err()
+                        && token.parse::<u64>().is_err()
+                    {
+                        return Err(JsonDecodeError::InvalidJson);
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(decoded)
+}
+
 fn decode(bytes: &[u8], limits: JsonLimits, strict: bool) -> Result<DecodedJson, JsonDecodeError> {
     if bytes.len() > limits.bytes
         || limits.depth > 64

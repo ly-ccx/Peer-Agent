@@ -2,6 +2,7 @@
 //! live approvals, obligations, familiarization, recovery, and host lease orchestration).
 
 mod vault_approval;
+pub(crate) use vault_approval::explicit_vault_choice;
 
 use crate::{protocol::RpcError, server::ServerContext};
 use peer_project_agent::{

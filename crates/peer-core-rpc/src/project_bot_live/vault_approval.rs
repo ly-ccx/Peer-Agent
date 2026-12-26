@@ -14,13 +14,21 @@ pub(super) async fn decide_remote(
     decide_inner(ctx, params, Some(authorize)).await
 }
 
+pub(crate) fn explicit_vault_choice(params: &Value) -> bool {
+    matches!(
+        params["decision"].as_str(),
+        Some("allow_once" | "allow_always")
+    ) || params["decision"] == "deny"
+        && (params.get("operationId").is_some() || params.get("expectedPolicyRevision").is_some())
+}
+
 async fn decide_inner(
     ctx: &ServerContext,
     mut params: Value,
     authorize: Option<impl FnOnce(&Value) -> Result<Value, &'static str>>,
 ) -> Result<Value, RpcError> {
     use peer_protocol::vault::VaultScopeConstraint;
-    use peer_store::vault_rules::ApprovalIntent;
+    use peer_store::vault_rules::{ApprovalIntent, ApprovalReplay};
 
     let _decision_guard = ctx.project_write_guard(&params).await;
     let remote = authorize.is_some();
@@ -29,10 +37,7 @@ async fn decide_inner(
     }
     let decision = params["decision"].as_str().unwrap_or_default().to_owned();
     let decision = decision.as_str();
-    let explicit = matches!(decision, "allow_once" | "allow_always")
-        || decision == "deny"
-            && (params.get("operationId").is_some()
-                || params.get("expectedPolicyRevision").is_some());
+    let explicit = explicit_vault_choice(&params);
     if !explicit
         && decision != "deny"
         && params["workspaceId"]
@@ -100,13 +105,10 @@ async fn decide_inner(
     } else {
         None
     };
-    match policy_store.vault_approval_receipt(operation, &params) {
-        Ok(Some(reply)) => return Ok(reply),
-        Ok(None) => (),
-        Err(error) => return Ok(ok_fail(error.code())),
-    }
-    let pending = match policy_store.vault_approval_pending(operation, &params) {
-        Ok(pending) => pending,
+    let pending = match policy_store.approval_replay(operation, &params) {
+        Ok(ApprovalReplay::Completed(reply)) => return Ok(reply),
+        Ok(ApprovalReplay::Pending) => true,
+        Ok(ApprovalReplay::Vacant) => false,
         Err(error) => return Ok(ok_fail(error.code())),
     };
     let Some(row) = remote_row.or_else(|| find_approval(home, workspace, approval)) else {
@@ -131,22 +133,31 @@ async fn decide_inner(
     {
         return Ok(ok_fail("FILE_REVIEW_REQUIRED"));
     }
-    if pending
-        && matches!(
-            row["state"].as_str(),
-            Some("approved" | "denied" | "expired" | "cancelled" | "stale")
-        )
-    {
-        let outcome = match (decision, row["state"].as_str(), row["decidedBy"].as_str()) {
+    if pending {
+        // The original waiter may still be between the log and the Vault
+        // commit. Never consume it twice or seal a speculative failure.
+        if row["state"] != "stale"
+            && !approval_terminal_state(row["state"].as_str().unwrap_or_default())
+        {
+            return Ok(ok_fail("APPROVAL_COMMIT_PENDING"));
+        }
+        let mut outcome = match (decision, row["state"].as_str(), row["decidedBy"].as_str()) {
             ("allow_once", Some("approved"), Some("local_ui"))
             | ("deny", Some("denied"), Some("local_ui")) => json!({"ok":true,"approval":row}),
             ("allow_always", Some("approved"), _) => {
-                // A committed rule and its receipt share a transaction. An
-                // orphaned log approval can never recover as a fresh grant.
-                ok_fail("VAULT_APPROVAL_NOT_COMMITTED")
+                return Ok(
+                    match policy_store.vault_approval_receipt(operation, &params) {
+                        Ok(Some(result)) => result,
+                        Ok(None) => ok_fail("VAULT_APPROVAL_NOT_COMMITTED"),
+                        Err(error) => ok_fail(error.code()),
+                    },
+                );
             }
             _ => ok_fail("APPROVAL_NOT_LIVE"),
         };
+        if remote && outcome["ok"] == true {
+            outcome["remoteDecision"] = params["remoteDecision"].clone();
+        }
         return Ok(policy_store
             .remember_approval_result(operation, &params, &outcome)
             .unwrap_or_else(|error| ok_fail(error.code())));
@@ -177,14 +188,7 @@ async fn decide_inner(
             || ctx.project_host.is_live_approval_mirrored(approval) != Some(false)
             || !ctx.project_host.host().holds_lease(workspace)
         {
-            let reply = ok_fail("APPROVAL_NOT_LIVE");
-            return Ok(if pending {
-                policy_store
-                    .remember_approval_result(operation, &params, &reply)
-                    .unwrap_or_else(|error| ok_fail(error.code()))
-            } else {
-                reply
-            });
+            return Ok(ok_fail("APPROVAL_NOT_LIVE"));
         }
         let Ok(observed) =
             serde_json::from_value::<VaultScopeConstraint>(row["suggestedRuleScope"].clone())
@@ -298,4 +302,155 @@ async fn decide_inner(
     Ok(policy_store
         .remember_approval_result(operation, &params, &result)
         .unwrap_or_else(|error| ok_fail(error.code())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CoreEngine, CoreServerConfig};
+    use peer_protocol::vault::VaultScopeConstraint;
+    use peer_runtime::CancellationToken;
+    use peer_store::{HostApproval, ProjectTurnApproval};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn semantic_pending_retries_never_decide_or_reconstruct_a_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let cancel = CancellationToken::new();
+        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
+        let ctx = engine.context_for_client(1);
+        let created = handle_create(
+            &ctx,
+            json!({"path":workspace.path(),"displayName":"Replay"}),
+        )
+        .await
+        .unwrap();
+        let ws = created["workspaceId"].as_str().unwrap();
+        let at = now_iso();
+        let store = PolicyStore::new(home.path());
+        store
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, &at, None)
+            .unwrap();
+        let policy = store.read_or_register(ws, &at).unwrap();
+        let stamp = format!("bot:{ws}:{}:{}", policy.conversation_id, policy.revision);
+        let approvals = ApprovalStore::new(home.path());
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("note.txt");
+        std::fs::write(&file, "test").unwrap();
+        let scope = VaultScopeConstraint::ExactPath {
+            path: file.to_string_lossy().into_owned(),
+        };
+        for decision in ["deny", "allow_once", "allow_always"] {
+            let opened = approvals
+                .open_project_turn(
+                    &HostApproval {
+                        approval_id: decision,
+                        workspace_id: Some(ws),
+                        conversation_id: &policy.conversation_id,
+                        stream_id: "turn",
+                        plan_id: None,
+                        session_id: None,
+                        capability_id: "local.file.read",
+                        args_digest: &"a".repeat(64),
+                        policy_revision: &stamp,
+                        created_at: &at,
+                        deadline_at: Some("2099-01-01T00:00:00Z"),
+                    },
+                    ProjectTurnApproval {
+                        tool_call_id: "call",
+                        operation_digest: &"b".repeat(64),
+                        scope: &json!({"file":"note.txt"}),
+                        suggested_rule_scope: Some(&scope),
+                        review: Some("fixture"),
+                        runtime_worker: None,
+                    },
+                )
+                .unwrap();
+            let req = json!({"operationId":decision,"approvalId":decision,"workspaceId":ws,"decision":decision,"expectedPolicyRevision":stamp,"extra":[{"x":1,"y":2}]});
+            if decision == "allow_always" {
+                store
+                    .prepare_vault_approval(
+                        peer_store::vault_rules::ApprovalIntent {
+                            operation_id: decision.into(),
+                            approval_id: decision.into(),
+                            workspace: ws.into(),
+                            policy_revision: policy.revision,
+                            observed: scope.clone(),
+                            override_scope: None,
+                        },
+                        &opened,
+                        &req,
+                        &root,
+                        &at,
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .prepare_vault_choice(decision, &req, &opened, policy.revision)
+                    .unwrap();
+            }
+            let mut q = req.clone();
+            q.as_object_mut().unwrap().sort_keys();
+            q["extra"] = json!([{"y":2,"x":1}]);
+            q["remoteDecision"] = json!({"spoofed":true});
+            let pending = handle_decide_approval(&ctx, q.clone()).await.unwrap();
+            assert_eq!(pending["code"], "APPROVAL_COMMIT_PENDING", "{pending}");
+            assert_eq!(
+                approvals.find_project_approval(ws, decision).unwrap(),
+                Some(opened.clone())
+            );
+            let mut other = q.clone();
+            other["approvalId"] = json!("other");
+            assert_eq!(
+                handle_decide_approval(&ctx, other).await.unwrap()["code"],
+                "OPERATION_ID_CONFLICT"
+            );
+            let (state, reason) = match decision {
+                "deny" => (ApprovalState::Denied, Some("local_user_denied")),
+                "allow_once" => (ApprovalState::Approved, None),
+                _ => (ApprovalState::Approved, Some("local_user_allowed_always")),
+            };
+            let decided = approvals
+                .decide(
+                    &opened,
+                    state,
+                    ApprovalDecision::LocalUser,
+                    &at,
+                    reason,
+                    None,
+                )
+                .unwrap();
+            let result = handle_decide_approval(&ctx, q.clone()).await.unwrap();
+            if decision == "allow_always" {
+                assert_eq!(result["code"], "VAULT_APPROVAL_NOT_COMMITTED");
+                assert!(store.vault_approval_pending(decision, &req).unwrap());
+                assert!(store.vault_rules(true).unwrap().is_empty());
+            } else {
+                assert_eq!(result, json!({"ok":true,"approval":decided}));
+            }
+            assert_eq!(
+                handle_decide_approval(&ctx, req.clone()).await.unwrap(),
+                result
+            );
+            assert_eq!(
+                handle_remote_approval(&ctx, q.clone(), |_| Err("DEVICE_REVOKED"))
+                    .await
+                    .unwrap()["code"],
+                "DEVICE_REVOKED"
+            );
+            assert_eq!(
+                handle_remote_approval(&ctx, q, |_| Ok(json!({"device":"different"})))
+                    .await
+                    .unwrap()["code"],
+                "OPERATION_ID_CONFLICT"
+            );
+            assert_eq!(
+                approvals.find_project_approval(ws, decision).unwrap(),
+                Some(decided)
+            );
+        }
+        cancel.cancel();
+    }
 }

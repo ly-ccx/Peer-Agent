@@ -242,7 +242,7 @@ pub async fn list(
     {
         return Err(invalid());
     }
-    let config = crate::model_config::read(&home.join("llm-providers.json"))?;
+    let config = crate::model_config::read_binding(&home.join("llm-providers.json"))?;
     let channel = config["channels"]
         .as_array()
         .into_iter()

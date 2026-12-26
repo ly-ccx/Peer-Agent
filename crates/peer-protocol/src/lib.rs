@@ -47,7 +47,7 @@ pub use model_catalog::ModelCatalogEntry;
 mod model_auth;
 pub use model_auth::{
     ModelAccountState, ModelAccountStatus, ModelAuthorizationPrompt, ModelMetadataState,
-    model_config_binding, model_oauth_hint_fields,
+    model_config_binding, model_oauth_hint_fields, same_model_config,
 };
 mod mcp_inventory;
 pub use mcp_inventory::{McpInventory, project_mcp_inventory};
@@ -94,7 +94,9 @@ pub use execution_identity::{
 pub mod bot_bus;
 mod bounded_json;
 pub mod interactive_result;
+mod json_identity;
 mod permission_digest;
+pub use json_identity::{JsonIdentityDomain, is_legacy_json_fingerprint};
 mod store;
 mod transcript;
 pub use transcript::{
@@ -103,8 +105,8 @@ pub use transcript::{
 
 pub use bounded_json::{
     DecodedJson, JsonDecodeError, JsonLimits, JsonSelection, ProjectedJson, ProjectionError,
-    ProjectionLimits, decode_json_bounded, decode_unique_json, project_json_reader,
-    project_json_selected_reader,
+    ProjectionLimits, decode_json_bounded, decode_operation_bounded, decode_operation_json,
+    decode_unique_json, project_json_reader, project_json_selected_reader,
 };
 pub use permission_digest::{
     DigestError, PermissionOperation, approval_args_digest,

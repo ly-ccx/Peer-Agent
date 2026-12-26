@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
+import { checkJsonIdentity } from './check-json-identity.mjs';
 
 const repoRoot = path.resolve(new URL('..', import.meta.url).pathname);
 
@@ -671,6 +672,9 @@ function assertNoErrorSwallowingInAuthorityPaths() {
 if (scope === 'desktop-main' || scope === 'nsh-desktop') {
   assertElectronPermanentlyRetiredAndNshHardened();
 } else if (scope === 'all') {
+  const owners = collectFiles('crates', ['.rs']).map(file => path.relative(repoRoot, file).split(path.sep).join('/'))
+    .filter(file => /^crates\/peer-[^/]+\/src\//.test(file) && !file.includes('/tests/'));
+  for (const issue of checkJsonIdentity(readText, owners)) fail(issue);
   assertAgentRules();
   assertArchitectureDocsStayLocal();
   assertElectronPermanentlyRetiredAndNshHardened();

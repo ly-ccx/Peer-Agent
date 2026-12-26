@@ -183,6 +183,28 @@ async fn read_usage_access_surfaces_oauth_refresh_pending_and_preserves_vault_ma
     let result = read_usage_access_with_helper(&helper, key, "oauth_grok", &binding, &cancel).await;
     assert_eq!(result.err(), Some("oauth_refresh_pending"));
 
+    let mut reordered = config.clone();
+    reordered["channels"][0]
+        .as_object_mut()
+        .unwrap()
+        .sort_keys();
+    reordered["models"][0].as_object_mut().unwrap().sort_keys();
+    std::fs::write(home.join("llm-providers.json"), reordered.to_string()).unwrap();
+    assert_eq!(
+        read_usage_access_with_helper(&helper, key, "oauth_grok", &binding, &cancel)
+            .await
+            .err(),
+        Some("oauth_refresh_pending")
+    );
+    reordered["channels"][0]["authMethod"] = json!("api_key");
+    std::fs::write(home.join("llm-providers.json"), reordered.to_string()).unwrap();
+    assert_eq!(
+        read_usage_access_with_helper(&helper, key, "oauth_grok", &binding, &cancel)
+            .await
+            .err(),
+        Some("account_changed")
+    );
+
     // Strictly preserve the unresolved peerModelRefresh CAS marker untouched.
     assert_eq!(
         std::fs::read(home.join("credentials.vault.json")).unwrap(),

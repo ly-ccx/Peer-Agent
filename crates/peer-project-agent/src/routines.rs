@@ -15,7 +15,8 @@ use peer_store::{
     StoreError,
     routine::{RoutineEntry, RoutineStore, RoutineTransaction},
 };
-use serde::Serialize;
+mod operation;
+use operation::Operation;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -273,6 +274,13 @@ impl RoutineService {
         )
     }
 
+    fn compatibility_entry(&self, row: &Value) -> Result<RoutineEntry> {
+        let registry = crate::ProjectRegistry::new(&self.home);
+        let entry = crate::routine_migration::legacy_entry(&registry, row)?;
+        validate_compatibility_source(row, &entry.routine.definition)?;
+        Ok(entry)
+    }
+
     pub fn create_compatibility(&self, request: &Value, now: DateTime<Utc>) -> Result<Value> {
         let operation = Operation::new(
             "create_compatibility",
@@ -285,17 +293,8 @@ impl RoutineService {
             return Err(invalid());
         }
         self.write(&operation, |tx| {
-            row["automationId"] = json!(Uuid::new_v4().to_string());
-            row["version"] = json!(1);
-            row["createdAt"] = json!(timestamp(now));
-            row["updatedAt"] = row["createdAt"].clone();
-            row["status"] = json!(if row["enable"] == true {
-                "active"
-            } else {
-                "draft"
-            });
-            let registry = crate::ProjectRegistry::new(&self.home);
-            let entry = crate::routine_migration::legacy_entry(&registry, &row)?;
+            initialize_compatibility(&mut row, &Uuid::new_v4().to_string(), now);
+            let entry = self.compatibility_entry(&row)?;
             tx.put(&entry)?;
             Ok(compatibility_receipt(&entry, &row))
         })
@@ -345,8 +344,7 @@ impl RoutineService {
             } else {
                 0
             });
-            let registry = crate::ProjectRegistry::new(&self.home);
-            let mut entry = crate::routine_migration::legacy_entry(&registry, &row)?;
+            let mut entry = self.compatibility_entry(&row)?;
             entry.legacy_needs_cutover = previous.legacy_needs_cutover;
             entry.routine.last_run_status = previous.routine.last_run_status;
             entry.routine.last_run_summary = previous.routine.last_run_summary;
@@ -473,9 +471,19 @@ impl RoutineService {
     }
 
     pub fn request_cancel(&self, request: &Value) -> Result<Value> {
+        self.request_cancel_and_notify(request, |_| {})
+    }
+
+    /// Notify a live host only after a fresh cancellation transaction commits.
+    pub fn request_cancel_and_notify(
+        &self,
+        request: &Value,
+        notify: impl FnOnce(&str),
+    ) -> Result<Value> {
+        let mut notify_live = false;
         let id = string(request, "runId")?;
         let operation = Operation::new("cancel", id, string(request, "operationId")?, request)?;
-        self.write(&operation, |tx| {
+        let receipt = self.write(&operation, |tx| {
             let mut run = tx.run(id)?.ok_or(StoreError::NotFound)?;
             let mut cancel_live = false;
             match run.status {
@@ -491,8 +499,13 @@ impl RoutineService {
                 }
                 _ => {}
             }
+            notify_live = cancel_live;
             Ok(json!({"ok":true,"run":run,"cancelLive":cancel_live}))
-        })
+        })?;
+        if notify_live {
+            notify(id);
+        }
+        Ok(receipt)
     }
 
     pub fn run_now(&self, request: &Value, now: DateTime<Utc>) -> Result<Value> {
@@ -842,15 +855,13 @@ impl RoutineService {
         self.store.transaction(|tx| {
             guard(tx)?;
             if let Some(replay) = tx.operation(&operation.key)? {
-                if replay["fingerprint"] == operation.fingerprint {
-                    return Ok(replay["receipt"].clone());
-                }
-                return Err(ProjectError::code("OPERATION_ID_CONFLICT"));
+                return operation.replay(replay);
             }
+            let fingerprint = operation.fingerprint()?;
             let receipt = action(tx)?;
             tx.save_operation(
                 &operation.key,
-                &json!({"fingerprint":operation.fingerprint,"receipt":receipt}),
+                &json!({"fingerprint":fingerprint,"receipt":receipt}),
             )?;
             Ok(receipt)
         })
@@ -896,13 +907,7 @@ impl RoutineService {
     }
 
     fn validate(&self, definition: &RoutineDefinition) -> Result<()> {
-        if definition.name.trim().is_empty()
-            || definition.name.chars().count() > 160
-            || definition.prompt.trim().is_empty()
-            || definition.prompt.len() > 64 * 1024
-        {
-            return Err(invalid());
-        }
+        validate_text(definition)?;
         let owner = match definition.target_kind {
             RoutineTargetKind::Bot => BotProfileStore::new(&self.home)
                 .read(&definition.target_id)
@@ -950,6 +955,42 @@ fn check_cutover(tx: &RoutineTransaction<'_>, entry: &RoutineEntry) -> Result<()
 
 fn filter(item: &Value, filters: &Value, key: &str) -> bool {
     filters[key].is_null() || filters[key] == item[key]
+}
+
+fn validate_text(definition: &RoutineDefinition) -> Result<()> {
+    if definition.name.trim().is_empty()
+        || definition.name.chars().count() > 160
+        || definition.prompt.trim().is_empty()
+        || definition.prompt.len() > 64 * 1024
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// Both the first response and a replay must be usable without consulting the
+// live registry. Only the legacy projection can represent an unbound Bot.
+fn validate_compatibility_source(raw: &Value, definition: &RoutineDefinition) -> Result<()> {
+    instant(raw["createdAt"].as_str().ok_or_else(invalid)?)?;
+    if definition.target_kind != RoutineTargetKind::Bot
+        || (!definition.target_id.is_empty()
+            && !crate::is_valid_workspace_id(&definition.target_id))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn initialize_compatibility(row: &mut Value, id: &str, now: DateTime<Utc>) {
+    row["automationId"] = json!(id);
+    row["version"] = json!(1);
+    row["createdAt"] = json!(timestamp(now));
+    row["updatedAt"] = row["createdAt"].clone();
+    row["status"] = json!(if row["enable"] == true {
+        "active"
+    } else {
+        "draft"
+    });
 }
 
 fn compatibility_receipt(entry: &RoutineEntry, raw: &Value) -> Value {
@@ -1105,22 +1146,5 @@ impl RoutineActor {
             return Err(denied());
         }
         Ok(())
-    }
-}
-
-struct Operation {
-    key: String,
-    fingerprint: String,
-}
-
-impl Operation {
-    fn new(method: &str, target: &str, id: &str, payload: &impl Serialize) -> Result<Self> {
-        if !is_valid_input_id(id) {
-            return Err(invalid());
-        }
-        Ok(Self {
-            key: sha256_json(&json!([method, target, id])),
-            fingerprint: sha256_json(&json!(payload)),
-        })
     }
 }
