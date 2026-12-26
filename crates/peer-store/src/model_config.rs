@@ -341,4 +341,84 @@ mod tests {
             assert!(!root.path().join("llm-providers.json.lock").exists());
         }
     }
+
+    #[test]
+    fn stage3_joint_model_config_decode_modes_legacy_and_commit_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("llm-providers.json");
+        let store = ModelConfigStore::new(root.path());
+
+        // 1. Cold missing file: read_existing fails without creating file; read/begin_binding yield empty v2 without writing.
+        assert!(matches!(store.read_existing(), Err(StoreError::ReadFailed)));
+        assert!(!source.exists());
+        let empty = store.read().unwrap();
+        assert_eq!(empty.value, json!({"version":2,"channels":[],"models":[]}));
+        assert!(!source.exists());
+        store
+            .begin_binding(Duration::ZERO, None)
+            .unwrap()
+            .finish()
+            .unwrap();
+        assert!(!source.exists());
+
+        // 2. Duplicate keys (literal and unicode-escaped) rejected in BOTH #809 non-binding and #812 binding modes.
+        for dup in [
+            r#"{"version":2,"channels":[],"models":[],"models":[]}"#,
+            r#"{"version":2,"channels":[{"id":"c","id":"c"}],"models":[]}"#,
+            r#"{"version":2,"channels":[{"id":"c","name":"a","\u006eame":"b"}],"models":[]}"#,
+        ] {
+            std::fs::write(&source, dup).unwrap();
+            assert!(
+                matches!(store.read(), Err(StoreError::InvalidInput)),
+                "read must reject dup: {dup}"
+            );
+            assert!(
+                matches!(store.read_existing(), Err(StoreError::InvalidInput)),
+                "read_existing must reject dup: {dup}"
+            );
+            assert!(
+                matches!(
+                    store.begin(Duration::ZERO, None),
+                    Err(StoreError::InvalidInput)
+                ),
+                "begin must reject dup: {dup}"
+            );
+            assert!(
+                matches!(
+                    store.begin_binding(Duration::ZERO, None),
+                    Err(StoreError::InvalidInput)
+                ),
+                "begin_binding must reject dup: {dup}"
+            );
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), dup);
+        }
+
+        // 3. Overflow integer (> u64::MAX): binding mode (#812 decode_operation_bounded) rejects,
+        //    non-binding (#809 decode_unique_json) retains documented compatibility.
+        let overflow =
+            r#"{"version":2,"channels":[{"id":"c","big":18446744073709551616}],"models":[]}"#;
+        std::fs::write(&source, overflow).unwrap();
+        assert!(matches!(
+            store.begin_binding(Duration::ZERO, None),
+            Err(StoreError::InvalidInput)
+        ));
+        assert!(store.read_existing().is_ok());
+
+        // 4. Ordinary key reorder changes raw source_revision SHA-256 (byte CAS) while preserving valid v2 read & commit_checked.
+        let ordered_a = r#"{"version":2,"channels":[{"id":"c","name":"n"}],"models":[]}"#;
+        let ordered_b = r#"{"models":[],"channels":[{"name":"n","id":"c"}],"version":2}"#;
+        std::fs::write(&source, ordered_a).unwrap();
+        let snap_a = store.read_existing().unwrap();
+        std::fs::write(&source, ordered_b).unwrap();
+        let snap_b = store.read_existing().unwrap();
+        assert_ne!(snap_a.source_revision, snap_b.source_revision);
+        assert_eq!(snap_a.value, snap_b.value);
+
+        let tx = store.begin_binding(Duration::ZERO, None).unwrap();
+        let next = json!({"version":2,"channels":[{"id":"c","name":"n2"}],"models":[]});
+        let committed = tx
+            .commit_checked(&snap_b.source_revision, &next, None, || Ok(()))
+            .unwrap();
+        assert_eq!(committed.value, next);
+    }
 }

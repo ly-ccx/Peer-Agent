@@ -626,3 +626,218 @@ async fn semantic_account_binding_rechecks_the_locked_channel() {
         );
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn stage3_joint_model_auth_isolation_and_semantic_boundaries() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("llm-providers.json");
+    let cancel = CancellationToken::new();
+
+    // 1. Non-binding model_config::read now rejects duplicate keys in sync with #809 ModelConfigStore.
+    let dup = r#"{"version":2,"channels":[{"id":"g","id":"g"}],"models":[]}"#;
+    std::fs::write(&path, dup).unwrap();
+    assert!(crate::model_config::read(&path).is_err());
+    assert!(crate::model_config::read_binding(&path).is_err());
+
+    // 2. All 5 model_auth direct-write entrypoints are blocked by #809 isolation guard without modifying file.
+    let seed = json!({
+        "version": 2,
+        "channels": [{
+            "id": "g",
+            "name": "G",
+            "authMethod": "oauth_chatgpt",
+            "baseUrl": "https://chatgpt.com/backend-api",
+            "customHeaders": {"X-Test": "1", "x-test": "2"},
+            "extra": {"a": 1, "b": 2, "arr": [1, 2], "emptyObj": {}, "emptyArr": []}
+        }],
+        "models": [{
+            "id": "m1",
+            "groupId": "g",
+            "name": "M1",
+            "model": "gpt-5",
+            "provider": "openai",
+            "authMethod": "oauth_chatgpt",
+            "baseUrl": "https://chatgpt.com/backend-api",
+            "customHeaders": {"X-Test": "1", "x-test": "2"},
+            "extra": {"a": 1, "b": 2, "arr": [1, 2], "emptyObj": {}, "emptyArr": []}
+        }]
+    });
+    let seed_raw = serde_json::to_string(&seed).unwrap();
+    std::fs::write(&path, &seed_raw).unwrap();
+
+    assert_eq!(
+        logout(home, "g", &cancel).await.unwrap_err().code,
+        "model_directory_isolation_required"
+    );
+    assert_eq!(
+        reconcile(home, "g", &cancel).await.unwrap_err().code,
+        "model_directory_isolation_required"
+    );
+    assert_eq!(
+        refresh_channel_oauth(home, "g", "oauth_chatgpt", &cancel)
+            .await
+            .unwrap_err()
+            .code,
+        "model_directory_isolation_required"
+    );
+    assert_eq!(
+        authorize(home, "g", &cancel, |_| Ok(()))
+            .await
+            .unwrap_err()
+            .code,
+        "model_directory_isolation_required"
+    );
+    assert_eq!(
+        run_interactive_oauth(
+            home,
+            Some("g"),
+            None,
+            "oauth_chatgpt",
+            &cancel,
+            |_| Ok(()),
+            || {}
+        )
+        .await
+        .err()
+        .as_deref(),
+        Some("model_directory_isolation_required")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), seed_raw);
+    assert!(!home.join("llm-providers.json.lock").exists());
+
+    // 3. Combined #812 same_model_config + #809 edit_directory stamps across positive/negative boundaries.
+    let scope = uuid::Uuid::nil();
+    let stamp = |doc: &Value, field: &str| -> String {
+        std::fs::write(&path, serde_json::to_string(doc).unwrap()).unwrap();
+        let (dir_view, _) = crate::model_config::crud::edit_directory(home, scope).unwrap();
+        dir_view["conditions"]["m1"][field]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let base_rename = stamp(&seed, "rename");
+    // Ordinary nested object reorder: same_model_config == Ok(true) AND rename stamp identical.
+    let mut reordered = seed.clone();
+    reordered["channels"][0]["extra"] =
+        json!({"emptyArr": [], "emptyObj": {}, "arr": [1, 2], "b": 2, "a": 1});
+    reordered["models"][0]["extra"] =
+        json!({"emptyArr": [], "emptyObj": {}, "arr": [1, 2], "b": 2, "a": 1});
+    assert_eq!(
+        peer_protocol::same_model_config(&seed["channels"][0], &reordered["channels"][0]),
+        Ok(true)
+    );
+    assert_eq!(stamp(&reordered, "rename"), base_rename);
+
+    // Array reorder: MUST differ in BOTH same_model_config and edit_stamp.
+    let mut arr_reordered = seed.clone();
+    arr_reordered["channels"][0]["extra"]["arr"] = json!([2, 1]);
+    arr_reordered["models"][0]["extra"]["arr"] = json!([2, 1]);
+    assert_eq!(
+        peer_protocol::same_model_config(&seed["channels"][0], &arr_reordered["channels"][0]),
+        Ok(false)
+    );
+    assert_ne!(stamp(&arr_reordered, "rename"), base_rename);
+
+    // Empty {} vs [] vs missing vs null: strictly distinct.
+    let mut null_vs_missing = seed.clone();
+    null_vs_missing["channels"][0]["extra"]["emptyObj"] = json!(null);
+    null_vs_missing["models"][0]["extra"]["emptyObj"] = json!(null);
+    assert_eq!(
+        peer_protocol::same_model_config(&seed["channels"][0], &null_vs_missing["channels"][0]),
+        Ok(false)
+    );
+    assert_ne!(stamp(&null_vs_missing, "rename"), base_rename);
+
+    let mut obj_vs_arr = seed.clone();
+    obj_vs_arr["channels"][0]["extra"]["emptyObj"] = json!([]);
+    obj_vs_arr["models"][0]["extra"]["emptyObj"] = json!([]);
+    assert_eq!(
+        peer_protocol::same_model_config(&seed["channels"][0], &obj_vs_arr["channels"][0]),
+        Ok(false)
+    );
+    assert_ne!(stamp(&obj_vs_arr, "rename"), base_rename);
+
+    // Effective customHeaders case-variant order: MUST differ in BOTH same_model_config and edit_stamp.
+    let mut header_reordered = seed.clone();
+    header_reordered["channels"][0]["customHeaders"] = json!({"x-test": "2", "X-Test": "1"});
+    header_reordered["models"][0]["customHeaders"] = json!({"x-test": "2", "X-Test": "1"});
+    assert_eq!(
+        peer_protocol::same_model_config(&seed["channels"][0], &header_reordered["channels"][0]),
+        Ok(false)
+    );
+    assert_ne!(stamp(&header_reordered, "rename"), base_rename);
+
+    // Numeric boundaries:
+    // (a) Ordinary metadata: -0.0 vs 0.0 equal in BOTH same_model_config and edit_stamp,
+    //     while integer 0 vs float 0.0 remain distinct in same_model_config.
+    let mut pos_zero = seed.clone();
+    pos_zero["channels"][0]["extra"]["z"] = json!(0.0_f64);
+    pos_zero["models"][0]["extra"]["z"] = json!(0.0_f64);
+    let mut neg_zero = seed.clone();
+    neg_zero["channels"][0]["extra"]["z"] = json!(-0.0_f64);
+    neg_zero["models"][0]["extra"]["z"] = json!(-0.0_f64);
+    let mut int_zero = seed.clone();
+    int_zero["channels"][0]["extra"]["z"] = json!(0_u64);
+    assert_eq!(
+        peer_protocol::same_model_config(&pos_zero["channels"][0], &neg_zero["channels"][0]),
+        Ok(true)
+    );
+    assert_eq!(stamp(&pos_zero, "rename"), stamp(&neg_zero, "rename"));
+    assert_eq!(
+        peer_protocol::same_model_config(&pos_zero["channels"][0], &int_zero["channels"][0]),
+        Ok(false)
+    );
+
+    // (b) Effective customHeaders: -0.0 vs 0.0 differ in BOTH same_model_config (f64::to_bits) and edit_stamp.
+    let mut hdr_pos = seed.clone();
+    hdr_pos["channels"][0]["customHeaders"] = json!({"X-Num": 0.0_f64});
+    hdr_pos["models"][0]["customHeaders"] = json!({"X-Num": 0.0_f64});
+    let mut hdr_neg = seed.clone();
+    hdr_neg["channels"][0]["customHeaders"] = json!({"X-Num": -0.0_f64});
+    hdr_neg["models"][0]["customHeaders"] = json!({"X-Num": -0.0_f64});
+    assert_eq!(
+        peer_protocol::same_model_config(&hdr_pos["channels"][0], &hdr_neg["channels"][0]),
+        Ok(false)
+    );
+    assert_ne!(stamp(&hdr_pos, "rename"), stamp(&hdr_neg, "rename"));
+
+    // OAuth hint update is ignored by same_model_config (binding stays valid).
+    let mut with_hint = seed.clone();
+    with_hint["channels"][0]["oauthAccountId"] = json!("acct-hint");
+    assert_eq!(
+        peer_protocol::same_model_config(&seed["channels"][0], &with_hint["channels"][0]),
+        Ok(true)
+    );
+
+    // Unrelated update via #809 CAS store (changing another channel/model) preserves ModelBinding!
+    let mut two_chan = seed.clone();
+    two_chan["channels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "b", "name": "B", "authMethod": "api_key"}));
+    two_chan["models"].as_array_mut().unwrap().push(json!({
+        "id": "m2", "groupId": "b", "name": "M2", "model": "other", "isDefault": false
+    }));
+    std::fs::write(&path, serde_json::to_string(&two_chan).unwrap()).unwrap();
+    let binding =
+        crate::model_config::ModelBinding::new(home, &two_chan, &json!({"modelProviderId": "m1"}))
+            .unwrap();
+    let tx = peer_store::ModelConfigStore::new(home)
+        .begin(Duration::ZERO, None)
+        .unwrap();
+    let rev = tx.snapshot().source_revision.clone();
+    let mut updated = tx.snapshot().value.clone();
+    updated["models"][1]["isDefault"] = json!(true);
+    tx.commit_checked(&rev, &updated, None, || Ok(())).unwrap();
+    binding.validate().unwrap();
+    binding
+        .transaction(&cancel)
+        .await
+        .unwrap()
+        .finish()
+        .unwrap();
+}

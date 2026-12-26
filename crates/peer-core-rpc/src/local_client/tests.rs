@@ -2135,3 +2135,139 @@ async fn directory_unattributed_errors_do_not_consume_strict_waiters() {
         let _ = client.shutdown(false).await;
     }
 }
+
+#[tokio::test]
+async fn stage3_joint_local_client_strict_and_read_until_coexist() {
+    use peer_contract::directory::*;
+    let home = TempDir::new().unwrap();
+    let (client_stream, server_stream) = tokio::io::duplex(65536);
+    let (cr, cw) = tokio::io::split(client_stream);
+    let (sr, mut sw) = tokio::io::split(server_stream);
+    let mut lines = BufReader::new(sr).lines();
+    let cfg = LocalCoreClientConfig::new(home.path())
+        .with_heartbeat_interval(None)
+        .with_max_reconnect_attempts(0)
+        .with_request_timeout(Duration::from_secs(3));
+    let init = async {
+        let msg: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write_json_line(
+            &mut sw,
+            &json!({"jsonrpc":"2.0","id":msg["id"],"result":mock_init_result("0.1.0-rc.55",16,false)}),
+        )
+        .await;
+    };
+    let (c, _) = tokio::join!(LocalCoreClient::connect_io(cr, cw, cfg), init);
+    let client = c.unwrap();
+    let ConnectionState::Connected { generation, .. } = client.state() else {
+        panic!()
+    };
+
+    // 1. Wrong generation fails closed immediately without transmitting any frame.
+    let stale_gen = client.read_directory(generation + 1).await;
+    assert!(
+        matches!(stale_gen, Err(LocalCoreError::Cancelled)),
+        "{stale_gen:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), lines.next_line())
+            .await
+            .is_err(),
+        "wrong generation must not write any frame"
+    );
+
+    // 2. Concurrent #809 strict directory mutation + #815 bounded PROJECT_ACCESS_READ timeout on same connection:
+    //    (a) #815 read times out at short deadline without touching strict waiter.
+    //    (b) Unattributed id:null error frame while only strict waiter remains does NOT drop strict waiter.
+    //    (c) Late reply for the timed-out #815 read is ignored cleanly; strict waiter receives its own reply.
+    let strict_client = client.clone();
+    let strict_task = tokio::spawn(async move {
+        let req = DirectoryMutation {
+            version: Version::V1,
+            scope: "s1".into(),
+            target: "t1".into(),
+            operation: 7,
+            change: Change::RemoveRow {},
+        };
+        strict_client
+            .mutate_directory(generation, &req, CancellationToken::new())
+            .await
+    });
+    let read_client = client.clone();
+    let read_task = tokio::spawn(async move {
+        read_client
+            .request_with_timeout(
+                peer_contract::registry::PROJECT_ACCESS_READ,
+                json!({"workspaceId": "ws-1"}),
+                Duration::from_millis(60),
+            )
+            .await
+    });
+
+    let mut strict_req = None;
+    let mut read_req = None;
+    for _ in 0..2 {
+        let msg: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        if msg["method"] == peer_contract::registry::MUTATE_DIRECTORY {
+            strict_req = Some(msg);
+        } else if msg["method"] == peer_contract::registry::PROJECT_ACCESS_READ {
+            read_req = Some(msg);
+        }
+    }
+    let strict_req = strict_req.expect("strict request");
+    let read_req = read_req.expect("bounded read request");
+
+    // Wait for #815 bounded read to expire cleanly.
+    let read_res = read_task.await.unwrap();
+    assert!(
+        matches!(read_res, Err(LocalCoreError::Timeout { .. })),
+        "expected read_until timeout, got {read_res:?}"
+    );
+
+    // Send unattributed id:null error frame while strict waiter is now the sole entry in PendingMap.
+    write_json_line(
+        &mut sw,
+        &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"unowned"}}),
+    )
+    .await;
+    // Send late reply for the already-timed-out read request (must be ignored safely).
+    write_json_line(
+        &mut sw,
+        &json!({"jsonrpc":"2.0","id":read_req["id"],"result":{"ok":true,"late":true}}),
+    )
+    .await;
+    // Now deliver valid strict response matching request id/scope/target/operation.
+    write_json_line(
+        &mut sw,
+        &json!({
+            "jsonrpc":"2.0",
+            "id":strict_req["id"],
+            "result":{
+                "version":"v1",
+                "scope":"s1",
+                "target":"t1",
+                "operation":7,
+                "action":"removeRow",
+                "outcome":{"status":"rejected","reason":"stale"}
+            }
+        }),
+    )
+    .await;
+
+    let strict_res = strict_task.await.unwrap().unwrap();
+    assert_eq!(strict_res.operation, 7);
+    assert_eq!(strict_res.scope, "s1");
+
+    // 3. Invalid strict frame (notify banned on directory method) rejected without writing.
+    let banned = client
+        .notify(
+            peer_contract::registry::MUTATE_DIRECTORY,
+            json!({"version": "v1"}),
+        )
+        .await;
+    assert!(
+        matches!(banned, Err(LocalCoreError::Protocol { .. })),
+        "{banned:?}"
+    );
+
+    let _ = client.shutdown(false).await;
+}

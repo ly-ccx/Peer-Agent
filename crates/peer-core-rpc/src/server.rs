@@ -3489,3 +3489,92 @@ async fn stage2_decide_approval_duplicate_keys_never_bypass_raw_gate() {
     serve.await.unwrap().unwrap();
     engine.shutdown_and_drain().await;
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn stage3_joint_server_frame_gates_and_directory_isolation() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let home = tempfile::tempdir().unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(server);
+    let engine = CoreEngine::new(
+        CoreServerConfig::new("fixture", home.path().into()),
+        CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let serve = tokio::spawn(serve_connection(engine.clone(), reader, writer));
+    let mut client = tokio::io::BufReader::new(client);
+    async fn call(
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        frame: &str,
+        id: u64,
+    ) -> Value {
+        client
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            let mut line = String::new();
+            assert!(client.read_line(&mut line).await.unwrap() > 0);
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        }
+        panic!("request did not return");
+    }
+
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"core.initialize","params":{"protocolVersion":crate::PROTOCOL_VERSION,"client":{"name":"fixture","version":"0.0.0"}}});
+    assert!(call(&mut client, &init.to_string(), 1).await["result"].is_object());
+
+    // 1. #809 directory raw frame gate: duplicate key rejected with INVALID_DIRECTORY_FRAME.
+    let dir_dup = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"{}","params":{{"version":"v1","version":"v1"}}}}"#,
+        peer_contract::registry::READ_DIRECTORY
+    );
+    let v = call(&mut client, &dir_dup, 2).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    assert_eq!(v["error"]["message"], "INVALID_DIRECTORY_FRAME", "{v}");
+
+    // 2. #809 clean directory read on unmounted default server stays read-only/isolated (no file created).
+    let dir_clean = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"{}","params":{{"version":"v1"}}}}"#,
+        peer_contract::registry::READ_DIRECTORY
+    );
+    let v = call(&mut client, &dir_clean, 3).await;
+    assert!(
+        v["error"].is_object() || v["result"]["outcome"]["status"] == "rejected",
+        "unisolated readDirectory must refuse cleanly: {v}"
+    );
+    assert!(!home.path().join("llm-providers.json").exists());
+
+    // 3. #812 + Stage 2b decideApproval raw frame gate coexists with directory gate.
+    let dec_dup = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"{}","params":{{"workspaceId":"w","approvalId":"a","operationId":"o","decision":"allow_always","decision":"approve"}}}}"#,
+        peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL
+    );
+    let v = call(&mut client, &dec_dup, 4).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    assert_eq!(v["error"]["message"], "Ambiguous operation", "{v}");
+
+    // 4. #812 routine overflow integer (> u64::MAX) rejected at raw frame gate.
+    let routine_overflow = r#"{"jsonrpc":"2.0","id":5,"method":"routine.create","params":{"operationId":"op-1","big":18446744073709551616}}"#;
+    let v = call(&mut client, routine_overflow, 5).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    assert_eq!(v["error"]["message"], "Ambiguous operation", "{v}");
+
+    // 5. Projection command duplicate key rejected with Ambiguous projection command.
+    let proj_dup = format!(
+        r#"{{"jsonrpc":"2.0","id":6,"method":"{}","params":{{"matterId":"m","matterId":"m"}}}}"#,
+        peer_contract::registry::PROJECT_BOT_RETRY_ATTEMPT
+    );
+    let v = call(&mut client, &proj_dup, 6).await;
+    assert_eq!(v["error"]["code"], -32602, "{v}");
+    assert_eq!(v["error"]["message"], "Ambiguous projection command", "{v}");
+
+    drop(client);
+    serve.await.unwrap().unwrap();
+    engine.shutdown_and_drain().await;
+}
