@@ -501,6 +501,7 @@ struct SessionState {
 }
 
 struct ClientInner {
+    instance: u64,
     config: LocalCoreClientConfig,
     host_handler: Arc<dyn ReverseHostHandler>,
     events_tx: broadcast::Sender<LocalCoreEvent>,
@@ -738,7 +739,9 @@ impl LocalCoreClient {
             .unwrap_or_else(|| Arc::new(DefaultReverseHostHandler::new()));
         let lifecycle_cancel = CancellationToken::new();
 
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let inner = Arc::new(ClientInner {
+            instance: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config,
             host_handler,
             events_tx,
@@ -1084,6 +1087,9 @@ impl LocalCoreClient {
     }
 
     /// Returns the current [`ConnectionState`].
+    pub fn instance(&self) -> u64 {
+        self.inner.instance
+    }
     pub fn state(&self) -> ConnectionState {
         self.inner
             .session

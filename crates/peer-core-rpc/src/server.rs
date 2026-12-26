@@ -1272,6 +1272,7 @@ impl CoreEngine {
             config: self.config.clone(),
             started_at: self.started_at,
             engine: Arc::clone(self),
+            edit_scope: uuid::Uuid::new_v4(),
             client_id,
             browser_discovery_stop: self.shutdown.child_token(),
             computer_use_disconnect: self.shutdown.child_token(),
@@ -1355,6 +1356,7 @@ pub struct ServerContext {
     pub started_at: Instant,
     engine: Arc<CoreEngine>,
     client_id: u64,
+    pub(crate) edit_scope: uuid::Uuid,
     pub(crate) browser_discovery_stop: CancellationToken,
     computer_use_disconnect: CancellationToken,
     pub peer: RpcPeer,
@@ -2242,6 +2244,12 @@ impl ServerContext {
             peer_contract::registry::SETTINGS_GET => {
                 Box::pin(crate::settings_rpc::handle_settings_get(self))
             }
+            peer_contract::registry::READ_PREFERENCES => {
+                Box::pin(crate::settings_rpc::edits::read(self))
+            }
+            peer_contract::registry::APPLY_PREFERENCES => {
+                Box::pin(crate::settings_rpc::edits::apply(self, params))
+            }
             peer_contract::registry::SETTINGS_UPDATE => {
                 Box::pin(crate::settings_rpc::handle_settings_update(self, params))
             }
@@ -2278,6 +2286,9 @@ impl ServerContext {
             "pending_task.clear" => Box::pin(crate::settings_rpc::handle_pending_task_clear(self)),
             peer_contract::registry::MODEL_ROUTING_GET => {
                 Box::pin(crate::model_routing_rpc::handle_get(self))
+            }
+            peer_contract::registry::ROUTING_APPLY => {
+                Box::pin(crate::model_routing_rpc::handle_apply(self, params))
             }
             peer_contract::registry::MODEL_ROUTING_UPDATE => {
                 Box::pin(crate::model_routing_rpc::handle_update(self, params))

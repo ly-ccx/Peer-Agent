@@ -350,7 +350,16 @@ impl ServerContext {
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE_GROUP => {
                 Box::pin(classic_llm::handle_providers_remove_group(self, params))
             }
+            peer_contract::registry::PROVIDER_DIRECTORY_READ => {
+                ready_rpc(classic_llm::handle_directory(self))
+            }
+            peer_contract::registry::PROVIDER_APPLY => {
+                Box::pin(classic_llm::handle_apply(self, params))
+            }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_SET_DEFAULT => {
+                ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))
+            }
+            peer_contract::registry::PROVIDER_SELECT => {
                 Box::pin(classic_llm::handle_providers_set_default(self, params))
             }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_TEST => {

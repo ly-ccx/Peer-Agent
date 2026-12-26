@@ -110,7 +110,8 @@ struct CountTokensParams {
 }
 
 fn map_crud_error(err: String) -> RpcError {
-    if err.contains("not found")
+    if err.contains("MODEL_TARGET_CHANGED")
+        || err.contains("not found")
         || err.contains("required")
         || err.contains("invalid")
         || err.contains("unsupported")
@@ -192,6 +193,47 @@ pub async fn handle_providers_add(ctx: &ServerContext, params: Value) -> Result<
     Ok(provider)
 }
 
+pub fn handle_directory(ctx: &ServerContext) -> Result<Value, RpcError> {
+    let (mut result, revision) =
+        crud::edit_directory(&ctx.config.data_home, ctx.edit_scope).map_err(map_crud_error)?;
+    result["routingRevision"] = json!(crate::model_routing_rpc::edit_revision(ctx, &revision)?);
+    Ok(result)
+}
+pub async fn handle_apply(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let input: peer_contract::params::ProviderChanges = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("INVALID_PROVIDER_EDIT"))?;
+    let mut patch = json!({});
+    if let Some(name) = input.name {
+        patch["name"] = json!(name);
+    }
+    if let Some(url) = input.base_url {
+        patch["baseUrl"] = json!(url);
+    }
+    if let Some(key) = input.api_key {
+        patch["apiKey"] = json!(key);
+    }
+    if patch == json!({}) {
+        return Err(RpcError::invalid_params("EMPTY_PROVIDER_EDIT"));
+    }
+    let sel = input.selection;
+    let guard = crud::EditCondition {
+        scope: ctx.edit_scope,
+        group_id: &sel.group_id,
+        expected: &sel.expected,
+    };
+    let result = crud::update_provider_checked(
+        &ctx.config.data_home,
+        &sel.id,
+        &patch,
+        &ctx.peer.shutdown_child_token(),
+        Some(guard),
+    )
+    .await
+    .map_err(map_crud_error)?;
+    notify_providers_changed(ctx, "update", Some(&sel.id)).await;
+    Ok(result)
+}
+
 pub async fn handle_providers_update(
     ctx: &ServerContext,
     params_val: Value,
@@ -200,6 +242,9 @@ pub async fn handle_providers_update(
         RpcError::invalid_params(format!("Invalid llm.providers.update params: {err}"))
     })?;
     let cancel = ctx.peer.shutdown_child_token();
+    if params.patch.get("baseUrl").is_some() || params.patch.get("name").is_some() {
+        return Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED"));
+    }
     let provider = crud::update_provider(&ctx.config.data_home, &params.id, &params.patch, &cancel)
         .await
         .map_err(map_crud_error)?;
@@ -293,13 +338,21 @@ pub async fn handle_providers_set_default(
     ctx: &ServerContext,
     params_val: Value,
 ) -> Result<Value, RpcError> {
-    let params: IdParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!("Invalid llm.providers.set_default params: {err}"))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    let providers = crud::set_default(&ctx.config.data_home, &params.id, &cancel)
-        .await
-        .map_err(map_crud_error)?;
+    let params: peer_contract::params::ProviderSelection = serde_json::from_value(params_val)
+        .map_err(|_| RpcError::invalid_params("INVALID_PROVIDER_SELECTION"))?;
+    let condition = crud::EditCondition {
+        scope: ctx.edit_scope,
+        group_id: &params.group_id,
+        expected: &params.expected,
+    };
+    let providers = crud::set_default_checked(
+        &ctx.config.data_home,
+        &params.id,
+        &ctx.peer.shutdown_child_token(),
+        Some(condition),
+    )
+    .await
+    .map_err(map_crud_error)?;
     let selected = providers
         .iter()
         .find(|p| p["id"].as_str() == Some(params.id.as_str()));

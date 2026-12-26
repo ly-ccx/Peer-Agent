@@ -1,6 +1,7 @@
 //! Domain 1 RPC handlers: Settings, Developer Settings, Locale, Bootstrap, Session,
 //! Capabilities, Runtime Projection, and Pending Task (ADR 165 Wave 2A).
 
+pub(crate) mod edits;
 use crate::{protocol::RpcError, server::ServerContext};
 use chrono::Utc;
 use peer_project_agent::{ProjectRegistry, is_valid_workspace_id};
@@ -345,7 +346,7 @@ fn acquire_settings_lock(data_home: &Path) -> Result<DirectoryLock, RpcError> {
         .map_err(|e| RpcError::internal_error(format!("Failed to lock settings: {e}")))
 }
 
-fn write_settings_locked(
+pub(crate) fn write_settings_locked(
     lock: &DirectoryLock,
     settings_file: &Path,
     doc: &Value,
@@ -1419,29 +1420,38 @@ pub(crate) async fn handle_settings_update(
     } else {
         return handle_settings_get(ctx).await;
     };
+    if ["appearance", "git", "shortcuts", "modelRouting"]
+        .iter()
+        .any(|k| partial.contains_key(*k))
+    {
+        return Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED"));
+    }
     let system_instructions_changed = partial.contains_key("systemInstructions");
     let updated = update_settings_and_notify(ctx, partial).await?;
     if system_instructions_changed {
-        let _ = crate::diagnostics_rpc::record_prompt_snapshot(
-            &ctx.config.data_home,
-            crate::diagnostics_rpc::PromptRecordInput {
-                conversation_id: None,
-                stream_id: None,
-                workspace_path: updated["activeWorkspace"].as_str().map(str::to_owned),
-                provider: None,
-                provider_id: None,
-                model: None,
-                mode: Some("chat".to_owned()),
-                effort: None,
-                baseline_reason: Some("instruction_change".to_owned()),
-                context_epoch_id: None,
-                rendered_text: updated["systemInstructions"].as_str().map(str::to_owned),
-                section_refs: vec!["instruction_change".to_owned()],
-                context_payload: None,
-            },
-        );
+        record_instructions(ctx, &updated);
     }
     Ok(updated)
+}
+fn record_instructions(ctx: &ServerContext, updated: &Value) {
+    let _ = crate::diagnostics_rpc::record_prompt_snapshot(
+        &ctx.config.data_home,
+        crate::diagnostics_rpc::PromptRecordInput {
+            conversation_id: None,
+            stream_id: None,
+            workspace_path: updated["activeWorkspace"].as_str().map(str::to_owned),
+            provider: None,
+            provider_id: None,
+            model: None,
+            mode: Some("chat".to_owned()),
+            effort: None,
+            baseline_reason: Some("instruction_change".to_owned()),
+            context_epoch_id: None,
+            rendered_text: updated["systemInstructions"].as_str().map(str::to_owned),
+            section_refs: vec!["instruction_change".to_owned()],
+            context_payload: None,
+        },
+    );
 }
 
 pub(crate) async fn handle_settings_export(
