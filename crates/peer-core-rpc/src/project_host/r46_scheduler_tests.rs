@@ -838,5 +838,24 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
         "Priority 3 ready worker_mailbox wake MUST execute right after user queue drains! got={recorded:?}"
     );
 
+    // Receipt completion is not a substitute for checking the user claim.
+    // The original item must have exactly one durable answer and no live claim.
+    {
+        let k = MatterKernelV10::open_live_readonly(&home).unwrap();
+        let counts: (i64, i64, i64) = k.db_ref().query_row(
+            "SELECT
+                (SELECT count(*) FROM worker_deliveries d
+                 JOIN turn_attempts a ON a.input_id=d.delivery_id AND a.logical_conversation_id=d.target_id
+                 WHERE d.scope=?1 AND d.target_id=?2 AND d.target_kind='main_chat'
+                   AND d.body_text='USER_QUEUE_PRIORITY_2_MSG' AND d.delivery_status='delivered'
+                   AND d.claim_owner IS NULL AND d.claim_lease_until IS NULL AND a.state='answered'),
+                (SELECT count(*) FROM worker_deliveries WHERE scope=?1 AND target_id=?2
+                   AND target_kind='main_chat' AND delivery_status IN ('queued','claimed')),
+                (SELECT count(*) FROM worker_mailbox WHERE run_id='run-prio-92' AND state!='acked')",
+            rusqlite::params![ws,logical],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).expect("read final user and parent delivery facts");
+        assert_eq!(counts, (1, 0, 0));
+    }
     engine.shutdown_and_drain().await;
 }

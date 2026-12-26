@@ -16,6 +16,7 @@ use peer_project_agent::{
         unmap_engine_kind, unmap_slot_phase,
     },
 };
+use peer_runtime::diagnostics::stderr_line;
 use peer_store::matter::v10::actor_for;
 use peer_store::matter::v11::{
     DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliverySenderKind, DeliveryTargetKind,
@@ -239,7 +240,7 @@ pub(crate) fn sync_main_chat_slot(
     let (engine_kind, supports_mid_turn_steer) =
         resolve_workspace_engine(host, workspace_id, Some(conversation_id));
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let _ = actor.set_slot_phase(
+    if let Err(err) = actor.set_slot_phase(
         workspace_id.to_owned(),
         DeliveryTargetKind::MainChat,
         conversation_id.to_owned(),
@@ -252,7 +253,10 @@ pub(crate) fn sync_main_chat_slot(
         engine_kind,
         supports_mid_turn_steer,
         now_ms,
-    );
+    ) {
+        stderr_line(format_args!("slot transition failed kind={:?}", err.kind));
+        return;
+    }
     emit_queue_delta(
         host,
         workspace_id,
@@ -289,39 +293,49 @@ pub(crate) fn mark_main_chat_visible_text(
     }
 }
 
-/// Reset a speculatively set `Preparing` slot back to `Idle` if `run_single_tick_locked`
-/// returned early before starting a foreground turn (e.g. lease unavailable).
+/// Never resolve a missing logical ID to a different workspace target. The
+/// in-memory check can veto cleanup, but only the writer may authorize it.
 pub(crate) fn clear_aborted_preparing_slot(
     host: &ProjectHostRuntime,
     workspace_id: &str,
     conversation_id: Option<&str>,
 ) {
-    let conv_id = resolve_main_chat_conversation_id(host, workspace_id, conversation_id);
-    if host.is_main_chat_turn_active(workspace_id, Some(&conv_id)) {
+    let Some(logical) = conversation_id.filter(|id| !id.trim().is_empty()) else {
+        return;
+    };
+    if host.has_live_foreground_slot_in_memory(workspace_id)
+        || host
+            .host()
+            .runner()
+            .activity_for(workspace_id)
+            .is_some_and(|a| a.finished_at.is_none())
+    {
         return;
     }
-    let Ok(actor) = actor_for(host.host().data_home()) else {
-        return;
-    };
-    let Ok(snap) =
-        actor.read_projected_slot_snapshot(workspace_id, DeliveryTargetKind::MainChat, &conv_id)
-    else {
-        return;
-    };
-    if snap.slot.slot_phase == ExecutionSlotPhase::Preparing
-        && !snap
-            .items
-            .iter()
-            .any(|row| row.delivery_status.as_str() == "claimed")
-    {
-        sync_main_chat_slot(
+    let result = actor_for(host.host().data_home()).and_then(|actor| {
+        let Some(request) = actor.observe_aborted_preparation(
+            workspace_id,
+            logical,
+            host.host().host_id(),
+            host.owner_epoch(),
+        )?
+        else {
+            return Ok(false);
+        };
+        actor.clear_aborted_preparation(request)
+    });
+    match result {
+        Ok(true) => emit_queue_delta(
             host,
             workspace_id,
-            &conv_id,
-            ExecutionSlotPhase::Idle,
-            None,
-            Some(false),
-        );
+            WorkerDeliveryTargetKind::MainChat,
+            logical,
+        ),
+        Ok(false) => {}
+        Err(err) => stderr_line(format_args!(
+            "preparation cleanup failed kind={:?}",
+            err.kind
+        )),
     }
 }
 
@@ -443,12 +457,30 @@ impl ProjectHostRuntime {
         .unwrap_or(Err("runtime_probe_failed"));
         let ws = &first.scope;
         if let Err(reason) = result {
-            if let Ok(actor) = actor_for(self.host().data_home()) {
-                // The CAS also rejects lost commit replies: a delivery already
-                // admitted into the timeline can never be enqueued again.
-                let _ = actor.with_kernel(true, |k| {
-                    k.reject_delivery_claim(&first, reason, chrono::Utc::now().timestamp_millis())
-                });
+            let actor = match actor_for(self.host().data_home()) {
+                Ok(actor) => actor,
+                Err(err) => {
+                    stderr_line(format_args!(
+                        "delivery rollback unavailable kind={:?}",
+                        err.kind
+                    ));
+                    return;
+                }
+            };
+            // A lost commit reply may already have an admitted attempt. Never
+            // refresh the identity and retry a rejected rollback or publish it.
+            if let Err(err) = actor.with_kernel(true, |k| {
+                k.reject_delivery_claim(&first, reason, chrono::Utc::now().timestamp_millis())
+            }) {
+                use peer_store::matter::v10::Error;
+                let kind = match err {
+                    Error::Fenced => "fenced",
+                    Error::Conflict => "conflict",
+                    _ if err.is_busy() => "busy",
+                    _ => "store",
+                };
+                stderr_line(format_args!("delivery rollback rejected kind={kind}"));
+                return;
             }
         } else {
             self.commit_pending_foreground_timeline(ws);
@@ -503,27 +535,6 @@ pub(crate) fn reconcile_workspace_startup_slots(
             FinalizeTurnDisposition::Completed,
         );
     }
-}
-
-/// Keep legacy signature for any existing internal callers (forwards to atomic
-/// `sync_main_chat_slot`).
-#[allow(dead_code)]
-pub(crate) fn sync_main_chat_head(
-    host: &ProjectHostRuntime,
-    workspace_id: &str,
-    conversation_id: &str,
-    state: DeliveryHeadState,
-    active_turn_id: Option<String>,
-) {
-    let phase = ExecutionSlotPhase::from_head_state(state);
-    sync_main_chat_slot(
-        host,
-        workspace_id,
-        conversation_id,
-        phase,
-        active_turn_id,
-        None,
-    );
 }
 
 pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

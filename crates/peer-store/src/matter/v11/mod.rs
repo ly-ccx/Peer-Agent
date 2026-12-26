@@ -8,6 +8,8 @@
 //! - Read-only WAL connections (`open_live_readonly`) support both `user_version = 10`
 //!   and `user_version = 11`, while future schema versions (`>= 12`) are rejected.
 
+mod aborted;
+pub use aborted::AbortedPreparation;
 pub mod delivery;
 pub mod scheduler;
 pub use delivery::*;
