@@ -394,12 +394,16 @@ impl BotProfileStore {
     }
 
     pub fn list_workspace_ids(&self) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(&self.projects_dir) else {
-            return Vec::new();
-        };
+        self.checked_workspace_ids().unwrap_or_default()
+    }
+
+    pub(crate) fn checked_workspace_ids(&self) -> Result<Vec<String>, ProjectError> {
+        let unavailable = |_| ProjectError::code("ROSTER_UNAVAILABLE");
+        let entries = fs::read_dir(&self.projects_dir).map_err(unavailable)?;
         let mut ids = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
+        for entry in entries {
+            let entry = entry.map_err(unavailable)?;
+            let ft = entry.file_type().map_err(unavailable)?;
             if !ft.is_dir() {
                 continue;
             }
@@ -410,7 +414,7 @@ impl BotProfileStore {
             }
         }
         ids.sort();
-        ids
+        Ok(ids)
     }
 
     pub fn read(&self, workspace_id: &str) -> Option<BotProfile> {

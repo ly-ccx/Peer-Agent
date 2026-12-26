@@ -11,15 +11,10 @@ impl BotDirectory {
             return Err(ProjectError::code("NOT_FOUND"));
         }
         let path = self.profiles.profile_file(workspace_id);
-        // Bracket the profile read as well as the interaction read. The reader
-        // captures its own scope only after the conversation ID is known.
-        let revision = SourceRevision::read(&path)?;
-        let Some(profile) = self.profiles.read(workspace_id) else {
-            if SourceRevision::read(&path)? != revision {
-                return Err(StoreError::VersionChanged.into());
-            }
-            return Err(ProjectError::code("NOT_FOUND"));
-        };
+        let (profile, revision) = self
+            .profiles
+            .read_strict_with_revision(workspace_id)?
+            .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         Ok(ProfileSnapshot {
             profile,
             path,
@@ -48,27 +43,6 @@ impl BotDirectory {
         profile
     }
 
-    pub(super) fn presented_profile_with_map(
-        &self,
-        mut profile: BotProfile,
-        logical_map: &LogicalBotMapCell,
-    ) -> BotProfile {
-        let resolved = if let Some(bot) = profile.registration_id.as_deref() {
-            logical_map
-                .get()
-                .and_then(Option::as_ref)
-                .and_then(|map| map.get(&(profile.workspace_id.clone(), bot.to_owned())))
-                .cloned()
-        } else {
-            self.resolve_summary_conversation(&profile)
-        };
-        crate::runtime_binding::assign_resolved_active_conversation(
-            &mut profile,
-            resolved.as_deref(),
-        );
-        profile
-    }
-
     /// Only the registered L and a verified current-main compatibility request may aggregate.
     pub fn quiet_feed_allowed(&self, profile: &BotProfile, requested: Option<&str>) -> bool {
         if !profile.is_active() {
@@ -77,7 +51,8 @@ impl BotDirectory {
         let Some(bot) = profile.registration_id.as_deref() else {
             return false;
         };
-        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home) else {
+        let Ok(k) = peer_store::matter::v10::MatterKernelV10::open_live_readonly(&self.data_home)
+        else {
             return false;
         };
         let Ok(Some(l)) = k.logical_for_bot(&profile.workspace_id, bot) else {
@@ -105,7 +80,7 @@ impl BotDirectory {
 
     pub(super) fn resolve_summary_conversation(&self, profile: &BotProfile) -> Option<String> {
         if let Some(bot) = profile.registration_id.as_deref() {
-            return peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
+            return peer_store::matter::v10::MatterKernelV10::open_live_readonly(&self.data_home)
                 .ok()?
                 .logical_for_bot(&profile.workspace_id, bot)
                 .ok()?;
@@ -224,26 +199,36 @@ impl BotDirectory {
         if profile.registration_id.is_none() {
             return Ok(None);
         }
-        let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
-            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
-        Self::read_summary(&k, profile).map(|r| Some(r.messages))
+        self.read_summary(profile).map(|r| Some(r.messages))
     }
     pub(super) fn read_summary(
-        k: &peer_store::matter::v10::MatterKernelV10,
+        &self,
         profile: &BotProfile,
     ) -> Result<LogicalSummary, ProjectError> {
         let unavailable = || ProjectError::code("MATTER_STORE_UNAVAILABLE");
         let bot = profile.registration_id.as_deref().ok_or_else(unavailable)?;
-        let w = &profile.workspace_id;
-        let l = k
-            .logical_for_bot(w, bot)
+        let mut entries = self
+            .roster_reader()?
+            .lookup(&[(&profile.workspace_id, bot)], true)
+            .map_err(|_| unavailable())?;
+        let entry = entries
+            .pop()
+            .ok_or_else(unavailable)?
             .map_err(|_| unavailable())?
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
-        // The directory only needs the tail. Historical pages are loaded
-        // through an explicit cursor, never by walking every sealed segment.
-        let (page, head) = k
-            .directory_snapshot(w, bot, &l)
-            .map_err(|_| unavailable())?;
+        Self::decode_entry(profile, entry)
+    }
+    pub(super) fn decode_entry(
+        profile: &BotProfile,
+        (l, details): peer_store::matter::v10::actor::DirectoryEntry,
+    ) -> Result<LogicalSummary, ProjectError> {
+        let w = &profile.workspace_id;
+        let Some((page, head)) = details else {
+            return Ok(LogicalSummary {
+                logical: Some(l),
+                ..Default::default()
+            });
+        };
         #[cfg(test)]
         interleave_read();
         let mut messages = Vec::with_capacity(page.messages.len());

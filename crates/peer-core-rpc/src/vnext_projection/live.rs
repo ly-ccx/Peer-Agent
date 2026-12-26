@@ -1,6 +1,6 @@
 use super::*;
 use crate::{protocol::RpcError, server::ServerContext};
-use peer_project_agent::{BotListItem, is_valid_workspace_id, quiet_feed::QuietFeedProjector};
+use peer_project_agent::{is_valid_workspace_id, quiet_feed::QuietFeedProjector};
 use peer_store::matter::MATTER_DATABASE;
 
 fn map_kernel_error(error: peer_store::matter::v10::Error) -> RpcError {
@@ -22,50 +22,6 @@ fn open_kernel(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
 /// so concurrent readers never stall behind active writers (r45f Layer 4).
 fn open_kernel_readonly(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
     MatterKernelV10::open_live_readonly(&ctx.config.data_home).map_err(map_kernel_error)
-}
-
-pub(crate) fn attach(ctx: &ServerContext, items: &mut [BotListItem]) -> Result<(), RpcError> {
-    // An empty projection can mean that every registration failed because
-    // the shared kernel needs offline cutover. Never turn that global
-    // failure into an apparently successful empty list.
-    if !ctx.config.data_home.join(MATTER_DATABASE).is_file()
-        || (!items.is_empty()
-            && !items
-                .iter()
-                .any(|i| i.bot_id.is_some() && i.logical_conversation_id.is_none()))
-    {
-        return Ok(());
-    }
-    if let Ok(actor) = peer_store::matter::v10::actor_for(&ctx.config.data_home) {
-        let mut all_resolved = true;
-        for item in items.iter_mut() {
-            if item.logical_conversation_id.is_none()
-                && let Some(bot) = &item.bot_id
-            {
-                match actor.read_logical_for_bot(&item.workspace_id, bot) {
-                    Ok(found) => item.logical_conversation_id = found,
-                    Err(_) => {
-                        all_resolved = false;
-                        break;
-                    }
-                }
-            }
-        }
-        if all_resolved {
-            return Ok(());
-        }
-    }
-    let kernel = open_kernel_readonly(ctx)?;
-    for item in items {
-        if item.logical_conversation_id.is_none()
-            && let Some(bot) = &item.bot_id
-        {
-            item.logical_conversation_id = kernel
-                .logical_for_bot(&item.workspace_id, bot)
-                .map_err(|_| RpcError::internal_error("Projection unavailable"))?;
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

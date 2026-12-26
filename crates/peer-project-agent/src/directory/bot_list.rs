@@ -1,134 +1,147 @@
 use super::*;
+use peer_store::matter::v10::actor::DirectoryReader;
+
+type Candidates = Vec<(BotProfile, Option<LogicalSummary>)>;
 
 impl BotDirectory {
-    // Never infer an identity from a directory name. Recheck the source after
-    // joining registration facts so a concurrent profile swap cannot mix eras.
-    fn roster_candidate_with_map(
-        &self,
-        id: &str,
-        logical_map: &LogicalBotMapCell,
-    ) -> Result<Option<BotProfile>, ProjectError> {
-        retry_version_changed(|| {
-            if crate::global_bot::bootstrap_incomplete(&self.data_home, id) {
-                return Ok(None);
-            }
-            let Some(profile) = self.profiles.read_strict_cached(id)? else {
-                if self.registry.get(id)?.is_some() {
-                    return Err(ProjectError::code("PROFILE_MISSING"));
-                }
-                return Ok(None);
-            };
-            if !profile.is_active() {
-                return Ok(None);
-            }
-            if let Some(bot) = &profile.registration_id {
-                let map = logical_map
-                    .get_or_init(|| {
-                        peer_store::matter::v10::MatterKernelV10::logical_for_bots_all_cached(
-                            &self.data_home,
-                        )
-                        .ok()
-                    })
-                    .as_ref()
-                    .ok_or_else(|| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
-                if !map.contains_key(&(id.to_owned(), bot.clone())) {
-                    return Err(ProjectError::code("REGISTRATION_CONFLICT"));
-                }
-            }
-            Ok(Some(profile))
-        })
+    pub(super) fn roster_reader(&self) -> Result<&DirectoryReader, ProjectError> {
+        if let Some(reader) = self.reader.get() {
+            return Ok(reader);
+        }
+        let reader = DirectoryReader::open(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        Ok(self.reader.get_or_init(|| reader))
     }
 
-    fn roster_candidate(
-        &self,
-        id: &str,
-        kernel: &std::cell::OnceCell<Option<peer_store::matter::v10::MatterKernelV10>>,
-    ) -> Result<Option<BotProfile>, ProjectError> {
-        retry_version_changed(|| {
-            if crate::global_bot::bootstrap_incomplete(&self.data_home, id) {
-                return Ok(None);
+    /// Only a fully enumerated, unfiltered pass proves absence. Preserve all
+    /// healthy rows if an individual profile, binding or window is unusable.
+    fn candidates(&self, details: bool) -> Result<(Candidates, usize), ProjectError> {
+        let unavailable = || ProjectError::code("ROSTER_UNAVAILABLE");
+        let mut snapshots = Vec::new();
+        let mut isolated = 0;
+        let bootstrap = crate::global_bot::pending_bootstrap(&self.data_home)?;
+        let ids = self.profiles.checked_workspace_ids()?;
+        for id in &ids {
+            if bootstrap.as_ref() == Some(id) {
+                continue;
             }
-            let Some((profile, revision)) = self.profiles.read_strict_with_revision(id)? else {
-                if self.registry.get(id)?.is_some() {
-                    return Err(ProjectError::code("PROFILE_MISSING"));
-                }
-                return Ok(None);
-            };
-            if !profile.is_active() {
-                return Ok(None);
-            }
-            if let Some(bot) = &profile.registration_id {
-                kernel
-                    .get_or_init(|| {
-                        peer_store::matter::v10::MatterKernelV10::open_live_readonly(
-                            &self.data_home,
-                        )
-                        .ok()
-                    })
-                    .as_ref()
-                    .ok_or_else(|| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
-                    .logical_for_bot(id, bot)
-                    .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
-                    .ok_or_else(|| ProjectError::code("REGISTRATION_CONFLICT"))?;
-                let path = self.profiles.profile_file(id);
-                let snapshot = ProfileSnapshot {
-                    profile,
-                    path,
-                    revision,
+            let candidate = retry_version_changed(|| {
+                let Some((profile, revision)) = self.profiles.read_strict_with_revision(id)? else {
+                    if self.registry.get(id)?.is_some() {
+                        return Err(ProjectError::code("PROFILE_MISSING"));
+                    }
+                    return Ok(None);
                 };
-                snapshot.check()?;
-                return Ok(Some(snapshot.profile));
+                Ok(profile.is_active().then(|| ProfileSnapshot {
+                    profile,
+                    revision,
+                    path: self.profiles.profile_file(id),
+                }))
+            });
+            match candidate {
+                Ok(Some(snapshot)) => snapshots.push(snapshot),
+                Ok(None) => (),
+                Err(_) => isolated += 1,
             }
-            Ok(Some(profile))
-        })
+        }
+        let keys: Vec<_> = snapshots
+            .iter()
+            .filter_map(|s| {
+                Some((
+                    s.profile.workspace_id.as_str(),
+                    s.profile.registration_id.as_deref()?,
+                ))
+            })
+            .collect();
+        let mut entries = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.roster_reader()?
+                .lookup(&keys, details)
+                .map_err(|_| unavailable())?
+        }
+        .into_iter();
+        let mut valid = Vec::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            let facts = if snapshot.profile.registration_id.is_some() {
+                let Some(Ok(Some(entry))) = entries.next() else {
+                    isolated += 1;
+                    continue;
+                };
+                match Self::decode_entry(&snapshot.profile, entry) {
+                    Ok(facts) => Some(facts),
+                    Err(_) => {
+                        isolated += 1;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if snapshot.check().is_err() {
+                isolated += 1;
+                continue;
+            }
+            valid.push((snapshot.profile, facts));
+        }
+        if entries.next().is_some()
+            || (valid.is_empty() && isolated > 0)
+            || crate::global_bot::pending_bootstrap(&self.data_home)? != bootstrap
+            || self.profiles.checked_workspace_ids()? != ids
+        {
+            return Err(unavailable());
+        }
+        Ok((valid, isolated))
     }
 
     pub fn initial_roster(&self) -> Result<(Vec<BotListItem>, usize), ProjectError> {
-        let mut items = Vec::new();
-        let mut isolated = 0;
-        let logical_map = std::cell::OnceCell::new();
-        for id in self.profiles.list_workspace_ids() {
-            match self.roster_candidate_with_map(&id, &logical_map) {
-                Ok(Some(profile)) => items.push(project_bot_list_item(
-                    self.presented_profile_with_map(profile, &logical_map),
-                    None,
-                    &[],
-                    &[],
-                    None,
-                )),
-                Ok(None) => (),
-                Err(error) => {
-                    isolated += 1;
-                    eprintln!("initial_roster isolated project code={}", error.code);
-                }
-            }
-        }
-        if items.is_empty() {
+        let (profiles, isolated) = self
+            .candidates(false)
+            .map_err(|_| ProjectError::code("ROSTER_UNAVAILABLE"))?;
+        if profiles.is_empty() {
             return Err(ProjectError::code("ROSTER_UNAVAILABLE"));
         }
+        let items = profiles
+            .into_iter()
+            .map(|(mut profile, facts)| {
+                if let Some(facts) = facts {
+                    crate::runtime_binding::assign_resolved_active_conversation(
+                        &mut profile,
+                        facts.logical.as_deref(),
+                    );
+                } else {
+                    profile = self.presented_profile(profile);
+                }
+                project_bot_list_item(profile, None, &[], &[], None)
+            })
+            .collect();
         Ok((sort_bot_list(items), isolated))
     }
 
     pub fn project_rows(
         &self,
-        sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
+        sessions: &HashMap<String, Vec<BotListSession>>,
     ) -> Vec<BotRowProjection> {
+        self.checked_rows(sessions).map(|v| v.0).unwrap_or_default()
+    }
+    fn checked_rows(
+        &self,
+        sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
+    ) -> Result<(Vec<BotRowProjection>, usize), ProjectError> {
+        let (profiles, isolated) = self.candidates(true)?;
         let cache = || self.histories.lock().unwrap_or_else(|e| e.into_inner());
         let history_index = std::cell::OnceCell::new();
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        let kernel = std::cell::OnceCell::new();
         let mut rows = Vec::new();
-        for workspace in self.profiles.list_workspace_ids() {
-            let Ok(Some(profile)) = self.roster_candidate(&workspace, &kernel) else {
-                continue;
-            };
-            if profile.registration_id.is_some() {
+        for (profile, facts) in profiles {
+            if let Some(facts) = facts {
                 rows.push(
-                    self.catalog_row(&kernel, profile, sessions_by_workspace, now_ms)
+                    self.summary_row(profile, facts, sessions_by_workspace, now_ms)
                         .0,
                 );
                 continue;
             }
+            let workspace = profile.workspace_id.clone();
             let profile = self.presented_profile(profile);
             let id = Self::summary_conversation_id(&profile).unwrap_or("");
             let key = (workspace.clone(), id.to_owned());
@@ -182,8 +195,10 @@ impl BotDirectory {
                 Some(&facts.row),
             ));
         }
-        cache().finish_pass();
-        rows
+        if isolated == 0 {
+            cache().finish_pass();
+        }
+        Ok((rows, isolated))
     }
 
     /// Let search reuse the same authorized history that was read for each row.
@@ -194,20 +209,15 @@ impl BotDirectory {
     ) -> Vec<BotRowProjection> {
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         let reader = self.conversations.indexed_full_message_reader();
-        let kernel = std::cell::OnceCell::new();
         let mut out = Vec::new();
-        for workspace_id in self.profiles.list_workspace_ids() {
-            let Some(profile) = self.profiles.read(&workspace_id) else {
-                continue;
-            };
-            if !profile.is_active()
-                || crate::global_bot::bootstrap_incomplete(&self.data_home, &workspace_id)
-            {
-                continue;
-            }
-            if profile.registration_id.is_some() {
+        let Ok((profiles, _)) = self.candidates(true) else {
+            return out;
+        };
+        for (profile, facts) in profiles {
+            let workspace_id = profile.workspace_id.clone();
+            if let Some(facts) = facts {
                 let (row, messages) =
-                    self.catalog_row(&kernel, profile, sessions_by_workspace, now_ms);
+                    self.summary_row(profile, facts, sessions_by_workspace, now_ms);
                 out.push(row);
                 observe(&workspace_id, messages);
                 continue;
@@ -247,6 +257,20 @@ impl BotDirectory {
         (sort_bot_list(matched), sort_bot_list(catalog))
     }
 
+    pub fn query_items_checked(
+        &self,
+        sessions: &HashMap<String, Vec<BotListSession>>,
+        query: Option<&str>,
+        needs_you_only: bool,
+    ) -> Result<(Vec<BotListItem>, usize), ProjectError> {
+        let (rows, isolated) = self.checked_rows(sessions)?;
+        Ok((
+            Self::filter_projected_rows(rows, query, needs_you_only).0,
+            isolated,
+        ))
+    }
+
+    /// Compatibility view for callers that do not reconcile by absence.
     pub fn query_items(
         &self,
         sessions_by_workspace: &HashMap<String, Vec<BotListSession>>,
@@ -287,9 +311,7 @@ impl BotDirectory {
         }
         let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
         if snapshot.profile.registration_id.is_some() {
-            let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
-                .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
-            let facts = Self::read_summary(&k, &snapshot.profile)?;
+            let facts = self.read_summary(&snapshot.profile)?;
             let (row, _) = self.summary_row(
                 snapshot.profile.clone(),
                 facts,
@@ -347,25 +369,26 @@ impl BotDirectory {
             if !is_valid_workspace_id(ws) {
                 return Err(ProjectError::code("NOT_FOUND"));
             }
-            let Some(profile) = self.profiles.read(ws).filter(BotProfile::is_active) else {
-                return Err(ProjectError::code("NOT_FOUND"));
-            };
-            if profile.registration_id.is_some() {
-                let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home)
-                    .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
-                let facts = Self::read_summary(&k, &profile)?;
+            let snapshot = self.active_profile_snapshot(ws)?;
+            if snapshot.profile.registration_id.is_some() {
+                let facts = self.read_summary(&snapshot.profile)?;
+                snapshot.check()?;
+                let profile = snapshot.profile;
                 return Ok(self
                     .summary_row(profile, facts, sessions_by_workspace, now_ms)
                     .0
                     .attention);
             }
-            let messages = self.summary_messages_for_profile(&profile);
+            let messages = self.summary_messages_for_profile(&snapshot.profile);
+            snapshot.check()?;
+            let profile = snapshot.profile;
             return Ok(self
                 .project_row(profile, &messages, sessions_by_workspace, now_ms)
                 .attention);
         }
         Ok(self
-            .project_rows(sessions_by_workspace)
+            .checked_rows(sessions_by_workspace)?
+            .0
             .into_iter()
             .flat_map(|row| row.attention)
             .collect())
@@ -383,7 +406,8 @@ impl BotDirectory {
             .read(workspace_id)
             .filter(BotProfile::is_active)?;
         let bot = profile.registration_id?;
-        let k = peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()?;
+        let k =
+            peer_store::matter::v10::MatterKernelV10::open_live_readonly(&self.data_home).ok()?;
         let l = k.logical_for_bot(workspace_id, &bot).ok()??;
         let facts = k
             .read_question_facts(workspace_id, &bot, &l, question_id)

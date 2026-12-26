@@ -31,14 +31,14 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
         );
     }
     let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
-    let mut items =
-        ctx.project_host
-            .host()
-            .directory()
-            .query_items(&sessions_by_ws, query, needs_you_only);
-    crate::vnext_projection::live::attach(ctx, &mut items)?;
+    let (items, isolated) = ctx
+        .project_host
+        .host()
+        .directory()
+        .query_items_checked(&sessions_by_ws, query, needs_you_only)
+        .map_err(|e| RpcError::internal_error(e.code))?;
     let has_query = query.is_some_and(|q| !q.trim().is_empty());
-    if !has_query && !needs_you_only {
+    if isolated == 0 && !has_query && !needs_you_only {
         let ids: Vec<String> = items.iter().map(|i| i.workspace_id.clone()).collect();
         ctx.project_host.retain_attention_expiries(&ids);
     }
@@ -107,8 +107,7 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
         .directory()
         .get_bot(workspace_id, &sessions_by_ws)
     {
-        Ok(mut detail) => {
-            crate::vnext_projection::live::attach(ctx, std::slice::from_mut(&mut detail.item))?;
+        Ok(detail) => {
             ctx.project_host.observe_attention_expiry(
                 &detail.item.workspace_id,
                 detail.item.state.attention_expires_at.as_deref(),

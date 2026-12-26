@@ -249,6 +249,12 @@ fn journal(home: &Path) -> Result<Option<Bootstrap>, ProjectError> {
     Ok(Some(record))
 }
 
+pub(crate) fn pending_bootstrap(home: &Path) -> Result<Option<String>, ProjectError> {
+    Ok(journal(home)?
+        .filter(|r| !r.complete)
+        .map(|r| r.workspace_id))
+}
+
 pub(crate) fn bootstrap_incomplete(home: &Path, workspace: &str) -> bool {
     journal(home).map_or(true, |record| {
         record.is_some_and(|record| !record.complete && record.workspace_id == workspace)

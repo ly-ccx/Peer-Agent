@@ -24,8 +24,6 @@ use std::{
 };
 
 const PREVIEW_MAX: usize = 80;
-type LogicalBotMapCell =
-    std::cell::OnceCell<Option<std::sync::Arc<HashMap<(String, String), String>>>>;
 use peer_protocol::CONTEXT_BOUNDARY_KIND;
 use peer_protocol::project_matter::{MatterFailureStage, MatterFailureTransition};
 use peer_protocol::runtime_harness::{LockedConversationRuntime, RuntimeBinding, RuntimeKind};
@@ -444,6 +442,7 @@ pub struct BotDirectory {
     conversations: ConversationStore,
     approvals: ApprovalStore,
     histories: Mutex<DirectoryHistories>,
+    reader: std::sync::OnceLock<peer_store::matter::v10::actor::DirectoryReader>,
 }
 
 const REBUILD_WAIT: Duration = Duration::from_millis(120);
@@ -546,6 +545,7 @@ impl BotDirectory {
             registry: ProjectRegistry::new(&home),
             conversations: ConversationStore::new(&home),
             approvals: ApprovalStore::new(&home),
+            reader: Default::default(),
             histories: Mutex::new(DirectoryHistories::new(32 * 1024 * 1024)),
             data_home: home,
         }

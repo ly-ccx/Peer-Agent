@@ -1,25 +1,6 @@
 use super::*;
 
 impl BotDirectory {
-    // One guarded connection per catalog pass. Every row gets its own
-    // authorized snapshot covering preview, attention and frozen runtime.
-    pub(super) fn catalog_row(
-        &self,
-        kernel: &std::cell::OnceCell<Option<peer_store::matter::v10::MatterKernelV10>>,
-        profile: BotProfile,
-        sessions: &HashMap<String, Vec<BotListSession>>,
-        now: i64,
-    ) -> (BotRowProjection, Vec<Value>) {
-        let facts = kernel
-            .get_or_init(|| {
-                peer_store::matter::v10::MatterKernelV10::open_live(&self.data_home).ok()
-            })
-            .as_ref()
-            .and_then(|k| Self::read_summary(k, &profile).ok())
-            .unwrap_or_default();
-        self.summary_row(profile, facts, sessions, now)
-    }
-
     pub(super) fn summary_row(
         &self,
         mut profile: BotProfile,

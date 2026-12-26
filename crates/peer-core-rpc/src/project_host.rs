@@ -4592,3 +4592,73 @@ mod r46_scheduler_tests;
 #[cfg(test)]
 #[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]
 pub(crate) mod logical_fixture;
+
+#[cfg(test)]
+mod roster_observation {
+    use super::*;
+    use crate::{CoreEngine, CoreServerConfig, project_bot_read::handle_bot_list};
+
+    #[tokio::test]
+    async fn retain_subscriptions_until_a_complete_unfiltered_roster_confirms_absence() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        let engine = CoreEngine::new(
+            CoreServerConfig::new("0.1.0-test", path.to_owned()),
+            CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        let context = engine.context_for_client(1);
+        let active = CancellationToken::new();
+        engine
+            .project_host
+            .attention_expiries
+            .lock()
+            .unwrap()
+            .insert("unseen".into(), ("pending".into(), active.clone()));
+        let projects = path.join("projects");
+        if projects.exists() {
+            std::fs::rename(&projects, path.join("saved-projects")).unwrap();
+        }
+        std::fs::write(&projects, b"not a directory").unwrap();
+        let list = |params| handle_bot_list(&context, params);
+        assert!(list(json!({})).is_err());
+        assert!(!active.is_cancelled());
+        std::fs::rename(&projects, path.join("bad-source")).unwrap();
+        std::fs::create_dir_all(projects.join("broken")).unwrap();
+        std::fs::write(projects.join("broken/profile.json"), "{").unwrap();
+        assert!(list(json!({})).is_err());
+        let ws = "ws-healthy";
+        let (profile, _) = peer_project_agent::BotProfileStore::new(path)
+            .create(&peer_project_agent::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "Healthy",
+                managed: false,
+                agent_conversation_id: "22222222-2222-4222-8222-000000000000",
+                avatar_salt: "salt",
+            })
+            .unwrap();
+        let mut k = peer_store::matter::v10::MatterKernelV10::open_live(path).unwrap();
+        let l = k
+            .register_bot(ws, profile.registration_id.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(
+            list(json!({"initialRoster":true})).unwrap()["isolatedProjects"],
+            1
+        );
+        let ordinary = list(json!({})).unwrap();
+        assert_eq!(ordinary["items"][0]["logicalConversationId"], l);
+        assert!(ordinary.get("isolatedProjects").is_none());
+        assert!(!active.is_cancelled());
+        std::fs::rename(projects.join("broken"), path.join("bad-item")).unwrap();
+        assert_eq!(
+            list(json!({"query":"does not match"})).unwrap()["items"],
+            json!([])
+        );
+        assert!(!active.is_cancelled());
+        std::fs::rename(projects.join(ws), path.join("archived")).unwrap();
+        assert_eq!(list(json!({})).unwrap()["items"], json!([]));
+        assert!(active.is_cancelled());
+        engine.shutdown_and_drain().await;
+    }
+}

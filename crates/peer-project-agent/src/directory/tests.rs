@@ -681,3 +681,101 @@ fn r43_initial_roster_16_bots_and_orphan_isolation_bench() {
     let p99 = samples[samples.len() * 99 / 100];
     eprintln!("BENCH initial_roster_16_bots_plus_orphan: p50={p50:.3}ms p99={p99:.3}ms");
 }
+
+#[test]
+fn roster_distinguishes_empty_unavailable_and_isolated_without_creating_matter() {
+    use peer_store::matter::{MATTER_DATABASE, v10::MatterKernelV10};
+    for case in [
+        "empty",
+        "enum_error",
+        "bad_only",
+        "partial",
+        "profile_only",
+        "orphan",
+    ] {
+        let home = tempdir().unwrap();
+        let path = home.path();
+        let projects = path.join("projects");
+        if case == "enum_error" {
+            fs::write(&projects, "not a directory").unwrap();
+        } else {
+            fs::create_dir(&projects).unwrap();
+        }
+        let ws = "ws-roster-0000";
+        let mut expected = None;
+        if matches!(case, "partial" | "profile_only") {
+            let (profile, _) = BotProfileStore::new(path)
+                .create(&CreateBotProfile {
+                    workspace_id: ws,
+                    display_name: "Bot 0",
+                    managed: false,
+                    agent_conversation_id: "22222222-2222-4222-8222-000000000000",
+                    avatar_salt: "salt-0",
+                })
+                .unwrap();
+            if case == "partial" {
+                expected = Some(
+                    MatterKernelV10::open_live(path)
+                        .unwrap()
+                        .register_bot(ws, profile.registration_id.as_deref().unwrap())
+                        .unwrap(),
+                );
+            }
+        }
+        if matches!(case, "partial" | "bad_only") {
+            fs::create_dir(projects.join("broken")).unwrap();
+            fs::write(projects.join("broken/profile.json"), "{").unwrap();
+        }
+        if case == "orphan" {
+            fs::create_dir(projects.join("orphan")).unwrap();
+        }
+        let directory = BotDirectory::new(path);
+        let db = path.join(MATTER_DATABASE);
+        let before = db.exists();
+        let sessions = HashMap::new();
+        let initial = directory.initial_roster();
+        assert_eq!(db.exists(), before);
+        let regular = directory.query_items_checked(&sessions, None, false);
+        assert_eq!(db.exists(), before);
+        let detail = directory.get_bot(ws, &sessions);
+        assert!(directory.get_bot("broken", &sessions).is_err());
+        assert_eq!(db.exists(), before);
+        eprintln!(
+            "case={case} main={before}->{} wal={} shm={} initial={:?} regular={:?} get={:?}",
+            db.exists(),
+            db.with_extension("sqlite-wal").exists(),
+            db.with_extension("sqlite-shm").exists(),
+            initial
+                .as_ref()
+                .map(|(v, n)| (v.len(), n))
+                .map_err(|e| e.code),
+            regular
+                .as_ref()
+                .map(|(v, n)| (v.len(), n))
+                .map_err(|e| e.code),
+            detail.as_ref().map(|_| ()).map_err(|e| e.code)
+        );
+        if case == "partial" {
+            let (first, n) = initial.unwrap();
+            assert_eq!((first.len(), n), (1, 1));
+            assert_eq!(first[0].profile.active_conversation_id, expected);
+            let (listed, n) = regular.unwrap();
+            assert_eq!((listed.len(), n), (1, 1));
+            assert_eq!(listed[0].logical_conversation_id, expected);
+            assert_eq!(detail.unwrap().item.logical_conversation_id, expected);
+            let (filtered, n) = directory
+                .query_items_checked(&sessions, Some("nothing here"), false)
+                .unwrap();
+            assert!(filtered.is_empty());
+            assert_eq!(n, 1);
+        } else {
+            assert!(initial.is_err() && detail.is_err());
+            if matches!(case, "empty" | "orphan") {
+                let (items, n) = regular.unwrap();
+                assert!(items.is_empty() && n == 0);
+            } else {
+                assert!(regular.is_err());
+            }
+        }
+    }
+}
