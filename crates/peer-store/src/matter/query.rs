@@ -268,6 +268,10 @@ impl MatterStore {
                         return Err(E::Unavailable.into());
                     }
                     budget()?;
+                    #[cfg(test)]
+                    if let Some(f) = &hook {
+                        f("verified");
+                    }
                     Ok((result, ticket))
                 };
                 run()
@@ -278,11 +282,15 @@ impl MatterStore {
             hook();
         }
         pool.registrations.accept(&pool, ticket, deadline)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_ADOPTION.take() {
+            hook();
+        }
         Ok(value)
     }
 }
 #[cfg(test)]
-thread_local! {static AT_RECEIPT:std::cell::Cell<Option<Box<dyn FnOnce()>>>=const {std::cell::Cell::new(None)};}
+thread_local! {static AFTER_ADOPTION:std::cell::Cell<Option<Box<dyn FnOnce()>>>=const {std::cell::Cell::new(None)}; static AT_RECEIPT:std::cell::Cell<Option<Box<dyn FnOnce()>>>=const {std::cell::Cell::new(None)};}
 #[cfg(test)]
 type Probe = Box<dyn Fn(&str) + Send>;
 #[cfg(test)]
@@ -325,6 +333,17 @@ mod tests {
         let home = temp.path();
         let mut missing = MatterStore::new(home);
         missing.begin_read_request().unwrap();
+        {
+            let _limit = ReadDeadline::enter(Instant::now());
+            assert!(matches!(
+                missing.query_with_memory(
+                    "ws",
+                    MatterQuery::registered_logical("absent"),
+                    |_, _| Ok::<_, E>(())
+                ),
+                Err(E::Busy)
+            ));
+        }
         assert!(matches!(
             missing.query("ws", MatterQuery::get("missing")),
             Ok(None)
@@ -410,6 +429,7 @@ mod tests {
             "before_memory",
             "after_sql",
             "after_memory",
+            "verified",
             "missing",
         ] {
             let temp = tempfile::tempdir().unwrap();
@@ -485,15 +505,25 @@ mod tests {
             });
         let query = || MatterQuery::registered_logical(BOT);
         let id = store.require("ws", query()).unwrap();
-        for mode in ["same", "different", "expired", "revoked"] {
+        for mode in ["same", "different", "expired", "accepted", "revoked"] {
             let (ready, received) = std::sync::mpsc::channel();
             let (release, hold) = std::sync::mpsc::channel();
             let start = Instant::now();
-            let until = start + Duration::from_millis(if mode == "expired" { 30 } else { 2000 });
+            let until = start
+                + Duration::from_millis(if matches!(mode, "expired" | "accepted") {
+                    30
+                } else {
+                    2000
+                });
             let a = store.clone();
             let first = std::thread::spawn(move || {
                 let _limit = ReadDeadline::enter(until);
-                AT_RECEIPT.set(Some(Box::new(move || {
+                (if mode == "accepted" {
+                    &AFTER_ADOPTION
+                } else {
+                    &AT_RECEIPT
+                })
+                .set(Some(Box::new(move || {
                     ready.send(Instant::now()).unwrap();
                     hold.recv_timeout(Duration::from_secs(3)).unwrap();
                 })));
