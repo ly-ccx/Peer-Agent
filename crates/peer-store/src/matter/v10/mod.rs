@@ -449,12 +449,13 @@ impl MatterKernelV10 {
         let path = data_home.join(super::MATTER_DATABASE);
         let root = path.parent().ok_or(Error::Invalid)?;
         if !path.try_exists()? {
-            return Self::open_live(data_home);
+            return Err(Error::Invalid);
         }
         let admitted = super::MatterStore::new(data_home)
             .admitted_path()
             .map_err(|_| Error::Invalid)?;
-        let guard = acquire_live_guard(root)?;
+        let source = actor::read_source(&path)?;
+        let guard = cutover::reader_guard(root)?;
         let (db, active) = open_live_with_header(&admitted, |canonical| {
             let db = rusqlite::Connection::open_with_flags(
                 canonical,
@@ -468,11 +469,14 @@ impl MatterKernelV10 {
             )?;
             db.busy_timeout(std::time::Duration::from_millis(5000))?;
             db.execute_batch(
-                "PRAGMA trusted_schema=OFF; PRAGMA cache_size=-16384; PRAGMA mmap_size=268435456;",
+                "PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096; PRAGMA mmap_size=268435456;",
             )?;
             Ok(db)
         })?;
         upgrade::validate_live(&db, &admitted)?;
+        if source != actor::read_source(&path)? {
+            return Err(Error::Fenced);
+        }
         Ok(Self {
             db,
             root: root.to_owned(),
@@ -815,85 +819,29 @@ impl MatterKernelV10 {
     }
 
     pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
-        Ok(self.db.query_row("SELECT logical_conversation_id FROM logical_conversations WHERE workspace_id=? AND bot_id=?", params![workspace,bot],|r|r.get(0)).optional()?)
+        if workspace.trim().is_empty()
+            || bot.trim().is_empty()
+            || workspace.contains('\0')
+            || bot.contains('\0')
+        {
+            return Err(Error::Invalid);
+        }
+        let found = self.db.prepare_cached("SELECT logical_conversation_id FROM main.logical_conversations WHERE workspace_id=? AND bot_id=?")?.query_row(params![workspace,bot],|r|r.get::<_,String>(0)).optional()?;
+        if found
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty() || id.contains('\0'))
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(found)
     }
 
-    /// Cached `logical_conversations` map validated via `PRAGMA data_version`
-    /// on a per-thread persistent read-only connection so repeated `initial_roster`
-    /// calls finish in microseconds without re-opening or re-validating schema.
+    /// Compatibility entry point. Connection reuse only, never a process-wide
+    /// roster snapshot. New directory callers request just their registered keys.
     pub fn logical_for_bots_all_cached(
         data_home: &Path,
     ) -> Result<std::sync::Arc<std::collections::HashMap<(String, String), String>>> {
-        use std::{
-            cell::RefCell,
-            collections::HashMap,
-            sync::{Arc, OnceLock, RwLock},
-        };
-        type Map = HashMap<(String, String), String>;
-        type Key = (u64, u64);
-        type LogicalCache = HashMap<Key, (i64, Arc<Map>)>;
-        thread_local! {
-            static RO_MAP: RefCell<HashMap<Key, Connection>> = RefCell::new(HashMap::new());
-        }
-        static LOGICAL_CACHE: OnceLock<RwLock<LogicalCache>> = OnceLock::new();
-        let cache = LOGICAL_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-
-        let path = data_home.join(super::MATTER_DATABASE);
-        if !path.try_exists()? {
-            let k = Self::open_live(data_home)?;
-            return Ok(Arc::new(k.logical_for_bots_all()?));
-        }
-        let key = crate::sqlite_file::database_identity(&path).ok_or(Error::Invalid)?;
-        let dv = RO_MAP.with(|slot| -> Result<i64> {
-            let mut map = slot.borrow_mut();
-            if !map.contains_key(&key) {
-                let k = Self::open_live_readonly(data_home)?;
-                let dv: i64 =
-                    k.db.prepare_cached("PRAGMA data_version")?
-                        .query_row([], |r| r.get(0))?;
-                if map.len() > 32 {
-                    map.clear();
-                }
-                // Drop `k._guard` so this read-only cache never pins a flock across
-                // offline cutover; inode identity `key` + `data_version` invalidate stale views.
-                map.insert(key, k.db);
-                return Ok(dv);
-            }
-            let conn = map.get(&key).ok_or(Error::Invalid)?;
-            Ok(conn
-                .prepare_cached("PRAGMA data_version")?
-                .query_row([], |r| r.get(0))?)
-        })?;
-        if let Ok(guard) = cache.read()
-            && let Some((cached_dv, map)) = guard.get(&key)
-            && *cached_dv == dv
-        {
-            return Ok(Arc::clone(map));
-        }
-        let built = RO_MAP.with(|slot| -> Result<Map> {
-            let map = slot.borrow();
-            let conn = map.get(&key).ok_or(Error::Invalid)?;
-            let mut stmt = conn.prepare_cached(
-                "SELECT workspace_id, bot_id, logical_conversation_id FROM logical_conversations",
-            )?;
-            let mut out = HashMap::new();
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                out.insert(
-                    (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                    row.get::<_, String>(2)?,
-                );
-            }
-            Ok(out)
-        })?;
-        let arc = Arc::new(built);
-        if let Ok(mut guard) = cache.write() {
-            if guard.len() > 32 {
-                guard.clear();
-            }
-            guard.insert(key, (dv, Arc::clone(&arc)));
-        }
-        Ok(arc)
+        actor::all_logical(data_home)
     }
 
     /// Batch lookup of all `(workspace_id, bot_id) -> logical_conversation_id` mappings
@@ -901,16 +849,22 @@ impl MatterKernelV10 {
     pub fn logical_for_bots_all(
         &self,
     ) -> Result<std::collections::HashMap<(String, String), String>> {
-        let mut stmt = self.db.prepare(
-            "SELECT workspace_id, bot_id, logical_conversation_id FROM logical_conversations",
+        let mut stmt = self.db.prepare_cached(
+            "SELECT workspace_id, bot_id, logical_conversation_id FROM main.logical_conversations",
         )?;
         let mut map = std::collections::HashMap::new();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            map.insert(
-                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                row.get::<_, String>(2)?,
-            );
+            let workspace = row.get::<_, String>(0)?;
+            let bot = row.get::<_, String>(1)?;
+            let logical = row.get::<_, String>(2)?;
+            if [&workspace, &bot, &logical]
+                .iter()
+                .any(|s| s.trim().is_empty() || s.contains('\0'))
+                || map.insert((workspace, bot), logical).is_some()
+            {
+                return Err(Error::Corrupt);
+            }
         }
         Ok(map)
     }

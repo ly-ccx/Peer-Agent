@@ -1,0 +1,277 @@
+//! A shared pool for one live database. Hold the cutover guard for the full
+//! lifetime of each handle, including outstanding loans after shutdown.
+use super::*;
+use crate::sqlite_file::{
+    database_identity,
+    read_pool::{Failure, Pool},
+};
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Source {
+    pub(super) db: (u64, u64),
+    root: (u64, u64),
+    guard: (u64, u64),
+}
+
+impl Source {
+    pub(super) fn capture(path: &Path) -> Result<Self, ActorError> {
+        let parent = path.parent().ok_or_else(changed)?;
+        Ok(Self {
+            db: database_identity(path).ok_or_else(changed)?,
+            root: crate::platform::path_dev_ino(parent).map_err(|_| changed())?,
+            guard: database_identity(&parent.join("version.guard")).ok_or_else(changed)?,
+        })
+    }
+
+    pub(super) fn verify(&self, path: &Path) -> Result<(), ActorError> {
+        if Self::capture(path)? != *self {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+fn changed() -> ActorError {
+    ActorError {
+        kind: ActorErrorKind::Fenced,
+        message: "matter_source_changed".into(),
+    }
+}
+fn unavailable(error: Failure) -> ActorError {
+    match error {
+        Failure::Closed => ActorError {
+            kind: ActorErrorKind::Shutdown,
+            message: "reader_closed".into(),
+        },
+        Failure::Busy | Failure::Cancelled => ActorError {
+            kind: ActorErrorKind::Busy,
+            message: "reader_busy".into(),
+        },
+    }
+}
+
+struct Reader {
+    kernel: MatterKernelV10,
+    compat: bool,
+}
+
+pub(super) struct RoPool {
+    pub(super) path: PathBuf,
+    pub(super) source: Source,
+    slots: Pool<Reader>,
+}
+
+type Pools = HashMap<(u64, u64), Weak<RoPool>>;
+static POOLS: LazyLock<Mutex<Pools>> = LazyLock::new(Default::default);
+
+impl RoPool {
+    pub(super) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
+        let path = home.join(super::super::super::MATTER_DATABASE);
+        let source = Source::capture(&path)?;
+        let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pool) = pools.get(&source.db).and_then(Weak::upgrade) {
+            if pool.source != source {
+                return Err(changed());
+            }
+            pool.slots.check().map_err(unavailable)?;
+            return Ok(pool);
+        }
+        pools.retain(|_, p| p.strong_count() != 0);
+        let pool = Arc::new(Self {
+            path,
+            source,
+            slots: Pool::new(RO_POOL_SIZE),
+        });
+        pools.insert(source.db, Arc::downgrade(&pool));
+        Ok(pool)
+    }
+
+    pub(super) fn close(&self) {
+        self.slots.close();
+    }
+
+    pub(super) fn verify_source(&self) -> Result<(), ActorError> {
+        if let Err(error) = self.source.verify(&self.path) {
+            self.close();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify(&self) -> Result<(), ActorError> {
+        self.verify_source()?;
+        self.slots.check().map_err(unavailable)
+    }
+
+    pub(super) fn shrink_idle(&self) {
+        self.slots.visit_idle(|k| {
+            let _ = k.kernel.db.execute_batch("PRAGMA shrink_memory;");
+        });
+    }
+
+    pub(super) fn run<T>(
+        &self,
+        deadline: Instant,
+        f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
+    ) -> Result<T, ActorError> {
+        self.run_with(deadline, deadline, false, f)
+    }
+
+    pub(super) fn run_with<T>(
+        &self,
+        deadline: Instant,
+        wait_until: Instant,
+        compat: bool,
+        f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
+    ) -> Result<T, ActorError> {
+        let mut slot = self
+            .slots
+            .request(wait_until.min(deadline))
+            .and_then(|r| r.wait())
+            .map_err(unavailable)?;
+        self.verify()?;
+        if slot.reader.is_none() {
+            let home = self
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(changed)?;
+            let k = MatterKernelV10::open_live_readonly(home).map_err(ActorError::from_kernel)?;
+
+            self.verify()?;
+            slot.reader = Some(Reader {
+                kernel: k,
+                compat: false,
+            });
+        }
+        let reader = slot.reader.as_mut().ok_or_else(changed)?;
+        let k = &reader.kernel;
+        if compat && !reader.compat {
+            super::super::apply_compat_schema(&k.db).map_err(ActorError::from_sql)?;
+            reader.compat = true;
+        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| unavailable(Failure::Busy))?;
+        k.db.busy_timeout(left).map_err(ActorError::from_sql)?;
+        let result = f(k)?;
+        if !k.db.is_autocommit() {
+            return Err(store_error("unfinished_read_transaction"));
+        }
+        self.verify()?;
+        if Instant::now() >= deadline {
+            return Err(unavailable(Failure::Busy));
+        }
+        slot.recycle().map_err(unavailable)?;
+        Ok(result)
+    }
+}
+
+impl From<ActorError> for Error {
+    fn from(e: ActorError) -> Self {
+        match e.kind {
+            ActorErrorKind::Schema(v) => Error::Version(v),
+            ActorErrorKind::Fenced | ActorErrorKind::Shutdown => Error::Fenced,
+            ActorErrorKind::Invalid => Error::Invalid,
+            ActorErrorKind::Store => Error::Unknown,
+            ActorErrorKind::Busy | ActorErrorKind::Locked => {
+                Error::Sql(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(if e.kind == ActorErrorKind::Busy {
+                        rusqlite::ffi::SQLITE_BUSY
+                    } else {
+                        rusqlite::ffi::SQLITE_LOCKED
+                    }),
+                    Some(e.message),
+                ))
+            }
+        }
+    }
+}
+
+impl RoPool {
+    pub(super) fn compat<T>(
+        &self,
+        bot: Option<&str>,
+        f: impl FnOnce(&Connection) -> Result<T, ActorError>,
+    ) -> Result<T, ActorError> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        self.run_with(deadline, deadline, true, |k| {
+            let db = &k.db;
+            if let Some(bot) = bot {
+                db.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
+                    .and_then(|mut s| s.execute([bot]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            let value = f(db)?;
+            if db.is_autocommit() {
+                db.prepare_cached("DELETE FROM temp.caller")
+                    .and_then(|mut s| s.execute([]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            Ok(value)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn isolated_caller_unwind_and_close_during_read() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = MatterActor::open(home.path()).unwrap();
+        let count = |db: &Connection| {
+            db.query_row("SELECT count(*) FROM temp.caller", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .map_err(ActorError::from_sql)
+        };
+        assert_eq!(actor.read_compat(Some("a"), count).unwrap(), 1);
+        assert_eq!(actor.read(count).unwrap(), 0);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = actor.read_compat::<()>(Some("b"), |_| panic!("reader"));
+            }))
+            .is_err()
+        );
+        assert!(
+            actor
+                .read(|db| db.execute_batch("BEGIN").map_err(ActorError::from_sql))
+                .is_err()
+        );
+        assert_eq!(actor.read(count).unwrap(), 0);
+        let err = actor
+            .read(|_| {
+                actor.shutdown();
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.kind, ActorErrorKind::Shutdown);
+        assert!(actor.read(count).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn root_replacement_fences_cached_owner_and_returning_loan() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("current");
+        let actor = actor_for(&home).unwrap();
+        let other = root.path().join("replacement");
+        drop(MatterKernelV10::open_live(&other).unwrap());
+        let error = actor
+            .read(|_| {
+                std::fs::rename(&home, root.path().join("old")).unwrap();
+                std::fs::rename(other, &home).unwrap();
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind, ActorErrorKind::Fenced);
+        assert!(actor_for(&home).is_err());
+        assert!(actor.snapshot_checked().is_err());
+        assert!(actor.with_writer(None, |_| Ok(((), false))).is_err());
+        evict_actor(&home);
+        assert!(actor_for(&home).unwrap().snapshot_checked().is_ok());
+        evict_actor(&home);
+    }
+}

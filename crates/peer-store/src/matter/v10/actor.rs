@@ -15,20 +15,24 @@
 //!   promotes the entire batch to `PRAGMA synchronous=FULL` before commit.
 //! - Write-Through only: `seq`, `auth_epoch`, and the immutable memory snapshot
 //!   advance STRICTLY AFTER `tx.commit()` returns `Ok(())`.
-//! - Cross-process safety: `PRAGMA data_version` detects external commits and
-//!   invalidates the cached read-model snapshot before serving reads.
+//! - Current observations use independent transactions. Only the writer may
+//!   compare its data_version and publish a new actor snapshot.
 
 use super::{Error, MatterKernelV10, upgrade, version};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+#[cfg(test)]
+use rusqlite::OpenFlags;
+use rusqlite::{Connection, OptionalExtension, params};
+mod readers;
+use readers::RoPool;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, LazyLock, Mutex, RwLock, Weak,
+        Arc, LazyLock, Mutex, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -172,9 +176,7 @@ enum ActorCmd {
     BorrowWriter {
         reply: mpsc::SyncSender<std::result::Result<lease::Loan, ActorError>>,
     },
-    RefreshSnapshot {
-        reply: mpsc::SyncSender<std::result::Result<(), ActorError>>,
-    },
+
     ShrinkMemory {
         reply: mpsc::SyncSender<()>,
     },
@@ -190,112 +192,13 @@ fn format_i64_stack(value: i64, buf: &mut [u8; 24]) -> &str {
     std::str::from_utf8(&buf[..len]).unwrap_or("0")
 }
 
-/// Bounded persistent read-only SQLite connection pool (2–4 handles).
-struct RoPool {
-    path: PathBuf,
-    size: usize,
-    conns: Mutex<VecDeque<Connection>>,
-    available: Condvar,
-}
-
-impl RoPool {
-    fn new(path: PathBuf, size: usize) -> std::result::Result<Self, ActorError> {
-        let size = size.clamp(1, 4);
-        let mut conns = VecDeque::with_capacity(size);
-        for _ in 0..size {
-            conns.push_back(open_readonly_conn(&path)?);
-        }
-        Ok(Self {
-            path,
-            size,
-            conns: Mutex::new(conns),
-            available: Condvar::new(),
-        })
-    }
-
-    fn acquire(&self) -> std::result::Result<Connection, ActorError> {
-        let mut guard = self
-            .conns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if let Some(conn) = guard.pop_front() {
-                return Ok(conn);
-            }
-            if guard.capacity() < self.size {
-                drop(guard);
-                return open_readonly_conn(&self.path);
-            }
-            guard = self
-                .available
-                .wait(guard)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-    }
-
-    fn release(&self, conn: Connection) {
-        let mut guard = self
-            .conns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.len() < self.size {
-            guard.push_back(conn);
-            self.available.notify_one();
-        }
-    }
-
-    fn shrink_idle(&self) {
-        let mut guard = self
-            .conns
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for conn in guard.iter_mut() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
-        }
-    }
-}
-
-fn open_readonly_conn(path: &Path) -> std::result::Result<Connection, ActorError> {
-    let resolved = path
-        .parent()
-        .ok_or_else(|| ActorError {
-            kind: ActorErrorKind::Invalid,
-            message: "missing_parent".into(),
-        })?
-        .canonicalize()
-        .map_err(|err| ActorError {
-            kind: ActorErrorKind::Store,
-            message: err.to_string(),
-        })?
-        .join(path.file_name().ok_or_else(|| ActorError {
-            kind: ActorErrorKind::Invalid,
-            message: "missing_filename".into(),
-        })?);
-    let conn = Connection::open_with_flags(
-        resolved,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(ActorError::from_sql)?;
-    conn.busy_timeout(Duration::from_millis(5000))
-        .map_err(ActorError::from_sql)?;
-    conn.execute_batch(
-        "PRAGMA cache_size=-8192;
-         PRAGMA temp_store=MEMORY;
-         PRAGMA trusted_schema=OFF;",
-    )
-    .map_err(ActorError::from_sql)?;
-    super::apply_compat_schema(&conn).map_err(ActorError::from_sql)?;
-    Ok(conn)
-}
-
 fn open_writer_conn(
     data_home: &Path,
     path: &Path,
-) -> std::result::Result<(Connection, std::fs::File), ActorError> {
+) -> std::result::Result<(Connection, std::fs::File, readers::Source), ActorError> {
     // Run existing live header/schema admission once at actor startup.
     let kernel = MatterKernelV10::open_live(data_home).map_err(ActorError::from_kernel)?;
+    let source = readers::Source::capture(path)?;
     let guard = super::acquire_live_guard(path.parent().ok_or_else(|| ActorError {
         kind: ActorErrorKind::Invalid,
         message: "missing_parent".into(),
@@ -306,7 +209,7 @@ fn open_writer_conn(
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
          PRAGMA busy_timeout=5000;
-         PRAGMA cache_size=-32768;
+         PRAGMA cache_size=-12288;
          PRAGMA temp_store=MEMORY;
          PRAGMA foreign_keys=ON;
          PRAGMA trusted_schema=OFF;
@@ -323,20 +226,26 @@ fn open_writer_conn(
     )
     .map_err(ActorError::from_sql)?;
     super::apply_compat_schema(&conn).map_err(ActorError::from_sql)?;
-    Ok((conn, guard))
+    source.verify(path)?;
+    Ok((conn, guard, source))
 }
 
-fn load_snapshot_from_conn(
-    conn: &Connection,
-    seq: u64,
-    auth_epoch: u64,
-) -> std::result::Result<MatterReadModelSnapshot, ActorError> {
-    let tx = conn.unchecked_transaction().map_err(ActorError::from_sql)?;
-    let data_version: i64 = conn
-        .prepare_cached("PRAGMA data_version")
-        .map_err(ActorError::from_sql)?
-        .query_row([], |r| r.get(0))
-        .map_err(ActorError::from_sql)?;
+fn summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<MatterSummary> {
+    Ok(MatterSummary {
+        matter_id: r.get(0)?,
+        scope: r.get(1)?,
+        number: r.get(2)?,
+        status: r.get(3)?,
+        revision: r.get(4)?,
+        active_run_id: r.get(5)?,
+        changed_at: r.get(6)?,
+    })
+}
+type Contents = (
+    BTreeMap<String, MatterSummary>,
+    BTreeMap<(String, String), String>,
+);
+fn read_contents_in(conn: &rusqlite::Transaction<'_>) -> Result<Contents, ActorError> {
     let mut matters = BTreeMap::new();
     {
         let mut stmt = conn
@@ -345,19 +254,7 @@ fn load_snapshot_from_conn(
                  FROM main.matters",
             )
             .map_err(ActorError::from_sql)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(MatterSummary {
-                    matter_id: r.get(0)?,
-                    scope: r.get(1)?,
-                    number: r.get(2)?,
-                    status: r.get(3)?,
-                    revision: r.get(4)?,
-                    active_run_id: r.get(5)?,
-                    changed_at: r.get(6)?,
-                })
-            })
-            .map_err(ActorError::from_sql)?;
+        let rows = stmt.query_map([], summary).map_err(ActorError::from_sql)?;
         for row in rows {
             let summary = row.map_err(ActorError::from_sql)?;
             matters.insert(summary.matter_id.clone(), summary);
@@ -383,6 +280,28 @@ fn load_snapshot_from_conn(
             roster.insert(key, val);
         }
     }
+    Ok((matters, roster))
+}
+
+fn read_contents(conn: &Connection) -> Result<Contents, ActorError> {
+    let tx = conn.unchecked_transaction().map_err(ActorError::from_sql)?;
+    let contents = read_contents_in(&tx)?;
+    tx.commit().map_err(ActorError::from_sql)?;
+    Ok(contents)
+}
+
+fn load_snapshot_from_conn(
+    conn: &Connection,
+    seq: u64,
+    auth_epoch: u64,
+) -> std::result::Result<MatterReadModelSnapshot, ActorError> {
+    let tx = conn.unchecked_transaction().map_err(ActorError::from_sql)?;
+    let data_version: i64 = conn
+        .prepare_cached("PRAGMA data_version")
+        .map_err(ActorError::from_sql)?
+        .query_row([], |r| r.get(0))
+        .map_err(ActorError::from_sql)?;
+    let (matters, roster) = read_contents_in(&tx)?;
     tx.commit().map_err(ActorError::from_sql)?;
     Ok(MatterReadModelSnapshot {
         seq,
@@ -399,7 +318,7 @@ pub struct MatterActor {
     tx: mpsc::SyncSender<ActorCmd>,
     snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
     auth_epoch_tx: watch::Sender<u64>,
-    ro_pool: RoPool,
+    ro_pool: Arc<RoPool>,
     stats: Arc<Mutex<ActorStats>>,
     closed: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -408,9 +327,11 @@ pub struct MatterActor {
 impl MatterActor {
     pub fn open(data_home: &Path) -> std::result::Result<Arc<Self>, ActorError> {
         let db_path = data_home.join(super::super::MATTER_DATABASE);
-        let (conn, guard) = open_writer_conn(data_home, &db_path)?;
+        let (conn, guard, source) = open_writer_conn(data_home, &db_path)?;
+        let ro_pool = RoPool::existing(data_home)?;
+        source.verify(&db_path)?;
         let initial = load_snapshot_from_conn(&conn, 0, 0)?;
-        let ro_pool = RoPool::new(db_path.clone(), RO_POOL_SIZE)?;
+        ro_pool.verify()?;
         let snapshot = Arc::new(SnapshotSlot::new(initial));
         let (auth_epoch_tx, _) = watch::channel(0u64);
         let stats = Arc::new(Mutex::new(ActorStats::default()));
@@ -418,6 +339,7 @@ impl MatterActor {
         let (tx, rx) = mpsc::sync_channel::<ActorCmd>(WRITER_QUEUE_CAPACITY);
 
         let publisher = Publisher {
+            readers: ro_pool.clone(),
             snapshot: snapshot.clone(),
             auth_epoch_tx: auth_epoch_tx.clone(),
             stats: stats.clone(),
@@ -450,34 +372,22 @@ impl MatterActor {
         self.snapshot.load()
     }
 
-    /// Reads the Write-Through snapshot after verifying cross-process
-    /// `PRAGMA data_version` on a persistent RO connection.
-    pub fn snapshot_checked(
-        &self,
-    ) -> std::result::Result<Arc<MatterReadModelSnapshot>, ActorError> {
+    /// Compatibility only. A current read may confirm a published value, but
+    /// cannot attach the writer's seq/epoch to different, externally written rows.
+    pub fn snapshot_checked(&self) -> Result<Arc<MatterReadModelSnapshot>, ActorError> {
         lease::check_entry()?;
-        let cached = self.snapshot.load();
-        let ro = self.ro_pool.acquire()?;
-        let dv_res = ro
-            .prepare_cached("PRAGMA data_version")
-            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)));
-        self.ro_pool.release(ro);
-        let dv = dv_res.map_err(ActorError::from_sql)?;
-        if dv == cached.data_version {
-            return Ok(cached);
-        }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(ActorCmd::RefreshSnapshot { reply: reply_tx })
-            .map_err(|_| ActorError {
-                kind: ActorErrorKind::Shutdown,
-                message: "actor_shutdown".into(),
-            })?;
-        reply_rx.recv().map_err(|_| ActorError {
-            kind: ActorErrorKind::Shutdown,
-            message: "actor_reply_dropped".into(),
-        })??;
-        Ok(self.snapshot.load())
+        self.read(|db| {
+            let published = self.snapshot();
+            let (matters, roster) = read_contents(db)?;
+            if published.data_version < 0
+                || *published.matters != matters
+                || *published.roster != roster
+                || !Arc::ptr_eq(&published, &self.snapshot())
+            {
+                return Err(store_error("snapshot_unconfirmed"));
+            }
+            Ok(published)
+        })
     }
 
     pub fn subscribe_auth_epoch(&self) -> watch::Receiver<u64> {
@@ -495,102 +405,62 @@ impl MatterActor {
         self.snapshot.load().seq
     }
 
-    /// Execute a read-only query on the persistent RO connection pool.
+    /// A callback that leaves a transaction open or unwinds loses its handle.
     pub fn read<T>(
         &self,
-        f: impl FnOnce(&Connection) -> std::result::Result<T, ActorError>,
-    ) -> std::result::Result<T, ActorError> {
-        let conn = self.ro_pool.acquire()?;
-        let res = f(&conn);
-        self.ro_pool.release(conn);
-        res
+        f: impl FnOnce(&Connection) -> Result<T, ActorError>,
+    ) -> Result<T, ActorError> {
+        self.ro_pool.compat(None, f)
     }
 
-    /// Execute a read-only query using the pre-installed `compat.sql` temp views
-    /// on a persistent RO connection (zero `open_live`, zero `compat.sql` rebuild).
     pub fn read_compat<T>(
         &self,
         bot: Option<&str>,
-        f: impl FnOnce(&Connection) -> std::result::Result<T, ActorError>,
-    ) -> std::result::Result<T, ActorError> {
-        let conn = self.ro_pool.acquire()?;
-        let setup = (|| -> std::result::Result<(), ActorError> {
-            conn.prepare_cached("DELETE FROM caller")
-                .and_then(|mut s| s.execute([]))
-                .map_err(ActorError::from_sql)?;
-            if let Some(b) = bot {
-                conn.prepare_cached("INSERT INTO caller VALUES(?1)")
-                    .and_then(|mut s| s.execute([b]))
-                    .map_err(ActorError::from_sql)?;
-            }
-            Ok(())
-        })();
-        let res = match setup {
-            Ok(()) => f(&conn),
-            Err(err) => Err(err),
-        };
-        self.ro_pool.release(conn);
-        res
+        f: impl FnOnce(&Connection) -> Result<T, ActorError>,
+    ) -> Result<T, ActorError> {
+        self.ro_pool.compat(bot, f)
     }
 
-    /// Fast Write-Through lookup of `logical_conversation_id` (cross-process
-    /// safe via `PRAGMA data_version`, zero `open_live`).
     pub fn read_logical_for_bot(
         &self,
         workspace_id: &str,
         bot_id: &str,
-    ) -> std::result::Result<Option<String>, ActorError> {
-        let snap = self.snapshot_checked()?;
-        Ok(snap
-            .roster
-            .get(&(workspace_id.to_owned(), bot_id.to_owned()))
-            .cloned())
+    ) -> Result<Option<String>, ActorError> {
+        self.ro_pool
+            .run(Instant::now() + Duration::from_secs(5), |k| {
+                k.logical_for_bot(workspace_id, bot_id)
+                    .map_err(ActorError::from_kernel)
+            })
     }
 
-    /// Fast Write-Through list of Matter summaries for a workspace.
-    pub fn list_matters_fast(
-        &self,
-        scope: &str,
-    ) -> std::result::Result<Vec<MatterSummary>, ActorError> {
-        let snap = self.snapshot_checked()?;
-        Ok(snap
-            .matters
-            .values()
-            .filter(|m| m.scope == scope)
-            .cloned()
-            .collect())
+    pub fn list_matters_fast(&self, scope: &str) -> Result<Vec<MatterSummary>, ActorError> {
+        if scope.trim().is_empty() {
+            return Err(ActorError::from_kernel(Error::Invalid));
+        }
+        self.read(|db|{
+            db.prepare_cached("SELECT matter_id, scope, number, status, revision, active_run_id, changed_at FROM main.matters WHERE scope=? ORDER BY matter_id")
+                .and_then(|mut s|s.query_map([scope],summary)?.collect()).map_err(ActorError::from_sql)
+        })
     }
 
-    /// Fast Write-Through single Matter summary lookup.
     pub fn get_matter_summary(
         &self,
         scope: &str,
         matter_id: &str,
-    ) -> std::result::Result<Option<MatterSummary>, ActorError> {
-        let snap = self.snapshot_checked()?;
-        Ok(snap
-            .matters
-            .get(matter_id)
-            .filter(|m| m.scope == scope)
-            .cloned())
+    ) -> Result<Option<MatterSummary>, ActorError> {
+        if scope.trim().is_empty() || matter_id.trim().is_empty() {
+            return Err(ActorError::from_kernel(Error::Invalid));
+        }
+        self.read(|db|{
+            db.prepare_cached("SELECT matter_id, scope, number, status, revision, active_run_id, changed_at FROM main.matters WHERE scope=? AND matter_id=?")
+                .and_then(|mut s|s.query_row([scope,matter_id],summary)).optional().map_err(ActorError::from_sql)
+        })
     }
 
-    /// Refresh the Write-Through snapshot after a commit executed outside the
-    /// actor writer thread.
-    pub fn refresh_snapshot(&self) -> std::result::Result<(), ActorError> {
-        lease::check_entry()?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(ActorCmd::RefreshSnapshot { reply: reply_tx })
-            .map_err(|_| ActorError {
-                kind: ActorErrorKind::Shutdown,
-                message: "actor_shutdown".into(),
-            })?;
-        reply_rx.recv().map_err(|_| ActorError {
-            kind: ActorErrorKind::Shutdown,
-            message: "actor_reply_dropped".into(),
-        })??;
-        Ok(())
+    /// The compatibility endpoint cannot manufacture a publication for an
+    /// external commit. Only the original writer advances its watermarks.
+    pub fn refresh_snapshot(&self) -> Result<(), ActorError> {
+        self.snapshot_checked().map(|_| ())
     }
 
     /// Borrow the actor's persistent RW connection (with `compat.sql` and
@@ -675,6 +545,7 @@ impl MatterActor {
     ) -> std::result::Result<T, ActorError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         lease::check_entry()?;
+        self.ro_pool.verify()?;
         let op: WriteBox = Box::new(move |conn| {
             let (value, auth_changed) = f(conn)?;
             Ok((Box::new(value) as AnyReply, auth_changed))
@@ -776,15 +647,14 @@ impl MatterActor {
         workspace_id: &str,
         logical_conversation_id: Option<&str>,
     ) -> std::result::Result<bool, ActorError> {
-        let conn = self.ro_pool.acquire()?;
-        let res = crate::matter::v11::has_active_foreground_attempt(
-            &conn,
-            workspace_id,
-            logical_conversation_id,
-        )
-        .map_err(ActorError::from_kernel);
-        self.ro_pool.release(conn);
-        res
+        self.read(|conn| {
+            crate::matter::v11::has_active_foreground_attempt(
+                conn,
+                workspace_id,
+                logical_conversation_id,
+            )
+            .map_err(ActorError::from_kernel)
+        })
     }
 
     pub fn try_settle_or_continue(
@@ -902,17 +772,15 @@ impl MatterActor {
         ),
         ActorError,
     > {
-        let conn = self.ro_pool.acquire()?;
-        let res = (|| {
-            let head = crate::matter::v11::get_delivery_head(&conn, scope, target_kind, target_id)
+        self.read(|conn| {
+            let tx = conn.unchecked_transaction().map_err(ActorError::from_sql)?;
+            let head = crate::matter::v11::get_delivery_head(&tx, scope, target_kind, target_id)
                 .map_err(ActorError::from_kernel)?;
             let items =
-                crate::matter::v11::list_queued_deliveries(&conn, scope, target_kind, target_id)
+                crate::matter::v11::list_queued_deliveries(&tx, scope, target_kind, target_id)
                     .map_err(ActorError::from_kernel)?;
             Ok((head, items))
-        })();
-        self.ro_pool.release(conn);
-        res
+        })
     }
 
     pub fn get_delivery_head(
@@ -921,11 +789,10 @@ impl MatterActor {
         target_kind: crate::matter::v11::DeliveryTargetKind,
         target_id: &str,
     ) -> std::result::Result<Option<crate::matter::v11::WorkerDeliveryHead>, ActorError> {
-        let conn = self.ro_pool.acquire()?;
-        let res = crate::matter::v11::get_delivery_head(&conn, scope, target_kind, target_id)
-            .map_err(ActorError::from_kernel);
-        self.ro_pool.release(conn);
-        res
+        self.read(|conn| {
+            crate::matter::v11::get_delivery_head(conn, scope, target_kind, target_id)
+                .map_err(ActorError::from_kernel)
+        })
     }
 
     /// ADR 176 lock-free CQRS read of the unified execution slot, queue, and
@@ -936,16 +803,19 @@ impl MatterActor {
         target_kind: crate::matter::v11::DeliveryTargetKind,
         target_id: &str,
     ) -> std::result::Result<crate::matter::v11::ProjectedSlotSnapshot, ActorError> {
-        let conn = self.ro_pool.acquire()?;
-        let res = conn
-            .unchecked_transaction()
-            .map_err(ActorError::from_sql)
-            .and_then(|tx| {
-                crate::matter::v11::read_projected_slot_snapshot(&tx, scope, target_kind, target_id)
+        self.read(|conn| {
+            conn.unchecked_transaction()
+                .map_err(ActorError::from_sql)
+                .and_then(|tx| {
+                    crate::matter::v11::read_projected_slot_snapshot(
+                        &tx,
+                        scope,
+                        target_kind,
+                        target_id,
+                    )
                     .map_err(ActorError::from_kernel)
-            });
-        self.ro_pool.release(conn);
-        res
+                })
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1175,13 +1045,14 @@ impl MatterActor {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.ro_pool.close();
         let _ = self.tx.send(ActorCmd::Shutdown);
-        if let Some(handle) = self
+        let handle = self
             .thread
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
@@ -1201,6 +1072,7 @@ fn store_error(message: impl Into<String>) -> ActorError {
 }
 
 struct Publisher {
+    readers: Arc<RoPool>,
     snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
     auth_epoch_tx: watch::Sender<u64>,
     stats: Arc<Mutex<ActorStats>>,
@@ -1226,6 +1098,7 @@ impl Publisher {
                 ..(*prev).clone()
             }
         };
+        self.readers.verify_source()?;
         self.snapshot.store(Arc::new(next));
         if invalidate {
             self.auth_epoch_tx.send_replace(epoch);
@@ -1244,6 +1117,7 @@ impl Publisher {
             ..Default::default()
         }));
         self.auth_epoch_tx.send_replace(epoch);
+        self.readers.close();
     }
 }
 
@@ -1253,14 +1127,12 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
     let mut pending = None;
     let mut writes = Vec::with_capacity(MAX_BATCH_SIZE);
     while let Some(cmd) = pending.take().or_else(|| rx.recv().ok()) {
+        if !matches!(cmd, ActorCmd::Shutdown) && publisher.readers.verify_source().is_err() {
+            publisher.invalidate();
+            break;
+        }
         match cmd {
             ActorCmd::Shutdown => break,
-            ActorCmd::RefreshSnapshot { reply } => {
-                let prev = publisher.snapshot.load();
-                let res = load_snapshot_from_conn(&conn, prev.seq, prev.auth_epoch)
-                    .map(|next| publisher.snapshot.store(Arc::new(next)));
-                let _ = reply.send(res);
-            }
             ActorCmd::ShrinkMemory { reply } => {
                 let _ = conn.execute_batch("PRAGMA shrink_memory;");
                 let _ = reply.send(());
@@ -1339,49 +1211,42 @@ fn record_error_stats(stats: &Arc<Mutex<ActorStats>>, err: &ActorError, count: u
     }
 }
 
-type ActorKey = (u64, u64);
-static ACTORS: LazyLock<Mutex<HashMap<ActorKey, Weak<MatterActor>>>> =
-    LazyLock::new(Default::default);
 static STRONG_ACTORS: LazyLock<Mutex<HashMap<PathBuf, Arc<MatterActor>>>> =
     LazyLock::new(Default::default);
 
-/// Obtain (or lazily spawn) the unique single-writer actor for `data_home`.
-pub fn actor_for(data_home: &Path) -> std::result::Result<Arc<MatterActor>, ActorError> {
-    let db_path = data_home.join(super::super::MATTER_DATABASE);
-    if let Some(key) = crate::sqlite_file::database_identity(&db_path) {
-        let mut weak_map = ACTORS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        weak_map.retain(|_, v| v.strong_count() > 0);
-        if let Some(existing) = weak_map.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        drop(weak_map);
-    }
-    let canonical_home = data_home
+/// Serialize first open per root. No shared registry lock spans SQLite or join.
+pub fn actor_for(data_home: &Path) -> Result<Arc<MatterActor>, ActorError> {
+    let home = data_home
         .canonicalize()
         .unwrap_or_else(|_| data_home.to_owned());
-    let mut strong_map = STRONG_ACTORS
+    let gate = actor_gate(&home);
+    let _opening = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = STRONG_ACTORS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = strong_map.get(&canonical_home) {
-        if let Some(key) = crate::sqlite_file::database_identity(&existing.db_path)
-            && crate::sqlite_file::database_identity(&db_path) == Some(key)
-        {
-            return Ok(Arc::clone(existing));
-        }
-        existing.shutdown();
-        strong_map.remove(&canonical_home);
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&home)
+        .cloned();
+    if let Some(actor) = existing {
+        actor.ro_pool.verify()?;
+        return Ok(actor);
     }
-    let actor = MatterActor::open(data_home)?;
-    if let Some(key) = crate::sqlite_file::database_identity(&actor.db_path) {
-        ACTORS
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key, Arc::downgrade(&actor));
-    }
-    strong_map.insert(canonical_home, Arc::clone(&actor));
+    let actor = MatterActor::open(&home)?;
+    let mut actors = STRONG_ACTORS.lock().unwrap_or_else(|p| p.into_inner());
+    actors.insert(home, actor.clone());
     Ok(actor)
+}
+
+fn actor_gate(home: &Path) -> Arc<Mutex<()>> {
+    type Gates = HashMap<PathBuf, Weak<Mutex<()>>>;
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Default::default);
+    let mut gates = GATES.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(existing) = gates.get(home).and_then(Weak::upgrade) {
+        return existing;
+    }
+    gates.retain(|_, v| v.strong_count() > 0);
+    let gate = Arc::new(Mutex::new(()));
+    gates.insert(home.to_owned(), Arc::downgrade(&gate));
+    gate
 }
 
 /// Shrink page caches for an already-open actor without spawning one.
@@ -1404,17 +1269,14 @@ pub fn evict_actor(data_home: &Path) {
     let canonical_home = data_home
         .canonicalize()
         .unwrap_or_else(|_| data_home.to_owned());
-    if let Some(actor) = STRONG_ACTORS
+    let gate = actor_gate(&canonical_home);
+    let _opening = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let actor = STRONG_ACTORS
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&canonical_home)
-    {
-        if let Some(key) = crate::sqlite_file::database_identity(&actor.db_path) {
-            ACTORS
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&key);
-        }
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&canonical_home);
+    drop(_opening);
+    if let Some(actor) = actor {
         actor.shutdown();
     }
 }
@@ -1624,3 +1486,24 @@ mod tests {
 
 #[cfg(test)]
 mod atomicity;
+
+pub(super) fn read_source(path: &Path) -> super::Result<impl PartialEq> {
+    readers::Source::capture(path).map_err(Into::into)
+}
+type LogicalMap = HashMap<(String, String), String>;
+pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
+    RoPool::existing(home)?
+        .run(Instant::now() + Duration::from_secs(5), |k| {
+            k.logical_for_bots_all()
+                .map(Arc::new)
+                .map_err(ActorError::from_kernel)
+        })
+        .map_err(Into::into)
+}
+pub(super) fn read_compat_existing<T>(
+    home: &Path,
+    bot: Option<&str>,
+    f: impl FnOnce(&Connection) -> Result<T, ActorError>,
+) -> Result<T, ActorError> {
+    RoPool::existing(home)?.compat(bot, f)
+}

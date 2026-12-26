@@ -88,6 +88,9 @@ impl<T> Pool<T> {
     pub(crate) fn close(&self) {
         let idle = {
             let mut s = self.lock();
+            if s.closed {
+                return;
+            }
             s.closed = true;
             self.ready.notify_all();
             std::mem::take(&mut s.idle)
@@ -123,6 +126,8 @@ impl<'a, T> Request<'a, T> {
                 return Err(Failure::Closed);
             }
             let Some(left) = self.deadline.checked_duration_since(Instant::now()) else {
+                drop(s);
+                self.cancel();
                 return Err(Failure::Busy);
             };
             if s.waiters.front().copied() == Some(self.ticket) && s.occupied < self.pool.capacity {
@@ -188,5 +193,62 @@ impl<T> Drop for Slot<'_, T> {
         let mut s = self.pool.lock();
         s.occupied -= 1;
         self.pool.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_includes_opening_and_every_exit_returns_its_permit() {
+        for n in 2..=4 {
+            let pool = Pool::<usize>::new(n);
+            let request = || pool.request(Instant::now() + Duration::from_secs(5));
+            let mut held: Vec<_> = (0..n).map(|_| request().unwrap().wait().unwrap()).collect();
+            let mut queued: Vec<_> = (0..2 * n).map(|_| request().unwrap()).collect();
+            assert!(matches!(request(), Err(Failure::Busy)));
+            let cancelled = queued.remove(0);
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| cancelled.wait());
+                cancelled.cancel();
+                assert!(matches!(waiter.join().unwrap(), Err(Failure::Cancelled)));
+            });
+            drop(queued);
+            let short = pool
+                .request(Instant::now() + Duration::from_millis(2))
+                .unwrap();
+            assert!(matches!(short.wait(), Err(Failure::Busy)));
+            assert!(pool.lock().waiters.is_empty());
+            let start = Instant::now();
+            assert!(matches!(request().unwrap().wait(), Err(Failure::Busy)));
+            assert!(start.elapsed() >= Duration::from_millis(45));
+            drop(held.pop()); // failed open
+            let unwind = std::panic::catch_unwind(|| {
+                let mut lease = request().unwrap().wait().unwrap();
+                lease.reader = Some(42);
+                panic!("synthetic reader unwind")
+            });
+            assert!(unwind.is_err());
+            let mut again = request().unwrap().wait().unwrap();
+            assert!(again.reader.is_none());
+            again.reader = Some(1);
+            again.recycle().unwrap();
+            let late = request().unwrap().wait().unwrap();
+            assert_eq!(late.reader, Some(1));
+            std::thread::scope(|scope| {
+                let queued = request().unwrap();
+                let waiter = scope.spawn(move || queued.wait());
+                pool.close();
+                pool.close();
+                assert!(matches!(waiter.join().unwrap(), Err(Failure::Closed)));
+            });
+            assert_eq!(late.recycle(), Err(Failure::Closed));
+            drop(held);
+            assert!(matches!(request(), Err(Failure::Closed)));
+            let state = pool.lock();
+            assert_eq!(state.occupied, 0);
+            assert!(state.idle.is_empty());
+        }
     }
 }

@@ -251,30 +251,20 @@ impl MatterStore {
             Some(lookup) => match lookup(home, scope) {
                 Some(id) => Some(id),
                 None => {
-                    let actor = super::actor::actor_for(home).map_err(|err| match err.kind {
-                        super::actor::ActorErrorKind::Busy
-                        | super::actor::ActorErrorKind::Locked => E::Busy,
-                        _ => E::Unavailable,
-                    })?;
-                    actor
-                        .read(|conn| {
-                            erasure::check_pending(conn).map_err(|_| super::actor::ActorError {
-                                kind: super::actor::ActorErrorKind::Fenced,
-                                message: "erasure_pending".into(),
-                            })
+                    super::actor::read_compat_existing(home, None, |conn| {
+                        erasure::check_pending(conn).map_err(|_| super::actor::ActorError {
+                            kind: super::actor::ActorErrorKind::Fenced,
+                            message: "erasure_pending".into(),
                         })
-                        .map_err(|_| E::Unavailable)?;
+                    })
+                    .map_err(|_| E::Unavailable)?;
                     return query(None);
                 }
             },
             None => None,
         };
-        let actor = match super::actor::actor_for(home) {
-            Ok(a) => a,
-            Err(_) => return self.read_kernel(&mut self.kernel()?, scope, query),
-        };
         let mut out: Option<std::result::Result<T, X>> = None;
-        let actor_res = actor.read_compat(bot.as_deref(), |conn| {
+        let actor_res = super::actor::read_compat_existing(home, bot.as_deref(), |conn| {
             let res: std::result::Result<T, X> = (|| {
                 let tx = conn.unchecked_transaction().map_err(E::from)?;
                 erasure::check_pending(&tx)?;

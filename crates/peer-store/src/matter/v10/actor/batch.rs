@@ -128,6 +128,7 @@ type Outcome = Result<(AnyReply, bool), ActorError>;
 
 fn apply_all(
     tx: &Batch<'_>,
+    publisher: &Publisher,
     ops: impl Iterator<Item = WriteBox>,
     multiple: bool,
     out: &mut Vec<Outcome>,
@@ -148,6 +149,7 @@ fn apply_all(
     }
     tx.check()?;
     if out.iter().any(Result::is_ok) {
+        publisher.readers.verify_source()?;
         tx.db
             .execute_batch("COMMIT")
             .map_err(ActorError::from_sql)?;
@@ -174,7 +176,13 @@ pub(super) fn execute(
             failure = Some(e);
         }
         Ok(tx) => {
-            let attempt = apply_all(&tx, ops.into_iter(), replies.len() > 1, &mut outcomes);
+            let attempt = apply_all(
+                &tx,
+                publisher,
+                ops.into_iter(),
+                replies.len() > 1,
+                &mut outcomes,
+            );
             reload = tx.fence.summary_write.load(Ordering::Relaxed);
             if attempt.is_err() || outcomes.iter().all(Result::is_err) {
                 failure = match tx.abort() {

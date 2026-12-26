@@ -338,10 +338,11 @@ fn control_failures_stop_at_the_fault_and_preserve_the_cause() {
         "lost_hook",
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let (db, _guard) =
+        let (db, _guard, _source) =
             open_writer_conn(dir.path(), &dir.path().join(crate::matter::MATTER_DATABASE)).unwrap();
         db.execute_batch("CREATE TABLE parent(x PRIMARY KEY); CREATE TABLE child(y REFERENCES parent(x) DEFERRABLE INITIALLY DEFERRED);").unwrap();
         let publisher = Publisher {
+            readers: RoPool::existing(dir.path()).unwrap(),
             snapshot: Arc::new(SnapshotSlot::new(
                 load_snapshot_from_conn(&db, 0, 0).unwrap(),
             )),

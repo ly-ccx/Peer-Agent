@@ -52,6 +52,7 @@ impl MatterActor {
         f: impl FnOnce(&mut MatterKernelV10) -> T,
     ) -> Result<(T, bool), ActorError> {
         check_entry()?;
+        self.ro_pool.verify()?;
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .send(ActorCmd::BorrowWriter { reply })
@@ -81,7 +82,9 @@ impl MatterActor {
         kernel.db.wal_hook(Some(observe));
         WRITING.set(true);
         WAL_PAGES.set(None);
-        let result = catch_unwind(AssertUnwindSafe(|| f(&mut kernel)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.ro_pool.verify().map(|_| f(&mut kernel))
+        }));
         WRITING.set(false);
         let pages = WAL_PAGES.take();
         let db = kernel.into_conn();
@@ -97,7 +100,7 @@ impl MatterActor {
             .and_then(|_| ack.recv().map_err(|_| store_error("writer_ack_unknown"))?);
         match result {
             Err(panic) => resume_unwind(panic),
-            Ok(value) => returned.map(|()| (value, pages.is_some())),
+            Ok(value) => returned.and_then(|()| value.map(|v| (v, pages.is_some()))),
         }
     }
 }
@@ -137,6 +140,7 @@ pub(super) fn serve(
         // Installing a WAL hook replaces SQLite's automatic checkpoint.
         db.pragma_update(None, "wal_autocheckpoint", checkpoint)
             .map_err(|e| store_error(format!("writer_restore_failed: {e}")))?;
+        publisher.readers.verify_source()?;
         if committed {
             if checkpoint > 0 && pages.is_some_and(|n| i64::from(n) >= checkpoint) {
                 // As with SQLite auto-checkpoint, a busy reader can defer

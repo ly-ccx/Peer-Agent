@@ -36,7 +36,15 @@ fn lock(root: &Path) -> Result<File> {
         .open(root.join("version.guard"))?)
 }
 pub fn writer_guard(root: &Path) -> Result<File> {
-    let f = lock(root)?;
+    shared_guard(root, lock(root)?)
+}
+pub(in crate::matter::v10) fn reader_guard(root: &Path) -> Result<File> {
+    shared_guard(
+        root,
+        crate::platform::open_readonly_nofollow(&root.join("version.guard"))?,
+    )
+}
+fn shared_guard(root: &Path, f: File) -> Result<File> {
     fs2::FileExt::try_lock_shared(&f)?;
     if root.join(reimport::INTENT).try_exists()? {
         return Err(Error::Fenced);
