@@ -56,6 +56,39 @@ pub enum WorkerQueueActionKind {
     Cancel,
     Edit,
     WithdrawToEdit,
+    ResumeQueue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionSlotPhaseWire {
+    #[default]
+    Idle,
+    Preparing,
+    StreamingOrTools,
+    AwaitingApproval,
+    Stopping,
+    RecoveryBlocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueDrainPolicyWire {
+    #[default]
+    Auto,
+    PausedAfterStop,
+    PausedAfterFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCoordSummaryWire {
+    #[serde(default)]
+    pub active_workers: u32,
+    #[serde(default)]
+    pub ready_wakes: u32,
+    #[serde(default)]
+    pub pending_user_gates: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -170,6 +203,20 @@ pub struct QueueListResponse {
     pub current_epoch: u64,
     #[serde(default)]
     pub items: Vec<QueuedMessageItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_phase: Option<ExecutionSlotPhaseWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_visible_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_policy: Option<QueueDrainPolicyWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundCoordSummaryWire>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -207,6 +254,10 @@ pub struct QueueActionResponse {
     #[serde(default)]
     pub items: Vec<QueuedMessageItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_policy: Option<QueueDrainPolicyWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
@@ -226,4 +277,18 @@ pub struct QueueDeltaNotification {
     pub revision: u64,
     #[serde(default)]
     pub items: Vec<QueuedMessageItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_phase: Option<ExecutionSlotPhaseWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_visible_text: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_policy: Option<QueueDrainPolicyWire>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<BackgroundCoordSummaryWire>,
 }

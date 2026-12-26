@@ -158,6 +158,18 @@ Then classify:
 - B-level: changes chat runtime, tool runtime, prompt assembly, compaction, task-thread event model, or IPC surfaces, and the ADR pass shows the written boundary stays. Explain the architecture impact and name the ADR files. If the boundary moves, upgrade to A.
 - C-level: local UI, styles, copy, tests, or small bug fixes after the ADR pass confirms no capability, permission, Evidence, protocol, prompt, or recorded decision boundary is touched. Upgrade to A/B if that confirmation fails.
 
+## Pre-Implementation Top-Down Architecture Review & Global Unification Rule (2026-12-26)
+
+This permanent governance constitution applies to every feature, refactor, and defect fix across Peer Agent (ratified 2026-12-26 alongside ADR 176):
+
+- **Top-down architecture review before coding.** Never jump straight into ad-hoc local patches or bolt workarounds onto symptoms. Before modifying code, perform a full read-only trace of every state source, lifecycle seam, failure/restart/recovery path, and homologous UI/CLI surface; freeze the single-source state machine, invariants, and migration contract in an ADR/design review first.
+- **Single source of truth — zero dual-track state or polling band-aids.** All concurrent runtime and UI state must converge onto four unified engineering patterns:
+  1. **Single-Writer Actor FSM** (`MatterActor` / `TurnSchedulerActor`): one serialized write owner executes every state transition and follow-up advancement inside an atomic SQLite `BEGIN IMMEDIATE` transaction (never add polling watchdogs or multi-table split flags to mask missing transitions).
+  2. **CQRS Lock-Free Reads**: read endpoints and UI hydration query isolated read-only connections / WAL snapshots without blocking active turns or mutating state.
+  3. **Versioned Unidirectional Pub-Sub Pure Derived UI**: Core broadcasts monotonic `state_revision` projected snapshots (`ProjectedTurnState`); Desktop/TUI drop stale revisions and derive every interactive control (stop vs send CTA, tray routing, single processing slot, paused-queue controls, error scope) purely from that single projection.
+  4. **Hexagonal Engine-Parity Adapters**: Built-in Peer Core, Codex, Claude Code, and ACP engines share identical lifecycle, `CliFirst` control, approval, delivery, and settlement contracts behind uniform adapter ports.
+- **Horizontal sweep across all homologous surfaces — zero fragmented maintenance.** Whenever a contract, state machine, queue rule, error boundary, or layout/geometry invariant changes, sweep and unify ALL homologous surfaces in the same change (`MainChat`, `MatterRun` sub-workers, `StandaloneWorker` threads, `GroupChat`, `MatterDetail`, `Settings`, and `CLI/TUI`) and delete superseded legacy bypasses, synthetic rows, or compatibility shims instead of leaving half-migrated paths behind.
+
 ## Engineering Delivery Consensus (2026-11-03)
 
 This repository-wide rule applies to every future session, feature, refactor, fix and prototype. Validation and recovery are the implementer's responsibility; the user must not become the first effective tester of a claimed fix. The durable rationale is in `peer-knowledge/knowledge/architecture/00-engineering-philosophy.md`.

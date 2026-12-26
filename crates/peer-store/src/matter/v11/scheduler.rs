@@ -1,0 +1,1337 @@
+//! ADR 176 single-writer `TurnSchedulerActor` slot state machine & startup
+//! reconciliation primitives on `matters.sqlite` v11.
+//!
+//! Guarantees:
+//! - Foreground execution slot (`ExecutionSlotPhase`) is strictly orthogonal to
+//!   background child workers (`BackgroundCoordSummary`).
+//! - `finalize_and_advance` executes inside one `BEGIN IMMEDIATE` transaction so
+//!   `(Idle, Auto, Queue > 0)` is mathematically unreachable (`INV-15`).
+//! - `StoppedByUser` while `Queue > 0` transitions deterministically to
+//!   `(Idle, PausedAfterStop)` and preserves queued messages until `ResumeQueue`
+//!   or explicit `SendNow` (`INV-16`).
+
+use crate::matter::v10::{Error, Result};
+use crate::matter::v11::{
+    DeliveryEngineKind, DeliveryHeadState, DeliveryTargetKind, SettleOrContinueCmd,
+    SettleOrContinueOutcome, SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow, get_delivery_head,
+    has_active_foreground_attempt, list_queued_deliveries, sync_delivery_head,
+    try_settle_or_continue,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionSlotPhase {
+    #[default]
+    Idle,
+    Preparing,
+    StreamingOrTools,
+    AwaitingApproval,
+    Stopping,
+    RecoveryBlocked,
+}
+
+impl ExecutionSlotPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Preparing => "preparing",
+            Self::StreamingOrTools => "streaming_or_tools",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::Stopping => "stopping",
+            Self::RecoveryBlocked => "recovery_blocked",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "idle" => Ok(Self::Idle),
+            "preparing" => Ok(Self::Preparing),
+            "streaming_or_tools" => Ok(Self::StreamingOrTools),
+            "awaiting_approval" => Ok(Self::AwaitingApproval),
+            "stopping" => Ok(Self::Stopping),
+            "recovery_blocked" => Ok(Self::RecoveryBlocked),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    pub fn is_busy(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing | Self::StreamingOrTools | Self::AwaitingApproval | Self::Stopping
+        )
+    }
+
+    pub fn from_head_state(state: DeliveryHeadState) -> Self {
+        match state {
+            DeliveryHeadState::Running => Self::StreamingOrTools,
+            DeliveryHeadState::WaitingQuestion => Self::AwaitingApproval,
+            DeliveryHeadState::Stopping => Self::Stopping,
+            DeliveryHeadState::EffectUnknown => Self::RecoveryBlocked,
+            DeliveryHeadState::Idle
+            | DeliveryHeadState::Settled
+            | DeliveryHeadState::Superseded => Self::Idle,
+        }
+    }
+
+    pub fn to_head_state(self, target_kind: DeliveryTargetKind) -> DeliveryHeadState {
+        match self {
+            Self::Idle => match target_kind {
+                DeliveryTargetKind::MainChat => DeliveryHeadState::Idle,
+                DeliveryTargetKind::MatterRun | DeliveryTargetKind::StandaloneWorker => {
+                    DeliveryHeadState::Settled
+                }
+            },
+            Self::Preparing | Self::StreamingOrTools => DeliveryHeadState::Running,
+            Self::AwaitingApproval => DeliveryHeadState::Running,
+            Self::Stopping => DeliveryHeadState::Stopping,
+            Self::RecoveryBlocked => DeliveryHeadState::EffectUnknown,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueDrainPolicy {
+    #[default]
+    Auto,
+    PausedAfterStop,
+    PausedAfterFailure,
+}
+
+impl QueueDrainPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::PausedAfterStop => "paused_after_stop",
+            Self::PausedAfterFailure => "paused_after_failure",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "paused_after_stop" => Ok(Self::PausedAfterStop),
+            "paused_after_failure" => Ok(Self::PausedAfterFailure),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BackgroundCoordSummary {
+    pub active_workers: u32,
+    pub ready_wakes: u32,
+    pub pending_user_gates: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerSchedulerSlot {
+    pub scope: String,
+    pub target_kind: DeliveryTargetKind,
+    pub target_id: String,
+    pub slot_phase: ExecutionSlotPhase,
+    pub active_turn_id: Option<String>,
+    pub has_visible_text: bool,
+    pub drain_policy: QueueDrainPolicy,
+    pub pause_reason: Option<String>,
+    pub owner_epoch: Option<String>,
+    pub state_revision: i64,
+    pub updated_at: i64,
+}
+
+impl WorkerSchedulerSlot {
+    pub fn default_for(
+        scope: &str,
+        target_kind: DeliveryTargetKind,
+        target_id: &str,
+        head: Option<&WorkerDeliveryHead>,
+    ) -> Self {
+        let (slot_phase, active_turn_id, rev, updated_at) = match head {
+            Some(h) => (
+                ExecutionSlotPhase::from_head_state(h.state),
+                h.active_turn_id.clone(),
+                h.version.max(0),
+                h.updated_at,
+            ),
+            None => (ExecutionSlotPhase::Idle, None, 0, 0),
+        };
+        Self {
+            scope: scope.to_owned(),
+            target_kind,
+            target_id: target_id.to_owned(),
+            slot_phase,
+            active_turn_id,
+            has_visible_text: false,
+            drain_policy: QueueDrainPolicy::Auto,
+            pause_reason: None,
+            owner_epoch: None,
+            state_revision: rev,
+            updated_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedSlotSnapshot {
+    pub slot: WorkerSchedulerSlot,
+    pub head: Option<WorkerDeliveryHead>,
+    pub items: Vec<WorkerDeliveryRow>,
+    pub background: BackgroundCoordSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinalizeTurnDisposition {
+    Completed,
+    StoppedByUser,
+    Failed { code: String, pause_queue: bool },
+    EffectUnknown { code: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct FinalizeAndAdvanceCmd {
+    pub scope: String,
+    pub target_kind: DeliveryTargetKind,
+    pub target_id: String,
+    pub engine_kind: DeliveryEngineKind,
+    pub supports_mid_turn_steer: bool,
+    pub owner_epoch: String,
+    pub claim_owner: String,
+    pub claim_ttl_ms: i64,
+    pub now_ms: i64,
+    pub max_batch: usize,
+    pub disposition: FinalizeTurnDisposition,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum FinalizeAndAdvanceOutcome {
+    ClaimedNextUser {
+        slot: WorkerSchedulerSlot,
+        head: WorkerDeliveryHead,
+        claimed: Vec<WorkerDeliveryRow>,
+    },
+    ReadyParentWake {
+        slot: WorkerSchedulerSlot,
+        head: Option<WorkerDeliveryHead>,
+    },
+    Idle {
+        slot: WorkerSchedulerSlot,
+        head: Option<WorkerDeliveryHead>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupReconcileTarget {
+    pub scope: String,
+    pub target_kind: DeliveryTargetKind,
+    pub target_id: String,
+    pub queued_count: usize,
+    pub drain_policy: QueueDrainPolicy,
+    pub slot_phase: ExecutionSlotPhase,
+}
+
+const SLOT_COLS: &str = "scope, target_kind, target_id, slot_phase, active_turn_id, has_visible_text, drain_policy, pause_reason, owner_epoch, state_revision, updated_at";
+
+fn read_slot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerSchedulerSlot> {
+    let target_kind_raw: String = row.get(1)?;
+    let phase_raw: String = row.get(3)?;
+    let policy_raw: String = row.get(6)?;
+    Ok(WorkerSchedulerSlot {
+        scope: row.get(0)?,
+        target_kind: DeliveryTargetKind::parse(&target_kind_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        target_id: row.get(2)?,
+        slot_phase: ExecutionSlotPhase::parse(&phase_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        active_turn_id: row.get(4)?,
+        has_visible_text: row.get::<_, i64>(5)? != 0,
+        drain_policy: QueueDrainPolicy::parse(&policy_raw)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        pause_reason: row.get(7)?,
+        owner_epoch: row.get(8)?,
+        state_revision: row.get(9)?,
+        updated_at: row.get(10)?,
+    })
+}
+
+pub fn read_scheduler_slot(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+) -> Result<WorkerSchedulerSlot> {
+    let head = get_delivery_head(db, scope, target_kind, target_id)?;
+    if !super::has_scheduler_slots_table(db)? {
+        return Ok(WorkerSchedulerSlot::default_for(
+            scope,
+            target_kind,
+            target_id,
+            head.as_ref(),
+        ));
+    }
+    let sql = format!(
+        "SELECT {SLOT_COLS} FROM worker_scheduler_slots WHERE scope=?1 AND target_kind=?2 AND target_id=?3"
+    );
+    if let Some(slot) = db
+        .query_row(
+            &sql,
+            params![scope, target_kind.as_str(), target_id],
+            read_slot_row,
+        )
+        .optional()?
+    {
+        return Ok(slot);
+    }
+    Ok(WorkerSchedulerSlot::default_for(
+        scope,
+        target_kind,
+        target_id,
+        head.as_ref(),
+    ))
+}
+
+pub fn read_background_coord_summary(
+    db: &Connection,
+    scope: &str,
+) -> Result<BackgroundCoordSummary> {
+    if scope.is_empty() {
+        return Ok(BackgroundCoordSummary::default());
+    }
+    let active_workers: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM matter_runs WHERE scope=?1 AND state IN ('reserved','running','waiting','stopping')",
+            [scope],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let ready_wakes: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM worker_mailbox wm
+             JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
+             WHERE r.scope=?1
+               AND wm.kind IN ('settled','question','escalation')
+               AND wm.state IN ('pending','leased')",
+            [scope],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let pending_user_gates: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM decision_gates WHERE scope=?1 AND status='open'",
+            [scope],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(BackgroundCoordSummary {
+        active_workers: active_workers.max(0) as u32,
+        ready_wakes: ready_wakes.max(0) as u32,
+        pending_user_gates: pending_user_gates.max(0) as u32,
+    })
+}
+
+pub fn has_ready_parent_wake(db: &Connection, scope: &str, now_ms: i64) -> Result<bool> {
+    if scope.is_empty() {
+        return Ok(false);
+    }
+    let exists: i64 = db
+        .query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM worker_mailbox wm
+                 JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
+                 WHERE r.scope=?1
+                   AND wm.kind IN ('settled','question','escalation')
+                   AND wm.state='pending'
+                   AND wm.next_due_at<=?2
+             )",
+            params![scope, now_ms],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(exists != 0)
+}
+
+pub fn read_projected_slot_snapshot(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+) -> Result<ProjectedSlotSnapshot> {
+    let head = get_delivery_head(db, scope, target_kind, target_id)?;
+    let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    let items = list_queued_deliveries(db, scope, target_kind, target_id)?;
+    let background = read_background_coord_summary(db, scope)?;
+    Ok(ProjectedSlotSnapshot {
+        slot,
+        head,
+        items,
+        background,
+    })
+}
+
+pub fn count_queued_for_target(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+) -> Result<usize> {
+    if !super::has_v11_schema(db)? {
+        return Ok(0);
+    }
+    let n: i64 = db.query_row(
+        "SELECT COUNT(*) FROM worker_deliveries
+         WHERE scope=?1 AND target_kind=?2 AND target_id=?3 AND delivery_status='queued'",
+        params![scope, target_kind.as_str(), target_id],
+        |r| r.get(0),
+    )?;
+    Ok(n.max(0) as usize)
+}
+
+pub fn bump_slot_revision(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+    now_ms: i64,
+) -> Result<i64> {
+    if !super::has_scheduler_slots_table(db)? {
+        return Ok(0);
+    }
+    let existing = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    let next_rev = existing.state_revision.saturating_add(1).max(1);
+    db.execute(
+        "INSERT INTO worker_scheduler_slots(
+            scope, target_kind, target_id, slot_phase, active_turn_id,
+            has_visible_text, drain_policy, pause_reason, owner_epoch,
+            state_revision, updated_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(scope, target_kind, target_id) DO UPDATE SET
+            state_revision = worker_scheduler_slots.state_revision + 1,
+            updated_at = excluded.updated_at",
+        params![
+            scope,
+            target_kind.as_str(),
+            target_id,
+            existing.slot_phase.as_str(),
+            existing.active_turn_id,
+            i64::from(existing.has_visible_text),
+            existing.drain_policy.as_str(),
+            existing.pause_reason,
+            existing.owner_epoch,
+            next_rev,
+            now_ms,
+        ],
+    )?;
+    Ok(read_scheduler_slot(db, scope, target_kind, target_id)?.state_revision)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn set_slot_phase(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+    phase: ExecutionSlotPhase,
+    active_turn_id: Option<&str>,
+    has_visible_text: Option<bool>,
+    drain_policy_opt: Option<QueueDrainPolicy>,
+    pause_reason_opt: Option<Option<&str>>,
+    owner_epoch_opt: Option<&str>,
+    engine_kind: DeliveryEngineKind,
+    supports_mid_turn_steer: bool,
+    now_ms: i64,
+) -> Result<WorkerSchedulerSlot> {
+    if scope.is_empty() || target_id.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let existing = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    let next_rev = existing.state_revision.saturating_add(1).max(1);
+    let next_visible = has_visible_text.unwrap_or(match phase {
+        ExecutionSlotPhase::Idle | ExecutionSlotPhase::Preparing => false,
+        _ => existing.has_visible_text,
+    });
+    let next_policy = drain_policy_opt.unwrap_or(existing.drain_policy);
+    let next_pause = match pause_reason_opt {
+        Some(v) => v.map(str::to_owned),
+        None => existing.pause_reason.clone(),
+    };
+    let next_turn = active_turn_id.map(str::to_owned).or_else(|| match phase {
+        ExecutionSlotPhase::Idle | ExecutionSlotPhase::RecoveryBlocked => None,
+        _ => existing.active_turn_id.clone(),
+    });
+    let next_owner = owner_epoch_opt
+        .map(str::to_owned)
+        .or(existing.owner_epoch.clone());
+
+    if super::has_scheduler_slots_table(db)? {
+        db.execute(
+            "INSERT INTO worker_scheduler_slots(
+                scope, target_kind, target_id, slot_phase, active_turn_id,
+                has_visible_text, drain_policy, pause_reason, owner_epoch,
+                state_revision, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+             ON CONFLICT(scope, target_kind, target_id) DO UPDATE SET
+                slot_phase = excluded.slot_phase,
+                active_turn_id = excluded.active_turn_id,
+                has_visible_text = excluded.has_visible_text,
+                drain_policy = excluded.drain_policy,
+                pause_reason = excluded.pause_reason,
+                owner_epoch = COALESCE(excluded.owner_epoch, worker_scheduler_slots.owner_epoch),
+                state_revision = worker_scheduler_slots.state_revision + 1,
+                updated_at = excluded.updated_at",
+            params![
+                scope,
+                target_kind.as_str(),
+                target_id,
+                phase.as_str(),
+                next_turn,
+                i64::from(next_visible),
+                next_policy.as_str(),
+                next_pause,
+                next_owner,
+                next_rev,
+                now_ms,
+            ],
+        )?;
+    }
+
+    if super::has_v11_schema(db)? {
+        let head_state = phase.to_head_state(target_kind);
+        let existing_head = get_delivery_head(db, scope, target_kind, target_id)?;
+        let should_sync_head =
+            existing_head.is_some() || target_kind == DeliveryTargetKind::MainChat;
+        if should_sync_head {
+            let matter_id = existing_head.as_ref().and_then(|h| h.matter_id.clone());
+            let run_id = existing_head.as_ref().and_then(|h| h.run_id.clone());
+            let session_id = existing_head
+                .as_ref()
+                .and_then(|h| h.session_id.clone())
+                .or_else(|| {
+                    (target_kind == DeliveryTargetKind::MainChat).then(|| target_id.to_owned())
+                });
+            let _ = sync_delivery_head(
+                db,
+                &SyncHeadCmd {
+                    scope: scope.to_owned(),
+                    target_kind,
+                    target_id: target_id.to_owned(),
+                    matter_id,
+                    run_id,
+                    session_id,
+                    state: head_state,
+                    engine_kind,
+                    supports_mid_turn_steer,
+                    active_turn_id: next_turn.clone(),
+                    pending_approval: phase == ExecutionSlotPhase::AwaitingApproval,
+                    superseded_by_run_id: None,
+                    now_ms,
+                },
+            );
+        }
+    }
+
+    read_scheduler_slot(db, scope, target_kind, target_id)
+}
+
+/// Edge-triggered update: sets `has_visible_text = true` (and `StreamingOrTools`)
+/// ONLY on the `0 -> 1` edge while the slot is actively running, returning
+/// `Ok(Some(slot))` when an observable state edge occurred.
+pub fn mark_slot_visible_text(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+    turn_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Option<WorkerSchedulerSlot>> {
+    if !super::has_scheduler_slots_table(db)? {
+        return Ok(None);
+    }
+    let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    if !slot.slot_phase.is_busy() || slot.has_visible_text {
+        return Ok(None);
+    }
+    let next_phase = if slot.slot_phase == ExecutionSlotPhase::Preparing {
+        ExecutionSlotPhase::StreamingOrTools
+    } else {
+        slot.slot_phase
+    };
+    let next_turn = turn_id.map(str::to_owned).or(slot.active_turn_id.clone());
+    let next_rev = slot.state_revision.saturating_add(1).max(1);
+    db.execute(
+        "INSERT INTO worker_scheduler_slots(
+            scope, target_kind, target_id, slot_phase, active_turn_id,
+            has_visible_text, drain_policy, pause_reason, owner_epoch,
+            state_revision, updated_at
+         ) VALUES(?1,?2,?3,?4,?5,1,?6,?7,?8,?9,?10)
+         ON CONFLICT(scope, target_kind, target_id) DO UPDATE SET
+            slot_phase = excluded.slot_phase,
+            active_turn_id = COALESCE(excluded.active_turn_id, worker_scheduler_slots.active_turn_id),
+            has_visible_text = 1,
+            state_revision = worker_scheduler_slots.state_revision + 1,
+            updated_at = excluded.updated_at",
+        params![
+            scope,
+            target_kind.as_str(),
+            target_id,
+            next_phase.as_str(),
+            next_turn,
+            slot.drain_policy.as_str(),
+            slot.pause_reason,
+            slot.owner_epoch,
+            next_rev,
+            now_ms,
+        ],
+    )?;
+    Ok(Some(read_scheduler_slot(
+        db,
+        scope,
+        target_kind,
+        target_id,
+    )?))
+}
+
+/// Automatically restores `QueueDrainPolicy::Auto` when the user deletes or
+/// withdraws the last item in a paused queue while the slot is idle.
+pub fn reset_drain_policy_if_empty(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+    now_ms: i64,
+) -> Result<WorkerSchedulerSlot> {
+    if !super::has_scheduler_slots_table(db)? {
+        return read_scheduler_slot(db, scope, target_kind, target_id);
+    }
+    let remaining = count_queued_for_target(db, scope, target_kind, target_id)?;
+    let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    if remaining == 0
+        && slot.drain_policy != QueueDrainPolicy::Auto
+        && slot.slot_phase != ExecutionSlotPhase::RecoveryBlocked
+    {
+        let next_rev = slot.state_revision.saturating_add(1).max(1);
+        db.execute(
+            "INSERT INTO worker_scheduler_slots(
+                scope, target_kind, target_id, slot_phase, active_turn_id,
+                has_visible_text, drain_policy, pause_reason, owner_epoch,
+                state_revision, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,'auto',NULL,?7,?8,?9)
+             ON CONFLICT(scope, target_kind, target_id) DO UPDATE SET
+                drain_policy = 'auto',
+                pause_reason = NULL,
+                state_revision = worker_scheduler_slots.state_revision + 1,
+                updated_at = excluded.updated_at",
+            params![
+                scope,
+                target_kind.as_str(),
+                target_id,
+                slot.slot_phase.as_str(),
+                slot.active_turn_id,
+                i64::from(slot.has_visible_text),
+                slot.owner_epoch,
+                next_rev,
+                now_ms,
+            ],
+        )?;
+    } else {
+        let _ = bump_slot_revision(db, scope, target_kind, target_id, now_ms)?;
+    }
+    read_scheduler_slot(db, scope, target_kind, target_id)
+}
+
+/// Explicitly resumes a paused queue (`QueueActionKind::ResumeQueue`).
+pub fn resume_queue_policy(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+    now_ms: i64,
+) -> Result<WorkerSchedulerSlot> {
+    if !super::has_scheduler_slots_table(db)? {
+        return read_scheduler_slot(db, scope, target_kind, target_id);
+    }
+    let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    let next_phase = if slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked {
+        ExecutionSlotPhase::RecoveryBlocked
+    } else {
+        slot.slot_phase
+    };
+    let next_policy = if next_phase == ExecutionSlotPhase::RecoveryBlocked {
+        QueueDrainPolicy::PausedAfterFailure
+    } else {
+        QueueDrainPolicy::Auto
+    };
+    let next_pause = if next_policy == QueueDrainPolicy::Auto {
+        None
+    } else {
+        slot.pause_reason.clone()
+    };
+    let next_rev = slot.state_revision.saturating_add(1).max(1);
+    db.execute(
+        "INSERT INTO worker_scheduler_slots(
+            scope, target_kind, target_id, slot_phase, active_turn_id,
+            has_visible_text, drain_policy, pause_reason, owner_epoch,
+            state_revision, updated_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(scope, target_kind, target_id) DO UPDATE SET
+            drain_policy = excluded.drain_policy,
+            pause_reason = excluded.pause_reason,
+            state_revision = worker_scheduler_slots.state_revision + 1,
+            updated_at = excluded.updated_at",
+        params![
+            scope,
+            target_kind.as_str(),
+            target_id,
+            next_phase.as_str(),
+            slot.active_turn_id,
+            i64::from(slot.has_visible_text),
+            next_policy.as_str(),
+            next_pause,
+            slot.owner_epoch,
+            next_rev,
+            now_ms,
+        ],
+    )?;
+    read_scheduler_slot(db, scope, target_kind, target_id)
+}
+
+/// Atomic end-of-turn transition (ADR 176 §3.2):
+/// MUST be invoked inside a single `BEGIN IMMEDIATE` transaction strictly AFTER
+/// the finished turn has cleared its in-memory `ActiveTurnGuard` and persisted
+/// its terminal attempt state.
+///
+/// Priority order when `drain_policy == Auto`:
+/// 1. User explicit `SendNow` (`priority_rank >= 1000`, FIFO within rank)
+/// 2. User queued follow-ups (`priority_rank = 0`, FIFO `seq ASC`)
+/// 3. Ready background child wakes (`worker_mailbox` `pending` & `next_due_at <= now_ms`)
+pub fn finalize_and_advance(
+    db: &Connection,
+    cmd: &FinalizeAndAdvanceCmd,
+) -> Result<FinalizeAndAdvanceOutcome> {
+    if cmd.scope.is_empty() || cmd.target_id.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let existing = read_scheduler_slot(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
+    let queued_count = count_queued_for_target(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
+
+    // EffectUnknown always halts auto-drain behind explicit recovery gate.
+    if let FinalizeTurnDisposition::EffectUnknown { code } = &cmd.disposition {
+        let slot = set_slot_phase(
+            db,
+            &cmd.scope,
+            cmd.target_kind,
+            &cmd.target_id,
+            ExecutionSlotPhase::RecoveryBlocked,
+            None,
+            Some(false),
+            Some(QueueDrainPolicy::PausedAfterFailure),
+            Some(Some(code.as_str())),
+            Some(cmd.owner_epoch.as_str()),
+            cmd.engine_kind,
+            cmd.supports_mid_turn_steer,
+            cmd.now_ms,
+        )?;
+        let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
+        return Ok(FinalizeAndAdvanceOutcome::Idle { slot, head });
+    }
+
+    let effective_stopped = matches!(cmd.disposition, FinalizeTurnDisposition::StoppedByUser)
+        || (matches!(cmd.disposition, FinalizeTurnDisposition::Completed)
+            && existing.slot_phase == ExecutionSlotPhase::Stopping);
+
+    let (next_policy, next_pause_reason): (QueueDrainPolicy, Option<String>) = if effective_stopped
+    {
+        if queued_count > 0 {
+            (
+                QueueDrainPolicy::PausedAfterStop,
+                Some("stopped_by_user".to_owned()),
+            )
+        } else {
+            (QueueDrainPolicy::Auto, None)
+        }
+    } else if let FinalizeTurnDisposition::Failed { code, pause_queue } = &cmd.disposition {
+        if *pause_queue && queued_count > 0 {
+            (QueueDrainPolicy::PausedAfterFailure, Some(code.clone()))
+        } else {
+            (QueueDrainPolicy::Auto, None)
+        }
+    } else if queued_count == 0 {
+        (QueueDrainPolicy::Auto, None)
+    } else {
+        (existing.drain_policy, existing.pause_reason.clone())
+    };
+
+    // Branch 1: Auto policy with queued user messages -> atomically claim next
+    // directly into `Preparing` WITHOUT emitting an illegal `(Idle, Auto, Queue > 0)` state!
+    if next_policy == QueueDrainPolicy::Auto && queued_count > 0 {
+        // Ensure a head row exists before calling `try_settle_or_continue`.
+        if get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?.is_none() {
+            let _ = sync_delivery_head(
+                db,
+                &SyncHeadCmd {
+                    scope: cmd.scope.clone(),
+                    target_kind: cmd.target_kind,
+                    target_id: cmd.target_id.clone(),
+                    matter_id: None,
+                    run_id: None,
+                    session_id: (cmd.target_kind == DeliveryTargetKind::MainChat)
+                        .then(|| cmd.target_id.clone()),
+                    state: DeliveryHeadState::Running,
+                    engine_kind: cmd.engine_kind,
+                    supports_mid_turn_steer: cmd.supports_mid_turn_steer,
+                    active_turn_id: None,
+                    pending_approval: false,
+                    superseded_by_run_id: None,
+                    now_ms: cmd.now_ms,
+                },
+            )?;
+        }
+        if let SettleOrContinueOutcome::ContinueWithClaimed { head, claimed } =
+            try_settle_or_continue(
+                db,
+                &SettleOrContinueCmd {
+                    scope: cmd.scope.clone(),
+                    target_kind: cmd.target_kind,
+                    target_id: cmd.target_id.clone(),
+                    claim_owner: cmd.claim_owner.clone(),
+                    claim_ttl_ms: cmd.claim_ttl_ms,
+                    now_ms: cmd.now_ms,
+                    max_batch: cmd.max_batch,
+                },
+            )?
+        {
+            let slot = set_slot_phase(
+                db,
+                &cmd.scope,
+                cmd.target_kind,
+                &cmd.target_id,
+                ExecutionSlotPhase::Preparing,
+                None,
+                Some(false),
+                Some(QueueDrainPolicy::Auto),
+                Some(None),
+                Some(cmd.owner_epoch.as_str()),
+                cmd.engine_kind,
+                cmd.supports_mid_turn_steer,
+                cmd.now_ms,
+            )?;
+            let fresh_head =
+                get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?.unwrap_or(head);
+            return Ok(FinalizeAndAdvanceOutcome::ClaimedNextUser {
+                slot,
+                head: fresh_head,
+                claimed,
+            });
+        }
+    }
+
+    // Branch 2 & 3: Transition slot cleanly to `Idle`.
+    let slot = set_slot_phase(
+        db,
+        &cmd.scope,
+        cmd.target_kind,
+        &cmd.target_id,
+        ExecutionSlotPhase::Idle,
+        None,
+        Some(false),
+        Some(next_policy),
+        Some(next_pause_reason.as_deref()),
+        Some(cmd.owner_epoch.as_str()),
+        cmd.engine_kind,
+        cmd.supports_mid_turn_steer,
+        cmd.now_ms,
+    )?;
+    let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
+
+    // Priority 3: Only after user queue is empty (and drain_policy == Auto), signal
+    // ready background child wakes so MainChat processes them deterministically.
+    if next_policy == QueueDrainPolicy::Auto
+        && queued_count == 0
+        && cmd.target_kind == DeliveryTargetKind::MainChat
+        && has_ready_parent_wake(db, &cmd.scope, cmd.now_ms)?
+    {
+        return Ok(FinalizeAndAdvanceOutcome::ReadyParentWake { slot, head });
+    }
+
+    Ok(FinalizeAndAdvanceOutcome::Idle { slot, head })
+}
+
+/// Single-transaction daemon startup reconciliation (ADR 176 §3.2 `E12`):
+/// 1. Reclaims orphaned `claimed` deliveries from previous daemon processes
+///    (except targets in `effect_unknown`).
+/// 2. Resets stale `running`/`stopping` MainChat heads & scheduler slots whose
+///    `owner_epoch != current_owner_epoch` and which have no live foreground attempt.
+/// 3. Returns all MainChat targets that are `(Idle, Auto, Queue > 0)` so the host
+///    immediately advances them without relying on any polling timer!
+pub fn reconcile_startup_slots(
+    db: &Connection,
+    scope_filter: Option<&str>,
+    current_owner_epoch: &str,
+    now_ms: i64,
+) -> Result<Vec<StartupReconcileTarget>> {
+    if !super::has_v11_schema(db)? {
+        return Ok(Vec::new());
+    }
+    let expected_claim_prefix = format!("main_chat:{current_owner_epoch}");
+    // 1. Reclaim stale claimed deliveries for non-effect_unknown targets.
+    if let Some(scope) = scope_filter {
+        db.execute(
+            "UPDATE worker_deliveries
+             SET delivery_status='queued', claim_owner=NULL, claim_lease_until=NULL,
+                 version=version+1, updated_at=?2
+             WHERE scope=?1
+               AND target_kind='main_chat'
+               AND delivery_status='claimed'
+               AND (claim_lease_until <= ?2 OR COALESCE(claim_owner, '') != ?3)
+               AND COALESCE((
+                   SELECT h.state FROM worker_delivery_heads h
+                   WHERE h.scope=worker_deliveries.scope
+                     AND h.target_kind=worker_deliveries.target_kind
+                     AND h.target_id=worker_deliveries.target_id
+               ), 'idle') != 'effect_unknown'",
+            params![scope, now_ms, expected_claim_prefix],
+        )?;
+    } else {
+        db.execute(
+            "UPDATE worker_deliveries
+             SET delivery_status='queued', claim_owner=NULL, claim_lease_until=NULL,
+                 version=version+1, updated_at=?1
+             WHERE target_kind='main_chat'
+               AND delivery_status='claimed'
+               AND (claim_lease_until <= ?1 OR COALESCE(claim_owner, '') != ?2)
+               AND COALESCE((
+                   SELECT h.state FROM worker_delivery_heads h
+                   WHERE h.scope=worker_deliveries.scope
+                     AND h.target_kind=worker_deliveries.target_kind
+                     AND h.target_id=worker_deliveries.target_id
+               ), 'idle') != 'effect_unknown'",
+            params![now_ms, expected_claim_prefix],
+        )?;
+    }
+
+    // 2. Collect all MainChat targets with stale heads, stale slots, or queued rows.
+    let mut candidates: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    {
+        let mut stmt = db.prepare(
+            "SELECT scope, target_id FROM worker_delivery_heads
+             WHERE target_kind='main_chat' AND (?1 IS NULL OR scope=?1)
+               AND state IN ('running','stopping','waiting_question')",
+        )?;
+        for row in stmt.query_map([scope_filter], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            candidates.insert(row?);
+        }
+    }
+    {
+        let mut stmt = db.prepare(
+            "SELECT DISTINCT scope, target_id FROM worker_deliveries
+             WHERE target_kind='main_chat' AND (?1 IS NULL OR scope=?1)
+               AND delivery_status='queued'",
+        )?;
+        for row in stmt.query_map([scope_filter], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            candidates.insert(row?);
+        }
+    }
+    if super::has_scheduler_slots_table(db)? {
+        let mut stmt = db.prepare(
+            "SELECT scope, target_id FROM worker_scheduler_slots
+             WHERE target_kind='main_chat' AND (?1 IS NULL OR scope=?1)
+               AND slot_phase != 'idle'
+               AND COALESCE(owner_epoch, '') != ?2",
+        )?;
+        for row in stmt.query_map(params![scope_filter, current_owner_epoch], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            candidates.insert(row?);
+        }
+    }
+
+    let mut drain_targets = Vec::new();
+    for (scope, target_id) in candidates {
+        let head = get_delivery_head(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
+        let slot = read_scheduler_slot(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
+        let engine_kind = head
+            .as_ref()
+            .map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
+        let supports_steer = head.as_ref().is_some_and(|h| h.supports_mid_turn_steer);
+
+        if head
+            .as_ref()
+            .is_some_and(|h| h.state == DeliveryHeadState::EffectUnknown)
+            || slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked
+        {
+            let _ = set_slot_phase(
+                db,
+                &scope,
+                DeliveryTargetKind::MainChat,
+                &target_id,
+                ExecutionSlotPhase::RecoveryBlocked,
+                None,
+                Some(false),
+                Some(QueueDrainPolicy::PausedAfterFailure),
+                Some(slot.pause_reason.as_deref().or(Some("effect_unknown"))),
+                Some(current_owner_epoch),
+                engine_kind,
+                supports_steer,
+                now_ms,
+            )?;
+            continue;
+        }
+
+        // Only reset if owned by a previous daemon epoch (or pre-r46 zombie head)
+        // and there is no live foreground attempt.
+        let owned_by_current = slot.owner_epoch.as_deref() == Some(current_owner_epoch);
+        let active_fg = has_active_foreground_attempt(db, &scope, Some(&target_id))?;
+        let head_stuck = head.as_ref().is_some_and(|h| {
+            matches!(
+                h.state,
+                DeliveryHeadState::Running
+                    | DeliveryHeadState::Stopping
+                    | DeliveryHeadState::WaitingQuestion
+            )
+        });
+        let updated_slot = if !active_fg && (!owned_by_current || head_stuck) {
+            set_slot_phase(
+                db,
+                &scope,
+                DeliveryTargetKind::MainChat,
+                &target_id,
+                ExecutionSlotPhase::Idle,
+                None,
+                Some(false),
+                None,
+                None,
+                Some(current_owner_epoch),
+                engine_kind,
+                supports_steer,
+                now_ms,
+            )?
+        } else {
+            slot
+        };
+
+        let queued_count =
+            count_queued_for_target(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
+        if queued_count > 0
+            && updated_slot.slot_phase == ExecutionSlotPhase::Idle
+            && updated_slot.drain_policy == QueueDrainPolicy::Auto
+        {
+            drain_targets.push(StartupReconcileTarget {
+                scope,
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id,
+                queued_count,
+                drain_policy: updated_slot.drain_policy,
+                slot_phase: updated_slot.slot_phase,
+            });
+        }
+    }
+
+    Ok(drain_targets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matter::v10::{Fence, MatterKernelV10, actor_for};
+    use crate::matter::v11::{
+        DeliveryIntent, DeliverySenderKind, EnqueueDeliveryCmd, QueueActionCmd, QueueActionKind,
+    };
+
+    #[test]
+    fn r46_finalize_and_advance_stop_pauses_queue_resume_advances_and_priority_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(dir.path()).unwrap();
+        let logical = k
+            .initialize_workspace(
+                Fence {
+                    workspace: "ws-r46",
+                    owner: "test-host",
+                    generation: 1,
+                    now: 1000,
+                },
+                60_000,
+                "bot-r46",
+            )
+            .unwrap();
+        drop(k);
+
+        let actor = actor_for(dir.path()).unwrap();
+        // 1. Mark MainChat Preparing, then enqueue 2 user follow-ups.
+        let s1 = actor
+            .set_slot_phase(
+                "ws-r46".into(),
+                DeliveryTargetKind::MainChat,
+                logical.clone(),
+                ExecutionSlotPhase::Preparing,
+                Some("turn-1".into()),
+                Some(false),
+                None,
+                None,
+                Some("epoch-1".into()),
+                DeliveryEngineKind::Acp,
+                false,
+                1010,
+            )
+            .unwrap();
+        assert_eq!(s1.slot_phase, ExecutionSlotPhase::Preparing);
+        assert!(s1.state_revision >= 1);
+
+        let make_cmd = |id: &str, text: &str, now_ms: i64| EnqueueDeliveryCmd {
+            delivery_id: id.into(),
+            scope: "ws-r46".into(),
+            target_kind: DeliveryTargetKind::MainChat,
+            target_id: logical.clone(),
+            matter_id: None,
+            run_id: None,
+            session_id: Some(logical.clone()),
+            sender_kind: DeliverySenderKind::User,
+            sender_ref: "owner:desktop".into(),
+            intent: DeliveryIntent::Followup,
+            body_text: text.into(),
+            attachments_json: "[]".into(),
+            engine_kind: DeliveryEngineKind::Acp,
+            supports_mid_turn_steer: false,
+            ack_unknown_risk: false,
+            interrupt_requested: false,
+            write_mode: false,
+            claim_owner: "main_chat:epoch-1".into(),
+            claim_ttl_ms: 60_000,
+            now_ms,
+        };
+        assert!(
+            actor
+                .enqueue_main_chat_if_active(
+                    make_cmd("q-1", "first", 1020),
+                    Some(logical.clone()),
+                    false
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            actor
+                .enqueue_main_chat_if_active(
+                    make_cmd("q-2", "second", 1030),
+                    Some(logical.clone()),
+                    false
+                )
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. User stops active turn -> MUST transition to (Idle, PausedAfterStop) preserving BOTH items!
+        let stopped = actor
+            .finalize_and_advance(FinalizeAndAdvanceCmd {
+                scope: "ws-r46".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                owner_epoch: "epoch-1".into(),
+                claim_owner: "main_chat:epoch-1".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1040,
+                max_batch: 1,
+                disposition: FinalizeTurnDisposition::StoppedByUser,
+            })
+            .unwrap();
+        let FinalizeAndAdvanceOutcome::Idle { slot, .. } = stopped else {
+            panic!("StoppedByUser with queued items MUST pause in Idle, got {stopped:?}");
+        };
+        assert_eq!(slot.slot_phase, ExecutionSlotPhase::Idle);
+        assert_eq!(slot.drain_policy, QueueDrainPolicy::PausedAfterStop);
+        let snap = actor
+            .read_projected_slot_snapshot("ws-r46", DeliveryTargetKind::MainChat, &logical)
+            .unwrap();
+        assert_eq!(snap.items.len(), 2);
+
+        // 3. Promote q-2 via SendNow (Priority 1 >= 1000) & ResumeQueue -> q-2 MUST run before q-1!
+        let _ = actor
+            .apply_queue_action(QueueActionCmd {
+                scope: "ws-r46".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                claim_owner: "main_chat:epoch-1".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1050,
+                action: QueueActionKind::SendNow {
+                    delivery_id: "q-2".into(),
+                    expected_version: 1,
+                    interrupt_current: false,
+                },
+            })
+            .unwrap();
+        let _ = actor
+            .apply_queue_action(QueueActionCmd {
+                scope: "ws-r46".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                claim_owner: "main_chat:epoch-1".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1060,
+                action: QueueActionKind::ResumeQueue,
+            })
+            .unwrap();
+        let advanced = actor
+            .finalize_and_advance(FinalizeAndAdvanceCmd {
+                scope: "ws-r46".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                owner_epoch: "epoch-1".into(),
+                claim_owner: "main_chat:epoch-1".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1070,
+                max_batch: 1,
+                disposition: FinalizeTurnDisposition::Completed,
+            })
+            .unwrap();
+        let FinalizeAndAdvanceOutcome::ClaimedNextUser { slot, claimed, .. } = advanced else {
+            panic!("ResumeQueue + finalize_and_advance MUST claim q-2, got {advanced:?}");
+        };
+        assert_eq!(slot.slot_phase, ExecutionSlotPhase::Preparing);
+        assert_eq!(slot.drain_policy, QueueDrainPolicy::Auto);
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].delivery_id, "q-2");
+        assert!(claimed[0].priority_rank >= 1000);
+
+        // 4. Mark q-2 delivered; finish turn with Completed -> automatically claims q-1 (FIFO)!
+        actor
+            .mark_deliveries_delivered(
+                vec!["q-2".into()],
+                crate::matter::v11::DeliveryMode::QueuedForNextTurn,
+                None,
+                1080,
+            )
+            .unwrap();
+        let next = actor
+            .finalize_and_advance(FinalizeAndAdvanceCmd {
+                scope: "ws-r46".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                owner_epoch: "epoch-1".into(),
+                claim_owner: "main_chat:epoch-1".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1090,
+                max_batch: 1,
+                disposition: FinalizeTurnDisposition::Completed,
+            })
+            .unwrap();
+        let FinalizeAndAdvanceOutcome::ClaimedNextUser { claimed, .. } = next else {
+            panic!("Completed turn MUST auto-claim remaining q-1, got {next:?}");
+        };
+        assert_eq!(claimed[0].delivery_id, "q-1");
+
+        // 5. Mark q-1 delivered; finish turn -> cleanly Idle + Auto!
+        actor
+            .mark_deliveries_delivered(
+                vec!["q-1".into()],
+                crate::matter::v11::DeliveryMode::QueuedForNextTurn,
+                None,
+                1100,
+            )
+            .unwrap();
+        let done = actor
+            .finalize_and_advance(FinalizeAndAdvanceCmd {
+                scope: "ws-r46".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                owner_epoch: "epoch-1".into(),
+                claim_owner: "main_chat:epoch-1".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1110,
+                max_batch: 1,
+                disposition: FinalizeTurnDisposition::Completed,
+            })
+            .unwrap();
+        let FinalizeAndAdvanceOutcome::Idle { slot, .. } = done else {
+            panic!("Empty queue finish MUST transition to Idle, got {done:?}");
+        };
+        assert_eq!(slot.slot_phase, ExecutionSlotPhase::Idle);
+        assert_eq!(slot.drain_policy, QueueDrainPolicy::Auto);
+    }
+
+    #[test]
+    fn r46_startup_reconcile_heals_zombie_running_head_and_returns_stuck_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(dir.path()).unwrap();
+        let logical = k
+            .initialize_workspace(
+                Fence {
+                    workspace: "ws-heal",
+                    owner: "old-host",
+                    generation: 1,
+                    now: 1000,
+                },
+                60_000,
+                "bot-heal",
+            )
+            .unwrap();
+        drop(k);
+
+        let actor = actor_for(dir.path()).unwrap();
+        // Simulate pre-r46 r45h stuck state: head=running (from dead daemon) + 1 queued item.
+        actor
+            .sync_delivery_head(SyncHeadCmd {
+                scope: "ws-heal".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: Some(logical.clone()),
+                state: DeliveryHeadState::Running,
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                active_turn_id: Some("dead-tick".into()),
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: 1010,
+            })
+            .unwrap();
+        actor
+            .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
+                delivery_id: "qmsg-stuck-1".into(),
+                scope: "ws-heal".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: Some(logical.clone()),
+                sender_kind: DeliverySenderKind::User,
+                sender_ref: "owner:desktop".into(),
+                intent: DeliveryIntent::Followup,
+                body_text: "stuck while running".into(),
+                attachments_json: "[]".into(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                ack_unknown_risk: false,
+                interrupt_requested: false,
+                write_mode: false,
+                claim_owner: "old-host".into(),
+                claim_ttl_ms: 60_000,
+                now_ms: 1020,
+            })
+            .unwrap();
+
+        // Daemon boots with new owner_epoch -> reconcile heals zombie head & returns stuck target!
+        let targets = actor
+            .reconcile_startup_slots(Some("ws-heal".into()), "host-new-boot".into(), 5000)
+            .unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].target_id, logical);
+        assert_eq!(targets[0].queued_count, 1);
+        assert_eq!(targets[0].slot_phase, ExecutionSlotPhase::Idle);
+        assert_eq!(targets[0].drain_policy, QueueDrainPolicy::Auto);
+    }
+}

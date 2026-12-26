@@ -491,7 +491,9 @@ impl MatterKernelV10 {
         }
         if super::v11::has_v11_schema(&self.db)? {
             let mut qstmt = self.db.prepare(
-                "SELECT DISTINCT scope FROM worker_deliveries WHERE delivery_status IN ('queued','claimed')",
+                "SELECT DISTINCT scope FROM worker_deliveries WHERE delivery_status IN ('queued','claimed')
+                 UNION
+                 SELECT DISTINCT scope FROM worker_delivery_heads WHERE target_kind='main_chat' AND state IN ('running','stopping')",
             )?;
             let mut qrows = qstmt.query([])?;
             while let Some(row) = qrows.next()? {

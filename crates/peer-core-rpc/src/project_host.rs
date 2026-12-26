@@ -105,6 +105,44 @@ impl Default for HostRuntimeSettings {
     }
 }
 
+struct TickFinishSummary {
+    should_dispatch_reviews: bool,
+    ran_foreground_slot: bool,
+    conv_id: Option<String>,
+    disposition: Option<peer_store::matter::v11::FinalizeTurnDisposition>,
+    turn_still_active: bool,
+}
+
+impl ProjectHostRuntime {
+    async fn run_single_tick_post_guard(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        summary: &TickFinishSummary,
+    ) {
+        if !summary.ran_foreground_slot || summary.turn_still_active {
+            return;
+        }
+        let steer_interrupt = self.take_steer_interrupt(workspace_id);
+        let user_stopped = self.take_user_stopped(workspace_id);
+        let disposition = if steer_interrupt {
+            peer_store::matter::v11::FinalizeTurnDisposition::Completed
+        } else if user_stopped {
+            peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser
+        } else {
+            summary
+                .disposition
+                .clone()
+                .unwrap_or(peer_store::matter::v11::FinalizeTurnDisposition::Completed)
+        };
+        crate::worker_delivery_rpc::finalize_and_advance_main_chat(
+            self,
+            workspace_id,
+            summary.conv_id.as_deref(),
+            disposition,
+        );
+    }
+}
+
 struct ActiveTurnEntry {
     tick_id: uuid::Uuid,
     cancel: CancellationToken,
@@ -279,6 +317,10 @@ pub struct ProjectHostRuntime {
     heartbeat_paused_inputs: Mutex<HashSet<String>>,
     yielded_until: Mutex<HashMap<String, tokio::time::Instant>>,
     loop_cancel: Mutex<Option<CancellationToken>>,
+    owner_epoch: String,
+    user_stopped_workspaces: Mutex<HashSet<String>>,
+    steer_interrupt_workspaces: Mutex<HashSet<String>>,
+    reconciled_startup_slots: Mutex<HashSet<String>>,
     presence: presence::Presence,
     presence_observation: Mutex<()>,
     interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
@@ -391,6 +433,10 @@ impl ProjectHostRuntime {
             yielded_until: Mutex::new(HashMap::new()),
             webhook_sources,
             loop_cancel: Mutex::new(None),
+            owner_epoch: format!("host-{}-{}", std::process::id(), uuid::Uuid::new_v4()),
+            user_stopped_workspaces: Mutex::new(HashSet::new()),
+            steer_interrupt_workspaces: Mutex::new(HashSet::new()),
+            reconciled_startup_slots: Mutex::new(HashSet::new()),
             presence: presence::Presence::new(),
             presence_observation: Mutex::new(()),
             interaction_models: Mutex::new(None),
@@ -966,11 +1012,11 @@ impl ProjectHostRuntime {
         });
     }
 
-    pub(crate) fn is_main_chat_turn_active(
-        &self,
-        workspace_id: &str,
-        conversation_id: Option<&str>,
-    ) -> bool {
+    pub(crate) fn owner_epoch(&self) -> &str {
+        &self.owner_epoch
+    }
+
+    pub(crate) fn has_live_foreground_slot_in_memory(&self, workspace_id: &str) -> bool {
         if self
             .active_turns
             .lock()
@@ -978,7 +1024,42 @@ impl ProjectHostRuntime {
         {
             return true;
         }
-        if self.parked_turns.contains(workspace_id) {
+        self.parked_turns.contains(workspace_id)
+    }
+
+    pub(crate) fn take_user_stopped(&self, workspace_id: &str) -> bool {
+        self.user_stopped_workspaces
+            .lock()
+            .is_ok_and(|mut set| set.remove(workspace_id))
+    }
+
+    pub(crate) fn take_steer_interrupt(&self, workspace_id: &str) -> bool {
+        self.steer_interrupt_workspaces
+            .lock()
+            .is_ok_and(|mut set| set.remove(workspace_id))
+    }
+
+    pub(crate) fn notify_due_work_and_wake(self: &Arc<Self>, workspace_id: &str) {
+        self.due_work.notify_one();
+        self.wake_workspace(workspace_id);
+    }
+
+    pub(crate) fn reconcile_startup_slots_once(self: &Arc<Self>, workspace_id: &str) {
+        let first_time = self
+            .reconciled_startup_slots
+            .lock()
+            .is_ok_and(|mut set| set.insert(workspace_id.to_owned()));
+        if first_time {
+            crate::worker_delivery_rpc::reconcile_workspace_startup_slots(self, workspace_id);
+        }
+    }
+
+    pub(crate) fn is_main_chat_turn_active(
+        &self,
+        workspace_id: &str,
+        conversation_id: Option<&str>,
+    ) -> bool {
+        if self.has_live_foreground_slot_in_memory(workspace_id) {
             return true;
         }
         if self
@@ -1000,6 +1081,9 @@ impl ProjectHostRuntime {
     }
 
     pub(crate) fn stop_active_workspace_turn(&self, workspace_id: &str) {
+        if let Ok(mut set) = self.steer_interrupt_workspaces.lock() {
+            set.insert(workspace_id.to_owned());
+        }
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
         {
@@ -1209,9 +1293,74 @@ impl ProjectHostRuntime {
         crate::control::start_domains(self, &cancel);
         let (forwarder, rx) = activity::Forwarder::new();
         let producer = forwarder.clone();
+        let rt_activity = Arc::downgrade(self);
+        let observed_edges: Arc<
+            Mutex<HashMap<String, (String, peer_store::matter::v11::ExecutionSlotPhase, bool)>>,
+        > = Arc::new(Mutex::new(HashMap::new()));
         self.host
             .runner()
             .set_activity_listener(Some(Arc::new(move |activity, status| {
+                if let Some(rt) = rt_activity.upgrade() {
+                    let terminal = activity.finished_at.is_some()
+                        || matches!(
+                            activity.phase.as_str(),
+                            "done" | "error" | "stopped" | "disposed" | "cancelled" | "canceled"
+                        );
+                    let is_main_chat = !activity.workspace_id.is_empty()
+                        && !activity.conversation_id.is_empty()
+                        && !rt.host.is_candidate_review_active(
+                            &activity.workspace_id,
+                            &activity.conversation_id,
+                        );
+                    if is_main_chat {
+                        if terminal {
+                            if let Ok(mut map) = observed_edges.lock() {
+                                map.remove(&activity.workspace_id);
+                            }
+                        } else {
+                            let phase = if activity.phase == "awaiting_permission" {
+                                peer_store::matter::v11::ExecutionSlotPhase::AwaitingApproval
+                            } else {
+                                peer_store::matter::v11::ExecutionSlotPhase::StreamingOrTools
+                            };
+                            let has_text = !activity.reply_text.trim().is_empty();
+                            let edge = (activity.turn_id.clone(), phase, has_text);
+                            let changed = observed_edges.lock().is_ok_and(|mut map| {
+                                if map.get(&activity.workspace_id) == Some(&edge) {
+                                    false
+                                } else {
+                                    map.insert(activity.workspace_id.clone(), edge);
+                                    true
+                                }
+                            });
+                            if changed {
+                                let rt_edge = Arc::clone(&rt);
+                                let ws = activity.workspace_id.clone();
+                                let cid = activity.conversation_id.clone();
+                                let tid = activity.turn_id.clone();
+                                rt.spawner.spawn_send(async move {
+                                    if has_text {
+                                        crate::worker_delivery_rpc::mark_main_chat_visible_text(
+                                            &rt_edge,
+                                            &ws,
+                                            &cid,
+                                            Some(tid),
+                                        );
+                                    } else {
+                                        crate::worker_delivery_rpc::sync_main_chat_slot(
+                                            &rt_edge,
+                                            &ws,
+                                            &cid,
+                                            phase,
+                                            Some(tid),
+                                            Some(false),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
                 producer.submit(activity, status)
             })));
         self.spawner
@@ -1353,6 +1502,7 @@ impl ProjectHostRuntime {
                 in_flight.push(async move {
                     if rt.ensure_workspace_ready(&ws_id, &cancel).await {
                         rt.host.settle_worker_matter_async(&ws_id, &cancel).await;
+                        rt.reconcile_startup_slots_once(&ws_id);
                         rt.due_work.notify_one();
                         if rt.has_pending_wake(&ws_id) {
                             rt.wake_workspace(&ws_id);
@@ -1589,6 +1739,7 @@ impl ProjectHostRuntime {
                 if due.contains(&ws_id) && self.ensure_workspace_ready(&ws_id, &cancel).await {
                     self.emit_changed(vec![ws_id.clone()]);
                     self.host.settle_worker_matter_async(&ws_id, &cancel).await;
+                    self.reconcile_startup_slots_once(&ws_id);
                     self.due_work.notify_one();
                     if self.has_pending_wake(&ws_id) {
                         self.wake_workspace_from_heartbeat(&ws_id);
@@ -1779,6 +1930,7 @@ impl ProjectHostRuntime {
         self.host.preempt_active_wake(workspace_id);
         self.host
             .preempt_candidate_reviews_for_pending_inputs(workspace_id);
+        self.due_work.notify_one();
         self.wake_workspace(workspace_id);
     }
 
@@ -1929,10 +2081,15 @@ impl ProjectHostRuntime {
         {
             self.due_work.notify_one();
         }
-        let should_dispatch_reviews = self
+        let summary = self
             .run_single_tick_locked(workspace_id, loop_cancel, wake_generation)
             .await;
-        if should_dispatch_reviews && !loop_cancel.is_cancelled() && self.is_enabled() {
+        // ADR 176 §3.2: execute atomic `FinalizeAndAdvance` strictly AFTER
+        // `ActiveTurnGuard` (`active_turns`) and `ForegroundSlice` (`workspace_lock`)
+        // have dropped so the finishing turn can never self-deadlock its own drain!
+        self.run_single_tick_post_guard(workspace_id, &summary)
+            .await;
+        if summary.should_dispatch_reviews && !loop_cancel.is_cancelled() && self.is_enabled() {
             self.due_work.notify_one();
         }
     }
@@ -1942,21 +2099,33 @@ impl ProjectHostRuntime {
         workspace_id: &str,
         loop_cancel: &CancellationToken,
         wake_generation: Option<u64>,
-    ) -> bool {
+    ) -> TickFinishSummary {
+        let skipped = |should_dispatch_reviews: bool, conv_id: Option<String>| TickFinishSummary {
+            should_dispatch_reviews,
+            ran_foreground_slot: false,
+            conv_id,
+            disposition: None,
+            turn_still_active: false,
+        };
         let Some(profile) = self
             .host
             .profiles()
             .read(workspace_id)
             .filter(BotProfile::is_active)
         else {
-            return false;
+            return skipped(false, None);
         };
         let Ok(logical) = self.host.logical_main(&profile) else {
-            return false;
+            return skipped(false, None);
         };
         let conv_id = Some(logical);
         if loop_cancel.is_cancelled() || !self.is_enabled() {
-            return false;
+            crate::worker_delivery_rpc::clear_aborted_preparing_slot(
+                self,
+                workspace_id,
+                conv_id.as_deref(),
+            );
+            return skipped(false, conv_id);
         }
 
         let lock = self.workspace_lock(workspace_id);
@@ -1972,7 +2141,12 @@ impl ProjectHostRuntime {
         ));
 
         if !self.is_enabled() || loop_cancel.is_cancelled() {
-            return false;
+            crate::worker_delivery_rpc::clear_aborted_preparing_slot(
+                self,
+                workspace_id,
+                conv_id.as_deref(),
+            );
+            return skipped(false, conv_id);
         }
         // Prepare durable question targets before idle admission and settle wakes
         // that outlived a failed turn, even on a cold start with no inbox input.
@@ -2001,11 +2175,21 @@ impl ProjectHostRuntime {
             self.emit_changed(vec![workspace_id.to_owned()]);
         }
         if self.is_paused_after_failure(workspace_id) {
-            return false;
+            crate::worker_delivery_rpc::clear_aborted_preparing_slot(
+                self,
+                workspace_id,
+                conv_id.as_deref(),
+            );
+            return skipped(false, conv_id);
         }
         if !self.ensure_workspace_ready(workspace_id, loop_cancel).await {
+            crate::worker_delivery_rpc::clear_aborted_preparing_slot(
+                self,
+                workspace_id,
+                conv_id.as_deref(),
+            );
             self.emit_changed(vec![workspace_id.to_owned()]);
-            return false;
+            return skipped(false, conv_id);
         }
         // Reconcile durable Matter receipts before provider admission. A
         // recovered reply can produce its card even with no model available.
@@ -2022,8 +2206,17 @@ impl ProjectHostRuntime {
                 .iter()
                 .any(|s| s.status == "queued")
         {
-            return true;
+            crate::worker_delivery_rpc::clear_aborted_preparing_slot(
+                self,
+                workspace_id,
+                conv_id.as_deref(),
+            );
+            return skipped(true, conv_id);
         }
+
+        // Fresh foreground turn starting: clear any stale prior stop/steer markers.
+        let _ = self.take_user_stopped(workspace_id);
+        let _ = self.take_steer_interrupt(workspace_id);
 
         let turn_cancel = loop_cancel.child_token();
         if let Ok(mut turns) = self.active_turns.lock() {
@@ -2037,12 +2230,13 @@ impl ProjectHostRuntime {
             );
         }
         if let Some(cid) = conv_id.as_deref() {
-            crate::worker_delivery_rpc::sync_main_chat_head(
+            crate::worker_delivery_rpc::sync_main_chat_slot(
                 self,
                 workspace_id,
                 cid,
-                peer_store::matter::v11::DeliveryHeadState::Running,
+                peer_store::matter::v11::ExecutionSlotPhase::Preparing,
                 Some(format!("tick-{tick_id}")),
+                Some(false),
             );
         }
         let _turn_guard = ActiveTurnGuard {
@@ -2054,7 +2248,15 @@ impl ProjectHostRuntime {
         self.presence.invalidate([workspace_id.to_owned()]);
         let model_result = tokio::select! {
             biased;
-            _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
+            _ = turn_cancel.cancelled() => {
+                return TickFinishSummary {
+                    should_dispatch_reviews: !loop_cancel.is_cancelled(),
+                    ran_foreground_slot: true,
+                    conv_id,
+                    disposition: Some(peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser),
+                    turn_still_active: false,
+                };
+            }
             result = tokio::time::timeout(
                 MODEL_PREPARATION_TIMEOUT,
                 self.prepare_direct_model(workspace_id,conv_id.as_deref(),&turn_cancel),
@@ -2093,14 +2295,31 @@ impl ProjectHostRuntime {
                     }
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 }
-                return true;
+                return TickFinishSummary {
+                    should_dispatch_reviews: true,
+                    ran_foreground_slot: true,
+                    conv_id,
+                    disposition: Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                        code: code.to_owned(),
+                        pause_queue: true,
+                    }),
+                    turn_still_active: false,
+                };
             }
         };
 
         let (worker_sel, verifier_model) = if let Some(bot_model) = bot_model.as_ref() {
             tokio::select! {
                 biased;
-                _ = turn_cancel.cancelled() => return !loop_cancel.is_cancelled(),
+                _ = turn_cancel.cancelled() => {
+                    return TickFinishSummary {
+                        should_dispatch_reviews: !loop_cancel.is_cancelled(),
+                        ran_foreground_slot: true,
+                        conv_id,
+                        disposition: Some(peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser),
+                        turn_still_active: false,
+                    };
+                }
                 result = tokio::time::timeout(MODEL_PREPARATION_TIMEOUT, async {
                     let worker = self.worker_selection_json(workspace_id, &turn_cancel).await;
                     let profile = self.host.profiles().read(workspace_id);
@@ -2119,7 +2338,16 @@ impl ProjectHostRuntime {
                             let _ = self.host.defer_coordination_after_model_failure(workspace_id,conv_id.as_deref(),"MODEL_PREPARATION_TIMEOUT");
                         }
                         self.pause_after_failure(workspace_id);
-                        return true;
+                        return TickFinishSummary {
+                            should_dispatch_reviews: true,
+                            ran_foreground_slot: true,
+                            conv_id,
+                            disposition: Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                                code: "MODEL_PREPARATION_TIMEOUT".to_owned(),
+                                pause_queue: true,
+                            }),
+                            turn_still_active: false,
+                        };
                     }
                 },
             }
@@ -2128,6 +2356,8 @@ impl ProjectHostRuntime {
         };
         // The serialized workspace pump owns one stop token for the whole chain.
         // External wakes cannot replace it or run a concurrent slice.
+        let mut last_disposition;
+        let mut last_turn_still_active;
         loop {
             let had_failure_hold = self.host.failure_hold(workspace_id).is_some();
             let inbox_cursor = self.host.inbox().read_cursor(workspace_id).seq;
@@ -2156,13 +2386,15 @@ impl ProjectHostRuntime {
             {
                 entry.yielded_activity = self.host.runner().activity_for(workspace_id);
             }
-            self.publish_tick_result(
+            let (disp, still_active) = self.publish_tick_result(
                 workspace_id,
                 conv_id.as_deref(),
                 (had_failure_hold, inbox_cursor),
                 &turn_cancel,
                 tick_res,
             );
+            last_disposition = disp;
+            last_turn_still_active = still_active;
             if !resume || loop_cancel.is_cancelled() {
                 break;
             }
@@ -2173,7 +2405,13 @@ impl ProjectHostRuntime {
                 break;
             }
         }
-        true
+        TickFinishSummary {
+            should_dispatch_reviews: true,
+            ran_foreground_slot: true,
+            conv_id,
+            disposition: last_disposition,
+            turn_still_active: last_turn_still_active,
+        }
     }
 
     fn pause_after_failure(&self, workspace_id: &str) {
@@ -2192,6 +2430,9 @@ impl ProjectHostRuntime {
             peer_project_agent::ForegroundTickReport,
             peer_project_agent::ProjectError,
         >,
+    ) -> (
+        Option<peer_store::matter::v11::FinalizeTurnDisposition>,
+        bool,
     ) {
         match tick_res {
             Ok(report) => {
@@ -2201,6 +2442,10 @@ impl ProjectHostRuntime {
                         peer_project_agent::TurnEndKind::Failed { .. }
                             | peer_project_agent::TurnEndKind::CircuitOpen
                     )
+                );
+                let ended_by_user_stop = matches!(
+                    report.last_turn.as_ref().map(|t| &t.end),
+                    Some(peer_project_agent::TurnEndKind::UserStopped)
                 );
                 let held = report
                     .last_turn
@@ -2228,12 +2473,14 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
+                let mut paused_on_failure = false;
                 if ended_in_failure
                     && self.host.inputs().has_pending(workspace_id)
                     && !held
                     && !delivery_retry_scheduled
                     && !report.continue_user_inputs
                 {
+                    paused_on_failure = true;
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
                         paused.insert(workspace_id.to_owned());
                     }
@@ -2255,25 +2502,25 @@ impl ProjectHostRuntime {
                         self.spawn_worker_session(workspace_id, sid);
                     }
                 }
+                let turn_yielded = matches!(
+                    report.last_turn.as_ref().map(|t| &t.end),
+                    Some(peer_project_agent::TurnEndKind::Yielded)
+                );
+                let turn_still_active = turn_yielded
+                    || self.parked_turns.contains(workspace_id)
+                    || peer_store::matter::v10::actor_for(&self.data_home)
+                        .ok()
+                        .and_then(|actor| {
+                            actor
+                                .has_active_foreground_attempt(workspace_id, conv_id)
+                                .ok()
+                        })
+                        .unwrap_or(false);
                 if report.inputs_consumed > 0
                     || report.bot_turns_run > 0
                     || report.wake_turns_run > 0
                     || !report.promoted_session_ids.is_empty()
                 {
-                    let turn_yielded = matches!(
-                        report.last_turn.as_ref().map(|t| &t.end),
-                        Some(peer_project_agent::TurnEndKind::Yielded)
-                    );
-                    let turn_still_active = turn_yielded
-                        || self.parked_turns.contains(workspace_id)
-                        || peer_store::matter::v10::actor_for(&self.data_home)
-                            .ok()
-                            .and_then(|actor| {
-                                actor
-                                    .has_active_foreground_attempt(workspace_id, conv_id)
-                                    .ok()
-                            })
-                            .unwrap_or(false);
                     if !turn_still_active {
                         let _ = self
                             .orphan_changes
@@ -2281,20 +2528,31 @@ impl ProjectHostRuntime {
                     }
                     self.emit_conversation_changed(workspace_id, conv_id);
                     self.emit_changed(vec![workspace_id.to_owned()]);
-                    // NEVER settle `worker_delivery_heads` or drain the next queued
-                    // MainChat delivery on a mid-turn `Yielded` slice, parked approval,
-                    // or while an active foreground attempt is still running!
-                    if !turn_still_active {
-                        crate::worker_delivery_rpc::drain_next_main_chat_queued_delivery(
-                            self,
-                            workspace_id,
-                            conv_id,
-                        );
-                    }
                 } else if inbox_advanced {
                     // Policy-settlement events can be reconciled without a Bot response.
                     self.emit_changed(vec![workspace_id.to_owned()]);
                 }
+                let disposition = if ended_by_user_stop || turn_cancel.is_cancelled() {
+                    peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser
+                } else if let Some(peer_project_agent::TurnEndKind::Failed { code }) =
+                    report.last_turn.as_ref().map(|t| &t.end)
+                {
+                    peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                        code: code.clone(),
+                        pause_queue: held || paused_on_failure,
+                    }
+                } else if matches!(
+                    report.last_turn.as_ref().map(|t| &t.end),
+                    Some(peer_project_agent::TurnEndKind::CircuitOpen)
+                ) {
+                    peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                        code: "CIRCUIT_OPEN".to_owned(),
+                        pause_queue: true,
+                    }
+                } else {
+                    peer_store::matter::v11::FinalizeTurnDisposition::Completed
+                };
+                (Some(disposition), turn_still_active)
             }
             Err(err) => {
                 if self.host.holds_lease(workspace_id) {
@@ -2314,18 +2572,42 @@ impl ProjectHostRuntime {
                         self.spawn_worker_session(workspace_id, &session);
                     }
                 }
+                let turn_still_active = self.parked_turns.contains(workspace_id)
+                    || peer_store::matter::v10::actor_for(&self.data_home)
+                        .ok()
+                        .and_then(|actor| {
+                            actor
+                                .has_active_foreground_attempt(workspace_id, conv_id)
+                                .ok()
+                        })
+                        .unwrap_or(false);
                 if account_admission_code(err.code).is_some() {
                     // The input host owns backoff and the single thread-scoped receipt.
                     self.clear_delivery_blocker(workspace_id, &[InputDeliveryStage::Execution]);
                     self.emit_conversation_changed(workspace_id, None);
                     self.emit_changed(vec![workspace_id.to_owned()]);
-                    return;
+                    return (
+                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                            code: err.code.to_owned(),
+                            pause_queue: true,
+                        }),
+                        turn_still_active,
+                    );
                 }
                 self.emit_changed(vec![workspace_id.to_owned()]);
                 stderr_line(format_args!(
                     "project-host tick failed for {workspace_id}: {}",
                     err.code
                 ));
+                let disposition = if turn_cancel.is_cancelled() {
+                    peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser
+                } else {
+                    peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                        code: err.code.to_owned(),
+                        pause_queue: false,
+                    }
+                };
+                (Some(disposition), turn_still_active)
             }
         }
     }
@@ -3103,34 +3385,61 @@ impl ProjectHostRuntime {
         json!({})
     }
 
+    fn mark_main_chat_stopping(&self, workspace_id: &str, turn_id: &str) {
+        if let Ok(mut set) = self.user_stopped_workspaces.lock() {
+            set.insert(workspace_id.to_owned());
+        }
+        let conv_id =
+            crate::worker_delivery_rpc::resolve_main_chat_conversation_id(self, workspace_id, None);
+        crate::worker_delivery_rpc::sync_main_chat_slot(
+            self,
+            workspace_id,
+            &conv_id,
+            peer_store::matter::v11::ExecutionSlotPhase::Stopping,
+            Some(turn_id.to_owned()),
+            None,
+        );
+    }
+
     pub fn stop_turn(&self, workspace_id: &str, turn_id: &str) -> Value {
         if !self.host.holds_lease(workspace_id) {
             return json!({ "ok": false, "code": "HOST_OFFLINE" });
         }
         if self.parked_turns.cancel_turn(workspace_id, turn_id) {
+            self.mark_main_chat_stopping(workspace_id, turn_id);
             return json!({ "ok": true, "turnId": turn_id, "stopping": true });
         }
         if self.host.cancel_scoped_turn(workspace_id, turn_id)
             || self.host.stop_logical_input(workspace_id, turn_id)
         {
+            self.mark_main_chat_stopping(workspace_id, turn_id);
             return json!({"ok":true,"turnId":turn_id,"stopping":true});
         }
         let matched_turn = self.host.runner().activity_for_turn(workspace_id, turn_id);
         if let Ok(turns) = self.active_turns.lock()
             && let Some(entry) = turns.get(workspace_id)
-            && let Some(active) =
-                matched_turn.or_else(|| self.host.runner().activity_for(workspace_id))
-            && active.finished_at.is_none()
-            && !self
-                .host
-                .is_candidate_review_active(workspace_id, &active.conversation_id)
-            && (active.turn_id == turn_id
-                || entry.yielded_activity.as_ref().is_some_and(|yielded| {
-                    yielded.turn_id == turn_id && yielded.work_id == active.work_id
-                }))
         {
-            entry.cancel.cancel();
-            return json!({ "ok": true, "turnId": turn_id, "stopping": true });
+            let matches_activity = matched_turn
+                .or_else(|| self.host.runner().activity_for(workspace_id))
+                .is_some_and(|active| {
+                    active.finished_at.is_none()
+                        && !self
+                            .host
+                            .is_candidate_review_active(workspace_id, &active.conversation_id)
+                        && (active.turn_id == turn_id
+                            || entry.yielded_activity.as_ref().is_some_and(|yielded| {
+                                yielded.turn_id == turn_id && yielded.work_id == active.work_id
+                            }))
+                });
+            let matches_preparing = turn_id == format!("tick-{}", entry.tick_id)
+                || turn_id == "preparing"
+                || turn_id.starts_with("input-");
+            if matches_activity || matches_preparing {
+                entry.cancel.cancel();
+                drop(turns);
+                self.mark_main_chat_stopping(workspace_id, turn_id);
+                return json!({ "ok": true, "turnId": turn_id, "stopping": true });
+            }
         }
         json!({ "ok": false, "code": "STALE_TURN" })
     }
@@ -4266,6 +4575,9 @@ pub(crate) use handoff_recovery_tests::fixture::seed_injected_model;
 
 #[cfg(test)]
 mod autonomous_progression_tests;
+
+#[cfg(test)]
+mod r46_scheduler_tests;
 
 #[cfg(test)]
 #[path = "../../peer-project-agent/tests/support/logical_fixture.rs"]

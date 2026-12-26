@@ -9,17 +9,18 @@
 use super::delivery_resume;
 use super::*;
 use peer_contract::worker_delivery::{
-    QueueActionRequest, QueueActionResponse, QueueListRequest, QueueListResponse,
-    QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryIntent,
-    WorkerDeliveryOutcomeKind, WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest,
-    WorkerSendResponse,
+    BackgroundCoordSummaryWire, ExecutionSlotPhaseWire, QueueActionRequest, QueueActionResponse,
+    QueueDrainPolicyWire, QueueListRequest, QueueListResponse, QueuedAttachmentMeta,
+    QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryOutcomeKind,
+    WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
 };
 use peer_runtime::harness::worker::WorkerSteerCommand;
 use peer_store::matter::v10::actor_for;
 use peer_store::matter::v11::{
-    DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
-    DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, QueueActionCmd,
-    QueueActionKind, QueueActionOutcome, SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow,
+    BackgroundCoordSummary, DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode,
+    DeliverySenderKind, DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome,
+    ExecutionSlotPhase, QueueActionCmd, QueueActionKind, QueueActionOutcome, QueueDrainPolicy,
+    SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -109,6 +110,33 @@ pub fn unmap_engine_kind(k: DeliveryEngineKind) -> WorkerDeliveryEngineKind {
         DeliveryEngineKind::Codex => WorkerDeliveryEngineKind::Codex,
         DeliveryEngineKind::ClaudeCode => WorkerDeliveryEngineKind::ClaudeCode,
         DeliveryEngineKind::Acp => WorkerDeliveryEngineKind::Acp,
+    }
+}
+
+pub fn unmap_slot_phase(p: ExecutionSlotPhase) -> ExecutionSlotPhaseWire {
+    match p {
+        ExecutionSlotPhase::Idle => ExecutionSlotPhaseWire::Idle,
+        ExecutionSlotPhase::Preparing => ExecutionSlotPhaseWire::Preparing,
+        ExecutionSlotPhase::StreamingOrTools => ExecutionSlotPhaseWire::StreamingOrTools,
+        ExecutionSlotPhase::AwaitingApproval => ExecutionSlotPhaseWire::AwaitingApproval,
+        ExecutionSlotPhase::Stopping => ExecutionSlotPhaseWire::Stopping,
+        ExecutionSlotPhase::RecoveryBlocked => ExecutionSlotPhaseWire::RecoveryBlocked,
+    }
+}
+
+pub fn unmap_drain_policy(p: QueueDrainPolicy) -> QueueDrainPolicyWire {
+    match p {
+        QueueDrainPolicy::Auto => QueueDrainPolicyWire::Auto,
+        QueueDrainPolicy::PausedAfterStop => QueueDrainPolicyWire::PausedAfterStop,
+        QueueDrainPolicy::PausedAfterFailure => QueueDrainPolicyWire::PausedAfterFailure,
+    }
+}
+
+pub fn unmap_background_summary(b: BackgroundCoordSummary) -> BackgroundCoordSummaryWire {
+    BackgroundCoordSummaryWire {
+        active_workers: b.active_workers,
+        ready_wakes: b.ready_wakes,
+        pending_user_gates: b.pending_user_gates,
     }
 }
 
@@ -610,10 +638,13 @@ impl SessionSupervisor {
         let actor = actor_for(&self.data_home)
             .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
         let target_kind = map_target_kind(req.target_kind);
-        let (head, rows) = actor
-            .list_queued_deliveries(&req.workspace_id, target_kind, &req.target_id)
+        let snap = actor
+            .read_projected_slot_snapshot(&req.workspace_id, target_kind, &req.target_id)
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
-        let items = rows
+        let head = snap.head;
+        let slot = snap.slot;
+        let items = snap
+            .items
             .iter()
             .map(|r| row_to_queued_item(r, head.as_ref()))
             .collect();
@@ -639,6 +670,13 @@ impl SessionSupervisor {
                 .map_or_else(|| "idle".into(), |h| h.state.as_str().to_owned()),
             current_epoch: head.as_ref().map_or(0, |h| h.current_epoch.max(0) as u64),
             items,
+            slot_phase: Some(unmap_slot_phase(slot.slot_phase)),
+            active_turn_id: slot.active_turn_id,
+            has_visible_text: Some(slot.has_visible_text),
+            drain_policy: Some(unmap_drain_policy(slot.drain_policy)),
+            drain_pause_reason: slot.pause_reason,
+            state_revision: Some(slot.state_revision.max(0) as u64),
+            background: Some(unmap_background_summary(snap.background)),
         })
     }
 
@@ -701,6 +739,7 @@ impl SessionSupervisor {
                     .ok_or_else(|| ProjectError::code("invalid_input"))?,
                 expected_version: req.expected_version.unwrap_or(1) as i64,
             },
+            WorkerQueueActionKind::ResumeQueue => QueueActionKind::ResumeQueue,
         };
 
         let res = actor
@@ -715,10 +754,13 @@ impl SessionSupervisor {
             })
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
 
-        let (head_after, remaining_rows) = actor
-            .list_queued_deliveries(&req.workspace_id, target_kind, &req.target_id)
+        let snap_after = actor
+            .read_projected_slot_snapshot(&req.workspace_id, target_kind, &req.target_id)
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
-        let items: Vec<QueuedMessageItem> = remaining_rows
+        let head_after = snap_after.head;
+        let slot_after = snap_after.slot;
+        let items: Vec<QueuedMessageItem> = snap_after
+            .items
             .iter()
             .map(|r| row_to_queued_item(r, head_after.as_ref()))
             .collect();
@@ -779,6 +821,8 @@ impl SessionSupervisor {
                     restored_attachments,
                     remaining_count: remaining_count as u32,
                     items,
+                    drain_policy: Some(unmap_drain_policy(slot_after.drain_policy)),
+                    state_revision: Some(slot_after.state_revision.max(0) as u64),
                     ..Default::default()
                 })
             }

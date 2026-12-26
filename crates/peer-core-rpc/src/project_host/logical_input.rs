@@ -17,6 +17,8 @@ struct Turn {
     epoch: String,
     a: db::ClaimedTurnAttempt,
     interrupted: Option<usize>,
+    disposition: Option<peer_store::matter::v11::FinalizeTurnDisposition>,
+    turn_still_active: bool,
 }
 type Outcome = Result<Option<String>, Option<FailureFacts>>;
 impl Turn {
@@ -71,6 +73,15 @@ impl Turn {
         )
         .map_err(|_| Cause::AdmissionDenied)?;
         self.a.version += 1;
+        drop(k);
+        crate::worker_delivery_rpc::sync_main_chat_slot(
+            &self.rt,
+            &self.item.workspace_id,
+            &self.item.key,
+            peer_store::matter::v11::ExecutionSlotPhase::Preparing,
+            Some(turn.to_owned()),
+            Some(false),
+        );
         Ok(input)
     }
     async fn execute(&mut self, input: db::ClaimedInput, cancel: &CancellationToken) -> Outcome {
@@ -162,6 +173,36 @@ impl Turn {
                 self.rt
                     .promote_and_spawn_queued_workers(&self.item.workspace_id);
             }
+            match &result.end {
+                TurnEndKind::Yielded => {
+                    self.turn_still_active = true;
+                }
+                TurnEndKind::UserStopped => {
+                    self.disposition =
+                        Some(peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser);
+                }
+                TurnEndKind::Failed { code } => {
+                    self.disposition =
+                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                            code: code.clone(),
+                            pause_queue: result.has_thread_failure_hold(),
+                        });
+                }
+                TurnEndKind::CircuitOpen => {
+                    self.disposition =
+                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                            code: "CIRCUIT_OPEN".to_owned(),
+                            pause_queue: true,
+                        });
+                }
+                TurnEndKind::ReplyCommitted { .. }
+                | TurnEndKind::QuietSettled { .. }
+                | TurnEndKind::AwaitingChildren { .. }
+                | TurnEndKind::Preempted => {
+                    self.disposition =
+                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Completed);
+                }
+            }
             // Non-Peer outcomes have already been fenced by run_logical_input.
             if checked.admission.binding.kind != RuntimeKind::Peer {
                 return Ok(None);
@@ -225,11 +266,14 @@ impl Turn {
             fence: self.fence(now),
             key: &key,
         };
+        let mut effect_unknown_code: Option<String> = None;
+        let mut failed_code: Option<String> = None;
         match outcome {
             Ok(None) => {}
             _ if let Some(version) =
                 k.sealed_attempt_version(op.fence, &self.item.key, &self.a)? =>
             {
+                effect_unknown_code = Some("effect_unknown".to_owned());
                 k.transition_attempt(
                     op,
                     &self.a.attempt_id,
@@ -241,6 +285,7 @@ impl Turn {
                 k.commit_turn_answer(op, &self.item.bot_id, &self.item.key, &self.a, &text)?;
             }
             Err(Some(f)) => {
+                failed_code = Some(format!("{:?}", f.cause));
                 let retry = f.default_retryable()
                     && !matches!(f.cause, Cause::ModelMismatch | Cause::BindingInvalid);
                 let failure = f
@@ -264,6 +309,7 @@ impl Turn {
                 )?;
             }
             _ => {
+                failed_code = Some("lost_execution".to_owned());
                 k.transition_attempt(
                     op,
                     &self.a.attempt_id,
@@ -272,9 +318,52 @@ impl Turn {
                 )?;
             }
         }
-        self.rt
-            .emit_conversation_changed(&self.item.workspace_id, Some(&self.item.key));
-        self.rt.emit_changed(vec![self.item.workspace_id]);
+        let ws = self.item.workspace_id.clone();
+        let logical = self.item.key.clone();
+        self.rt.emit_conversation_changed(&ws, Some(&logical));
+        self.rt.emit_changed(vec![ws.clone()]);
+
+        // ADR 176 §3.2: atomic `FinalizeAndAdvance` after every logical MainChat
+        // turn settles (all 4 engines: Peer Core, Codex, Claude Code, ACP).
+        let still_active = self.turn_still_active
+            || self.rt.parked_turns.contains(&ws)
+            || peer_store::matter::v10::actor_for(&self.rt.data_home)
+                .ok()
+                .and_then(|actor| {
+                    actor
+                        .has_active_foreground_attempt(&ws, Some(&logical))
+                        .ok()
+                })
+                .unwrap_or(false);
+        if !still_active {
+            let steer_interrupt = self.rt.take_steer_interrupt(&ws);
+            let user_stopped = self.rt.take_user_stopped(&ws);
+            let disposition = if steer_interrupt {
+                peer_store::matter::v11::FinalizeTurnDisposition::Completed
+            } else if let Some(code) = effect_unknown_code {
+                peer_store::matter::v11::FinalizeTurnDisposition::EffectUnknown { code }
+            } else if user_stopped {
+                peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser
+            } else if let Some(disp) = self.disposition {
+                disp
+            } else if let Some(code) = failed_code {
+                peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                    code,
+                    pause_queue: true,
+                }
+            } else {
+                peer_store::matter::v11::FinalizeTurnDisposition::Completed
+            };
+            let rt_adv = Arc::clone(&self.rt);
+            self.rt.spawner.spawn_send(async move {
+                crate::worker_delivery_rpc::finalize_and_advance_main_chat(
+                    &rt_adv,
+                    &ws,
+                    Some(&logical),
+                    disposition,
+                );
+            });
+        }
         Ok(())
     }
 }
@@ -338,6 +427,8 @@ pub(super) fn claim(
             Some(&head),
         )?
         .ok_or(Error::Conflict)?;
+    let _ = rt.take_user_stopped(&item.workspace_id);
+    let _ = rt.take_steer_interrupt(&item.workspace_id);
     let mut turn = Turn {
         _lease: rt
             .host
@@ -348,6 +439,8 @@ pub(super) fn claim(
         writer,
         epoch,
         interrupted: None,
+        disposition: None,
+        turn_still_active: false,
         a,
     };
     rt.emit_conversation_changed(&turn.item.workspace_id, Some(&turn.item.key));

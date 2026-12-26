@@ -793,6 +793,21 @@ impl MatterActor {
         self.write(Durability::Strong, move |conn| {
             let out = crate::matter::v11::enqueue_or_resume_delivery(conn, &cmd)
                 .map_err(ActorError::from_kernel)?;
+            if matches!(
+                out,
+                crate::matter::v11::EnqueueDeliveryOutcome::QueuedForNextTurn { .. }
+                    | crate::matter::v11::EnqueueDeliveryOutcome::QueuedTurnBoundary { .. }
+                    | crate::matter::v11::EnqueueDeliveryOutcome::SteerLiveTicket { .. }
+                    | crate::matter::v11::EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. }
+            ) {
+                let _ = crate::matter::v11::bump_slot_revision(
+                    conn,
+                    &cmd.scope,
+                    cmd.target_kind,
+                    &cmd.target_id,
+                    cmd.now_ms,
+                );
+            }
             Ok((out, false))
         })
     }
@@ -972,6 +987,111 @@ impl MatterActor {
             .map_err(ActorError::from_kernel);
         self.ro_pool.release(conn);
         res
+    }
+
+    /// ADR 176 lock-free CQRS read of the unified execution slot, queue, and
+    /// orthogonal background coordination summary.
+    pub fn read_projected_slot_snapshot(
+        &self,
+        scope: &str,
+        target_kind: crate::matter::v11::DeliveryTargetKind,
+        target_id: &str,
+    ) -> std::result::Result<crate::matter::v11::ProjectedSlotSnapshot, ActorError> {
+        let conn = self.ro_pool.acquire()?;
+        let res =
+            crate::matter::v11::read_projected_slot_snapshot(&conn, scope, target_kind, target_id)
+                .map_err(ActorError::from_kernel);
+        self.ro_pool.release(conn);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_slot_phase(
+        &self,
+        scope: String,
+        target_kind: crate::matter::v11::DeliveryTargetKind,
+        target_id: String,
+        phase: crate::matter::v11::ExecutionSlotPhase,
+        active_turn_id: Option<String>,
+        has_visible_text: Option<bool>,
+        drain_policy: Option<crate::matter::v11::QueueDrainPolicy>,
+        pause_reason: Option<Option<String>>,
+        owner_epoch: Option<String>,
+        engine_kind: crate::matter::v11::DeliveryEngineKind,
+        supports_mid_turn_steer: bool,
+        now_ms: i64,
+    ) -> std::result::Result<crate::matter::v11::WorkerSchedulerSlot, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let pause_ref = pause_reason.as_ref().map(|o| o.as_deref());
+            let slot = crate::matter::v11::set_slot_phase(
+                conn,
+                &scope,
+                target_kind,
+                &target_id,
+                phase,
+                active_turn_id.as_deref(),
+                has_visible_text,
+                drain_policy,
+                pause_ref,
+                owner_epoch.as_deref(),
+                engine_kind,
+                supports_mid_turn_steer,
+                now_ms,
+            )
+            .map_err(ActorError::from_kernel)?;
+            Ok((slot, false))
+        })
+    }
+
+    pub fn mark_slot_visible_text(
+        &self,
+        scope: String,
+        target_kind: crate::matter::v11::DeliveryTargetKind,
+        target_id: String,
+        turn_id: Option<String>,
+        now_ms: i64,
+    ) -> std::result::Result<Option<crate::matter::v11::WorkerSchedulerSlot>, ActorError> {
+        self.write(Durability::Transient, move |conn| {
+            let slot = crate::matter::v11::mark_slot_visible_text(
+                conn,
+                &scope,
+                target_kind,
+                &target_id,
+                turn_id.as_deref(),
+                now_ms,
+            )
+            .map_err(ActorError::from_kernel)?;
+            Ok((slot, false))
+        })
+    }
+
+    pub fn finalize_and_advance(
+        &self,
+        cmd: crate::matter::v11::FinalizeAndAdvanceCmd,
+    ) -> std::result::Result<crate::matter::v11::FinalizeAndAdvanceOutcome, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let out = crate::matter::v11::finalize_and_advance(conn, &cmd)
+                .map_err(ActorError::from_kernel)?;
+            Ok((out, false))
+        })
+    }
+
+    pub fn reconcile_startup_slots(
+        &self,
+        scope_filter: Option<String>,
+        current_owner_epoch: String,
+        now_ms: i64,
+    ) -> std::result::Result<Vec<crate::matter::v11::StartupReconcileTarget>, ActorError> {
+        self.write(Durability::Strong, move |conn| {
+            let targets = crate::matter::v11::reconcile_startup_slots(
+                conn,
+                scope_filter.as_deref(),
+                &current_owner_epoch,
+                now_ms,
+            )
+            .map_err(ActorError::from_kernel)?;
+            Ok((targets, false))
+        })
     }
 
     /// Submit a raw lease heartbeat update directly against normalized tables

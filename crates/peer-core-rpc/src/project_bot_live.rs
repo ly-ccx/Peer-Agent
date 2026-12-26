@@ -1191,6 +1191,21 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             || (!ctx.project_host.is_yield_cooled_down(workspace_id)
                 && host.leases_status_readonly(workspace_id).is_none()))
     {
+        if matter_id.is_none() && answer_to.is_none() {
+            let conv_key = crate::worker_delivery_rpc::resolve_main_chat_conversation_id(
+                &ctx.project_host,
+                workspace_id,
+                conversation_id,
+            );
+            crate::worker_delivery_rpc::sync_main_chat_slot(
+                &ctx.project_host,
+                workspace_id,
+                &conv_key,
+                peer_store::matter::v11::ExecutionSlotPhase::Preparing,
+                Some(format!("input-{input_id}")),
+                Some(false),
+            );
+        }
         ctx.project_host
             .commit_pending_foreground_timeline(workspace_id);
         ctx.project_host.wake_workspace_for_user_input(workspace_id);

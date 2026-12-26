@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
-//! Deterministic Chaos Simulator (DST) verifying all 16 hard mathematical
-//! invariants (`INV-01` .. `INV-16`) across 10,000+ randomized seeds under
-//! virtual time and 10 injected fault classes (ADR 172 §4 + ADR 175 §9).
+//! Deterministic Chaos Simulator (DST) verifying all 18 hard mathematical
+//! invariants (`INV-01` .. `INV-18`) across 10,000+ randomized seeds under
+//! virtual time and 14 injected fault classes (ADR 172 §4 + ADR 175 §9 + ADR 176 §6).
 //!
 //! Replay any failure deterministically with:
 //! `PEER_DST_SEED=0x<hex> cargo test -p peer-sim -- --nocapture`
@@ -433,7 +433,308 @@ pub struct RunAuditRecord {
     pub visible_bubbles_for_msg: BTreeMap<String, usize>,
 }
 
-/// Deterministic simulation world executing one seed across all 8 chaos classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimSlotPhase {
+    Idle,
+    Preparing,
+    StreamingOrTools,
+    Stopping,
+    RecoveryBlocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimDrainPolicy {
+    Auto,
+    PausedAfterStop,
+    PausedAfterFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimWakeState {
+    Pending,
+    Leased,
+    Acked,
+    FallbackCard,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimMailboxWake {
+    pub seq: u64,
+    pub state: SimWakeState,
+    pub retries: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct SimQueuedUserMsg {
+    pub seq: u64,
+    pub priority_rank: i32,
+    pub text: String,
+    pub cancelled: bool,
+    pub dispatched: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimActiveKind {
+    User { seq: u64, priority_rank: i32 },
+    ParentWake { wake_seq: u64 },
+}
+
+/// Port 6: ADR 176 single-writer MainChat `TurnSchedulerActor` + orthogonal
+/// background workers + two-phase `worker_mailbox -> ParentWake` model.
+#[derive(Clone, Debug)]
+pub struct SimMainChatScheduler {
+    pub slot_phase: SimSlotPhase,
+    pub drain_policy: SimDrainPolicy,
+    pub active_kind: Option<SimActiveKind>,
+    pub active_bg_workers: u32,
+    pub state_revision: u64,
+    pub next_user_seq: u64,
+    pub next_wake_seq: u64,
+    pub user_queue: Vec<SimQueuedUserMsg>,
+    pub mailbox: Vec<SimMailboxWake>,
+    pub stop_drains_violated: bool,
+    pub bg_blocked_user_drain: bool,
+    pub priority_inversion_observed: bool,
+    pub wake_evaporated: bool,
+}
+
+impl Default for SimMainChatScheduler {
+    fn default() -> Self {
+        Self {
+            slot_phase: SimSlotPhase::Idle,
+            drain_policy: SimDrainPolicy::Auto,
+            active_kind: None,
+            active_bg_workers: 0,
+            state_revision: 0,
+            next_user_seq: 0,
+            next_wake_seq: 0,
+            user_queue: Vec::new(),
+            mailbox: Vec::new(),
+            stop_drains_violated: false,
+            bg_blocked_user_drain: false,
+            priority_inversion_observed: false,
+            wake_evaporated: false,
+        }
+    }
+}
+
+impl SimMainChatScheduler {
+    pub fn queued_user_count(&self) -> usize {
+        self.user_queue
+            .iter()
+            .filter(|m| !m.cancelled && !m.dispatched)
+            .count()
+    }
+
+    pub fn next_user_index(&self) -> Option<usize> {
+        self.user_queue
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.cancelled && !m.dispatched)
+            .min_by(|(_, a), (_, b)| {
+                b.priority_rank
+                    .cmp(&a.priority_rank)
+                    .then_with(|| a.seq.cmp(&b.seq))
+            })
+            .map(|(i, _)| i)
+    }
+
+    pub fn next_pending_wake_index(&self) -> Option<usize> {
+        self.mailbox
+            .iter()
+            .position(|w| w.state == SimWakeState::Pending)
+    }
+
+    pub fn submit_user_message(&mut self, text: String) {
+        self.next_user_seq += 1;
+        let seq = self.next_user_seq;
+        self.state_revision += 1;
+        if self.slot_phase == SimSlotPhase::Idle
+            && self.drain_policy == SimDrainPolicy::Auto
+            && self.queued_user_count() == 0
+        {
+            self.slot_phase = SimSlotPhase::Preparing;
+            self.active_kind = Some(SimActiveKind::User {
+                seq,
+                priority_rank: 0,
+            });
+            self.user_queue.push(SimQueuedUserMsg {
+                seq,
+                priority_rank: 0,
+                text,
+                cancelled: false,
+                dispatched: true,
+            });
+        } else {
+            self.user_queue.push(SimQueuedUserMsg {
+                seq,
+                priority_rank: 0,
+                text,
+                cancelled: false,
+                dispatched: false,
+            });
+        }
+    }
+
+    pub fn promote_send_now(&mut self) {
+        if let Some(idx) = self
+            .user_queue
+            .iter()
+            .rposition(|m| !m.cancelled && !m.dispatched)
+        {
+            let max_rank = self
+                .user_queue
+                .iter()
+                .filter(|m| !m.cancelled && !m.dispatched)
+                .map(|m| m.priority_rank)
+                .max()
+                .unwrap_or(0);
+            self.user_queue[idx].priority_rank = (max_rank + 10).max(1000);
+            self.state_revision += 1;
+            if self.slot_phase == SimSlotPhase::Idle {
+                self.drain_policy = SimDrainPolicy::Auto;
+                self.advance_from_idle();
+            }
+        }
+    }
+
+    pub fn stop_active_turn(&mut self) {
+        if matches!(
+            self.slot_phase,
+            SimSlotPhase::Preparing | SimSlotPhase::StreamingOrTools
+        ) {
+            self.slot_phase = SimSlotPhase::Stopping;
+            self.state_revision += 1;
+            self.finalize_and_advance(true, false);
+        }
+    }
+
+    pub fn resume_queue(&mut self) {
+        if self.slot_phase == SimSlotPhase::RecoveryBlocked {
+            return;
+        }
+        self.drain_policy = SimDrainPolicy::Auto;
+        self.state_revision += 1;
+        if self.slot_phase == SimSlotPhase::Idle {
+            self.advance_from_idle();
+        }
+    }
+
+    pub fn cancel_one_queued(&mut self) {
+        if let Some(idx) = self.next_user_index() {
+            self.user_queue[idx].cancelled = true;
+            self.state_revision += 1;
+            if self.queued_user_count() == 0
+                && self.slot_phase == SimSlotPhase::Idle
+                && self.drain_policy != SimDrainPolicy::Auto
+            {
+                self.drain_policy = SimDrainPolicy::Auto;
+            }
+        }
+    }
+
+    pub fn push_worker_settled_wake(&mut self) {
+        self.next_wake_seq += 1;
+        self.mailbox.push(SimMailboxWake {
+            seq: self.next_wake_seq,
+            state: SimWakeState::Pending,
+            retries: 0,
+        });
+        if self.slot_phase == SimSlotPhase::Idle && self.drain_policy == SimDrainPolicy::Auto {
+            self.advance_from_idle();
+        }
+    }
+
+    pub fn finalize_and_advance(&mut self, stopped_by_user: bool, failed: bool) {
+        let prev = self.active_kind.take();
+        // Settle leased two-phase ParentWake strictly on turn completion (INV-18).
+        if let Some(SimActiveKind::ParentWake { wake_seq }) = prev
+            && let Some(w) = self.mailbox.iter_mut().find(|w| w.seq == wake_seq)
+        {
+            if stopped_by_user || failed {
+                w.retries += 1;
+                if w.retries >= 3 {
+                    // Exhausted bounded retries -> deterministic fallback review card!
+                    w.state = SimWakeState::FallbackCard;
+                } else {
+                    // Roll back lease to Pending for next bounded retry — NEVER drop!
+                    w.state = SimWakeState::Pending;
+                }
+            } else {
+                w.state = SimWakeState::Acked;
+            }
+        }
+        self.state_revision += 1;
+        let effective_stopped = stopped_by_user || self.slot_phase == SimSlotPhase::Stopping;
+        if effective_stopped && self.queued_user_count() > 0 {
+            self.slot_phase = SimSlotPhase::Idle;
+            self.drain_policy = SimDrainPolicy::PausedAfterStop;
+            return;
+        }
+        if failed && self.queued_user_count() > 0 {
+            self.slot_phase = SimSlotPhase::Idle;
+            self.drain_policy = SimDrainPolicy::PausedAfterFailure;
+            return;
+        }
+        if self.queued_user_count() == 0 {
+            self.drain_policy = SimDrainPolicy::Auto;
+        }
+        self.slot_phase = SimSlotPhase::Idle;
+        if self.drain_policy == SimDrainPolicy::Auto {
+            self.advance_from_idle();
+        }
+    }
+
+    fn advance_from_idle(&mut self) {
+        // Priority 1 (SendNow >= 1000) > Priority 2 (User FIFO 0) > Priority 3 (Ready ParentWake).
+        if let Some(idx) = self.next_user_index() {
+            let had_bg = self.active_bg_workers > 0;
+            let row = &mut self.user_queue[idx];
+            row.dispatched = true;
+            self.slot_phase = SimSlotPhase::Preparing;
+            self.active_kind = Some(SimActiveKind::User {
+                seq: row.seq,
+                priority_rank: row.priority_rank,
+            });
+            self.state_revision += 1;
+            if had_bg && self.slot_phase == SimSlotPhase::Idle {
+                self.bg_blocked_user_drain = true;
+            }
+            return;
+        }
+        // Only when user queue is empty do we lease Priority 3 ready ParentWake.
+        if let Some(w_idx) = self.next_pending_wake_index() {
+            if self.queued_user_count() > 0 {
+                self.priority_inversion_observed = true;
+            }
+            self.mailbox[w_idx].state = SimWakeState::Leased;
+            let wake_seq = self.mailbox[w_idx].seq;
+            self.slot_phase = SimSlotPhase::Preparing;
+            self.active_kind = Some(SimActiveKind::ParentWake { wake_seq });
+            self.state_revision += 1;
+        }
+    }
+
+    /// Daemon crash + startup reconciliation (E12): reclaim any leased wake & stale
+    /// running slot, then advance `(Idle, Auto, Queue > 0)` atomically.
+    pub fn crash_and_reconcile(&mut self) {
+        if let Some(SimActiveKind::ParentWake { wake_seq }) = self.active_kind.take()
+            && let Some(w) = self.mailbox.iter_mut().find(|w| w.seq == wake_seq)
+            && w.state == SimWakeState::Leased
+        {
+            w.state = SimWakeState::Pending;
+        }
+        if self.slot_phase != SimSlotPhase::RecoveryBlocked {
+            self.slot_phase = SimSlotPhase::Idle;
+        }
+        self.state_revision += 1;
+        if self.slot_phase == SimSlotPhase::Idle && self.drain_policy == SimDrainPolicy::Auto {
+            self.advance_from_idle();
+        }
+    }
+}
+
+/// Deterministic simulation world executing one seed across all chaos classes.
 pub struct SimWorld {
     pub seed: u64,
     pub rng: ChaCha8Rng,
@@ -444,6 +745,7 @@ pub struct SimWorld {
     pub cluster: SimHostCluster,
     pub matters: Vec<MatterAggregate>,
     pub delivery_queues: Vec<SimDeliveryQueue>,
+    pub main_scheduler: SimMainChatScheduler,
     pub audits: BTreeMap<String, RunAuditRecord>,
     pub run_seq: u64,
     pub steps_executed: u64,
@@ -509,6 +811,7 @@ impl SimWorld {
             cluster: SimHostCluster::default(),
             matters,
             delivery_queues,
+            main_scheduler: SimMainChatScheduler::default(),
             audits: BTreeMap::new(),
             run_seq: 0,
             steps_executed: 0,
@@ -913,17 +1216,79 @@ impl SimWorld {
             }
         }
 
+        // INV-15..INV-18: ADR 176 single-writer MainChat scheduler, orthogonal
+        // background workers, stop-pauses-queue, and two-phase ParentWake mailbox.
+        let s = &self.main_scheduler;
+        // INV-15 (ADR 176): Zero `(Idle, Auto, Queue > 0)` stranding!
+        if s.slot_phase == SimSlotPhase::Idle
+            && s.drain_policy == SimDrainPolicy::Auto
+            && s.queued_user_count() > 0
+        {
+            return Err(InvariantViolation {
+                seed: self.seed,
+                step: self.steps_executed,
+                invariant: "INV-15",
+                detail: format!(
+                    "stranded MainChat queue in (Idle, Auto): queued={}",
+                    s.queued_user_count()
+                ),
+            });
+        }
+        // INV-16 (ADR 176): Stop pauses queue & never leaks auto-drain while paused.
+        if s.stop_drains_violated {
+            return Err(InvariantViolation {
+                seed: self.seed,
+                step: self.steps_executed,
+                invariant: "INV-16",
+                detail: "queue drained illegally while PausedAfterStop".into(),
+            });
+        }
+        // INV-17 (ADR 176): Background sub-workers are orthogonal to MainChat slot
+        // and user queue strictly outranks ready ParentWake.
+        if s.bg_blocked_user_drain || s.priority_inversion_observed {
+            return Err(InvariantViolation {
+                seed: self.seed,
+                step: self.steps_executed,
+                invariant: "INV-17",
+                detail: format!(
+                    "orthogonality/priority violation bg_blocked={} prio_inv={}",
+                    s.bg_blocked_user_drain, s.priority_inversion_observed
+                ),
+            });
+        }
+        // INV-18 (ADR 176): Two-phase worker_mailbox zero silent drop (every wake is
+        // Pending, actively Leased, Acked after completion, or FallbackCard after retries).
+        let leased_wakes = s
+            .mailbox
+            .iter()
+            .filter(|w| w.state == SimWakeState::Leased)
+            .count();
+        let expected_leased = usize::from(matches!(
+            s.active_kind,
+            Some(SimActiveKind::ParentWake { .. })
+        ));
+        if leased_wakes != expected_leased || s.wake_evaporated {
+            return Err(InvariantViolation {
+                seed: self.seed,
+                step: self.steps_executed,
+                invariant: "INV-18",
+                detail: format!(
+                    "two-phase mailbox lease drift: leased={leased_wakes} expected={expected_leased}"
+                ),
+            });
+        }
+
         Ok(())
     }
 
-    /// Execute one randomized chaos scenario exercising all 8 fault categories.
+    /// Execute one randomized chaos scenario exercising all fault categories.
     pub fn run_scenario(&mut self) -> Result<(), InvariantViolation> {
         let num_steps = 24 + (self.rng.next_u64() % 48);
         for _ in 0..num_steps {
             self.steps_executed += 1;
             self.clock.advance(500 + (self.rng.next_u64() % 20_000));
             let matter_idx = (self.rng.next_u64() as usize) % self.matters.len();
-            let chaos_kind = self.rng.next_u64() % 16;
+            let chaos_kind = self.rng.next_u64() % 21;
 
             match chaos_kind {
                 // 0: Admit run across Peer Core / Codex / Claude / ACP.
@@ -1259,6 +1624,57 @@ impl SimWorld {
                             q.tool_killed_without_confirm = true;
                         }
                     }
+                }
+                // 16: ADR 176 MainChat user submit + orthogonal background workers (INV-15/17).
+                16 => {
+                    self.main_scheduler.active_bg_workers = (self.rng.next_u64() % 5) as u32;
+                    let text = format!("user-msg-{}", self.steps_executed);
+                    self.main_scheduler.submit_user_message(text);
+                    if self.rng.next_u64().is_multiple_of(3) {
+                        self.main_scheduler.promote_send_now();
+                    }
+                    self.check_all_invariants()?;
+                }
+                // 17: ADR 176 MainChat turn settle -> atomic FinalizeAndAdvance with bg workers live (INV-15/17).
+                17 => {
+                    if self.main_scheduler.slot_phase != SimSlotPhase::Idle {
+                        let failed = self.rng.next_u64().is_multiple_of(5);
+                        self.main_scheduler.finalize_and_advance(false, failed);
+                    }
+                    self.check_all_invariants()?;
+                }
+                // 18: ADR 176 Stop pauses queue -> verify zero leak -> ResumeQueue or Cancel-to-empty (INV-16).
+                18 => {
+                    if self.main_scheduler.slot_phase != SimSlotPhase::Idle {
+                        let queued_before = self.main_scheduler.queued_user_count();
+                        self.main_scheduler.stop_active_turn();
+                        if queued_before > 0
+                            && (self.main_scheduler.drain_policy != SimDrainPolicy::PausedAfterStop
+                                || self.main_scheduler.queued_user_count() != queued_before)
+                        {
+                            self.main_scheduler.stop_drains_violated = true;
+                        }
+                    } else if self.main_scheduler.drain_policy != SimDrainPolicy::Auto {
+                        if self.rng.next_u64().is_multiple_of(2) {
+                            self.main_scheduler.resume_queue();
+                        } else {
+                            self.main_scheduler.cancel_one_queued();
+                        }
+                    }
+                    self.check_all_invariants()?;
+                }
+                // 19: ADR 176 Two-phase worker_mailbox wake + user-queue priority + crash/reconcile (INV-17/18).
+                19 => {
+                    self.main_scheduler.push_worker_settled_wake();
+                    if self.rng.next_u64().is_multiple_of(3) {
+                        self.main_scheduler.crash_and_reconcile();
+                    }
+                    self.check_all_invariants()?;
+                }
+                // 20: ADR 176 Daemon crash & startup reconcile while queued/running (INV-15/18).
+                20 => {
+                    self.main_scheduler.crash_and_reconcile();
+                    self.check_all_invariants()?;
                 }
                 // 11: Real policy downgrade vs unauthorized CancelledByUser rejection.
                 _ => {

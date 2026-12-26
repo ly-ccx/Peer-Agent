@@ -105,7 +105,7 @@ pub(in crate::matter::v10) fn validate_live(db: &Connection, path: &Path) -> Res
 fn verify_schema(db: &Connection, check_signature: bool) -> Result<()> {
     version(db)?;
     let found: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    static EXPECTED: std::sync::OnceLock<(String, String, String, String)> =
+    static EXPECTED: std::sync::OnceLock<(String, String, String, String, String, String)> =
         std::sync::OnceLock::new();
     if EXPECTED.get().is_none() {
         let expected = Connection::open_in_memory()?;
@@ -113,11 +113,23 @@ fn verify_schema(db: &Connection, check_signature: bool) -> Result<()> {
         let v10_target = signature(&expected)?;
         let v10_checksum = migration_checksum(&baseline()?, &v10_target);
         expected.execute_batch(crate::matter::v11::V11_MIGRATION_SQL)?;
-        let v11_target = signature(&expected)?;
-        let v11_checksum = crate::matter::v11::v11_migration_checksum(&v10_target, &v11_target);
-        let _ = EXPECTED.set((v10_target, v10_checksum, v11_target, v11_checksum));
+        let v11_base_target = signature(&expected)?;
+        let v11_base_checksum =
+            crate::matter::v11::v11_migration_checksum(&v10_target, &v11_base_target);
+        expected.execute_batch(crate::matter::v11::V11_SCHEDULER_EXT_SQL)?;
+        let v11_ext_target = signature(&expected)?;
+        let v11_ext_checksum = crate::matter::v11::v11_scheduler_checksum(&v11_ext_target);
+        let _ = EXPECTED.set((
+            v10_target,
+            v10_checksum,
+            v11_base_target,
+            v11_base_checksum,
+            v11_ext_target,
+            v11_ext_checksum,
+        ));
     }
-    let (v10_hash, v10_checksum, v11_hash, v11_checksum) = EXPECTED.get().ok_or(Error::Corrupt)?;
+    let (v10_hash, v10_checksum, v11_base_hash, v11_base_checksum, v11_ext_hash, v11_ext_checksum) =
+        EXPECTED.get().ok_or(Error::Corrupt)?;
     if !db
         .prepare("SELECT 1 FROM schema_migrations WHERE version=10 AND checksum=?")?
         .exists([v10_checksum])?
@@ -131,12 +143,26 @@ fn verify_schema(db: &Connection, check_signature: bool) -> Result<()> {
             }
         }
         11 => {
-            if (check_signature && signature(db)? != *v11_hash)
-                || !db
+            let has_ext_checksum = db
+                .prepare("SELECT 1 FROM schema_migrations WHERE version=11 AND checksum=?")?
+                .exists([v11_ext_checksum])?;
+            let has_base_checksum = !has_ext_checksum
+                && db
                     .prepare("SELECT 1 FROM schema_migrations WHERE version=11 AND checksum=?")?
-                    .exists([v11_checksum])?
-            {
+                    .exists([v11_base_checksum])?;
+            if !has_ext_checksum && !has_base_checksum {
                 return Err(Error::Corrupt);
+            }
+            if check_signature {
+                let sig = signature(db)?;
+                let expected_sig = if has_ext_checksum {
+                    v11_ext_hash
+                } else {
+                    v11_base_hash
+                };
+                if sig != *expected_sig {
+                    return Err(Error::Corrupt);
+                }
             }
         }
         other => return Err(Error::Version(other)),

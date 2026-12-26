@@ -428,6 +428,7 @@ pub enum QueueActionKind {
         delivery_id: String,
         expected_version: i64,
     },
+    ResumeQueue,
 }
 
 #[derive(Clone, Debug)]
@@ -593,7 +594,8 @@ pub fn get_delivery_by_id(db: &Connection, delivery_id: &str) -> Result<Option<W
 
 /// Returns `true` when the workspace's hosting Bot foreground conversation has an
 /// active, un-superseded foreground attempt (`preparing`, `running`, `parked`,
-/// `suspended`, or `waiting_children`). Does NOT match offline `queued` inputs.
+/// or `suspended`). Background child coordination (`waiting_children`) is strictly
+/// orthogonal and NEVER marks the foreground slot busy (ADR 176 §3.1 / INV-17).
 pub fn has_active_foreground_attempt(
     db: &Connection,
     workspace_id: &str,
@@ -618,7 +620,7 @@ pub fn has_active_foreground_attempt(
                     ))
                AND ta.attempt_kind = 'foreground'
                AND ta.superseded_by_attempt_id IS NULL
-               AND ta.state IN ('preparing', 'running', 'parked', 'suspended', 'waiting_children')
+               AND ta.state IN ('preparing', 'running', 'parked', 'suspended')
          )",
         params![workspace_id, logical_conversation_id],
         |r| r.get(0),
@@ -627,11 +629,12 @@ pub fn has_active_foreground_attempt(
 }
 
 /// Atomically checks inside the single-writer transaction whether MainChat has an
-/// active foreground turn (persisted in `turn_attempts` OR reported in memory via
-/// `hint_active_in_memory`). When active, ensures the MainChat delivery head is
-/// `Running` and enqueues the message into `worker_deliveries` (`QueuedForNextTurn`
-/// or `Deduped`) so `project.bot.submitInput` never creates premature `排队中` bubbles.
-/// Returns `Ok(None)` when MainChat is genuinely idle.
+/// active foreground turn (persisted slot phase, active foreground `turn_attempts`,
+/// in-memory hint, OR an existing non-empty queue such as `PausedAfterStop`).
+/// When active or queue non-empty, ensures the message enters `worker_deliveries`
+/// (`QueuedForNextTurn` / `Deduped`) so `project.bot.submitInput` never creates
+/// premature `排队中` bubbles or leapfrogs paused queued items.
+/// Returns `Ok(None)` when MainChat is genuinely idle with an empty queue.
 pub fn enqueue_main_chat_if_active(
     db: &Connection,
     cmd: &EnqueueDeliveryCmd,
@@ -641,15 +644,87 @@ pub fn enqueue_main_chat_if_active(
     if !super::has_v11_schema(db)? {
         return Ok(None);
     }
+    let slot = super::scheduler::read_scheduler_slot(
+        db,
+        &cmd.scope,
+        DeliveryTargetKind::MainChat,
+        &cmd.target_id,
+    )?;
+    let existing_queued = super::scheduler::count_queued_for_target(
+        db,
+        &cmd.scope,
+        DeliveryTargetKind::MainChat,
+        &cmd.target_id,
+    )?;
     let active_in_db = has_active_foreground_attempt(db, &cmd.scope, logical_conversation_id)?;
-    if !active_in_db && !hint_active_in_memory {
+    let must_enqueue = slot.slot_phase.is_busy()
+        || slot.slot_phase == super::scheduler::ExecutionSlotPhase::RecoveryBlocked
+        || active_in_db
+        || hint_active_in_memory
+        || existing_queued > 0;
+    if !must_enqueue {
         return Ok(None);
     }
     let existing_head =
         get_delivery_head(db, &cmd.scope, DeliveryTargetKind::MainChat, &cmd.target_id)?;
+    let desired_head_state = if slot.slot_phase == super::scheduler::ExecutionSlotPhase::Stopping {
+        DeliveryHeadState::Stopping
+    } else if slot.slot_phase == super::scheduler::ExecutionSlotPhase::RecoveryBlocked {
+        DeliveryHeadState::EffectUnknown
+    } else if slot.slot_phase.is_busy() || active_in_db || hint_active_in_memory {
+        DeliveryHeadState::Running
+    } else {
+        // Idle + PausedAfterStop/PausedAfterFailure with existing queued items:
+        // temporarily enqueue as `queued_for_next_turn` without flipping idle head to running!
+        let _ = sync_delivery_head(
+            db,
+            &SyncHeadCmd {
+                scope: cmd.scope.clone(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: cmd.target_id.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: cmd.session_id.clone(),
+                state: DeliveryHeadState::Stopping,
+                engine_kind: cmd.engine_kind,
+                supports_mid_turn_steer: cmd.supports_mid_turn_steer,
+                active_turn_id: None,
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: cmd.now_ms,
+            },
+        )?;
+        let outcome = enqueue_or_resume_delivery(db, cmd)?;
+        let _ = sync_delivery_head(
+            db,
+            &SyncHeadCmd {
+                scope: cmd.scope.clone(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: cmd.target_id.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: cmd.session_id.clone(),
+                state: DeliveryHeadState::Idle,
+                engine_kind: cmd.engine_kind,
+                supports_mid_turn_steer: cmd.supports_mid_turn_steer,
+                active_turn_id: None,
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: cmd.now_ms,
+            },
+        )?;
+        let _ = super::scheduler::bump_slot_revision(
+            db,
+            &cmd.scope,
+            DeliveryTargetKind::MainChat,
+            &cmd.target_id,
+            cmd.now_ms,
+        )?;
+        return Ok(Some(outcome));
+    };
     if existing_head
         .as_ref()
-        .is_none_or(|h| h.state != DeliveryHeadState::Running)
+        .is_none_or(|h| h.state != desired_head_state)
     {
         sync_delivery_head(
             db,
@@ -660,17 +735,25 @@ pub fn enqueue_main_chat_if_active(
                 matter_id: None,
                 run_id: None,
                 session_id: cmd.session_id.clone(),
-                state: DeliveryHeadState::Running,
+                state: desired_head_state,
                 engine_kind: cmd.engine_kind,
                 supports_mid_turn_steer: cmd.supports_mid_turn_steer,
                 active_turn_id: existing_head.and_then(|h| h.active_turn_id),
-                pending_approval: false,
+                pending_approval: slot.slot_phase
+                    == super::scheduler::ExecutionSlotPhase::AwaitingApproval,
                 superseded_by_run_id: None,
                 now_ms: cmd.now_ms,
             },
         )?;
     }
     let outcome = enqueue_or_resume_delivery(db, cmd)?;
+    let _ = super::scheduler::bump_slot_revision(
+        db,
+        &cmd.scope,
+        DeliveryTargetKind::MainChat,
+        &cmd.target_id,
+        cmd.now_ms,
+    )?;
     Ok(Some(outcome))
 }
 
@@ -1443,6 +1526,14 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
                 });
             }
             let updated = get_delivery_by_id(db, delivery_id)?;
+            let remaining = count_remaining(db)?;
+            let _ = super::scheduler::reset_drain_policy_if_empty(
+                db,
+                &cmd.scope,
+                cmd.target_kind,
+                &cmd.target_id,
+                cmd.now_ms,
+            )?;
             Ok(QueueActionOutcome::Applied {
                 head,
                 affected: updated,
@@ -1451,6 +1542,25 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
                 interrupt_requested: false,
                 restored_text: Some(existing.body_text),
                 restored_attachments_json: Some(existing.attachments_json),
+                remaining_count: remaining,
+            })
+        }
+        QueueActionKind::ResumeQueue => {
+            let _ = super::scheduler::resume_queue_policy(
+                db,
+                &cmd.scope,
+                cmd.target_kind,
+                &cmd.target_id,
+                cmd.now_ms,
+            )?;
+            Ok(QueueActionOutcome::Applied {
+                head,
+                affected: None,
+                steer_live_ticket: false,
+                expected_turn_id: None,
+                interrupt_requested: false,
+                restored_text: None,
+                restored_attachments_json: None,
                 remaining_count: count_remaining(db)?,
             })
         }
@@ -1501,6 +1611,13 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
                 });
             }
             let updated = get_delivery_by_id(db, delivery_id)?;
+            let _ = super::scheduler::bump_slot_revision(
+                db,
+                &cmd.scope,
+                cmd.target_kind,
+                &cmd.target_id,
+                cmd.now_ms,
+            )?;
             Ok(QueueActionOutcome::Applied {
                 head,
                 affected: updated,
@@ -1537,7 +1654,8 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
                 params![cmd.scope, cmd.target_kind.as_str(), cmd.target_id],
                 |r| r.get(0),
             )?;
-            let next_rank = max_rank.saturating_add(10);
+            // Priority 1 (explicit user SendNow) always strictly outranks Priority 2 FIFO (0).
+            let next_rank = max_rank.saturating_add(10).max(1000);
             let can_steer_live = head.as_ref().is_some_and(|h| {
                 h.state == DeliveryHeadState::Running
                     && h.supports_mid_turn_steer
@@ -1595,6 +1713,13 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
                 });
             }
             let updated = get_delivery_by_id(db, delivery_id)?;
+            let _ = super::scheduler::bump_slot_revision(
+                db,
+                &cmd.scope,
+                cmd.target_kind,
+                &cmd.target_id,
+                cmd.now_ms,
+            )?;
             let expected_turn_id = head.as_ref().and_then(|h| h.active_turn_id.clone());
             Ok(QueueActionOutcome::Applied {
                 head,
@@ -1751,6 +1876,13 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
             }
             let updated_head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
             let created = get_delivery_by_id(db, coalesced_delivery_id)?;
+            let _ = super::scheduler::bump_slot_revision(
+                db,
+                &cmd.scope,
+                cmd.target_kind,
+                &cmd.target_id,
+                cmd.now_ms,
+            )?;
             let expected_turn_id = updated_head.as_ref().and_then(|h| h.active_turn_id.clone());
             Ok(QueueActionOutcome::Applied {
                 head: updated_head,
