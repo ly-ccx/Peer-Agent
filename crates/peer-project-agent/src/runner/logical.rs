@@ -943,10 +943,10 @@ impl crate::NativeProjectHost {
                 return Err(denied());
             }
         }
-        if matches!(result.end, TurnEndKind::ReplyCommitted { .. }) {
-            if ctx.phase.load(Ordering::Acquire) != 2 {
-                return Err(denied());
-            }
+        if matches!(result.end, TurnEndKind::ReplyCommitted { .. })
+            && ctx.phase.load(Ordering::Acquire) != 2
+        {
+            return Err(denied());
         }
         Ok(result)
     }
