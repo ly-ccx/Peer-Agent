@@ -1228,7 +1228,13 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             if !shown.valid(rpc, &snap) || !bridge.current_reader(rpc) {
                 return;
             }
-            if snap.edits.uncertain || lane.restricted() || snap.edits.catalog.is_none() {
+            if snap.edits.uncertain
+                || snap
+                    .edits
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|c| !lane.writable(shown.connection, &c.scope))
+            {
                 fail(provider_save::read_only(&snap));
                 return;
             }

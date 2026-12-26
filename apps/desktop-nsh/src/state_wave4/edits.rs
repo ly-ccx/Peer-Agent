@@ -64,12 +64,15 @@ impl Read {
             preferences: 0,
         };
         bridge.update_snapshot(|s| {
-            let source = Source::of(rpc, s);
+            let mut source = Source::of(rpc, s);
             if source.connection == 0 || !s.connected || !bridge.current_reader(rpc) {
                 return;
             }
             if s.edits.source != source {
                 if s.edits.source.client != 0 {
+                    // A -> B -> A can reuse both the client and its transport
+                    // generation. Never revive a detached callback's owner.
+                    source.attachment += 1;
                     s.providers.clear();
                     s.runtime_catalog = Default::default();
                     s.runtime_directory = Default::default();

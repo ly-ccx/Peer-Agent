@@ -239,13 +239,25 @@ impl ChannelDraft {
             return;
         }
         let key = identity(row);
+        // Clicking the already selected item never re-signs its draft,
+        // including after an identical fresh read or a rejected operation.
+        if self.selected.get_untracked().as_ref() == Some(&(source, key.clone())) {
+            return;
+        }
         if let Some(form) = self.lookup(source, &key) {
-            // Only an explicit selection may re-anchor a rejected draft.
+            // After a conflict, selecting another row and then returning is
+            // explicit. Compare the fields and keep all edited values.
             if self.pending.get_untracked().is_none()
                 && !new
                 && let Some(old) = form.original.get_untracked()
                 && old.catalog != catalog
-                && self.live.with_untracked(|s| !s.edits.uncertain)
+                && self.live.with_untracked(|s| {
+                    !s.edits.uncertain
+                        && matches!(
+                            s.edits.providers.results.get(&key.id),
+                            Some((_, Outcome::Rejected))
+                        )
+                })
             {
                 if form.editing_name.get_untracked() == old.name {
                     form.editing_name.set(row.name.clone())
@@ -256,9 +268,6 @@ impl ChannelDraft {
                 form.shown.set(row.clone());
                 form.original
                     .set(Some(ProviderBaseline::capture(row, catalog, false)));
-            }
-            if self.selected.get_untracked().as_ref() == Some(&(source, key.clone())) {
-                return;
             }
         } else {
             let form = self.owner.run(|| Form {

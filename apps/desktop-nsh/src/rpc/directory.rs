@@ -161,6 +161,13 @@ impl Sequence {
         self.actions.clone_from(&catalog.actions);
     }
 
+    pub fn writable(&self, generation: u64, scope: &str) -> bool {
+        !self.restricted()
+            && self.generation == generation
+            && self.scope == scope
+            && !self.actions.is_empty()
+    }
+
     pub fn begin(
         &mut self,
         generation: u64,
@@ -168,9 +175,7 @@ impl Sequence {
         target: String,
         change: Change,
     ) -> Option<DirectoryMutation> {
-        if self.restricted()
-            || generation != self.generation
-            || scope != self.scope
+        if !self.writable(generation, scope)
             || !reference(&target)
             || !self.actions.contains(&change.action())
         {

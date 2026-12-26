@@ -8,8 +8,15 @@ pub(crate) async fn budget(
     currency: String,
 ) {
     let Some(old) = &edit.original else { return };
+    let lane = rpc.directory.lock().await;
     let valid = |s: &RuntimeSnapshot| {
-        edit.current(rpc, bridge, s) && old.group == group && old.can_budget(s)
+        edit.current(rpc, bridge, s)
+            && old.group == group
+            && old.can_budget(s)
+            && old
+                .catalog
+                .as_ref()
+                .is_some_and(|c| lane.writable(edit.source.connection, &c.scope))
     };
     let Some(limit) = usd_limit(&amount, &currency) else {
         bridge.update_snapshot(|s| {
