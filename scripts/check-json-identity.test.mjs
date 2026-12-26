@@ -30,6 +30,8 @@ test('qualified, aliased, Debug, SQL and digest regressions are blocked inside t
     'use serde_json as codec; codec::to_string_pretty(&current);',
     'use peer_protocol::javascript_json_string as js; js(&current);',
     'format!("{current:#?}");',
+    'format!("{current}");',
+    'dbg!(&current);',
     'format!("{:?}", current);',
     'digest(&bytes).unwrap_or_default();',
   ]) {

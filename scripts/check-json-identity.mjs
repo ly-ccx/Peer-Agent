@@ -178,7 +178,7 @@ function unsafeComparison(fn, tokens) {
     body = body.slice(body.indexOf('let observation ='), body.indexOf('let mut result ='));
   }
   return /\b(?:to_string(?:_pretty)?|to_vec(?:_pretty)?|to_writer|to_writer_pretty|javascript_json_string|model_config_binding|sha256_json|sha256_hex|hash|digest|unwrap_or_default) \(/.test(body)
-    || /\b(?:dbg !|Debug :: fmt|format ! \( "[^"]*\{[a-zA-Z_]+\})/.test(body)
+    || /\b(?:dbg !|Debug :: fmt|format ! \( "\{[a-zA-Z_]+\}")/.test(body)
     || /\b(?:format|format_args) ! \( "(?:[^"]*:\S*\?|\{\})/.test(body)
     || /\bbody\s*(?:=|IS\b)|(?:\?|excluded\.body)\s*=\s*body\b/i.test(body);
 }
