@@ -635,6 +635,54 @@ pub fn has_active_foreground_attempt(
 /// (`QueuedForNextTurn` / `Deduped`) so `project.bot.submitInput` never creates
 /// premature `排队中` bubbles or leapfrogs paused queued items.
 /// Returns `Ok(None)` when MainChat is genuinely idle with an empty queue.
+pub(crate) fn admit_main_chat_delivery(
+    db: &Connection,
+    cmd: &EnqueueDeliveryCmd,
+    active: bool,
+) -> Result<EnqueueDeliveryOutcome> {
+    let owner = cmd
+        .claim_owner
+        .strip_prefix("main_chat:")
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Invalid)?;
+    if cmd.target_kind!=DeliveryTargetKind::MainChat || cmd.ack_unknown_risk ||
+        !db.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=?1 AND logical_conversation_id=?2")?.exists(params![cmd.scope,cmd.target_id])? {
+        return Err(Error::Fenced);
+    }
+    if let Some(outcome) = enqueue_main_chat_if_active(db, cmd, Some(&cmd.target_id), active)? {
+        return Ok(outcome);
+    }
+    // This transaction observed idle + empty. The worker supervisor may not
+    // independently rewrite that observation or transfer a later turn.
+    let outcome = enqueue_or_resume_delivery(db, cmd)?;
+    if let EnqueueDeliveryOutcome::ResumedInPlaceClaimed { row, .. } = &outcome {
+        if db
+            .prepare(
+                "SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=?2",
+            )?
+            .exists(params![cmd.target_id, cmd.delivery_id])?
+        {
+            return Err(Error::OperationConflict);
+        }
+        super::scheduler::set_slot_phase(
+            db,
+            &cmd.scope,
+            cmd.target_kind,
+            &cmd.target_id,
+            super::ExecutionSlotPhase::Preparing,
+            None,
+            Some(false),
+            Some(super::QueueDrainPolicy::Auto),
+            Some(None),
+            Some(owner),
+            cmd.engine_kind,
+            cmd.supports_mid_turn_steer,
+            cmd.now_ms,
+        )?;
+    }
+    Ok(outcome)
+}
+
 pub fn enqueue_main_chat_if_active(
     db: &Connection,
     cmd: &EnqueueDeliveryCmd,
@@ -650,6 +698,9 @@ pub fn enqueue_main_chat_if_active(
         DeliveryTargetKind::MainChat,
         &cmd.target_id,
     )?;
+    if slot.slot_phase == super::ExecutionSlotPhase::RecoveryBlocked {
+        return Ok(Some(EnqueueDeliveryOutcome::EffectUnknownRequiresAck));
+    }
     let existing_queued = super::scheduler::count_queued_for_target(
         db,
         &cmd.scope,
@@ -657,11 +708,8 @@ pub fn enqueue_main_chat_if_active(
         &cmd.target_id,
     )?;
     let active_in_db = has_active_foreground_attempt(db, &cmd.scope, logical_conversation_id)?;
-    let must_enqueue = slot.slot_phase.is_busy()
-        || slot.slot_phase == super::scheduler::ExecutionSlotPhase::RecoveryBlocked
-        || active_in_db
-        || hint_active_in_memory
-        || existing_queued > 0;
+    let must_enqueue =
+        slot.slot_phase.is_busy() || active_in_db || hint_active_in_memory || existing_queued > 0;
     if !must_enqueue {
         return Ok(None);
     }
@@ -669,8 +717,6 @@ pub fn enqueue_main_chat_if_active(
         get_delivery_head(db, &cmd.scope, DeliveryTargetKind::MainChat, &cmd.target_id)?;
     let desired_head_state = if slot.slot_phase == super::scheduler::ExecutionSlotPhase::Stopping {
         DeliveryHeadState::Stopping
-    } else if slot.slot_phase == super::scheduler::ExecutionSlotPhase::RecoveryBlocked {
-        DeliveryHeadState::EffectUnknown
     } else if slot.slot_phase.is_busy() || active_in_db || hint_active_in_memory {
         DeliveryHeadState::Running
     } else {
@@ -981,6 +1027,11 @@ pub fn enqueue_or_resume_delivery(
         )?,
     };
 
+    // A risk acknowledgement is not a receipt for an earlier handoff.
+    if has_unconfirmed_handoff(db, &cmd.scope, cmd.target_kind, &cmd.target_id)? {
+        return Ok(EnqueueDeliveryOutcome::EffectUnknownRequiresAck);
+    }
+
     // 3. Hard gates: superseded or unacknowledged write-mode `effect_unknown`.
     if head.state == DeliveryHeadState::Superseded {
         return Ok(EnqueueDeliveryOutcome::SessionSuperseded {
@@ -1025,7 +1076,8 @@ pub fn enqueue_or_resume_delivery(
     // 5. State-driven atomic routing.
     match head.state {
         DeliveryHeadState::Running => {
-            let can_steer_now = cmd.intent == DeliveryIntent::Steer
+            let can_steer_now = attachments.is_empty()
+                && cmd.intent == DeliveryIntent::Steer
                 && head.supports_mid_turn_steer
                 && !head.pending_approval;
             if can_steer_now && head.engine_kind == DeliveryEngineKind::Codex {
@@ -1308,6 +1360,16 @@ pub fn try_settle_or_continue(
 ) -> Result<SettleOrContinueOutcome> {
     let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
         .ok_or(Error::Unknown)?;
+    if has_unconfirmed_handoff(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
+        || db
+            .prepare(
+                "SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind=?2 AND target_id=?3
+        AND delivery_status='claimed' AND (delivery_mode='steered_live' OR claim_owner='peer-boundary')",
+            )?
+            .exists(params![cmd.scope, cmd.target_kind.as_str(), cmd.target_id])?
+    {
+        return Err(Error::Conflict);
+    }
     let limit = cmd.max_batch.clamp(1, 32) as i64;
     let sql = format!(
         "SELECT {DELIVERY_COLS} FROM worker_deliveries
@@ -1378,46 +1440,136 @@ pub fn try_settle_or_continue(
     Ok(SettleOrContinueOutcome::Settled { head: updated_head })
 }
 
-/// If a Codex `turn/steer` encounters a turn-ended race (`runtime_steer_turn_ended`),
-/// atomically roll the claimed delivery back to `queued` with top priority so the
-/// imminent `try_settle_or_continue` / resume path picks it up with zero loss.
-pub fn fallback_steer_to_resume(
+#[derive(Debug, Clone, Copy)]
+pub enum SteerReceipt {
+    Accepted,
+    NotDispatched,
+    Unknown,
+}
+
+/// A late response cannot settle a different queue version, epoch or turn.
+pub fn settle_steer(
     db: &Connection,
-    delivery_id: &str,
-    now_ms: i64,
-) -> Result<Option<WorkerDeliveryRow>> {
-    let changed = db.execute(
-        "UPDATE worker_deliveries
-         SET delivery_status='queued', delivery_mode='resumed_in_place',
-             priority_rank=MAX(priority_rank, 1000),
-             claim_owner=NULL, claim_lease_until=NULL,
-             version=version+1, updated_at=?2
-         WHERE delivery_id=?1 AND delivery_status='claimed'",
-        params![delivery_id, now_ms],
-    )?;
-    if changed == 0 {
-        return Ok(None);
+    ticket: &WorkerDeliveryRow,
+    turn: Option<&str>,
+    receipt: SteerReceipt,
+    now: i64,
+) -> Result<()> {
+    if ticket.delivery_status != DeliveryStatus::Claimed
+        || ticket.delivery_mode != Some(DeliveryMode::SteeredLive)
+        || get_delivery_by_id(db, &ticket.delivery_id)?.as_ref() != Some(ticket)
+    {
+        return Err(Error::Conflict);
     }
-    get_delivery_by_id(db, delivery_id)
-}
-
-pub fn mark_delivery_steered_live(
-    db: &Connection,
-    delivery_id: &str,
-    acked_turn_id: Option<&str>,
-    now_ms: i64,
-) -> Result<bool> {
-    let changed = db.execute(
-        "UPDATE worker_deliveries
-         SET delivery_status='steered_live', delivery_mode='steered_live',
-             acked_turn_id=?2, claim_owner=NULL, claim_lease_until=NULL,
-             version=version+1, updated_at=?3
-         WHERE delivery_id=?1 AND delivery_status IN ('claimed','queued')",
-        params![delivery_id, acked_turn_id, now_ms],
+    let head = get_delivery_head(db, &ticket.scope, ticket.target_kind, &ticket.target_id)?
+        .ok_or(Error::Conflict)?;
+    if head.active_turn_id.as_deref() != turn
+        || ticket.target_epoch != head.current_epoch
+        || ticket.claim_lease_until.is_none_or(|until| until <= now)
+    {
+        return Err(Error::Fenced);
+    }
+    match receipt {
+        SteerReceipt::Unknown => return block_unconfirmed_delivery(db, ticket, now),
+        SteerReceipt::Accepted => {
+            db.execute("UPDATE worker_deliveries SET delivery_status='steered_live',acked_turn_id=?2,
+                claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=?3 WHERE delivery_id=?1",
+                params![ticket.delivery_id,turn,now])?;
+        }
+        SteerReceipt::NotDispatched => {
+            db.execute("UPDATE worker_deliveries SET delivery_status='queued',delivery_mode='resumed_in_place',
+                priority_rank=MAX(priority_rank,1000),claim_owner=NULL,claim_lease_until=NULL,
+                version=version+1,updated_at=?2 WHERE delivery_id=?1",params![ticket.delivery_id,now])?;
+        }
+    }
+    super::scheduler::bump_slot_revision(
+        db,
+        &ticket.scope,
+        ticket.target_kind,
+        &ticket.target_id,
+        now,
     )?;
-    Ok(changed == 1)
+    Ok(())
 }
 
+fn has_unconfirmed_handoff(
+    db: &Connection,
+    scope: &str,
+    kind: DeliveryTargetKind,
+    target: &str,
+) -> Result<bool> {
+    let slot = super::scheduler::read_scheduler_slot(db, scope, kind, target)?;
+    Ok(
+        slot.slot_phase == super::ExecutionSlotPhase::RecoveryBlocked
+            && slot.pause_reason.as_deref() == Some("delivery_unconfirmed"),
+    )
+}
+
+fn block_unconfirmed_delivery(db: &Connection, row: &WorkerDeliveryRow, now: i64) -> Result<()> {
+    let head = get_delivery_head(db, &row.scope, row.target_kind, &row.target_id)?
+        .ok_or(Error::Conflict)?;
+    let slot =
+        super::scheduler::read_scheduler_slot(db, &row.scope, row.target_kind, &row.target_id)?;
+    if slot.slot_phase == super::ExecutionSlotPhase::RecoveryBlocked {
+        return Ok(());
+    }
+    super::scheduler::set_slot_phase(
+        db,
+        &row.scope,
+        row.target_kind,
+        &row.target_id,
+        super::ExecutionSlotPhase::RecoveryBlocked,
+        None,
+        Some(false),
+        Some(super::QueueDrainPolicy::PausedAfterFailure),
+        Some(Some("delivery_unconfirmed")),
+        slot.owner_epoch.as_deref(),
+        head.engine_kind,
+        head.supports_mid_turn_steer,
+        now,
+    )?;
+    Ok(())
+}
+
+/// Reserve an immutable Peer turn-boundary row before the conversation
+/// host sees its contents. Only a successful durable append may close it.
+pub(crate) fn boundary_handoff(
+    db: &Connection,
+    row: &WorkerDeliveryRow,
+    receipt: Option<&str>,
+    now: i64,
+) -> Result<WorkerDeliveryRow> {
+    let head = get_delivery_head(db, &row.scope, row.target_kind, &row.target_id)?
+        .ok_or(Error::Conflict)?;
+    if head.current_epoch != row.target_epoch
+        || head.engine_kind != DeliveryEngineKind::Peer
+        || head.state != DeliveryHeadState::Running
+        || head.pending_approval
+        || row.delivery_mode != Some(DeliveryMode::QueuedTurnBoundary)
+        || !validate_attachments_array(&row.attachments_json)?.is_empty()
+        || get_delivery_by_id(db, &row.delivery_id)?.as_ref() != Some(row)
+        || has_unconfirmed_handoff(db, &row.scope, row.target_kind, &row.target_id)?
+    {
+        return Err(Error::Conflict);
+    }
+    let changed = if let Some(id) = receipt {
+        if id != format!("worker-input-{}", row.delivery_id) {
+            return Err(Error::Invalid);
+        }
+        db.execute("UPDATE worker_deliveries SET delivery_status='delivered',acked_turn_id=?2,claim_owner=NULL,claim_lease_until=NULL,updated_at=?3,version=version+1
+            WHERE delivery_id=?1 AND delivery_status='claimed' AND claim_owner='peer-boundary' AND claim_lease_until>?3",params![row.delivery_id,id,now])?
+    } else {
+        db.execute("UPDATE worker_deliveries SET delivery_status='claimed',claim_owner='peer-boundary',claim_lease_until=?2,updated_at=?3,version=version+1
+            WHERE delivery_id=?1 AND delivery_status='queued'",params![row.delivery_id,now.saturating_add(120_000),now])?
+    };
+    if changed != 1 {
+        return Err(Error::Conflict);
+    }
+    super::scheduler::bump_slot_revision(db, &row.scope, row.target_kind, &row.target_id, now)?;
+    get_delivery_by_id(db, &row.delivery_id)?.ok_or(Error::Conflict)
+}
+
+#[cfg(test)]
 pub fn mark_deliveries_delivered(
     db: &Connection,
     delivery_ids: &[String],
@@ -1505,6 +1657,15 @@ pub fn list_all_queued_for_scope(db: &Connection, scope: &str) -> Result<Vec<Wor
 /// CAS-protected queue controls (`SendNow`, `SendAll`, `Cancel`, `Edit`, `WithdrawToEdit`).
 pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<QueueActionOutcome> {
     let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
+    if matches!(
+        &cmd.action,
+        QueueActionKind::SendNow { .. }
+            | QueueActionKind::SendAll { .. }
+            | QueueActionKind::ResumeQueue
+    ) && has_unconfirmed_handoff(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
+    {
+        return Err(Error::Conflict);
+    }
     let count_remaining = |db: &Connection| -> Result<usize> {
         let n: i64 = db.query_row(
             "SELECT COUNT(*) FROM worker_deliveries
@@ -1680,11 +1841,12 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
             )?;
             // Priority 1 (explicit user SendNow) always strictly outranks Priority 2 FIFO (0).
             let next_rank = max_rank.saturating_add(10).max(1000);
-            let can_steer_live = head.as_ref().is_some_and(|h| {
-                h.state == DeliveryHeadState::Running
-                    && h.supports_mid_turn_steer
-                    && !h.pending_approval
-            });
+            let can_steer_live = validate_attachments_array(&existing.attachments_json)?.is_empty()
+                && head.as_ref().is_some_and(|h| {
+                    h.state == DeliveryHeadState::Running
+                        && h.supports_mid_turn_steer
+                        && !h.pending_approval
+                });
             let (changed, steer_ticket) = if can_steer_live
                 && head
                     .as_ref()
@@ -1826,7 +1988,8 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
             let next_seq = head_ref.next_seq;
             let max_rank = queued.iter().map(|r| r.priority_rank).max().unwrap_or(0);
             let next_rank = max_rank.saturating_add(10);
-            let can_steer_live = head_ref.state == DeliveryHeadState::Running
+            let can_steer_live = combined_attachments.is_empty()
+                && head_ref.state == DeliveryHeadState::Running
                 && head_ref.supports_mid_turn_steer
                 && !head_ref.pending_approval;
             let (status, mode, claim_owner, lease_until, steer_ticket) =
@@ -1922,9 +2085,8 @@ pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<Queue
     }
 }
 
-/// Reclaim expired `claimed` deliveries after a daemon crash/restart (ADR 175 §5).
-/// Never reclaims deliveries whose target head is in `effect_unknown` (blocks blind
-/// retry of unknown write-mode side effects).
+/// Fence expired claims for reconciliation. A lease deadline cannot prove
+/// that a handed-off command was rejected before execution (ADR 177).
 pub fn reclaim_expired_claimed_deliveries(
     db: &Connection,
     now_ms: i64,
@@ -1932,34 +2094,19 @@ pub fn reclaim_expired_claimed_deliveries(
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
     }
-    let mut stmt = db.prepare(
-        "SELECT d.delivery_id
-         FROM worker_deliveries d
-         LEFT JOIN worker_delivery_heads h
-           ON h.scope=d.scope AND h.target_kind=d.target_kind AND h.target_id=d.target_id
-         WHERE d.delivery_status='claimed' AND d.target_kind!='main_chat' AND d.ack_unknown_risk=0
-           AND d.claim_lease_until <= ?1
-           AND COALESCE(h.state, 'idle') != 'effect_unknown'",
+    let mut statement = db.prepare(
+        "SELECT delivery_id FROM worker_deliveries
+        WHERE delivery_status='claimed' AND claim_lease_until<=?1",
     )?;
-    let ids: Vec<String> = stmt
-        .query_map([now_ms], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut reclaimed = Vec::with_capacity(ids.len());
+    let ids = statement
+        .query_map([now_ms], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
-        let changed = db.execute(
-            "UPDATE worker_deliveries
-             SET delivery_status='queued', claim_owner=NULL, claim_lease_until=NULL,
-                 version=version+1, updated_at=?2
-             WHERE delivery_id=?1 AND delivery_status='claimed' AND claim_lease_until <= ?2",
-            params![id, now_ms],
-        )?;
-        if changed == 1
-            && let Some(row) = get_delivery_by_id(db, &id)?
-        {
-            reclaimed.push(row);
-        }
+        let row = get_delivery_by_id(db, &id)?.ok_or(Error::Conflict)?;
+        block_unconfirmed_delivery(db, &row, now_ms)?;
     }
-    Ok(reclaimed)
+    // Expiration is not a negative dispatch receipt.
+    Ok(Vec::new())
 }
 
 /// Insert an immutable `epoch >= 1` settlement record for a follow-up resumed run.
@@ -2116,6 +2263,176 @@ mod tests {
         )
         .unwrap();
         (k, logical)
+    }
+
+    #[test]
+    fn r46_peer_boundary_requires_matching_append_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, _) = seed_run(dir.path());
+        let db = k.db_ref();
+        sync_delivery_head(
+            db,
+            &SyncHeadCmd {
+                scope: "ws1".into(),
+                target_kind: DeliveryTargetKind::MatterRun,
+                target_id: "r1".into(),
+                matter_id: Some("m1".into()),
+                run_id: Some("r1".into()),
+                session_id: Some("s1".into()),
+                state: DeliveryHeadState::Running,
+                engine_kind: DeliveryEngineKind::Peer,
+                supports_mid_turn_steer: true,
+                active_turn_id: Some("turn-1".into()),
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: 1_100,
+            },
+        )
+        .unwrap();
+
+        let cmd = EnqueueDeliveryCmd {
+            delivery_id: "d1".into(),
+            scope: "ws1".into(),
+            target_kind: DeliveryTargetKind::MatterRun,
+            target_id: "r1".into(),
+            matter_id: Some("m1".into()),
+            run_id: Some("r1".into()),
+            session_id: Some("s1".into()),
+            sender_kind: DeliverySenderKind::User,
+            sender_ref: "owner:desktop".into(),
+            intent: DeliveryIntent::Steer,
+            body_text: "first queued".into(),
+            attachments_json: "[]".into(),
+            engine_kind: DeliveryEngineKind::Peer,
+            supports_mid_turn_steer: true,
+            ack_unknown_risk: false,
+            interrupt_requested: false,
+            write_mode: false,
+            claim_owner: "host-1".into(),
+            claim_ttl_ms: 30_000,
+            now_ms: 1_200,
+        };
+        let EnqueueDeliveryOutcome::QueuedTurnBoundary { row, .. } =
+            enqueue_or_resume_delivery(db, &cmd).unwrap()
+        else {
+            panic!("missing Peer boundary")
+        };
+        let ticket = boundary_handoff(db, &row, None, 1210).unwrap();
+        assert_eq!(ticket.delivery_status, DeliveryStatus::Claimed);
+        assert!(boundary_handoff(db, &row, None, 1211).is_err());
+        assert!(boundary_handoff(db, &ticket, Some("other"), 1212).is_err());
+        assert_eq!(
+            get_delivery_by_id(db, "d1").unwrap().as_ref(),
+            Some(&ticket)
+        );
+        let receipt = boundary_handoff(db, &ticket, Some("worker-input-d1"), 1213).unwrap();
+        assert_eq!(receipt.delivery_status, DeliveryStatus::Delivered);
+        assert_eq!(receipt.acked_turn_id.as_deref(), Some("worker-input-d1"));
+        assert!(boundary_handoff(db, &ticket, Some("worker-input-d1"), 1214).is_err());
+    }
+
+    #[test]
+    fn r46_live_steer_uncertainty_survives_expiry_and_blocks_advancement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (k, _) = seed_run(dir.path());
+        let db = k.db_ref();
+        sync_delivery_head(
+            db,
+            &SyncHeadCmd {
+                scope: "ws1".into(),
+                target_kind: DeliveryTargetKind::MatterRun,
+                target_id: "r1".into(),
+                matter_id: Some("m1".into()),
+                run_id: Some("r1".into()),
+                session_id: Some("s1".into()),
+                state: DeliveryHeadState::Running,
+                engine_kind: DeliveryEngineKind::Codex,
+                supports_mid_turn_steer: true,
+                active_turn_id: Some("turn-1".into()),
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: 1_100,
+            },
+        )
+        .unwrap();
+
+        let mut cmd = EnqueueDeliveryCmd {
+            delivery_id: "d1".into(),
+            scope: "ws1".into(),
+            target_kind: DeliveryTargetKind::MatterRun,
+            target_id: "r1".into(),
+            matter_id: Some("m1".into()),
+            run_id: Some("r1".into()),
+            session_id: Some("s1".into()),
+            sender_kind: DeliverySenderKind::User,
+            sender_ref: "owner:desktop".into(),
+            intent: DeliveryIntent::Steer,
+            body_text: "first queued".into(),
+            attachments_json: "[]".into(),
+            engine_kind: DeliveryEngineKind::Codex,
+            supports_mid_turn_steer: true,
+            ack_unknown_risk: false,
+            interrupt_requested: false,
+            write_mode: false,
+            claim_owner: "host-1".into(),
+            claim_ttl_ms: 30_000,
+            now_ms: 1_200,
+        };
+        let EnqueueDeliveryOutcome::SteerLiveTicket {
+            row,
+            expected_turn_id,
+            ..
+        } = enqueue_or_resume_delivery(db, &cmd).unwrap()
+        else {
+            panic!("missing live ticket")
+        };
+        let advance = || {
+            try_settle_or_continue(
+                db,
+                &SettleOrContinueCmd {
+                    scope: "ws1".into(),
+                    target_kind: DeliveryTargetKind::MatterRun,
+                    target_id: "r1".into(),
+                    claim_owner: "host-1".into(),
+                    claim_ttl_ms: 30_000,
+                    now_ms: 1300,
+                    max_batch: 1,
+                },
+            )
+        };
+        assert!(advance().is_err());
+        assert!(settle_steer(db, &row, Some("other-turn"), SteerReceipt::Accepted, 1210).is_err());
+        settle_steer(
+            db,
+            &row,
+            expected_turn_id.as_deref(),
+            SteerReceipt::Unknown,
+            1220,
+        )
+        .unwrap();
+        assert!(
+            settle_steer(
+                db,
+                &row,
+                expected_turn_id.as_deref(),
+                SteerReceipt::NotDispatched,
+                1230
+            )
+            .is_err()
+        );
+        assert!(
+            reclaim_expired_claimed_deliveries(db, 40_000)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(get_delivery_by_id(db, "d1").unwrap(), Some(row));
+        assert!(advance().is_err());
+        cmd.delivery_id = "d2".into();
+        cmd.ack_unknown_risk = true;
+        assert_eq!(
+            enqueue_or_resume_delivery(db, &cmd).unwrap(),
+            EnqueueDeliveryOutcome::EffectUnknownRequiresAck
+        );
     }
 
     #[test]

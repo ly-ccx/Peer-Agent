@@ -868,13 +868,14 @@ impl MatterActor {
                     | crate::matter::v11::EnqueueDeliveryOutcome::SteerLiveTicket { .. }
                     | crate::matter::v11::EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. }
             ) {
-                let _ = crate::matter::v11::bump_slot_revision(
+                crate::matter::v11::bump_slot_revision(
                     conn,
                     &cmd.scope,
                     cmd.target_kind,
                     &cmd.target_id,
                     cmd.now_ms,
-                );
+                )
+                .map_err(ActorError::from_kernel)?;
             }
             Ok((out, false))
         })
@@ -895,6 +896,20 @@ impl MatterActor {
             )
             .map_err(ActorError::from_kernel)?;
             Ok((out, false))
+        })
+    }
+
+    /// worker.delivery.send has no separate direct-submission step. Publish
+    /// the claim and its preparing slot together or return the queued receipt.
+    pub fn admit_main_chat_delivery(
+        &self,
+        cmd: crate::matter::v11::EnqueueDeliveryCmd,
+        active: bool,
+    ) -> std::result::Result<crate::matter::v11::EnqueueDeliveryOutcome, ActorError> {
+        self.write(Durability::Strong, move |db| {
+            let outcome = crate::matter::v11::admit_main_chat_delivery(db, &cmd, active)
+                .map_err(ActorError::from_kernel)?;
+            Ok((outcome, false))
         })
     }
 
@@ -936,36 +951,34 @@ impl MatterActor {
         })
     }
 
-    pub fn fallback_steer_to_resume(
+    pub fn settle_steer(
         &self,
-        delivery_id: String,
-        now_ms: i64,
-    ) -> std::result::Result<Option<crate::matter::v11::WorkerDeliveryRow>, ActorError> {
+        ticket: crate::matter::v11::WorkerDeliveryRow,
+        turn: Option<String>,
+        receipt: crate::matter::v11::SteerReceipt,
+        now: i64,
+    ) -> std::result::Result<(), ActorError> {
         self.write(Durability::Strong, move |conn| {
-            let out = crate::matter::v11::fallback_steer_to_resume(conn, &delivery_id, now_ms)
+            crate::matter::v11::settle_steer(conn, &ticket, turn.as_deref(), receipt, now)
                 .map_err(ActorError::from_kernel)?;
-            Ok((out, false))
+            Ok(((), false))
         })
     }
 
-    pub fn mark_delivery_steered_live(
+    pub fn boundary_handoff(
         &self,
-        delivery_id: String,
-        acked_turn_id: Option<String>,
-        now_ms: i64,
-    ) -> std::result::Result<bool, ActorError> {
-        self.write(Durability::Strong, move |conn| {
-            let ok = crate::matter::v11::mark_delivery_steered_live(
-                conn,
-                &delivery_id,
-                acked_turn_id.as_deref(),
-                now_ms,
-            )
-            .map_err(ActorError::from_kernel)?;
-            Ok((ok, false))
+        row: crate::matter::v11::WorkerDeliveryRow,
+        receipt: Option<String>,
+        now: i64,
+    ) -> std::result::Result<crate::matter::v11::WorkerDeliveryRow, ActorError> {
+        self.write(Durability::Strong, move |db| {
+            let row = crate::matter::v11::boundary_handoff(db, &row, receipt.as_deref(), now)
+                .map_err(ActorError::from_kernel)?;
+            Ok((row, false))
         })
     }
 
+    #[cfg(test)]
     pub fn mark_deliveries_delivered(
         &self,
         delivery_ids: Vec<String>,

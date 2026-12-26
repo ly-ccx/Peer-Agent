@@ -674,6 +674,7 @@ impl SessionSupervisor {
                                 &plan["deliveryBinding"],
                             );
                             collected.push(DelegatedInput {
+                                after_append:None,
                                 message,
                                 model_context,
                             });
@@ -702,27 +703,19 @@ impl SessionSupervisor {
                                     )
                             })
                             .collect();
-                        if !boundary_rows.is_empty() {
-                            let fenced =
-                                super::delivery_resume::format_followup_data_fence(&boundary_rows);
-                            let ids: Vec<String> = boundary_rows
-                                .iter()
-                                .map(|r| r.delivery_id.clone())
-                                .collect();
-                            let _ = actor.mark_deliveries_delivered(
-                                ids,
-                                peer_store::matter::v11::DeliveryMode::QueuedTurnBoundary,
-                                None,
-                                chrono::Utc::now().timestamp_millis(),
-                            );
+                        if let Some(row)=boundary_rows.into_iter().next() {
+                            let ticket=actor.boundary_handoff(row,None,chrono::Utc::now().timestamp_millis())
+                                .map_err(|_|peer_runtime::capability::CapabilityError("worker_delivery_conflict"))?;
+                            let fenced=super::delivery_resume::format_followup_data_fence(std::slice::from_ref(&ticket));
+                            let anchor=format!("worker-input-{}",ticket.delivery_id);
                             collected.push(DelegatedInput {
-                                message: json!({
-                                    "id": format!("v11-steer-{}", uuid::Uuid::new_v4()),
-                                    "role": "user",
-                                    "content": fenced,
-                                    "createdAt": now_iso(),
-                                }),
-                                model_context: None,
+                                message:json!({"id":anchor,"kind":"user_input","role":"user","content":fenced,"createdAt":now_iso()}),
+                                model_context:None,
+                                after_append:Some(Box::new(move ||{
+                                    actor.boundary_handoff(ticket,Some(anchor),chrono::Utc::now().timestamp_millis())
+                                        .map_err(|_|peer_runtime::capability::CapabilityError("worker_delivery_unconfirmed"))?;
+                                    Ok(())
+                                })),
                             });
                         }
                     }

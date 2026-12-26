@@ -484,6 +484,9 @@ type DelegatedInputReader =
     Arc<dyn Fn(u64) -> Result<Vec<DelegatedInput>, HostError> + Send + Sync>;
 
 pub struct DelegatedInput {
+    /// Durable receipt for actor-owned boundary deliveries. These do not
+    /// share the legacy mailbox sequence or advance its watermark.
+    pub after_append: Option<Box<dyn FnOnce() -> Result<(), HostError> + Send>>,
     pub message: Value,
     pub model_context: Option<Value>,
 }
@@ -3535,8 +3538,22 @@ impl crate::turn_loop::TurnHost for Host<'_> {
         for DelegatedInput {
             message,
             model_context,
+            after_append,
         } in read(self.delegated_input_seq)?
         {
+            if let Some(commit) = after_append {
+                if message["role"] != "user"
+                    || message["kind"] != "user_input"
+                    || message["steerSeq"].is_number()
+                {
+                    return Err(HostError("invalid_delegated_input"));
+                }
+                self.append(&message)?;
+                commit()?;
+                self.context_extensions.extend(model_context);
+                added = true;
+                continue;
+            }
             let seq = message["steerSeq"]
                 .as_u64()
                 .ok_or(HostError("invalid_delegated_input"))?;

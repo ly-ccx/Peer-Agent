@@ -18,9 +18,9 @@ use peer_project_agent::{
 };
 use peer_store::matter::v10::actor_for;
 use peer_store::matter::v11::{
-    DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
-    DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, ExecutionSlotPhase,
-    FinalizeAndAdvanceCmd, FinalizeAndAdvanceOutcome, FinalizeTurnDisposition, SyncHeadCmd,
+    DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliverySenderKind, DeliveryTargetKind,
+    EnqueueDeliveryCmd, EnqueueDeliveryOutcome, ExecutionSlotPhase, FinalizeAndAdvanceCmd,
+    FinalizeAndAdvanceOutcome, FinalizeTurnDisposition,
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -547,22 +547,31 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
         let (engine_kind, supports_mid_turn_steer) =
             resolve_workspace_engine(&ctx.project_host, &req.workspace_id, Some(&target_conv_id));
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let attachments_json =
-            serde_json::to_string(&req.attachments).unwrap_or_else(|_| "[]".to_owned());
-        if let Ok(actor) = actor_for(ctx.project_host.host().data_home()) {
-            let intent = match req.intent {
-                Some(peer_contract::worker_delivery::WorkerDeliveryIntent::Steer) => {
-                    DeliveryIntent::Steer
-                }
-                Some(peer_contract::worker_delivery::WorkerDeliveryIntent::Amend) => {
-                    DeliveryIntent::Amend
-                }
-                Some(peer_contract::worker_delivery::WorkerDeliveryIntent::Supplement) => {
-                    DeliveryIntent::Supplement
-                }
-                _ => DeliveryIntent::Followup,
-            };
-            if let Ok(Some(outcome)) = actor.enqueue_main_chat_if_active(
+        peer_project_agent::supervisor::delivery::validate_delivery_security(
+            ctx.project_host.host().data_home(),
+            &req.workspace_id,
+            &req.text,
+            &req.attachments,
+        )
+        .map_err(|e| RpcError::invalid_params(e.code.to_string()))?;
+        let attachments_json = serde_json::to_string(&req.attachments)
+            .map_err(|_| RpcError::invalid_params("invalid attachments".to_owned()))?;
+        let actor = actor_for(ctx.project_host.host().data_home())
+            .map_err(|_| RpcError::internal_error("MATTER_STORE_UNAVAILABLE".to_owned()))?;
+        let intent = match req.intent {
+            Some(peer_contract::worker_delivery::WorkerDeliveryIntent::Steer) => {
+                DeliveryIntent::Steer
+            }
+            Some(peer_contract::worker_delivery::WorkerDeliveryIntent::Amend) => {
+                DeliveryIntent::Amend
+            }
+            Some(peer_contract::worker_delivery::WorkerDeliveryIntent::Supplement) => {
+                DeliveryIntent::Supplement
+            }
+            _ => DeliveryIntent::Followup,
+        };
+        let outcome = actor
+            .admit_main_chat_delivery(
                 EnqueueDeliveryCmd {
                     delivery_id: req.operation_id.clone(),
                     scope: req.workspace_id.clone(),
@@ -585,112 +594,119 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
                     claim_ttl_ms: 120_000,
                     now_ms,
                 },
-                Some(target_conv_id.clone()),
                 hint_active,
-            ) {
-                let queued_count = actor
-                    .list_queued_deliveries(
-                        &req.workspace_id,
-                        DeliveryTargetKind::MainChat,
-                        &req.target_id,
-                    )
-                    .map(|(_, rows)| rows.len() as u32)
-                    .unwrap_or(0);
-                let resp = match outcome {
-                    EnqueueDeliveryOutcome::Deduped { row, head } => WorkerSendResponse {
-                        ok: true,
-                        delivery_id: row.delivery_id,
-                        target_kind: req.target_kind,
-                        target_id: req.target_id.clone(),
-                        outcome: WorkerDeliveryOutcomeKind::Deduped,
-                        target_epoch: head.current_epoch.max(0) as u64,
-                        queue_seq: Some(row.seq.max(0) as u64),
-                        deduped: true,
-                        queued_count,
-                        ..Default::default()
-                    },
-                    EnqueueDeliveryOutcome::QueuedForNextTurn { row, head, reason } => {
-                        WorkerSendResponse {
-                            ok: true,
-                            delivery_id: row.delivery_id,
-                            target_kind: req.target_kind,
-                            target_id: req.target_id.clone(),
-                            outcome: WorkerDeliveryOutcomeKind::QueuedForNextTurn,
-                            target_epoch: head.current_epoch.max(0) as u64,
-                            queue_seq: Some(row.seq.max(0) as u64),
-                            reason: Some(reason),
-                            queued_count,
-                            ..Default::default()
-                        }
-                    }
-                    EnqueueDeliveryOutcome::QueuedTurnBoundary { row, head } => {
-                        WorkerSendResponse {
-                            ok: true,
-                            delivery_id: row.delivery_id,
-                            target_kind: req.target_kind,
-                            target_id: req.target_id.clone(),
-                            outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
-                            target_epoch: head.current_epoch.max(0) as u64,
-                            queue_seq: Some(row.seq.max(0) as u64),
-                            queued_count,
-                            ..Default::default()
-                        }
-                    }
-                    EnqueueDeliveryOutcome::EffectUnknownRequiresAck => WorkerSendResponse {
-                        ok: false,
-                        delivery_id: req.operation_id.clone(),
-                        target_kind: req.target_kind,
-                        target_id: req.target_id.clone(),
-                        outcome: WorkerDeliveryOutcomeKind::EffectUnknownRequiresAck,
-                        error_code: Some("EFFECT_UNKNOWN_REQUIRES_ACK".into()),
-                        ..Default::default()
-                    },
-                    EnqueueDeliveryOutcome::OperationConflict => WorkerSendResponse {
-                        ok: false,
-                        delivery_id: req.operation_id.clone(),
-                        target_kind: req.target_kind,
-                        target_id: req.target_id.clone(),
-                        outcome: WorkerDeliveryOutcomeKind::OperationConflict,
-                        error_code: Some("OPERATION_CONFLICT".into()),
-                        ..Default::default()
-                    },
-                    _ => WorkerSendResponse {
-                        ok: true,
-                        delivery_id: req.operation_id.clone(),
-                        target_kind: req.target_kind,
-                        target_id: req.target_id.clone(),
-                        outcome: WorkerDeliveryOutcomeKind::QueuedForNextTurn,
-                        queued_count,
-                        ..Default::default()
-                    },
-                };
-                emit_queue_delta(
-                    &ctx.project_host,
-                    &req.workspace_id,
-                    WorkerDeliveryTargetKind::MainChat,
-                    &req.target_id,
-                );
-                return serde_json::to_value(resp)
-                    .map_err(|e| RpcError::internal_error(e.to_string()));
-            }
-            // Genuinely Idle + empty queue: ensure head is idle before delegating to
-            // supervisor `deliver_worker_message` (which claims ResumedInPlace).
-            let _ = actor.sync_delivery_head(SyncHeadCmd {
-                scope: req.workspace_id.clone(),
-                target_kind: DeliveryTargetKind::MainChat,
+            )
+            .map_err(|_| RpcError::internal_error("DELIVERY_STORE_ERROR".to_owned()))?;
+        let mut prepare = None;
+        let queued_count = actor
+            .list_queued_deliveries(
+                &req.workspace_id,
+                DeliveryTargetKind::MainChat,
+                &req.target_id,
+            )
+            .map(|(_, rows)| rows.len() as u32)
+            .unwrap_or(0);
+        let resp = match outcome {
+            EnqueueDeliveryOutcome::Deduped { row, head } => WorkerSendResponse {
+                ok: true,
+                delivery_id: row.delivery_id,
+                target_kind: req.target_kind,
                 target_id: req.target_id.clone(),
-                matter_id: None,
-                run_id: None,
-                session_id: Some(target_conv_id),
-                state: DeliveryHeadState::Idle,
-                engine_kind,
-                supports_mid_turn_steer,
-                active_turn_id: None,
-                pending_approval: false,
-                superseded_by_run_id: None,
-                now_ms,
-            });
+                outcome: WorkerDeliveryOutcomeKind::Deduped,
+                target_epoch: head.current_epoch.max(0) as u64,
+                queue_seq: Some(row.seq.max(0) as u64),
+                deduped: true,
+                queued_count,
+                ..Default::default()
+            },
+            EnqueueDeliveryOutcome::QueuedForNextTurn { row, head, reason } => WorkerSendResponse {
+                ok: true,
+                delivery_id: row.delivery_id,
+                target_kind: req.target_kind,
+                target_id: req.target_id.clone(),
+                outcome: WorkerDeliveryOutcomeKind::QueuedForNextTurn,
+                target_epoch: head.current_epoch.max(0) as u64,
+                queue_seq: Some(row.seq.max(0) as u64),
+                reason: Some(reason),
+                queued_count,
+                ..Default::default()
+            },
+            EnqueueDeliveryOutcome::QueuedTurnBoundary { row, head } => WorkerSendResponse {
+                ok: true,
+                delivery_id: row.delivery_id,
+                target_kind: req.target_kind,
+                target_id: req.target_id.clone(),
+                outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
+                target_epoch: head.current_epoch.max(0) as u64,
+                queue_seq: Some(row.seq.max(0) as u64),
+                queued_count,
+                ..Default::default()
+            },
+            EnqueueDeliveryOutcome::EffectUnknownRequiresAck => WorkerSendResponse {
+                ok: false,
+                delivery_id: req.operation_id.clone(),
+                target_kind: req.target_kind,
+                target_id: req.target_id.clone(),
+                outcome: WorkerDeliveryOutcomeKind::EffectUnknownRequiresAck,
+                error_code: Some("EFFECT_UNKNOWN_REQUIRES_ACK".into()),
+                ..Default::default()
+            },
+            EnqueueDeliveryOutcome::OperationConflict => WorkerSendResponse {
+                ok: false,
+                delivery_id: req.operation_id.clone(),
+                target_kind: req.target_kind,
+                target_id: req.target_id.clone(),
+                outcome: WorkerDeliveryOutcomeKind::OperationConflict,
+                error_code: Some("OPERATION_CONFLICT".into()),
+                ..Default::default()
+            },
+            EnqueueDeliveryOutcome::ResumedInPlaceClaimed { row, new_epoch, .. } => {
+                prepare = Some(row);
+                WorkerSendResponse {
+                    ok: true,
+                    delivery_id: req.operation_id.clone(),
+                    target_kind: req.target_kind,
+                    target_id: req.target_id.clone(),
+                    outcome: WorkerDeliveryOutcomeKind::ResumedInPlace,
+                    target_epoch: new_epoch.max(0) as u64,
+                    queued_count,
+                    ..Default::default()
+                }
+            }
+            EnqueueDeliveryOutcome::SteerLiveTicket {
+                row,
+                expected_turn_id,
+                ..
+            } => {
+                peer_project_agent::supervisor::delivery::dispatch_steer_ticket(
+                    &actor,
+                    &row,
+                    expected_turn_id,
+                );
+                WorkerSendResponse {
+                    ok: true,
+                    delivery_id: row.delivery_id,
+                    target_kind: req.target_kind,
+                    target_id: req.target_id.clone(),
+                    outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
+                    queued_count,
+                    ..Default::default()
+                }
+            }
+            EnqueueDeliveryOutcome::SessionSuperseded { .. } => {
+                return Err(RpcError::invalid_params("SESSION_SUPERSEDED".to_owned()));
+            }
+        };
+        emit_queue_delta(
+            &ctx.project_host,
+            &req.workspace_id,
+            WorkerDeliveryTargetKind::MainChat,
+            &req.target_id,
+        );
+        if let Some(row) = prepare {
+            ctx.project_host.prepare_claimed_input(row);
         }
+        return serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()));
     }
 
     let supervisor = ctx.project_host.host().supervisor();
@@ -714,73 +730,16 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
     };
 
     if resp.ok {
-        match (req.target_kind, resp.outcome) {
-            (
-                WorkerDeliveryTargetKind::MatterRun | WorkerDeliveryTargetKind::StandaloneWorker,
-                WorkerDeliveryOutcomeKind::ResumedInPlace
-                | WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff,
-            ) => {
-                ctx.project_host
-                    .promote_and_spawn_queued_workers(&req.workspace_id);
-                ctx.project_host
-                    .emit_changed(vec![req.workspace_id.clone()]);
-            }
-            (
-                WorkerDeliveryTargetKind::MainChat,
-                WorkerDeliveryOutcomeKind::ResumedInPlace
-                | WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff,
-            ) => {
-                let attachments: Vec<Value> = req
-                    .attachments
-                    .iter()
-                    .map(queued_meta_to_submit_attachment)
-                    .collect();
-                let submit = SubmitInputRequest {
-                    workspace_id: &req.workspace_id,
-                    input_id: &req.operation_id,
-                    surface: "desktop",
-                    text: &req.text,
-                    anchor_refs: Vec::new(),
-                    quote_refs: Vec::new(),
-                    task_refs: Vec::new(),
-                    attachment_refs: Vec::new(),
-                    attachments,
-                    answer_to: None,
-                    history_ref: None,
-                    history_snapshot_id: None,
-                    history_confirmed: None,
-                };
-                if ctx
-                    .project_host
-                    .host()
-                    .submit_conversation_input(&submit, Some(&req.target_id), None)
-                    .is_ok()
-                {
-                    if let Ok(actor) = actor_for(ctx.project_host.host().data_home()) {
-                        let _ = actor.mark_deliveries_delivered(
-                            vec![req.operation_id.clone()],
-                            DeliveryMode::ResumedInPlace,
-                            None,
-                            chrono::Utc::now().timestamp_millis(),
-                        );
-                    }
-                    sync_main_chat_slot(
-                        &ctx.project_host,
-                        &req.workspace_id,
-                        &req.target_id,
-                        ExecutionSlotPhase::Preparing,
-                        Some(format!("input-{}", req.operation_id)),
-                        Some(false),
-                    );
-                    ctx.project_host
-                        .commit_pending_foreground_timeline(&req.workspace_id);
-                    ctx.project_host
-                        .emit_conversation_changed(&req.workspace_id, Some(&req.target_id));
-                    ctx.project_host
-                        .wake_workspace_for_user_input(&req.workspace_id);
-                }
-            }
-            _ => {}
+        if let (
+            WorkerDeliveryTargetKind::MatterRun | WorkerDeliveryTargetKind::StandaloneWorker,
+            WorkerDeliveryOutcomeKind::ResumedInPlace
+            | WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff,
+        ) = (req.target_kind, resp.outcome)
+        {
+            ctx.project_host
+                .promote_and_spawn_queued_workers(&req.workspace_id);
+            ctx.project_host
+                .emit_changed(vec![req.workspace_id.clone()]);
         }
         emit_queue_delta(
             &ctx.project_host,

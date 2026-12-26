@@ -800,7 +800,14 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
             let acked: i64 = k
                 .db_ref()
                 .query_row(
-                    "SELECT count(*) FROM worker_mailbox WHERE run_id='run-prio-92' AND state='acked'",
+                    "SELECT count(*) FROM worker_mailbox b
+                     JOIN matter_results r USING(matter_id,run_id,epoch)
+                     JOIN timeline_outbox t ON t.deterministic_message_id=r.finalization_reply_message_id
+                     JOIN turn_attempts a ON a.attempt_id=t.entity_id AND a.timeline_message_id=t.deterministic_message_id
+                     WHERE b.run_id='run-prio-92' AND b.state='acked'
+                     AND r.finalization_status='completed' AND r.timeline_delivery_status='acked'
+                     AND a.state='answered' AND t.state='acked' AND t.purpose='answer'
+                     AND length(trim(r.finalization_summary))>0",
                     [],
                     |r| r.get(0),
                 )

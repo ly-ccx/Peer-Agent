@@ -15,7 +15,8 @@ use peer_contract::worker_delivery::{
     WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
 };
 use peer_runtime::harness::worker::WorkerSteerCommand;
-use peer_store::matter::v10::actor_for;
+use peer_store::matter::v10::{MatterActor, actor_for};
+use peer_store::matter::v11::SteerReceipt;
 use peer_store::matter::v11::{
     BackgroundCoordSummary, DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode,
     DeliverySenderKind, DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome,
@@ -77,6 +78,46 @@ pub(crate) fn try_dispatch_live_steer(
     };
     tx.send(cmd).ok()?;
     Some(ack_rx)
+}
+
+/// Missing channel means nothing left the host. Missing acknowledgement
+/// after handing off is different and cannot fall back to another send.
+pub fn dispatch_steer_ticket(
+    actor: &Arc<MatterActor>,
+    ticket: &WorkerDeliveryRow,
+    turn: Option<String>,
+) -> bool {
+    let work = tokio::runtime::Handle::try_current()
+        .ok()
+        .and_then(|handle| {
+            let rx = try_dispatch_live_steer(
+                &ticket.scope,
+                &ticket.target_id,
+                ticket.delivery_id.clone(),
+                ticket.body_text.clone(),
+            )?;
+            Some((handle, rx))
+        });
+    let Some((handle, rx)) = work else {
+        let _ = actor.settle_steer(
+            ticket.clone(),
+            turn,
+            SteerReceipt::NotDispatched,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        return false;
+    };
+    let actor = actor.clone();
+    let ticket = ticket.clone();
+    handle.spawn(async move {
+        let receipt = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+            Ok(Ok(Ok(()))) => SteerReceipt::Accepted,
+            Ok(Ok(Err("runtime_steer_turn_ended"))) => SteerReceipt::NotDispatched,
+            _ => SteerReceipt::Unknown,
+        };
+        let _ = actor.settle_steer(ticket, turn, receipt, chrono::Utc::now().timestamp_millis());
+    });
+    true
 }
 
 pub fn map_target_kind(k: WorkerDeliveryTargetKind) -> DeliveryTargetKind {
@@ -201,9 +242,12 @@ pub fn row_to_queued_item(
         serde_json::from_str(&row.attachments_json).unwrap_or_default();
     let engine_kind = head.map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
     let supports_mid_turn_steer = head.is_some_and(|h| h.supports_mid_turn_steer);
-    let can_steer_live = head.is_some_and(|h| {
-        h.state == DeliveryHeadState::Running && h.supports_mid_turn_steer && !h.pending_approval
-    });
+    let can_steer_live = attachments.is_empty()
+        && head.is_some_and(|h| {
+            h.state == DeliveryHeadState::Running
+                && h.supports_mid_turn_steer
+                && !h.pending_approval
+        });
     QueuedMessageItem {
         queue_id: row.delivery_id.clone(),
         target_kind: unmap_target_kind(row.target_kind),
@@ -225,7 +269,7 @@ pub fn row_to_queued_item(
 
 /// Validates every attachment stays within the workspace or canonical attachment root
 /// and scans free text for secrets per ADR 143 D5 / ADR 175 §6.
-fn validate_delivery_security(
+pub fn validate_delivery_security(
     data_home: &Path,
     workspace_id: &str,
     text: &str,
@@ -480,38 +524,13 @@ impl SessionSupervisor {
             } => {
                 // Attempt immediate live steer if the worker has an active steer channel;
                 // otherwise leave cleanly rolled back for zero-gap next-turn resume.
-                if let Some(ack_rx) = try_dispatch_live_steer(
-                    &req.workspace_id,
-                    &resolved_target_id,
-                    row.delivery_id.clone(),
-                    row.body_text.clone(),
-                ) {
-                    let actor_bg = Arc::clone(&actor);
-                    let did = row.delivery_id.clone();
-                    let turn_id_clone = expected_turn_id.clone();
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let now = chrono::Utc::now().timestamp_millis();
-                            match ack_rx.await {
-                                Ok(Ok(())) => {
-                                    let _ = actor_bg.mark_delivery_steered_live(
-                                        did,
-                                        turn_id_clone,
-                                        now,
-                                    );
-                                }
-                                _ => {
-                                    let _ = actor_bg.fallback_steer_to_resume(did, now);
-                                }
-                            }
-                        });
-                    }
+                if dispatch_steer_ticket(&actor,&row,expected_turn_id.clone()) {
                     Ok(WorkerSendResponse {
                         ok: true,
                         delivery_id: row.delivery_id,
                         target_kind: req.target_kind,
                         target_id: resolved_target_id,
-                        outcome: WorkerDeliveryOutcomeKind::SteeredLive,
+                        outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
                         target_epoch: head.current_epoch.max(0) as u64,
                         queue_seq: Some(row.seq.max(0) as u64),
                         turn_id: expected_turn_id,
@@ -520,7 +539,7 @@ impl SessionSupervisor {
                         ..Default::default()
                     })
                 } else {
-                    let _ = actor.fallback_steer_to_resume(row.delivery_id.clone(), now_ms);
+
                     let refreshed_count = actor
                         .list_queued_deliveries(&req.workspace_id, target_kind, &resolved_target_id)
                         .map(|(_, rows)| rows.len() as u32)
@@ -780,34 +799,14 @@ impl SessionSupervisor {
                     .and_then(|r| r.delivery_mode)
                     .map(unmap_delivery_mode);
                 if steer_live_ticket
-                    && let Some(ref aff) = affected
-                    && let Some(ack_rx) = try_dispatch_live_steer(
-                        &req.workspace_id,
-                        &req.target_id,
-                        aff.delivery_id.clone(),
-                        aff.body_text.clone(),
-                    )
+                    && let Some(aff) = affected.as_ref()
+                    && aff.delivery_mode == Some(DeliveryMode::SteeredLive)
                 {
-                    delivery_mode = Some(WorkerDeliveryOutcomeKind::SteeredLive);
-                    let actor_bg = Arc::clone(&actor);
-                    let did = aff.delivery_id.clone();
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let now = chrono::Utc::now().timestamp_millis();
-                            match ack_rx.await {
-                                Ok(Ok(())) => {
-                                    let _ = actor_bg.mark_delivery_steered_live(
-                                        did,
-                                        expected_turn_id,
-                                        now,
-                                    );
-                                }
-                                _ => {
-                                    let _ = actor_bg.fallback_steer_to_resume(did, now);
-                                }
-                            }
-                        });
-                    }
+                    delivery_mode = if dispatch_steer_ticket(&actor, aff, expected_turn_id) {
+                        None
+                    } else {
+                        Some(WorkerDeliveryOutcomeKind::QueuedForNextTurn)
+                    };
                 }
                 let restored_attachments: Vec<QueuedAttachmentMeta> = restored_attachments_json
                     .as_deref()
@@ -859,7 +858,8 @@ impl SessionSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use peer_store::matter::v10::actor_for;
+    use peer_store::matter::v10::{MatterActor, actor_for};
+    use peer_store::matter::v11::SteerReceipt;
     use peer_store::matter::v11::{
         DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
         DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, QueueActionCmd,
@@ -1044,10 +1044,35 @@ mod tests {
                             );
                             if eng == DeliveryEngineKind::Codex {
                                 // Simulate `runtime_steer_turn_ended` race fallback -> cleanly requeued at top priority!
-                                let fell = actor
-                                    .fallback_steer_to_resume(row.delivery_id.clone(), 1025)
+                                let ticket = affected.unwrap();
+                                let expected = actor
+                                    .read_projected_slot_snapshot(
+                                        "ws-matrix",
+                                        DeliveryTargetKind::MatterRun,
+                                        &target_id,
+                                    )
+                                    .unwrap()
+                                    .head
+                                    .unwrap()
+                                    .active_turn_id;
+                                actor
+                                    .settle_steer(
+                                        ticket.clone(),
+                                        expected.clone(),
+                                        SteerReceipt::NotDispatched,
+                                        1025,
+                                    )
                                     .unwrap();
-                                assert!(fell.is_some(), "Codex steer fallback must requeue row");
+                                assert!(
+                                    actor
+                                        .settle_steer(
+                                            ticket,
+                                            expected,
+                                            SteerReceipt::Accepted,
+                                            1026
+                                        )
+                                        .is_err()
+                                );
                                 let next = actor
                                     .try_settle_or_continue(SettleOrContinueCmd {
                                         scope: "ws-matrix".into(),

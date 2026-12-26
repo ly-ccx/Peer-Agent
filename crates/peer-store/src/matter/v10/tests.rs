@@ -6299,7 +6299,14 @@ fn foreground_crash_fences_only_unreceipted_writes() -> Result<()> {
                 ),
                 0
             );
-        } else {
+            // An explicit acknowledgement never manufactures a retry. A
+            // subsequent, independently authored input must still be admitted.
+            assert!(
+                k.claim_next_due_input(op("empty-after-confirm"), &l, 800)?
+                    .is_none()
+            );
+        }
+        {
             k.admit_foreground(ForegroundSubmission {
                 workspace: "w",
                 bot: "bot",
