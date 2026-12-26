@@ -74,7 +74,7 @@ impl LlmCoordinator {
     }
 
     /// Non-blocking single-flight background OAuth silent refresh for expired channels.
-    /// Never blocks read paths (`providers.list` / `providers.groups`) and applies
+    /// Explicit maintenance only, never scheduled by compatibility reads. Applies
     /// per-channel cooldown backoff on failure to prevent lock/network storms.
     pub fn schedule_oauth_refresh(
         &self,
@@ -82,7 +82,7 @@ impl LlmCoordinator {
         hub: Arc<PeerHub>,
         shutdown: CancellationToken,
     ) {
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled() || peer_runtime::model_config::require_direct_writer().is_err() {
             return;
         }
         if self
@@ -114,7 +114,9 @@ impl LlmCoordinator {
 
             let mut refreshed_ids = Vec::new();
             for (group_id, auth_method, fingerprint) in candidates {
-                if shutdown.is_cancelled() {
+                if shutdown.is_cancelled()
+                    || peer_runtime::model_config::require_direct_writer().is_err()
+                {
                     break;
                 }
                 match model_auth::refresh_channel_oauth(&home, &group_id, &auth_method, &shutdown)
@@ -175,7 +177,7 @@ impl LlmCoordinator {
         hub: Arc<PeerHub>,
         shutdown: CancellationToken,
     ) {
-        if shutdown.is_cancelled() {
+        if shutdown.is_cancelled() || peer_runtime::model_config::require_direct_writer().is_err() {
             return;
         }
         if self
@@ -239,6 +241,8 @@ impl LlmCoordinator {
         shutdown: CancellationToken,
         params: Value,
     ) -> Result<Value, RpcError> {
+        peer_runtime::model_config::require_direct_writer()
+            .map_err(|e| RpcError::invalid_request(e.code))?;
         let obj = params.as_object();
         let existing_id = obj
             .and_then(|o| o.get("id"))

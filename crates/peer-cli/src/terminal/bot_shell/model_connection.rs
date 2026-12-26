@@ -1,9 +1,7 @@
-//! Explicit local model setup. The key stays in the password field and the
-//! credential helper's private stdin. Shared channel metadata uses Store CAS.
+//! Local setup cannot write a shared directory or compensate by deleting keys.
 use super::BotShellState;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use peer_runtime::{CancellationToken, credentials::HelperClient};
-use peer_store::ModelConfigStore;
+use peer_runtime::CancellationToken;
 use peer_tui::{Action, Composer, TuiLocale, TuiPalette, action_for_event, clip_bot_line};
 use ratatui::{
     Frame,
@@ -12,9 +10,8 @@ use ratatui::{
     text::Line,
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
-use serde_json::json;
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{process::Command, task::JoinHandle};
+use std::path::Path;
+use tokio::task::JoinHandle;
 
 const KEY_BYTES: usize = 8192;
 
@@ -38,10 +35,6 @@ impl MaskedKey {
             *last = 0;
             self.0.pop();
         }
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.0).expect("key input admits only ASCII")
     }
 }
 
@@ -160,6 +153,10 @@ impl ModelConnection {
     }
 
     fn advance(&mut self, home: &Path) {
+        if peer_runtime::model_config::require_direct_writer().is_err() {
+            self.error = Some("model_directory_isolation_required");
+            return;
+        }
         self.error = None;
         self.stage = match std::mem::take(&mut self.stage) {
             Stage::Choose(0) => {
@@ -345,161 +342,20 @@ fn spawn(home: &Path, authorization: Authorization) -> Stage {
     Stage::Saving { task, cancel }
 }
 
-async fn connect(home: &Path, authorization: Authorization, cancel: &CancellationToken) -> Result {
-    let provider = uuid::Uuid::new_v4().to_string();
-    let model_record = uuid::Uuid::new_v4().to_string();
-    let (family, name, model, auth, key, endpoint) = match authorization {
-        Authorization::ApiKey {
-            endpoint,
-            model,
-            key,
-        } => (
-            "openai-compatible",
-            "OpenAI-compatible API",
-            model,
-            "api_key",
-            Some(key),
-            Some(endpoint),
-        ),
-        Authorization::ChatGpt => {
-            let model = peer_runtime::subscription_catalog::default_model();
-            (
-                "openai",
-                "ChatGPT",
-                model.to_owned(),
-                "oauth_chatgpt",
-                None,
-                None,
-            )
-        }
-    };
-    let mut channel = json!({
-        "id": provider, "name": name, "displayName": name, "providerType": family,
-        "authMethod": auth, "enabled": true, "apiKeyConfigured": key.is_some(),
-    });
-    if auth == "oauth_chatgpt" {
-        channel["channelId"] = json!("openai");
+async fn connect(_home: &Path, authorization: Authorization, cancel: &CancellationToken) -> Result {
+    if cancel.is_cancelled() {
+        return Err("CANCELLED");
     }
-    if let Some(base) = endpoint {
-        channel["baseUrl"] = json!(base);
+    if let Authorization::ApiKey {
+        endpoint,
+        model,
+        key,
+    } = authorization
+    {
+        drop((endpoint, model, key));
     }
-    let entry = json!({
-        "id": model_record, "groupId": provider, "model": model,
-        "displayName": model, "enabled": true, "supportsTools": true,
-    });
-    let selection = json!({
-        "modelProviderId": model_record, "providerId": provider,
-        "modelId": model, "family": family,
-    });
-    let store = ModelConfigStore::new(home);
-    let tx = store
-        .begin(Duration::from_millis(750), None)
-        .map_err(|_| "model_config_transaction_failed")?;
-    let snapshot = tx.snapshot();
-    let revision = snapshot.source_revision.clone();
-    let mut config = snapshot.value.clone();
-    config["channels"]
-        .as_array_mut()
-        .ok_or("model_config_invalid")?
-        .push(channel);
-    config["models"]
-        .as_array_mut()
-        .ok_or("model_config_invalid")?
-        .push(entry);
-    let candidate = peer_runtime::model_config::resolve_model(&config, &selection)
-        .map_err(|error| error.code)?;
-    let credential = key.as_ref().map(|_| credential_helper(home)).transpose()?;
-    let key_saved = if let (Some(key), Some(helper)) = (key, credential.as_ref()) {
-        // Reject before storing a key when the endpoint would be unusable.
-        peer_runtime::model::NativeModel::new(
-            peer_runtime::model::ModelConfig {
-                endpoint: candidate.endpoint,
-                model: candidate.model,
-                provider: candidate.provider,
-                wire: candidate.wire,
-                generation: candidate.generation,
-            },
-            None,
-            Duration::from_secs(300),
-        )
-        .map_err(|error| error.code)?;
-        helper
-            .set(&candidate.credential_key, key.as_str(), cancel)
-            .await
-            .is_ok()
-    } else {
-        true
-    };
-    let publication = if cancel.is_cancelled() {
-        drop(tx);
-        Err("CANCELLED")
-    } else if !key_saved {
-        drop(tx);
-        Err("model_credential_unavailable")
-    } else {
-        tx.commit(&revision, &config, None)
-            .map(|_| ())
-            .map_err(|_| "model_config_transaction_failed")
-    };
-    if let Err(code) = publication {
-        // A failed or cancelled transaction may have completed one of its writes.
-        // Remove a provisional key only while the shared Store proves its UUID is unpublished.
-        if let Some(helper) = credential
-            && let Ok(recovery) = store.begin(Duration::from_millis(750), None)
-            && recovery.snapshot().value["channels"]
-                .as_array()
-                .is_some_and(|channels| !channels.iter().any(|channel| channel["id"] == provider))
-        {
-            helper
-                .delete(&candidate.credential_key, &CancellationToken::new())
-                .await
-                .map_err(|_| "model_credential_cleanup_unconfirmed")?;
-            recovery
-                .finish()
-                .map_err(|_| "model_config_transaction_failed")?;
-        }
-        return Err(code);
-    }
-    if auth == "oauth_chatgpt" {
-        peer_runtime::model_auth::authorize(home, &provider, cancel, |prompt| {
-            open_browser(&prompt.authorization_url)
-                .map_err(|_| peer_runtime::model::ModelError::new("model_oauth_browser_failed"))
-        })
-        .await
-        .map_err(|error| error.code)?;
-        let _ = peer_runtime::subscription_catalog::list(home, &provider, false, cancel).await;
-    }
-    peer_runtime::model_config::load_model(home, &selection, cancel)
-        .await
-        .map_err(|error| error.code)?;
-    Ok((provider, model))
-}
-
-fn credential_helper(home: &Path) -> std::result::Result<HelperClient, &'static str> {
-    HelperClient::for_home(home).map_err(|_| "credential_helper_unavailable")
-}
-
-fn open_browser(url: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut browser = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut browser = {
-        let mut command = Command::new("rundll32.exe");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut browser = Command::new("xdg-open");
-    let mut child = browser
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
-    Ok(())
+    peer_runtime::model_config::require_direct_writer().map_err(|e| e.code)?;
+    Err("CONDITIONAL_EDIT_REQUIRED")
 }
 
 impl BotShellState<'_> {

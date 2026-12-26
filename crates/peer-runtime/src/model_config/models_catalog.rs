@@ -1225,6 +1225,7 @@ pub async fn backfill_missing_pricing(
         return Ok(json!({ "updated": 0, "examined": examined }));
     }
 
+    super::require_direct_writer().map_err(|e| e.code.to_owned())?;
     let mut registry = fetch_models_dev_registry(home, false, cancel).await;
     let has_miss = candidates.iter().any(|item| {
         let model_id = item

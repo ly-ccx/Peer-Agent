@@ -45,27 +45,6 @@ struct IdParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GroupIdParams {
-    group_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateProviderParams {
-    id: String,
-    patch: Value,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AddModelParams {
-    group_id: String,
-    #[serde(default)]
-    patch: Value,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ModelsListParams {
     id: String,
     #[serde(default)]
@@ -153,44 +132,15 @@ pub async fn handle_local_probe(ctx: &ServerContext) -> Result<Value, RpcError> 
 }
 
 /// Pure lock-free read snapshot of all configured providers.
-/// Triggers single-flight background OAuth silent refresh & pricing backfill without blocking.
 pub fn handle_providers_list(ctx: &ServerContext) -> Result<Value, RpcError> {
-    ctx.llm().schedule_oauth_refresh(
-        ctx.config.data_home.clone(),
-        ctx.hub().clone(),
-        ctx.shutdown_token(),
-    );
-    ctx.llm().schedule_pricing_backfill(
-        ctx.config.data_home.clone(),
-        ctx.hub().clone(),
-        ctx.shutdown_token(),
-    );
     let providers = crud::list_providers(&ctx.config.data_home).map_err(map_crud_error)?;
     Ok(Value::Array(providers))
 }
 
 /// Pure lock-free read snapshot of channel groups.
-/// Triggers single-flight background OAuth silent refresh without blocking.
 pub fn handle_providers_groups(ctx: &ServerContext) -> Result<Value, RpcError> {
-    ctx.llm().schedule_oauth_refresh(
-        ctx.config.data_home.clone(),
-        ctx.hub().clone(),
-        ctx.shutdown_token(),
-    );
     let groups = crud::list_groups(&ctx.config.data_home).map_err(map_crud_error)?;
     Ok(Value::Array(groups))
-}
-
-pub async fn handle_providers_add(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    if !params.is_object() {
-        return Err(RpcError::invalid_params("provider config object required"));
-    }
-    let cancel = ctx.peer.shutdown_child_token();
-    let provider = crud::add_provider(&ctx.config.data_home, &params, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "add", provider["id"].as_str()).await;
-    Ok(provider)
 }
 
 pub fn handle_directory(ctx: &ServerContext) -> Result<Value, RpcError> {
@@ -199,141 +149,6 @@ pub fn handle_directory(ctx: &ServerContext) -> Result<Value, RpcError> {
     result["routingRevision"] = json!(crate::model_routing_rpc::edit_revision(ctx, &revision)?);
     Ok(result)
 }
-pub async fn handle_apply(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    let input: peer_contract::params::ProviderChanges = serde_json::from_value(params)
-        .map_err(|_| RpcError::invalid_params("INVALID_PROVIDER_EDIT"))?;
-    let mut patch = json!({});
-    if let Some(name) = input.name {
-        patch["name"] = json!(name);
-    }
-    if let Some(url) = input.base_url {
-        patch["baseUrl"] = json!(url);
-    }
-    if let Some(key) = input.api_key {
-        patch["apiKey"] = json!(key);
-    }
-    if patch == json!({}) {
-        return Err(RpcError::invalid_params("EMPTY_PROVIDER_EDIT"));
-    }
-    let sel = input.selection;
-    let guard = crud::EditCondition {
-        scope: ctx.edit_scope,
-        group_id: &sel.group_id,
-        expected: &sel.expected,
-    };
-    let result = crud::update_provider_checked(
-        &ctx.config.data_home,
-        &sel.id,
-        &patch,
-        &ctx.peer.shutdown_child_token(),
-        Some(guard),
-    )
-    .await
-    .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "update", Some(&sel.id)).await;
-    Ok(result)
-}
-
-pub async fn handle_providers_update(
-    ctx: &ServerContext,
-    params_val: Value,
-) -> Result<Value, RpcError> {
-    let params: UpdateProviderParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!("Invalid llm.providers.update params: {err}"))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    if params.patch.get("baseUrl").is_some() || params.patch.get("name").is_some() {
-        return Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED"));
-    }
-    let provider = crud::update_provider(&ctx.config.data_home, &params.id, &params.patch, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "update", Some(&params.id)).await;
-    Ok(provider)
-}
-
-pub async fn handle_providers_duplicate(
-    ctx: &ServerContext,
-    params_val: Value,
-) -> Result<Value, RpcError> {
-    let params: IdParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!("Invalid llm.providers.duplicate params: {err}"))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    let providers = crud::duplicate_provider(&ctx.config.data_home, &params.id, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "duplicate", Some(&params.id)).await;
-    Ok(Value::Array(providers))
-}
-
-pub async fn handle_providers_add_model(
-    ctx: &ServerContext,
-    params_val: Value,
-) -> Result<Value, RpcError> {
-    let params: AddModelParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!("Invalid llm.providers.add_model params: {err}"))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    let providers = crud::add_model(
-        &ctx.config.data_home,
-        &params.group_id,
-        &params.patch,
-        &cancel,
-    )
-    .await
-    .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "add_model", Some(&params.group_id)).await;
-    Ok(Value::Array(providers))
-}
-
-pub async fn handle_providers_duplicate_model(
-    ctx: &ServerContext,
-    params_val: Value,
-) -> Result<Value, RpcError> {
-    let params: IdParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!(
-            "Invalid llm.providers.duplicate_model params: {err}"
-        ))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    let providers = crud::duplicate_model(&ctx.config.data_home, &params.id, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "duplicate_model", Some(&params.id)).await;
-    Ok(Value::Array(providers))
-}
-
-pub async fn handle_providers_remove(
-    ctx: &ServerContext,
-    params_val: Value,
-) -> Result<Value, RpcError> {
-    let params: IdParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!("Invalid llm.providers.remove params: {err}"))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    let providers = crud::remove_provider(&ctx.config.data_home, &params.id, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "remove", Some(&params.id)).await;
-    Ok(Value::Array(providers))
-}
-
-pub async fn handle_providers_remove_group(
-    ctx: &ServerContext,
-    params_val: Value,
-) -> Result<Value, RpcError> {
-    let params: GroupIdParams = serde_json::from_value(params_val).map_err(|err| {
-        RpcError::invalid_params(format!("Invalid llm.providers.remove_group params: {err}"))
-    })?;
-    let cancel = ctx.peer.shutdown_child_token();
-    let providers = crud::remove_group(&ctx.config.data_home, &params.group_id, &cancel)
-        .await
-        .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "remove_group", Some(&params.group_id)).await;
-    Ok(Value::Array(providers))
-}
-
 pub async fn handle_providers_set_default(
     ctx: &ServerContext,
     params_val: Value,
@@ -389,7 +204,7 @@ pub async fn handle_providers_test(
     let result = connectivity::test_connection(&ctx.config.data_home, &params.id, &cancel)
         .await
         .map_err(map_crud_error)?;
-    notify_providers_changed(ctx, "test", Some(&params.id)).await;
+
     Ok(result)
 }
 

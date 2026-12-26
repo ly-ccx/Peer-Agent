@@ -1488,6 +1488,7 @@ pub(crate) async fn handle_settings_import(
         return Ok(json!({ "canceled": true, "imported": [] }));
     };
     let home = ctx.config.data_home.clone();
+    ctx.freeze_directory();
     let source_path = PathBuf::from(source);
     let outcome = tokio::task::spawn_blocking(move || import_portable_bundle(&home, &source_path))
         .await
@@ -1740,8 +1741,7 @@ pub(crate) async fn handle_core_bootstrap(
             .and_then(|g| g.resources_root.clone())
     });
     let capabilities = load_capability_manifests(effective.as_deref());
-    let llm_providers =
-        crate::classic_llm::handle_providers_list(ctx).unwrap_or_else(|_| Value::Array(Vec::new()));
+    let llm_providers = crate::classic_llm::handle_providers_list(ctx)?;
     let workspaces = settings
         .get("workspaces")
         .cloned()

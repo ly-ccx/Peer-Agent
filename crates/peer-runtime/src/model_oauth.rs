@@ -254,6 +254,7 @@ impl ModelOAuth {
         token.validate_provider(&self.auth)?;
         token.ensure_ready()?;
         if force || !token.current(now_ms()?) {
+            crate::model_config::require_direct_writer()?;
             if !self.cas
                 || !self
                     .helper

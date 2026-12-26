@@ -329,32 +329,18 @@ impl ServerContext {
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_GROUPS => {
                 ready_rpc(classic_llm::handle_providers_groups(self))
             }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD => {
-                Box::pin(classic_llm::handle_providers_add(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_UPDATE => {
-                Box::pin(classic_llm::handle_providers_update(self, params))
-            }
-            "classic.llm.providers.duplicate" => {
-                Box::pin(classic_llm::handle_providers_duplicate(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD_MODEL => {
-                Box::pin(classic_llm::handle_providers_add_model(self, params))
-            }
-            "classic.llm.providers.duplicate_model" => {
-                Box::pin(classic_llm::handle_providers_duplicate_model(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE => {
-                Box::pin(classic_llm::handle_providers_remove(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE_GROUP => {
-                Box::pin(classic_llm::handle_providers_remove_group(self, params))
+            peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_UPDATE
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD_MODEL
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE_GROUP
+            | "classic.llm.providers.duplicate"
+            | "classic.llm.providers.duplicate_model"
+            | peer_contract::registry::PROVIDER_APPLY => {
+                ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))
             }
             peer_contract::registry::PROVIDER_DIRECTORY_READ => {
                 ready_rpc(classic_llm::handle_directory(self))
-            }
-            peer_contract::registry::PROVIDER_APPLY => {
-                Box::pin(classic_llm::handle_apply(self, params))
             }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_SET_DEFAULT => {
                 ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))

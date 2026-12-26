@@ -186,6 +186,7 @@ pub async fn logout(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<ModelMetadataState, ModelError> {
+    crate::model_config::require_direct_writer()?;
     let account = Account::load(home, id)?;
     let guard = account.transaction(cancel).await?;
     let snapshot = account.snapshot(cancel).await?;
@@ -213,6 +214,7 @@ pub async fn reconcile(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<ModelMetadataState, ModelError> {
+    crate::model_config::require_direct_writer()?;
     let account = Account::load(home, id)?;
     let guard = account.transaction(cancel).await?;
     let before = account.snapshot(cancel).await?;
@@ -367,6 +369,7 @@ pub async fn run_interactive_oauth(
     present: impl FnOnce(&peer_protocol::ModelAuthorizationPrompt) -> Result<(), ModelError>,
     on_token_ready: impl FnOnce(),
 ) -> Result<InteractiveOAuthResult, String> {
+    crate::model_config::require_direct_writer().map_err(|e| e.code.to_owned())?;
     if existing_id.is_none() && draft.is_none() {
         return Err("provider id or draft required".to_owned());
     }
@@ -383,7 +386,7 @@ pub async fn run_interactive_oauth(
         .map_err(|e| e.code.to_owned())?;
     on_token_ready();
 
-    let mut provider = crate::model_config::crud::commit_oauth_login(
+    let provider = crate::model_config::crud::commit_oauth_login(
         home,
         existing_id,
         draft,
@@ -405,37 +408,6 @@ pub async fn run_interactive_oauth(
         .await
         && let Some(list) = catalog.get("models").and_then(serde_json::Value::as_array)
     {
-        let preferred = list
-            .iter()
-            .find(|m| m.get("id").and_then(serde_json::Value::as_str) == Some("grok-4.5"))
-            .or_else(|| list.first());
-        if let Some(pref) = preferred
-            && let Some(pref_id) = pref.get("id").and_then(serde_json::Value::as_str)
-            && provider.get("model").and_then(serde_json::Value::as_str) != Some(pref_id)
-            && let Some(target_id) = provider.get("id").and_then(serde_json::Value::as_str)
-        {
-            let mut patch = serde_json::Map::new();
-            patch.insert("model".into(), serde_json::json!(pref_id));
-            if let Some(cw) = pref.get("contextWindow").filter(|v| !v.is_null()) {
-                patch.insert("contextWindow".into(), cw.clone());
-            }
-            if let Some(sv) = pref.get("supportsVision").filter(|v| !v.is_null()) {
-                patch.insert("supportsVision".into(), sv.clone());
-            }
-            if let Some(sr) = pref.get("supportsReasoning").filter(|v| !v.is_null()) {
-                patch.insert("supportsReasoning".into(), sr.clone());
-            }
-            if let Ok(updated) = crate::model_config::crud::update_provider(
-                home,
-                target_id,
-                &serde_json::Value::Object(patch),
-                cancel,
-            )
-            .await
-            {
-                provider = updated;
-            }
-        }
         models = Some(list.clone());
     }
 
@@ -448,6 +420,7 @@ pub async fn refresh_channel_oauth(
     auth_method: &str,
     cancel: &CancellationToken,
 ) -> Result<bool, ModelError> {
+    crate::model_config::require_direct_writer()?;
     if !matches!(auth_method, "oauth_chatgpt" | "oauth_grok") {
         return Err(ModelError::new("native_model_auth_unsupported"));
     }
@@ -473,6 +446,7 @@ pub async fn authorize(
     cancel: &CancellationToken,
     present: impl FnOnce(&peer_protocol::ModelAuthorizationPrompt) -> Result<(), ModelError>,
 ) -> Result<ModelMetadataState, ModelError> {
+    crate::model_config::require_direct_writer()?;
     let account = Account::load(home, id)?;
     let guard = account.transaction(cancel).await?;
     let before = account.snapshot(cancel).await?;
