@@ -50,6 +50,12 @@ async fn competing(rpc: &PeerRpcClient, action: &str) {
     };
     let group = &groups[0];
     let (change, target) = match action {
+        "destination" => (
+            Change::Rename {
+                name: "Moved".into(),
+            },
+            groups[1].conditions.rename.clone(),
+        ),
         "replace" => (
             Change::ChangeModel {
                 model: "replacement".into(),
@@ -172,14 +178,26 @@ fn joint_desktop() {
         true
     };
     match case.as_str() {
-        "noReference" | "noAction" | "noIsolation" | "noAuthority" | "noHeaders" => {
+        "noClosing" | "noUnauthorized" | "noMethod" | "noDisconnect" | "noReference"
+        | "noAction" | "noIsolation" | "noAuthority" | "noHeaders" => {
             let ticket = edits::Read::issue(&rpc, &bridge, true, false);
             let view = rt.block_on(rpc.read_providers(ticket.source.connection));
             println!("case={case} directory_error={:?}", view.as_ref().err());
             match case.as_str() {
                 "noAuthority" => assert!(
-                    matches!(&view,Err(peer_core_rpc::LocalCoreError::Rpc(e)) if e.code== -32003)
+                    matches!(&view,Err(peer_core_rpc::LocalCoreError::Rpc(e)) if e.code== -32003 && e.data.as_ref().unwrap()["reason"]=="denied")
                 ),
+                "noClosing" => assert!(
+                    matches!(&view,Err(peer_core_rpc::LocalCoreError::Rpc(e)) if e.code==-32003 && e.data.is_none() && e.message=="Core server is shutting down")
+                ),
+                "noUnauthorized" => assert!(
+                    matches!(&view,Err(peer_core_rpc::LocalCoreError::Rpc(e)) if e.code==-32005)
+                ),
+                "noMethod" => assert!(view.as_ref().unwrap().catalog.is_none()),
+                "noDisconnect" => assert!(matches!(
+                    &view,
+                    Err(peer_core_rpc::LocalCoreError::Disconnected { .. })
+                )),
                 "noReference" => assert!(matches!(
                     &view,
                     Err(peer_core_rpc::LocalCoreError::Protocol { .. })
@@ -201,6 +219,27 @@ fn joint_desktop() {
             }
             bridge.update_snapshot(|s| edits::publish_directory(s, &view));
             let s = bridge.snapshot();
+            row.name = "Keep".into();
+            println!(
+                "before save rows={} error={:?} catalog={} selection={}",
+                s.providers.len(),
+                s.command_error,
+                s.edits.catalog.is_some(),
+                s.edits.conditions.len()
+            );
+            if view.is_err() {
+                assert!(
+                    s.edits.catalog.is_none()
+                        && s.edits.conditions.is_empty()
+                        && s.edits.routing_revision.is_empty()
+                );
+                assert_eq!(s.command_error.is_some(), case == "noUnauthorized");
+                assert!(!run(AppCommand::SaveProvider(
+                    Box::new(row.clone()),
+                    edit.clone()
+                )));
+                assert!(bridge.snapshot().settings_saved.is_none());
+            }
             if case == "noReference" {
                 edit.original = Some(ProviderBaseline::capture(
                     &s.providers[0],
@@ -218,9 +257,60 @@ fn joint_desktop() {
                 s.settings_saved.is_some(),
                 s.command_error
             );
-            assert_eq!(s.providers.is_empty(), case == "noAuthority");
+            assert_eq!(
+                s.providers.is_empty(),
+                matches!(
+                    case.as_str(),
+                    "noAuthority" | "noUnauthorized" | "noClosing" | "noDisconnect"
+                )
+            );
             assert_eq!(row.name, "Keep");
             assert!(s.command_error.is_some() && s.settings_saved.is_none());
+        }
+        "copy" | "copySource" | "copyDestination" => {
+            // There is no copy control in NSH. Exercise the actual pinned RPC, not a UI command.
+            let start = initial.edits.catalog.as_ref().unwrap();
+            if case != "copy" {
+                rt.block_on(competing(
+                    &other,
+                    if case == "copySource" {
+                        "replace"
+                    } else {
+                        "destination"
+                    },
+                ));
+            }
+            let request = DirectoryMutation {
+                version: Version::V1,
+                scope: start.scope.clone(),
+                operation: 1,
+                target: start.groups[0].rows[0].conditions.complete.clone().unwrap(),
+                change: Change::CopyRow {
+                    destination: start.groups[1].conditions.complete.clone().unwrap(),
+                },
+            };
+            let res = rt
+                .block_on(rpc.inner().mutate_directory(
+                    old.connection,
+                    &request,
+                    Default::default(),
+                ))
+                .unwrap();
+            if case == "copy" {
+                let Reply::Committed { effects } = res.outcome else {
+                    panic!()
+                };
+                assert_eq!(effects.group_id, "h");
+                assert_eq!(effects.added.len(), 1);
+                assert_eq!(effects.defaults, ["z"]);
+            } else {
+                assert_eq!(
+                    res.outcome,
+                    Reply::Rejected {
+                        reason: peer_contract::directory::Reason::Stale
+                    }
+                );
+            }
         }
         "budget" | "select" => {
             let cmd = if case == "budget" {
@@ -307,7 +397,7 @@ fn joint_desktop() {
                 assert!(!new.model_entries[0].supports_reasoning);
             });
         }
-        "same" | "sameFresh" | "menu" | "menuFresh" | "sameSilent" | "held" => {
+        "same" | "sameFresh" | "menu" | "menuQueued" | "menuFresh" | "sameSilent" | "held" => {
             let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             let (mut app, b, _) = mount_with(
                 json!({"messages":[{"id":"r","kind":"agent_reply","content":"设置"}]}),
@@ -334,6 +424,21 @@ fn joint_desktop() {
                 }
                 rt.block_on(publish(&rpc, &b));
                 app.wait(Duration::from_millis(100)).unwrap();
+                if case == "menu" {
+                    assert!(app.menu().is_none());
+                    assert!(app.choose_menu_item("删除该渠道").is_err());
+                    assert!(inbox.try_recv().is_err());
+                    assert!(b.snapshot().settings_saved.is_none());
+                    println!(
+                        "menu cancelled, draft={:?}",
+                        app.screen().input_text("provider-name").unwrap()
+                    );
+                    assert_eq!(
+                        app.screen().input_text("provider-name").unwrap(),
+                        Some("Draft")
+                    );
+                    return;
+                }
                 app.choose_menu_item("删除该渠道").unwrap();
                 app.wait(Duration::from_millis(100)).unwrap();
                 let cmd = inbox.try_recv().unwrap();
@@ -344,6 +449,9 @@ fn joint_desktop() {
                     frozen.original.as_ref().unwrap().catalog,
                     before.edits.catalog
                 );
+                if case == "menuQueued" {
+                    rt.block_on(competing(&other, "replace"));
+                }
                 rt.block_on(handle_wave4_worker_command(&rpc, &b, cmd));
                 app.wait(Duration::from_millis(120)).unwrap();
                 let s = b.snapshot();
@@ -353,7 +461,7 @@ fn joint_desktop() {
                     s.settings_saved.is_some(),
                     s.command_error
                 );
-                if case == "menu" {
+                if case == "menuQueued" {
                     assert_eq!(s.edits.providers.results["g"].1, Outcome::Rejected);
                     assert_eq!(
                         app.screen().input_text("provider-name").unwrap(),

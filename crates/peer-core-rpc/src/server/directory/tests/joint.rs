@@ -106,6 +106,15 @@ async fn relay(
                 if v["method"]==READ_DIRECTORY {
                     reads+=1;
                     if reads==2 {
+                        if case=="noClosing"{engine.draining.store(true,Ordering::SeqCst);}
+                        if case=="noDisconnect"{break;}
+                        if case=="noUnauthorized" || case=="noMethod" {
+                            let error=if case=="noUnauthorized"{crate::RpcError::unauthorized("Local Desktop host required").to_error_object()}else{crate::RpcError::method_not_found(READ_DIRECTORY).to_error_object()};
+                            let stub=json!({"jsonrpc":"2.0","id":v["id"],"error":error});
+                            log.push_str(&format!("! {stub}\n"));
+                            to_nsh.write_all(format!("{stub}\n").as_bytes()).await.unwrap();
+                            continue;
+                        }
                         if case=="noIsolation"{engine.directory.freeze();}
                         if case=="noAuthority"{control.revoked.store(true,Ordering::SeqCst);}
                     }
@@ -185,7 +194,10 @@ async fn relay(
             (reads, selections),
             (
                 2,
-                if matches!(case, "noAuthority" | "noReference") {
+                if matches!(
+                    case,
+                    "noAuthority" | "noReference" | "noUnauthorized" | "noClosing" | "noDisconnect"
+                ) {
                     1
                 } else {
                     2
@@ -302,6 +314,17 @@ async fn joint_host() {
         engine.llm.pending_oauth(),
         control.occupied.load(Ordering::SeqCst)
     );
+    if case.starts_with("copy") {
+        assert_eq!(
+            after["models"].as_array().unwrap().len(),
+            if case == "copy" { 4 } else { 3 }
+        );
+        assert_eq!(after["models"][2]["isDefault"], true);
+        if case == "copy" {
+            assert_eq!(after["models"][3]["groupId"], "h");
+            assert_eq!(after["models"][3]["model"], "one");
+        }
+    }
     if case == "budget" {
         assert_eq!(after["channels"][0]["spendBudget"]["monthlyLimitUsd"], "40");
     }

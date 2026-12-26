@@ -292,66 +292,200 @@ async fn actual_disconnect_keeps_an_unresolved_operation_and_never_reissues() {
     next.check(0, 0);
 }
 
+async fn refreshed_read(case: &str) {
+    let mut peer = Peer::default();
+    let mut g = group();
+    peer.read(vec![g.clone()], 1);
+    peer.read(vec![g.clone()], 1);
+    let view = peer.reads[1].as_mut().unwrap();
+    match case {
+        "missing-action" => view["actions"] = json!(["address"]),
+        "headers" => peer.selections[1]["providers"][0]["customHeaders"] = json!({"A":"1","a":"2"}),
+        "denied" | "isolation" => {
+            g.conditions = Default::default();
+            for r in &mut g.rows {
+                r.conditions = Default::default()
+            }
+            *view = json!(DirectoryView::ReadOnly {
+                version: Version::V1,
+                reason: if case == "denied" {
+                    Reason::Denied
+                } else {
+                    Reason::IsolationRequired
+                },
+                groups: vec![g]
+            });
+        }
+        _ => {}
+    }
+    let mut f = Fixture::start(peer).await;
+    let (mut draft, mut edit) = f.edit(case);
+    publish(&f).await;
+    if case == "missing-ref" {
+        let frozen = edit.original.as_mut().unwrap();
+        let copy = Arc::make_mut(frozen.catalog.as_mut().unwrap());
+        assert_eq!(
+            copy.groups[0].conditions.rename.take().as_deref(),
+            Some("g-n")
+        );
+        assert_eq!(
+            f.bridge.snapshot().edits.catalog.unwrap().groups[0]
+                .conditions
+                .rename
+                .as_deref(),
+            Some("g-n")
+        );
+    }
+    draft.name = "Keep".into();
+    if case == "missing-ref" {
+        assert!(Intent::save(edit.original.as_ref().unwrap(), &draft).is_none());
+        assert!(Intent::save(f.edit("valid").1.original.as_ref().unwrap(), &draft).is_some());
+    }
+    assert!(
+        !f.run(AppCommand::SaveProvider(Box::new(draft.clone()), edit))
+            .await
+    );
+    let s = f.bridge.snapshot();
+    assert_eq!(s.providers.is_empty(), case == "denied");
+    assert_eq!(draft.name, "Keep");
+    assert!(s.command_error.is_some() && s.settings_saved.is_none());
+    assert_eq!(
+        f.count(PROVIDER_DIRECTORY_READ),
+        if case == "denied" { 1 } else { 2 }
+    );
+    assert_eq!(f.count(READ_DIRECTORY), 2);
+    f.check(0, 0);
+    println!(
+        "case={case} directory=2 selection={} writes=0 notifications=0 draft=Keep",
+        f.count(PROVIDER_DIRECTORY_READ)
+    );
+}
+
 #[tokio::test]
 async fn missing_ability_lost_isolation_and_revocation_never_probe_a_write() {
-    for case in [
-        "missing-action",
-        "isolation",
-        "denied",
-        "missing-ref",
-        "headers",
-    ] {
-        let mut peer = Peer::default();
-        let mut g = group();
-        peer.read(vec![g.clone()], 1);
-        if case == "missing-ref" {
-            g.conditions.rename = None
-        }
-        peer.read(vec![g.clone()], 1);
-        let view = peer.reads[1].as_mut().unwrap();
-        match case {
-            "missing-action" => view["actions"] = json!(["address"]),
-            "headers" => {
-                peer.selections[1]["providers"][0]["customHeaders"] = json!({"A":"1","a":"2"})
-            }
-            "denied" | "isolation" => {
-                g.conditions = Default::default();
-                for r in &mut g.rows {
-                    r.conditions = Default::default()
-                }
-                *view = json!(DirectoryView::ReadOnly {
-                    version: Version::V1,
-                    reason: if case == "denied" {
-                        Reason::Denied
-                    } else {
-                        Reason::IsolationRequired
-                    },
-                    groups: vec![g]
-                });
-            }
-            _ => {}
-        }
-        let mut f = Fixture::start(peer).await;
-        let (mut draft, mut edit) = f.edit(case);
-        publish(&f).await;
-        if case == "missing-ref" {
-            edit = f.edit(case).1
-        }
-        draft.name = "Keep".into();
+    refreshed_read("missing-action").await;
+}
+
+#[tokio::test]
+async fn refreshed_isolation_required() {
+    refreshed_read("isolation").await;
+}
+
+#[tokio::test]
+async fn refreshed_denied_view() {
+    refreshed_read("denied").await;
+}
+
+#[tokio::test]
+async fn frozen_leaf_is_not_reissued_by_a_refresh() {
+    refreshed_read("missing-ref").await;
+}
+
+#[tokio::test]
+async fn refreshed_ambiguous_headers() {
+    refreshed_read("headers").await;
+}
+
+async fn malformed_full_read(case: &str) {
+    let mut peer = Peer::default();
+    peer.read(vec![group()], 1);
+    let mut bad = group();
+    match case {
+        "missing-ref" => bad.conditions.rename = None,
+        "group-address" => bad.conditions.address = None,
+        "group-complete" => bad.conditions.complete = None,
+        "row-rename" => bad.rows[1].conditions.rename = None,
+        "row-address" => bad.rows[1].conditions.address = None,
+        "row-complete" => bad.rows[1].conditions.complete = None,
+        "duplicate" => bad.rows[1].conditions.rename = bad.conditions.rename.clone(),
+        "read-only-ref" => {}
+        _ => panic!(),
+    }
+    peer.read(vec![bad.clone()], 1);
+    if case == "read-only-ref" {
+        peer.reads[1] = Ok(json!(DirectoryView::ReadOnly {
+            version: Version::V1,
+            reason: Reason::IsolationRequired,
+            groups: vec![bad]
+        }));
+    }
+    println!("case={case} second={}", peer.reads[1].as_ref().unwrap());
+    let mut f = Fixture::start(peer).await;
+    let (mut draft, old) = f.edit("old");
+    draft.name = "Keep".into();
+    assert!(Intent::save(old.original.as_ref().unwrap(), &draft).is_some());
+    let read = edits::Read::issue(&f.rpc, &f.bridge, true, false);
+    let view = f.rpc.read_providers(read.source.connection).await;
+    assert!(matches!(
+        &view,
+        Err(peer_core_rpc::LocalCoreError::Protocol { .. })
+    ));
+    f.bridge.update_snapshot(|s| {
+        assert!(read.directory(&f.rpc, s));
+        edits::publish_directory(s, &view)
+    });
+    let s = f.bridge.snapshot();
+    assert_eq!(s.providers[0].name, "Original");
+    assert!(
+        s.edits.catalog.is_none()
+            && s.edits.conditions.is_empty()
+            && s.edits.routing_revision.is_empty()
+    );
+    let new = f.edit("new").1;
+    for intent in [old, new] {
         assert!(
-            !f.run(AppCommand::SaveProvider(Box::new(draft.clone()), edit))
+            !f.run(AppCommand::SaveProvider(Box::new(draft.clone()), intent))
                 .await
         );
-        let s = f.bridge.snapshot();
-        assert_eq!(s.providers.is_empty(), case == "denied");
         assert_eq!(draft.name, "Keep");
+        let s = f.bridge.snapshot();
         assert!(s.command_error.is_some() && s.settings_saved.is_none());
-        assert_eq!(
-            f.count(PROVIDER_DIRECTORY_READ),
-            if case == "denied" { 1 } else { 2 }
-        );
-        f.check(0, 0);
     }
+    assert_eq!(f.count(READ_DIRECTORY), 2);
+    assert_eq!(f.count(PROVIDER_DIRECTORY_READ), 1);
+    f.check(0, 0);
+    println!(
+        "case={case} Protocol directory=2 selection=1 old+new writes=0 notifications=0 draft=Keep"
+    );
+}
+#[tokio::test]
+async fn malformed_missing_ref() {
+    malformed_full_read("missing-ref").await;
+}
+
+#[tokio::test]
+async fn malformed_group_address() {
+    malformed_full_read("group-address").await;
+}
+
+#[tokio::test]
+async fn malformed_group_complete() {
+    malformed_full_read("group-complete").await;
+}
+
+#[tokio::test]
+async fn malformed_row_rename() {
+    malformed_full_read("row-rename").await;
+}
+
+#[tokio::test]
+async fn malformed_row_address() {
+    malformed_full_read("row-address").await;
+}
+
+#[tokio::test]
+async fn malformed_row_complete() {
+    malformed_full_read("row-complete").await;
+}
+
+#[tokio::test]
+async fn malformed_duplicate() {
+    malformed_full_read("duplicate").await;
+}
+
+#[tokio::test]
+async fn malformed_read_only_ref() {
+    malformed_full_read("read-only-ref").await;
 }
 
 #[test]
