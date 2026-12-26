@@ -7,13 +7,31 @@ pub(crate) async fn acquire(
     home: &Path,
     cancel: &CancellationToken,
 ) -> Result<ModelConfigTransaction, ModelError> {
+    acquire_snapshot(home, cancel, false).await
+}
+pub(crate) async fn acquire_binding(
+    home: &Path,
+    cancel: &CancellationToken,
+) -> Result<ModelConfigTransaction, ModelError> {
+    acquire_snapshot(home, cancel, true).await
+}
+async fn acquire_snapshot(
+    home: &Path,
+    cancel: &CancellationToken,
+    binding: bool,
+) -> Result<ModelConfigTransaction, ModelError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let store = ModelConfigStore::new(home);
     loop {
         if cancel.is_cancelled() {
             return Err(ModelError::new("CANCELLED"));
         }
-        match store.begin(Duration::ZERO, None) {
+        let begin = if binding {
+            ModelConfigStore::begin_binding
+        } else {
+            ModelConfigStore::begin
+        };
+        match begin(&store, Duration::ZERO, None) {
             Ok(transaction) => return Ok(transaction),
             Err(StoreError::LockBusy) => (),
             Err(_) => return Err(ModelError::new("model_config_transaction_failed")),

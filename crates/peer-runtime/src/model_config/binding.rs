@@ -1,5 +1,5 @@
 //! Selected identity fence and config ownership for short credential operations.
-use super::{CancellationToken, ModelError, read};
+use super::{CancellationToken, ModelError, read_binding};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 pub(crate) struct ModelBinding {
@@ -48,14 +48,14 @@ impl ModelBinding {
         }
     }
     pub(crate) fn validate(&self) -> Result<(), ModelError> {
-        let config = read(&self.home.join("llm-providers.json"))?;
+        let config = read_binding(&self.home.join("llm-providers.json"))?;
         self.validate_value(&config)
     }
     pub(crate) async fn transaction(
         &self,
         cancel: &CancellationToken,
     ) -> Result<peer_store::ModelConfigTransaction, ModelError> {
-        let guard = super::transaction(&self.home, cancel).await?;
+        let guard = super::binding_transaction(&self.home, cancel).await?;
         self.validate_value(&guard.snapshot().value)?;
         Ok(guard)
     }
@@ -93,7 +93,7 @@ mod tests {
             super::super::crud::set_default(home, "b", &cancel)
                 .await
                 .unwrap();
-            let current = read(&path).unwrap();
+            let current = read_binding(&path).unwrap();
             assert_eq!(doc, current);
             b.validate().unwrap();
             b.transaction(&cancel).await.unwrap().finish().unwrap();
@@ -158,5 +158,30 @@ mod tests {
         version["version"] = json!(3);
         assert!(binding.validate_value(&version).is_err());
         assert!(ModelBinding::new(home, &version, &selected).is_err());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn semantic_binding_rejects_lossy_source_even_under_the_write_lock() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("llm-providers.json");
+    let raw = r#"{"version":2,"channels":[{"id":"g","customHeaders":{"X":"1","x":"2"},"extra":[{"x":1}]}],"models":[{"id":"m","groupId":"g"}]}"#;
+    let doc = serde_json::from_str(raw).unwrap();
+    let b = ModelBinding::new(home, &doc, &json!({"modelProviderId":"m"})).unwrap();
+    let cancel = CancellationToken::new();
+    std::fs::write(&path, raw).unwrap();
+    b.validate().unwrap();
+    b.transaction(&cancel).await.unwrap().finish().unwrap();
+    for bad in [
+        raw.replace(r#""X":"1""#, r#""X":"bad","\u0058":"1""#),
+        raw.replace(r#""x":1"#, r#""x":1,"x":1"#),
+    ] {
+        std::fs::write(&path, &bad).unwrap();
+        assert!(b.validate().is_err());
+        assert!(b.transaction(&cancel).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
     }
 }

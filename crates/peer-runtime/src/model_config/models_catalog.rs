@@ -1932,7 +1932,7 @@ pub async fn list_models(home: &Path, id: &str, force: bool, cancel: &Cancellati
         if item["oauthConfigured"].as_bool() != Some(true) {
             return json!({ "success": false, "models": [], "error": "oauth_not_logged_in" });
         }
-        let doc = match super::read(&home.join("llm-providers.json")) {
+        let doc = match super::read_binding(&home.join("llm-providers.json")) {
             Ok(doc) => doc,
             Err(err) => return json!({ "success": false, "models": [], "error": err.code }),
         };

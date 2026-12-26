@@ -44,7 +44,7 @@ impl Account {
         {
             return Err(ModelError::new("model_account_id_invalid"));
         }
-        let config = crate::model_config::read(&home.join("llm-providers.json"))?;
+        let config = crate::model_config::read_binding(&home.join("llm-providers.json"))?;
         let channel = Self::channel(&config, id)?;
         if ["apiKey", "oauthTokens", "oauthClientSecret"]
             .iter()
@@ -85,7 +85,7 @@ impl Account {
         Ok(channel.clone())
     }
     fn validate(&self) -> Result<(), ModelError> {
-        let config = crate::model_config::read(&self.home.join("llm-providers.json"))?;
+        let config = crate::model_config::read_binding(&self.home.join("llm-providers.json"))?;
         self.validate_value(&config)
     }
     fn validate_value(&self, config: &Value) -> Result<(), ModelError> {
@@ -99,7 +99,7 @@ impl Account {
         &self,
         cancel: &CancellationToken,
     ) -> Result<peer_store::ModelConfigTransaction, ModelError> {
-        let guard = crate::model_config::transaction(&self.home, cancel).await?;
+        let guard = crate::model_config::binding_transaction(&self.home, cancel).await?;
         self.validate_value(&guard.snapshot().value)?;
         Ok(guard)
     }
@@ -447,7 +447,7 @@ pub async fn refresh_channel_oauth(
     if !matches!(auth_method, "oauth_chatgpt" | "oauth_grok") {
         return Err(ModelError::new("native_model_auth_unsupported"));
     }
-    let config = crate::model_config::read(&home.join("llm-providers.json"))?;
+    let config = crate::model_config::read_binding(&home.join("llm-providers.json"))?;
     let channel = Account::channel(&config, group_id)?;
     let before_expires = channel["oauthExpires"].as_u64();
     let binding = crate::model_config::ModelBinding::for_catalog(home, &channel);
@@ -455,7 +455,7 @@ pub async fn refresh_channel_oauth(
     let oauth =
         crate::model_oauth::ModelOAuth::load(home, &key, auth_method, binding, cancel).await?;
     let _ = oauth.access(cancel).await?;
-    let after = crate::model_config::read(&home.join("llm-providers.json")).ok();
+    let after = crate::model_config::read_binding(&home.join("llm-providers.json")).ok();
     let after_expires = after
         .as_ref()
         .and_then(|cfg| Account::channel(cfg, group_id).ok())
