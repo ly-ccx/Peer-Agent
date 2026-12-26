@@ -71,7 +71,8 @@ pub fn normalize(cause: &str) -> &str {
         | "REVISION_CONFLICT"
         | "HANDOFF_PREVIEW_STALE"
         | "DECISION_CLOSED"
-        | "MATTER_CLOSING_BLOCKED" => "VERSION_CONFLICT",
+        | "MATTER_CLOSING_BLOCKED"
+        | "UNCOMMITTED_WORKTREE_CHANGES" => "VERSION_CONFLICT",
         "DISPATCH_OUTCOME_UNKNOWN" | "execution_outcome_unknown" => "OUTCOME_UNKNOWN",
         "HANDOFF_SOURCE_UNAVAILABLE" | "HANDOFF_INSTRUCTION_UNAVAILABLE" => "SOURCE_UNAVAILABLE",
         "GROUP_TURN_IN_FLIGHT" | "GROUP_ALREADY_EXISTS" | "STALE_CURSOR" => "VERSION_CONFLICT",
@@ -126,6 +127,9 @@ pub fn failure(cause: &str) -> Value {
         _ if cause == "ROSTER_EDIT_DISABLED" => crate::subagent_roster::EDIT_DISABLED,
         _ if cause == "MATTER_CLOSED" => "This matter is closed and cannot be updated.",
         _ if cause == "NO_ACTIVE_EXECUTION" => "No active execution exists for this matter.",
+        _ if cause == "UNCOMMITTED_WORKTREE_CHANGES" => {
+            "The isolated code_patch worktree has uncommitted changes. Run `peer matter commit --all --message \"<summary>\" --json` before calling `peer matter submit`, or pass `--allow-uncommitted`."
+        }
         _ if cause == "runtime_worker_permission_unverified" => {
             "The runtime could not verify worker permissions."
         }
@@ -165,6 +169,7 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                             | "REVISION_CONFLICT"
                             | "NO_ACTIVE_EXECUTION"
                             | "MATTER_CLOSED"
+                            | "UNCOMMITTED_WORKTREE_CHANGES"
                             | "runtime_worker_permission_unverified"
                     ) && normalize(original) == cause
                 })

@@ -134,9 +134,19 @@ async function fixture(trace, binary) {
             assert.ok(content.includes(spec));
             writeFileSync(join(process.cwd(),'report.md'),'Verified specification.');
             const report='完整交付\r\n'+fragment;
+            // ADR 176 Domain 2: dirty code_patch worktree must reject submit with UNCOMMITTED_WORKTREE_CHANGES
+            // and actionable `peer matter commit` guidance before committing.
+            const dirtySub = runCli(['matter', 'submit', '--json-stdin'], {operation_id:'gate-submit-dirty',short_summary:'Fixture report',report_body:report});
+            assert.notEqual(dirtySub.status, 0, 'dirty code_patch worktree must fail submit preflight');
+            const dirtyJson = JSON.parse(dirtySub.out);
+            assert.equal(dirtyJson.details?.causeCode, 'UNCOMMITTED_WORKTREE_CHANGES', dirtySub.out);
+            assert.match(dirtyJson.message ?? '', /peer matter commit/i, dirtySub.out);
+            // Now commit via managed `peer matter commit` CLI and submit cleanly!
+            const commitRes = runCli(['matter', 'commit', '--all', '--message', 'Add verified fixture report']);
+            assert.equal(commitRes.status, 0, commitRes.out + commitRes.err);
             const subRes = runCli(['matter', 'submit', '--json-stdin'], {operation_id:'gate-submit',short_summary:'Fixture report',report_body:report});
             assert.equal(subRes.status, 0, subRes.out + subRes.err);
-            record({submitted:page.matterId,specSha:sha(spec),reportSha:sha(report)});
+            record({submitted:page.matterId,committed:true,specSha:sha(spec),reportSha:sha(report)});
             answer='Fixture report submitted.';
           } else if(text.lastIndexOf('[gate:dispatch]')>text.lastIndexOf('[gate:resolve]')){
             const invalid = runCli(['matter', 'dispatch', '--json-stdin'], {operation_id:'gate-invalid',title:'Test',goal:'Verify',done_means:['Checked'],spec_body:'a'.repeat(32769)});
