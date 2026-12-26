@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -123,17 +122,18 @@ fn related_groups<'a>(doc: &'a Value, channel: &'a Value, shared: Option<&str>) 
         .collect()
 }
 
-pub fn save_channel_budget(
-    home: &Path,
+/// Prepare only. The directory owner commits the resulting document under
+/// the same model transaction. Budget identity remains the original file CAS.
+pub fn plan_channel_budget(
+    snapshot: &crate::ModelConfigSnapshot,
     id: &str,
     revision: &str,
     mut budget: ChannelSpendBudgetConfig,
-) -> Result<String> {
-    let txn = ModelConfigStore::new(home).begin(Duration::from_secs(2), None)?;
-    if txn.snapshot().source_revision != revision {
+) -> Result<Value> {
+    if snapshot.source_revision != revision {
         return Err(StoreError::VersionChanged);
     }
-    let mut doc = txn.snapshot().value.clone();
+    let mut doc = snapshot.value.clone();
     let row = group(&doc, id)?;
     if row["authMethod"].as_str().is_some_and(|m| m != "api_key") {
         return Err(StoreError::InvalidInput);
@@ -185,7 +185,7 @@ pub fn save_channel_budget(
         .find(|r| r["id"] == id)
         .unwrap();
     target["spendBudget"] = json!(budget);
-    Ok(txn.commit(revision, &doc, None)?.source_revision)
+    Ok(doc)
 }
 
 #[derive(Default)]

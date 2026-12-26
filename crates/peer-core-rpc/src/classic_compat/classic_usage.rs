@@ -165,15 +165,23 @@ pub async fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result
     })
 }
 
-pub fn handle_save_channel_budget(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+pub fn handle_save_channel_budget(
+    ctx: &ServerContext,
+    params: Value,
+    cancel: &peer_runtime::CancellationToken,
+    deadline: std::time::Instant,
+) -> Result<Value, RpcError> {
     let update: ChannelBudgetUpdate = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("Invalid channel budget update"))?;
-    let revision = peer_store::channel_budget::save_channel_budget(
-        &ctx.config.data_home,
-        &update.group_id,
-        &update.revision,
-        update.config,
-    )
-    .map_err(|err| RpcError::invalid_params(err.code()))?;
+    let (saved, _) = ctx.dedicated_directory_edit(cancel, deadline, |snap| {
+        peer_store::channel_budget::plan_channel_budget(
+            snap,
+            &update.group_id,
+            &update.revision,
+            update.config,
+        )
+        .map_err(|err| RpcError::invalid_params(err.code()))
+    })?;
+    let revision = saved.source_revision;
     Ok(serde_json::json!({ "revision": revision }))
 }

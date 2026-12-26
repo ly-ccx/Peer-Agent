@@ -644,3 +644,201 @@ fn directory_empty_members_copy_defaults_and_unsupported_compensation() {
     );
     assert_eq!(effects.removed.len(), 2);
 }
+
+#[tokio::test]
+async fn j4_channel_storage_and_all_cold_projections() {
+    for layout in ["mn", "nm", "disabled-tail"] {
+        for pos in [0, 1] {
+            for (kind, change) in [
+                ("rename", json!({"action":"rename","name":"P"})),
+                (
+                    "address",
+                    json!({"action":"address","baseUrl":"https://b.invalid/v1"}),
+                ),
+                (
+                    "complete",
+                    json!({"action":"editChannel","name":"P","baseUrl":"https://b.invalid/v1"}),
+                ),
+            ] {
+                let mut doc = fixture();
+                doc["models"][0]["id"] = json!("m");
+                if layout == "nm" {
+                    doc["models"].as_array_mut().unwrap().swap(0, 1)
+                }
+                if layout == "disabled-tail" {
+                    doc["models"][1]["enabled"] = json!(false)
+                }
+                let (engine, mut a, mut b) = start(&doc).await;
+                let v = a.read().await;
+                let target = &v["groups"][0]["rows"][pos]["conditions"][kind];
+                let mut expected = doc.clone();
+                for field in ["name", "baseUrl"] {
+                    if let Some(value) = change.get(field) {
+                        expected["channels"][0][field] = value.clone();
+                    }
+                }
+                let outcome = a.edit(&v, target, change).await;
+                assert_eq!(outcome["status"], "committed", "{outcome}");
+                let group = &outcome["effects"]["group"];
+                let channel = &expected["channels"][0];
+                let check = |g: &Value| {
+                    assert_eq!(g["name"], channel["name"]);
+                    assert_eq!(g["baseUrl"], channel["baseUrl"]);
+                };
+                check(group);
+                assert_eq!(
+                    outcome["effects"]["changed"],
+                    json!([doc["models"][0]["id"], doc["models"][1]["id"]])
+                );
+                let home = &engine.config.data_home;
+                let raw = cold(&engine).1;
+                assert_eq!(raw.to_string(), expected.to_string());
+                for items in [
+                    crud::list_groups(home).unwrap(),
+                    crud::list_providers(home).unwrap(),
+                ] {
+                    let rows: Vec<_> = items.iter().filter(|r| r["groupId"] == "g").collect();
+                    assert_eq!(rows.len(), 2);
+                    for (i, row) in rows.into_iter().enumerate() {
+                        check(row);
+                        assert_eq!(row["id"], doc["models"][i]["id"]);
+                        assert_eq!(row["model"], doc["models"][i]["model"]);
+                    }
+                }
+                let mut c = Client::new(&engine).await;
+                let seen = c.read().await;
+                check(&seen["groups"][0]);
+                assert_eq!(seen["groups"][0]["rows"].as_array().unwrap().len(), 2);
+                for method in ["groups", "list"] {
+                    let response = b
+                        .request(&format!("classic.llm.providers.{method}"), json!({}))
+                        .await;
+                    let rows = response["result"].as_array().unwrap();
+                    assert_eq!(rows.len(), 3);
+                    for row in &rows[..2] {
+                        check(row);
+                    }
+                }
+                a.read().await;
+                assert_eq!((a.writes, a.events, b.events, c.events), (1, 1, 1, 0));
+                println!(
+                    "J4 layout={layout} pos={pos} action={kind} RPC=channel=groups=list=cold events=1"
+                );
+                engine.shutdown_and_drain().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn j4_reject_changed_effective_headers_and_unexplained_byte_changes() {
+    for fault in [
+        "headers",
+        "number",
+        "ordinary",
+        "ordinary-zero",
+        "array",
+        "null",
+    ] {
+        let mut doc = fixture();
+        let (engine, mut a, mut b) = start(&doc).await;
+        let va = a.read().await;
+        let vb = b.read().await;
+        let legacy = a
+            .request("classic.llm.providers.readForEdit", json!({}))
+            .await;
+        let stamp = &legacy["result"]["conditions"]["g"]["rename"];
+        assert!(stamp.is_string(), "{legacy}");
+        match fault {
+            "headers" => {
+                doc["channels"][0]["customHeaders"] =
+                    json!({"x-probe":"b","X-Probe":"a","X-Number":0.0})
+            }
+            "number" => doc["channels"][0]["customHeaders"]["X-Number"] = json!(-0.0),
+            "ordinary" => doc["channels"][0]["extra"] = json!({"b":2,"a":1}),
+            "ordinary-zero" => doc["channels"][0]["z"] = json!(-0.0),
+            "array" => doc["future"]["untouched"].as_array_mut().unwrap().reverse(),
+            "null" => doc["channels"][0]["newField"] = Value::Null,
+            _ => unreachable!(),
+        }
+        let path = engine.config.data_home.join("llm-providers.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        let before = cold(&engine);
+        let err = a
+            .request(
+                "classic.llm.providers.applyChanges",
+                json!({"selection":{"id":"g","groupId":"g","expected":stamp},"patch":{"name":"P"}}),
+            )
+            .await;
+        assert_eq!(err["error"]["code"], -32600);
+        for (client, v, key, change) in [
+            (&mut a, va, "rename", json!({"action":"rename","name":"P"})),
+            (
+                &mut b,
+                vb,
+                "address",
+                json!({"action":"address","baseUrl":"https://b.invalid/v1"}),
+            ),
+        ] {
+            let out = client
+                .edit(&v, &v["groups"][0]["conditions"][key], change)
+                .await;
+            assert_eq!(out["status"], "rejected");
+            assert_eq!(client.read().await["access"], "readOnly");
+            assert_eq!((client.events, client.writes), (0, 1));
+            assert_eq!(before, cold(&engine));
+            assert_eq!(fs::read_to_string(&path).unwrap(), doc.to_string());
+            println!("J4 {fault}/{key} old adapter rejected, v1={out} byte changes=0 events=0");
+        }
+        engine.shutdown_and_drain().await;
+    }
+}
+
+#[tokio::test]
+async fn dedicated_default_and_budget_share_owner_and_invalidate_previous_conditions() {
+    let (engine, mut a, mut b) = start(&fixture()).await;
+    let original = b.read().await;
+    for pass in 0..2 {
+        let view = a
+            .request("classic.llm.providers.readForEdit", json!({}))
+            .await;
+        let before = cold(&engine);
+        let reply=a.request("classic.llm.providers.select",json!({"id":"n","groupId":"g","expected":view["result"]["conditions"]["n"]["complete"]})).await;
+        assert_eq!(reply["result"][1]["isDefault"], true, "{reply}");
+        let after = cold(&engine);
+        assert_eq!(after.1["models"][1]["isDefault"], true);
+        assert_eq!(after.1["models"][2]["isDefault"], false);
+        assert_eq!(before == after, pass == 1);
+        a.read().await;
+        assert_eq!(a.events, 1);
+    }
+    assert_eq!(
+        b.edit(
+            &original,
+            &original["groups"][0]["conditions"]["rename"],
+            json!({"action":"rename","name":"stale"})
+        )
+        .await["status"],
+        "rejected"
+    );
+    let v = b.read().await;
+    let before = cold(&engine);
+    let req = json!({"groupId":"g","revision":before.0,"config":{"monthlyLimitUsd":"40","resetTimezone":"UTC"}});
+    let method = "classic.usage.saveChannelBudget";
+    let saved = a.request(method, req.clone()).await;
+    let after = cold(&engine);
+    assert_eq!(saved["result"]["revision"], after.0, "{saved}");
+    assert_eq!(after.1["channels"][0]["spendBudget"], req["config"]);
+    assert!(a.request(method, req).await.get("error").is_some());
+    assert_eq!(
+        b.edit(
+            &v,
+            &v["groups"][0]["conditions"]["complete"],
+            json!({"action":"removeGroup"})
+        )
+        .await["status"],
+        "rejected"
+    );
+    assert_eq!(after, cold(&engine));
+    engine.shutdown_and_drain().await;
+}

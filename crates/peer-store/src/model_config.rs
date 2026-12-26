@@ -21,7 +21,7 @@ pub struct ModelConfigTransaction {
     lock: DirectoryLock,
     snapshot: ModelConfigSnapshot,
 }
-fn decode(bytes: &[u8]) -> Result<Value, StoreError> {
+fn unique(bytes: &[u8]) -> Result<Value, StoreError> {
     let value = peer_protocol::decode_unique_json(
         bytes,
         peer_protocol::JsonLimits {
@@ -33,6 +33,10 @@ fn decode(bytes: &[u8]) -> Result<Value, StoreError> {
     )
     .map_err(|_| StoreError::InvalidInput)?
     .value;
+    Ok(value)
+}
+fn decode(bytes: &[u8]) -> Result<Value, StoreError> {
+    let value = unique(bytes)?;
     if value["version"] != 2
         || !["channels", "models"].iter().all(|key| {
             value[*key]
@@ -48,6 +52,25 @@ impl ModelConfigStore {
     pub fn new(home: impl AsRef<Path>) -> Self {
         Self {
             file: home.as_ref().join("llm-providers.json"),
+        }
+    }
+    /// Legacy files can be inspected but never supply v2 write conditions.
+    pub fn read_legacy(&self) -> Result<Value, StoreError> {
+        let before = files::identity(&self.file)?;
+        let raw = files::read(&self.file, MAX_BYTES)?.ok_or(StoreError::ReadFailed)?;
+        if files::identity(&self.file)? != before {
+            return Err(StoreError::VersionChanged);
+        }
+        let v = unique(&raw)?;
+        if v.is_array()
+            || (v.get("providers").is_some_and(Value::is_array)
+                && v.get("version").is_none_or(|version| version == 1)
+                && v.get("channels").is_none()
+                && v.get("models").is_none())
+        {
+            Ok(v)
+        } else {
+            Err(StoreError::InvalidInput)
         }
     }
     pub fn read(&self) -> Result<ModelConfigSnapshot, StoreError> {
@@ -143,7 +166,8 @@ impl ModelConfigTransaction {
                 return Err(StoreError::VersionChanged);
             }
             self.lock.check_owned()?;
-            admit()
+            admit()?;
+            self.lock.check_owned()
         })?;
         let next = self.store.read().map_err(|_| StoreError::CommitUncertain)?;
         if serde_json::to_vec_pretty(&next.value).map_err(|_| StoreError::CommitUncertain)? != bytes

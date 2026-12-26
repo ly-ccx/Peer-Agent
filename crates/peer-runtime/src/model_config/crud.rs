@@ -494,19 +494,7 @@ fn read_stored_raw(home: &Path) -> Result<Value, String> {
             Ok(snapshot) => return Ok(snapshot.value),
             Err(StoreError::VersionChanged) if attempt < 4 => continue,
             Err(StoreError::InvalidInput) => {
-                // Support read-only projection of legacy v1 array/{providers} files.
-                let path = home.join("llm-providers.json");
-                let bytes =
-                    std::fs::read(&path).map_err(|_| "model_config_unavailable".to_owned())?;
-                if bytes.len() > 1024 * 1024 {
-                    return Err("model_config_limit".to_owned());
-                }
-                let val: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| "model_config_invalid".to_owned())?;
-                if val.is_array() || val.get("providers").is_some_and(Value::is_array) {
-                    return Ok(val);
-                }
-                return Err("model_config_invalid".to_owned());
+                return store.read_legacy().map_err(|e| e.code().to_owned());
             }
             Err(err) => return Err(format!("model_config_read_failed:{err:?}")),
         }
@@ -1191,6 +1179,15 @@ fn edit_stamp(scope: Uuid, item: &Value, revision: &str, kind: &str) -> String {
     if let Some(headers) = identity.get("customHeaders") {
         hash.update(headers.to_string().as_bytes());
     }
+    fn normalize_zero(value: &mut Value) {
+        match value {
+            Value::Object(obj) => obj.values_mut().for_each(normalize_zero),
+            Value::Array(arr) => arr.iter_mut().for_each(normalize_zero),
+            Value::Number(n) if n.is_f64() && n.as_f64() == Some(0.0) => *value = json!(0.0),
+            _ => (),
+        }
+    }
+    normalize_zero(&mut identity);
     identity.sort_all_objects();
     format!("{:x}", hash.chain_update(identity.to_string()).finalize())
 }
@@ -1311,62 +1308,53 @@ pub async fn remove_group(
     Err("CONDITIONAL_EDIT_REQUIRED".into())
 }
 pub async fn set_default(
-    home: &Path,
-    id: &str,
-    cancel: &CancellationToken,
+    _home: &Path,
+    _id: &str,
+    _cancel: &CancellationToken,
 ) -> Result<Vec<Value>, String> {
-    set_default_checked(home, id, cancel, None).await
+    Err("CONDITIONAL_EDIT_REQUIRED".into())
 }
-pub async fn set_default_checked(
-    home: &Path,
+
+/// Selection has its own complete source condition. Only default bits on
+/// physical rows can change. Never fold normalized members back into channels.
+pub fn plan_default(
+    snapshot: &peer_store::ModelConfigSnapshot,
     id: &str,
-    cancel: &CancellationToken,
-    condition: Option<EditCondition<'_>>,
-) -> Result<Vec<Value>, String> {
-    super::require_direct_writer().map_err(|e| e.code.to_owned())?;
-    let guard = super::transaction(home, cancel)
-        .await
-        .map_err(|e| e.code.to_owned())?;
-    let expected = guard.snapshot().source_revision.clone();
-    let normalized = normalize_document(guard.snapshot().value.clone())?;
-    let mut items = normalized.items.clone();
+    condition: EditCondition<'_>,
+) -> Result<Value, String> {
+    let normalized = normalize_document(snapshot.value.clone())?;
+    let mut matches = normalized.items.iter().filter(|i| i["id"] == id);
+    let target = matches.next().ok_or("MODEL_TARGET_CHANGED")?;
+    if matches.next().is_some()
+        || target["enabled"] == false
+        || target["model"].as_str().is_none_or(|m| m.trim().is_empty())
+        || retired_binding_code_in(&normalized, id).is_some()
+        || !normalized
+            .channels
+            .iter()
+            .any(|ch| ch["id"] == condition.group_id && ch["enabled"] != false)
     {
-        let mut matches = items.iter().filter(|i| i["id"].as_str() == Some(id));
-        let target = matches.next().ok_or("MODEL_TARGET_CHANGED")?;
-        if matches.next().is_some()
-            || target["enabled"] == false
-            || target["model"].as_str().is_none_or(|m| m.trim().is_empty())
-            || retired_binding_code_in(&normalized, id).is_some()
-        {
-            return Err("MODEL_TARGET_CHANGED".into());
-        }
-        if let Some(check) = condition {
-            check.verify(target, &expected, "complete")?;
-        }
-        let auth = target
-            .get("authMethod")
-            .and_then(Value::as_str)
-            .unwrap_or("api_key");
-        if is_oauth_auth_method(auth) {
-            let status = derive_oauth_status(target, now_ms())
-                .and_then(|s| s["status"].as_str().map(str::to_owned));
-            if status.as_deref() != Some("connected") {
-                let _ = guard.finish();
-                return Err("OAUTH_SESSION_NOT_CONNECTED".to_owned());
-            }
+        return Err("MODEL_TARGET_CHANGED".into());
+    }
+    condition.verify(target, &snapshot.source_revision, "complete")?;
+    if is_oauth_auth_method(target["authMethod"].as_str().unwrap_or("api_key"))
+        && derive_oauth_status(target, now_ms()).is_none_or(|s| s["status"] != "connected")
+    {
+        return Err("OAUTH_SESSION_NOT_CONNECTED".into());
+    }
+    let mut doc = snapshot.value.clone();
+    for row in doc["models"].as_array_mut().ok_or("MODEL_TARGET_CHANGED")? {
+        let selected = row["id"] == id;
+        if (row["isDefault"] == true) != selected {
+            row["isDefault"] = json!(selected);
         }
     }
-    for item in &mut items {
-        let is_target = item["id"].as_str() == Some(id);
-        if let Some(obj) = item.as_object_mut() {
-            obj.insert("isDefault".into(), json!(is_target));
-        }
-    }
-    let doc = build_v2_document(&normalized, &items, None);
-    guard
-        .commit(&expected, &doc, None)
-        .map_err(|e| format!("model_config_commit_failed:{e:?}"))?;
-    Ok(items.iter().map(|i| to_view(home, i)).collect())
+    Ok(doc)
+}
+
+pub fn committed_providers(home: &Path, doc: Value) -> Result<Vec<Value>, String> {
+    let normalized = normalize_document(doc)?;
+    Ok(normalized.items.iter().map(|i| to_view(home, i)).collect())
 }
 
 // An OAuth CAS cannot prove safe creation, deletion or rollback of an

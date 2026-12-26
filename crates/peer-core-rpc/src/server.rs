@@ -1679,15 +1679,13 @@ impl ServerContext {
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return ready_rpc(Err(RpcError::not_initialized()));
         }
-        if peer_protocol::directory::handles(method) {
+        if directory::handles(method) {
             let Some((cancel, deadline)) = directory else {
                 return ready_rpc(Err(RpcError::invalid_request(
                     "DIRECTORY_CONNECTION_REQUIRED",
                 )));
             };
-            return Box::pin(
-                async move { self.directory_rpc(method, params, &cancel, deadline).await },
-            );
+            return self.dispatch_directory_rpc(method, params, cancel, deadline);
         }
         if crate::computer_use_rpc::ComputerUseService::handles(method) {
             return Box::pin(self.handle_computer_use_request(method, params));
@@ -2703,9 +2701,7 @@ where
 
         // The ordinary compatibility decoder permits duplicate members. Check
         // command material against the original bytes before using its Value.
-        if peer_protocol::directory::handles(method)
-            && !peer_protocol::directory::frame(&frame, false)
-        {
+        if directory::handles(method) && !peer_protocol::directory::frame(&frame, false) {
             let id = reply_id.flatten().unwrap_or(Value::Null);
             client_writer
                 .send_value(&RpcError::invalid_params("INVALID_DIRECTORY_FRAME").to_response(id))
@@ -2810,7 +2806,7 @@ where
                     let ctx = Arc::clone(&context);
                     let w = client_writer.clone();
                     let method_owned = method.to_owned();
-                    let ticket = if peer_protocol::directory::handles(method) {
+                    let ticket = if directory::handles(method) {
                         let token = directory_cancel.child_token();
                         let key = id.to_string();
                         let ready = directory_jobs.lock().is_ok_and(|mut jobs| {

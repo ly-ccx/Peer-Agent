@@ -152,6 +152,8 @@ pub fn handle_directory(ctx: &ServerContext) -> Result<Value, RpcError> {
 pub async fn handle_providers_set_default(
     ctx: &ServerContext,
     params_val: Value,
+    cancel: &peer_runtime::CancellationToken,
+    deadline: std::time::Instant,
 ) -> Result<Value, RpcError> {
     let params: peer_contract::params::ProviderSelection = serde_json::from_value(params_val)
         .map_err(|_| RpcError::invalid_params("INVALID_PROVIDER_SELECTION"))?;
@@ -160,14 +162,14 @@ pub async fn handle_providers_set_default(
         group_id: &params.group_id,
         expected: &params.expected,
     };
-    let providers = crud::set_default_checked(
-        &ctx.config.data_home,
-        &params.id,
-        &ctx.peer.shutdown_child_token(),
-        Some(condition),
-    )
-    .await
-    .map_err(map_crud_error)?;
+    let (stored, changed) = ctx.dedicated_directory_edit(cancel, deadline, |snap| {
+        crud::plan_default(snap, &params.id, condition).map_err(map_crud_error)
+    })?;
+    let providers =
+        crud::committed_providers(&ctx.config.data_home, stored.value).map_err(map_crud_error)?;
+    if !changed {
+        return Ok(Value::Array(providers));
+    }
     let selected = providers
         .iter()
         .find(|p| p["id"].as_str() == Some(params.id.as_str()));

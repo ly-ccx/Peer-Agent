@@ -20,6 +20,14 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(super) fn handles(method: &str) -> bool {
+    peer_protocol::directory::handles(method)
+        || matches!(
+            method,
+            peer_contract::registry::PROVIDER_SELECT
+                | peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET
+        )
+}
 const MAX_REFS: usize = 32_768;
 const MAX_SESSIONS: usize = 128;
 const ACTIONS: &[Action] = &[
@@ -168,8 +176,11 @@ impl Owner {
         s.next += 1;
         Ok(s.authority)
     }
-    fn execute(&mut self, c: &Caller, req: &DirectoryMutation) -> Result<Outcome, Reason> {
-        let authority = self.consume(c, req)?;
+    fn begin(
+        &mut self,
+        c: &Caller,
+        authority: u64,
+    ) -> Result<peer_store::ModelConfigTransaction, Reason> {
         self.validate(c, authority)?;
         let guard = ModelConfigStore::new(c.home)
             .begin(Duration::ZERO, None)
@@ -187,6 +198,43 @@ impl Owner {
             self.freeze();
             return Err(Reason::Stale);
         }
+        Ok(guard)
+    }
+    fn commit(
+        &mut self,
+        c: &Caller,
+        authority: u64,
+        guard: peer_store::ModelConfigTransaction,
+        document: &Value,
+    ) -> Result<Option<peer_store::ModelConfigSnapshot>, Reason> {
+        self.validate(c, authority)?;
+        let stored = match guard.commit_checked(&self.revision, document, None, || {
+            self.validate(c, authority)
+                .map_err(|_| StoreError::Cancelled)
+        }) {
+            Ok(stored) => stored,
+            Err(StoreError::InvalidInput) => return Err(Reason::Invalid),
+            Err(StoreError::Cancelled) => {
+                return Err(self
+                    .validate(c, authority)
+                    .err()
+                    .unwrap_or(Reason::Cancelled));
+            }
+            Err(StoreError::CommitUncertain) => {
+                self.freeze();
+                return Ok(None);
+            }
+            Err(_) => {
+                self.freeze();
+                return Err(Reason::Unavailable);
+            }
+        };
+        Ok(Some(stored))
+    }
+    fn execute(&mut self, c: &Caller, req: &DirectoryMutation) -> Result<Outcome, Reason> {
+        let authority = self.consume(c, req)?;
+        let guard = self.begin(c, authority)?;
+        let snap = guard.snapshot();
         let session = self.sessions.get(&c.connection).ok_or(Reason::Stale)?;
         let domain = match req.change {
             Change::Rename { .. } => Domain::Rename,
@@ -216,29 +264,10 @@ impl Owner {
         if needed > MAX_REFS {
             return Err(Reason::Incomplete);
         }
-        self.validate(c, authority)?;
-        let stored = match guard.commit_checked(&self.revision, &expected.document, None, || {
-            self.validate(c, authority)
-                .map_err(|_| StoreError::Cancelled)
-        }) {
-            Ok(stored) => stored,
-            Err(StoreError::InvalidInput) => return Err(Reason::Invalid),
-            Err(StoreError::Cancelled) => {
-                return Err(self
-                    .validate(c, authority)
-                    .err()
-                    .unwrap_or(Reason::Cancelled));
-            }
-            Err(StoreError::CommitUncertain) => {
-                self.freeze();
-                return Ok(Outcome::Unknown {
-                    reason: Reason::Unavailable,
-                });
-            }
-            Err(_) => {
-                self.freeze();
-                return Err(Reason::Unavailable);
-            }
+        let Some(stored) = self.commit(c, authority, guard, &expected.document)? else {
+            return Ok(Outcome::Unknown {
+                reason: Reason::Unavailable,
+            });
         };
         // commit consumed the model lock. Continue solely from its verified
         // snapshot, still within the single owner, never from a later read.
@@ -300,9 +329,15 @@ impl Directory {
     fn read(&self, c: &Caller) -> Result<DirectoryView, Reason> {
         let mut lock = self.0.lock().map_err(|_| Reason::Unavailable)?;
         c.live()?;
-        let owner = lock.as_mut();
-        if let Some(o) = owner.as_deref() {
-            o.isolation.authority(c.connection)?;
+        if let Some(o) = lock.as_mut() {
+            if o.isolation.home() != c.home {
+                o.freeze();
+                return Err(Reason::Denied);
+            }
+            if let Err(reason) = o.isolation.authority(c.connection) {
+                o.freeze();
+                return Err(reason);
+            }
         }
         let snap = ModelConfigStore::new(c.home).read_existing().map_err(|_| {
             if let Some(o) = lock.as_mut() {
@@ -310,7 +345,11 @@ impl Directory {
             }
             Reason::Unavailable
         })?;
-        let mut groups = project(&snap.value)?;
+        let mut groups = project(&snap.value).inspect_err(|_| {
+            if let Some(o) = lock.as_mut() {
+                o.freeze();
+            }
+        })?;
         let version = Version::V1;
         c.live()?;
         let Some(o) = lock.as_mut() else {
@@ -320,7 +359,7 @@ impl Directory {
                 groups,
             });
         };
-        if o.revision != snap.source_revision || o.isolation.home() != c.home {
+        if o.revision != snap.source_revision {
             o.freeze()
         }
         if o.frozen {
@@ -401,8 +440,56 @@ impl Directory {
     }
 }
 impl ServerContext {
+    /// Existing default and budget methods keep their own precise
+    /// conditions. They have no general-purpose directory mutation authority.
+    pub(crate) fn dedicated_directory_edit(
+        &self,
+        stop: &CancellationToken,
+        deadline: Instant,
+        prepare: impl FnOnce(&peer_store::ModelConfigSnapshot) -> Result<Value, RpcError>,
+    ) -> Result<(peer_store::ModelConfigSnapshot, bool), RpcError> {
+        let unavailable = || RpcError::invalid_request("DIRECTORY_ISOLATION_REQUIRED");
+        let mut lock = self.engine.directory.0.lock().map_err(|_| unavailable())?;
+        let owner = lock.as_mut().ok_or_else(unavailable)?;
+        let c = Caller {
+            home: &self.config.data_home,
+            connection: self.edit_scope,
+            stop,
+            deadline,
+        };
+        let authority = owner.authority(&c).map_err(|_| unavailable())?;
+        let guard = owner.begin(&c, authority).map_err(|_| unavailable())?;
+        let snap = guard.snapshot();
+        project(&snap.value).map_err(|_| unavailable())?;
+        if !credential_free(&snap.value) {
+            return Err(unavailable());
+        }
+        let doc = prepare(snap)?;
+        if doc == snap.value {
+            let unchanged = peer_store::ModelConfigSnapshot {
+                source_revision: snap.source_revision.clone(),
+                value: doc,
+            };
+            guard.finish().map_err(|_| unavailable())?;
+            return Ok((unchanged, false));
+        }
+        project(&doc).map_err(|_| unavailable())?;
+        let Some(stored) = owner
+            .commit(&c, authority, guard, &doc)
+            .map_err(|_| unavailable())?
+        else {
+            return Err(RpcError::internal_error("DIRECTORY_COMMIT_UNKNOWN"));
+        };
+        owner.revision = stored.source_revision.clone();
+        for session in owner.sessions.values_mut() {
+            session.refs.clear();
+        }
+        self.input_prediction().preempt();
+        Ok((stored, true))
+    }
     pub(crate) fn freeze_directory(&self) {
         self.engine.directory.freeze();
+        self.input_prediction().preempt();
     }
     pub(crate) async fn directory_rpc(
         &self,
@@ -436,6 +523,12 @@ impl ServerContext {
         } else {
             let req = serde_json::from_value(input).map_err(|_| invalid())?;
             let res = service.mutate(&caller, &req);
+            if matches!(
+                res.outcome,
+                Outcome::Committed { .. } | Outcome::Unknown { .. } | Outcome::Partial { .. }
+            ) {
+                self.input_prediction().preempt();
+            }
             if let Outcome::Committed { effects } = &res.outcome {
                 let _ = self
                     .hub()

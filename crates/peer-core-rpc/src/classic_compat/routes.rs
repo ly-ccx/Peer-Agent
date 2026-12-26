@@ -6,6 +6,25 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 impl ServerContext {
+    pub(crate) fn dispatch_directory_rpc<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        cancel: peer_runtime::CancellationToken,
+        deadline: std::time::Instant,
+    ) -> RpcFuture<'a> {
+        Box::pin(async move {
+            match method {
+                peer_contract::registry::PROVIDER_SELECT => {
+                    classic_llm::handle_providers_set_default(self, params, &cancel, deadline).await
+                }
+                peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET => {
+                    classic_usage::handle_save_channel_budget(self, params, &cancel, deadline)
+                }
+                _ => self.directory_rpc(method, params, &cancel, deadline).await,
+            }
+        })
+    }
     #[inline(never)]
     pub(crate) fn dispatch_classic_chat_and_workbench_rpc<'a>(
         self: &'a Arc<Self>,
@@ -345,9 +364,6 @@ impl ServerContext {
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_SET_DEFAULT => {
                 ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))
             }
-            peer_contract::registry::PROVIDER_SELECT => {
-                Box::pin(classic_llm::handle_providers_set_default(self, params))
-            }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_TEST => {
                 Box::pin(classic_llm::handle_providers_test(self, params))
             }
@@ -389,9 +405,6 @@ impl ServerContext {
             "classic.usage.day" => Box::pin(classic_usage::handle_day(self, params)),
             peer_contract::registry::CLASSIC_USAGE_CHANNEL_BUDGET => {
                 Box::pin(classic_usage::handle_channel_budget(self, params))
-            }
-            peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET => {
-                ready_rpc(classic_usage::handle_save_channel_budget(self, params))
             }
             "classic.usage.cacheHitRate" => Box::pin(classic_usage::handle_cache_hit_rate(self)),
             _ => ready_rpc(Err(RpcError::method_not_found(method))),
