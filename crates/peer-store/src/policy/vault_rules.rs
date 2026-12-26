@@ -3,7 +3,9 @@ use crate::{
     StoreError, files,
     memory_markdown::{credential_kind, legacy_memory_secret_reason},
 };
+mod approval_identity;
 pub mod browser;
+pub use approval_identity::ApprovalReplay;
 use peer_protocol::browser::{BrowserCapability, TargetKind};
 use peer_protocol::vault::{
     RevokeVaultRule, UpsertVaultRule, VaultApprovalRule, VaultBotScope, VaultRepoIdentity,
@@ -597,6 +599,14 @@ fn operation_key(operation: &str) -> Result<&str> {
 }
 
 fn replay(db: &Connection, operation: &str, fingerprint: &str) -> Result<Option<Value>> {
+    // Other table users retain their own codecs, but cannot steal an intent key.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM vault_approval_intents WHERE operation_id=?1)",
+        [operation],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(RuleError::OperationConflict);
+    }
     let prior: Option<(String, String)> = db
         .query_row(
             "SELECT fingerprint,receipt FROM vault_rule_operations WHERE operation_id=?1",
@@ -878,34 +888,6 @@ pub struct ApprovalIntent {
 }
 
 impl PolicyStore {
-    pub fn vault_approval_receipt(
-        &self,
-        operation: &str,
-        request: &Value,
-    ) -> Result<Option<Value>> {
-        let operation = operation_key(operation)?;
-        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
-            return Ok(None);
-        };
-        if !schema(&db)? {
-            return Ok(None);
-        }
-        let fingerprint = hash(request)?;
-        let result = replay(&db, operation, &fingerprint)?;
-        if result.is_none() {
-            pending_binding(&db, operation, &fingerprint)?;
-        }
-        Ok(result)
-    }
-
-    pub fn vault_approval_pending(&self, operation: &str, request: &Value) -> Result<bool> {
-        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
-            return Ok(false);
-        };
-        Ok(schema(&db)?
-            && pending_binding(&db, operation_key(operation)?, &hash(request)?)?.is_some())
-    }
-
     pub fn prepare_vault_choice(
         &self,
         operation: &str,
@@ -914,11 +896,7 @@ impl PolicyStore {
         revision: u64,
     ) -> Result<()> {
         let operation = operation_key(operation)?;
-        let fingerprint = hash(request)?;
         let workspace = row["workspaceId"]
-            .as_str()
-            .ok_or(RuleError::ApprovalUnavailable)?;
-        let approval = row["approvalId"]
             .as_str()
             .ok_or(RuleError::ApprovalUnavailable)?;
         let policy = self.read_existing(workspace)?;
@@ -926,42 +904,11 @@ impl PolicyStore {
             return Err(RuleError::Revision(policy.revision));
         }
         self.vault_write(|tx| {
-            if pending_binding(tx, operation, &fingerprint)?.is_some() {
-                return Ok(());
-            }
             let current_policy = self.read_existing(workspace)?;
             if revision != current_policy.revision {
                 return Err(RuleError::Revision(current_policy.revision));
             }
-            let prior: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM vault_approval_intents WHERE approval_id=?1)", [approval], |row| row.get(0))?;
-            if prior {
-                return Err(RuleError::OperationConflict);
-            }
-            let binding = json!({"open":row,"fingerprint":fingerprint,"operationId":operation,"workspace":workspace,"policyRevision":revision});
-            tx.execute("INSERT INTO vault_approval_intents VALUES(?1,?2,?3,'null')", params![operation,approval,json_text(&binding)?])?;
-            Ok(())
-        })
-    }
-
-    pub fn remember_approval_result(
-        &self,
-        operation: &str,
-        request: &Value,
-        value: &Value,
-    ) -> Result<Value> {
-        let operation = operation_key(operation)?;
-        let fingerprint = hash(request)?;
-        self.vault_write(|tx| {
-            if let Some(prior) = replay(tx, operation, &fingerprint)? {
-                return Ok(prior);
-            }
-            pending_binding(tx, operation, &fingerprint)?;
-            receipt(tx, operation, &fingerprint, value)?;
-            tx.execute(
-                "DELETE FROM vault_approval_intents WHERE operation_id=?1",
-                [operation],
-            )?;
-            Ok(value.clone())
+            approval_identity::prepare(self, tx, operation, request, row, revision, None)
         })
     }
 
@@ -974,7 +921,6 @@ impl PolicyStore {
         at: &str,
     ) -> Result<()> {
         let operation = operation_key(&intent.operation_id)?;
-        let fingerprint = hash(request)?;
         let capability = row["capabilityId"]
             .as_str()
             .ok_or(RuleError::ApprovalUnavailable)?;
@@ -1028,13 +974,33 @@ impl PolicyStore {
         }
         self.vault_write(|tx| {
             let current_policy = self.read_existing(&intent.workspace)?;
-            if current_policy.revision != intent.policy_revision { return Err(RuleError::Revision(current_policy.revision)); }
-            let binding = json!({"open": row, "fingerprint": fingerprint, "operationId": operation, "workspace":intent.workspace, "policyRevision":intent.policy_revision});
-            let prior: Option<String> = tx.query_row("SELECT binding FROM vault_approval_intents WHERE approval_id=?1 OR operation_id=?2", params![intent.approval_id,operation], |row|row.get(0)).optional()?;
-            if let Some(prior) = prior { return if decode::<Value>(&prior)? == binding {Ok(())} else {Err(RuleError::OperationConflict)}; }
-            let rule = new_rule(&draft,at,VaultRuleSource::Approval {approval_id:intent.approval_id.clone()});
-            tx.execute("INSERT INTO vault_approval_intents VALUES(?1,?2,?3,?4)", params![operation,intent.approval_id,json_text(&binding)?,json_text(&rule)?])?;
-            Ok(())
+            if current_policy.revision != intent.policy_revision {
+                return Err(RuleError::Revision(current_policy.revision));
+            }
+            if row["suggestedRuleScope"] != json!(&intent.observed)
+                || !crate::ApprovalStore::is_project_turn(row)
+                || !row["allowedDecisions"]
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|d| d == "allow_always"))
+            {
+                return Err(RuleError::ApprovalUnavailable);
+            }
+            let rule = new_rule(
+                &draft,
+                at,
+                VaultRuleSource::Approval {
+                    approval_id: intent.approval_id.clone(),
+                },
+            );
+            approval_identity::prepare(
+                self,
+                tx,
+                operation,
+                request,
+                row,
+                intent.policy_revision,
+                Some(&rule),
+            )
         })
     }
 
@@ -1046,49 +1012,90 @@ impl PolicyStore {
         at: &str,
     ) -> Result<VaultApprovalRule> {
         self.vault_write(|tx| {
-            let id = opened["approvalId"].as_str().ok_or(RuleError::ApprovalUnavailable)?;
-            let (binding, rule): (String,String) = tx.query_row("SELECT binding,rule FROM vault_approval_intents WHERE approval_id=?1", [id], |row|Ok((row.get(0)?,row.get(1)?))).optional()?.ok_or(RuleError::ApprovalUnavailable)?;
-            let binding: Value = decode(&binding)?;
-            let rule: VaultApprovalRule = decode(&rule)?;
-            let workspace = binding["workspace"].as_str().ok_or(RuleError::ApprovalUnavailable)?;
-            let policy = self.read_existing(workspace)?;
-            let valid_deadline = |time: &Value| time.as_str().and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
-            let in_time = valid_deadline(&opened["deadlineAt"]).zip(chrono::DateTime::parse_from_rfc3339(at).ok()).is_some_and(|(deadline,now)| deadline > now);
-            if binding["open"] != *opened || decided["approvalId"] != id || decided["state"] != "approved" || decided["decidedBy"] != "local_ui"
-                || decided["decisionReason"] != "local_user_allowed_always" || binding["policyRevision"].as_u64() != Some(policy.revision) || !in_time
-                || rule.scope_constraint != *observed || self.profile(workspace)? != policy.conversation_id {
+            let id = opened["approvalId"]
+                .as_str()
+                .ok_or(RuleError::ApprovalUnavailable)?;
+            let operation: String = tx
+                .query_row(
+                    "SELECT operation_id FROM vault_approval_intents WHERE approval_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or(RuleError::ApprovalUnavailable)?;
+            let operation = operation_key(&operation)?;
+            let pending = approval_identity::Pending::load(tx, operation)?
+                .ok_or(RuleError::ApprovalUnavailable)?;
+            if pending.opened != *opened
+                || !pending.matches_decision(decided)
+                || !self.authoritative_approval(decided)?
+            {
                 return Err(RuleError::ApprovalUnavailable);
             }
-            if let Some(other) = pick(rows(tx,Some(&rule.capability),Some(workspace),false)?, observed)
-                && other.decision != VaultRuleDecision::AllowAlways {
+            let rule = pending.rule.ok_or(RuleError::ApprovalUnavailable)?;
+            let workspace = opened["workspaceId"]
+                .as_str()
+                .ok_or(RuleError::ApprovalUnavailable)?;
+            let policy = self.read_existing(workspace)?;
+            let stamp = format!(
+                "bot:{workspace}:{}:{}",
+                policy.conversation_id, policy.revision
+            );
+            if opened["policyRevision"] != stamp {
+                return Err(RuleError::ApprovalUnavailable);
+            }
+            let time = |s: &str| {
+                chrono::DateTime::parse_from_rfc3339(s).map_err(|_| RuleError::ApprovalUnavailable)
+            };
+            let deadline = time(
+                opened["deadlineAt"]
+                    .as_str()
+                    .ok_or(RuleError::ApprovalUnavailable)?,
+            )?;
+            let decision = time(
+                decided["decidedAt"]
+                    .as_str()
+                    .ok_or(RuleError::ApprovalUnavailable)?,
+            )?;
+            let in_time = decision < deadline && time(at)? < deadline;
+            if decided["approvalId"] != id
+                || decided["state"] != "approved"
+                || decided["decidedBy"] != "local_ui"
+                || decided["decisionReason"] != "local_user_allowed_always"
+                || pending.revision != policy.revision
+                || !in_time
+                || rule.scope_constraint != *observed
+                || self.profile(workspace)? != policy.conversation_id
+            {
+                return Err(RuleError::ApprovalUnavailable);
+            }
+            if let Some(other) = pick(
+                rows(tx, Some(&rule.capability), Some(workspace), false)?,
+                observed,
+            ) && other.decision != VaultRuleDecision::AllowAlways
+            {
                 return Err(RuleError::NotPersistent);
             }
-            store_rule(tx,&rule,Some(("activate",at)))?;
-            let operation = binding["operationId"].as_str().ok_or(RuleError::ApprovalUnavailable)?;
-            let fingerprint = binding["fingerprint"].as_str().ok_or(RuleError::ApprovalUnavailable)?;
-            let result = json!({"ok":true,"approval":decided,"ruleId":rule.id,"scopeConstraint":rule.scope_constraint,"revision":rule.revision});
-            receipt(tx,operation,fingerprint,&result)?;
-            tx.execute("DELETE FROM vault_approval_intents WHERE operation_id=?1", [operation])?;
+            if lookup(tx, &rule.id)?.is_some()
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vault_rule_operations WHERE operation_id=?1)",
+                    [operation],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(RuleError::OperationConflict);
+            }
+            store_rule(tx, &rule, Some(("activate", at)))?;
+            let result = json!({
+                "ok":true,"approval":decided,"ruleId":rule.id,
+                "scopeConstraint":rule.scope_constraint,"revision":rule.revision
+            });
+            receipt(tx, operation, &pending.fingerprint, &result)?;
+            tx.execute(
+                "DELETE FROM vault_approval_intents WHERE operation_id=?1",
+                [operation],
+            )?;
             Ok(rule)
         })
     }
-}
-
-fn pending_binding(db: &Connection, operation: &str, fingerprint: &str) -> Result<Option<Value>> {
-    let binding: Option<String> = db
-        .query_row(
-            "SELECT binding FROM vault_approval_intents WHERE operation_id=?1",
-            [operation],
-            |row| row.get(0),
-        )
-        .optional()?;
-    binding
-        .map(|binding| {
-            let binding: Value = decode(&binding)?;
-            if binding["fingerprint"] != fingerprint {
-                return Err(RuleError::OperationConflict);
-            }
-            Ok(binding)
-        })
-        .transpose()
 }

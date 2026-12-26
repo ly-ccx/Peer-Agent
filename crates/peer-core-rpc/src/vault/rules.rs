@@ -205,7 +205,7 @@ fn revoke_image(
     let store = ApprovalStore::new(host.data_home());
     let policies = PolicyStore::new(host.data_home());
     let payload = json!(["revoke_image_grant", request]);
-    if let Some(previous) = policies.vault_approval_receipt(&request.operation_id, &payload)? {
+    if let Some(previous) = policies.image_revocation_receipt(&request.operation_id, &payload)? {
         return serde_json::from_value(previous)
             .map(|rule| (rule, false))
             .map_err(|_| StoreError::ReadFailed.into());
@@ -228,7 +228,7 @@ fn revoke_image(
             }
             let revoked = store.revoke_image_grant(&row, at, projected.revision + 1)?;
             let rule = image_rule(&revoked, now_ms).ok_or(StoreError::ReadFailed)?;
-            policies.remember_approval_result(&request.operation_id, &payload, &json!(rule))?;
+            policies.remember_image_revocation(&request.operation_id, &payload, &json!(rule))?;
             return Ok((rule, true));
         }
     }
