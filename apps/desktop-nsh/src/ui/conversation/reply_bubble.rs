@@ -506,6 +506,16 @@ fn user_footer(
                 )
             }),
     );
+    if let Some(input) = msg.input_id.clone()
+        && let Some(check) = use_context::<super::recovery::InlineCheck>()
+    {
+        result = result.child(super::recovery::inline_check(
+            theme,
+            strings.locale.is_zh(),
+            input,
+            check,
+        ));
+    }
     for card in &msg.cards {
         if let crate::rpc::ConversationCard::Failure(fail) = card {
             let id = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());

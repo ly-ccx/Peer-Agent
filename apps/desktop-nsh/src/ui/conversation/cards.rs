@@ -1100,13 +1100,11 @@ pub fn failure_card(
         .child(dynamic(move || {
             let p = theme.get().palette();
             let open = diag_open.get();
-            let label = match (open, explanation.unknown, zh) {
-                (true, _, true) => "收起详情",
-                (true, _, false) => "Hide details",
-                (false, true, true) => "核对记录",
-                (false, true, false) => "Check record",
-                (_, _, true) => "查看详情",
-                (_, _, false) => "Details",
+            let label = match (open, zh) {
+                (true, true) => "收起详情",
+                (true, false) => "Hide details",
+                (_, true) => "查看详情",
+                (_, false) => "Details",
             };
             let mut row = view()
                 .flex_row()

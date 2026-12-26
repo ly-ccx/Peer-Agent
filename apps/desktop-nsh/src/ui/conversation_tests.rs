@@ -507,7 +507,9 @@ fn unknown_checks_before_versioned_skip_and_never_retries() {
         p.wire.attempts=vec![serde_json::from_value(json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","version":4,"retryable":false,"actionIds":["reconcile","confirm_skip_unknown"]})).unwrap()];
         p.wire.actions=["reconcile","confirm_skip_unknown"].map(|kind|serde_json::from_value(json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4,"display":{"zh":"","en":""},"target":"","priority":0})).unwrap()).to_vec();
     });
-    app.wait_for("核对前序回合").unwrap();
+    app.wait_for("核对记录").unwrap();
+    assert!(app.shows("还不能确认是否已发送"));
+    assert!(!app.shows("核对前序回合"));
     assert!(!app.shows("重试本句") && !app.shows("确认跳过本句"));
     b.update_snapshot(|s| {
         let p = &s.projections[&ws].wire;

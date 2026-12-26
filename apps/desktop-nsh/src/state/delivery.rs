@@ -37,6 +37,7 @@ pub enum Recovery {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
+    pub input_id: Option<String>,
     pub busy: bool,
     pub unknown: bool,
     pub refresh: bool,
@@ -464,6 +465,7 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
     let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
     let show = |reason: String, action| {
         Some(Notice {
+            input_id: None,
             busy: s.recovering.contains(ws),
             unknown: false,
             refresh: true,
@@ -532,6 +534,7 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
                 .unwrap_or_else(|| tr("较早", "Earlier").to_owned());
             let reason = interruption(a, &when, zh);
             return Some(Notice {
+                input_id: (!a.input_id.is_empty()).then(|| a.input_id.clone()),
                 busy: s.recovering.contains(ws),
                 unknown: true,
                 refresh: !s.connected

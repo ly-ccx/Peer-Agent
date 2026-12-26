@@ -2,6 +2,8 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r177-history" => ("r177-history-paper-2x.png", "r177-history-obsidian-2x.png"),
+        "r177-unknown" => ("r177-unknown-paper-2x.png", "r177-unknown-obsidian-2x.png"),
         "r46-paused-queue-after-stop" => (
             "r46-paused-queue-after-stop-paper-2x.png",
             "r46-paused-queue-after-stop-obsidian-2x.png",
@@ -752,6 +754,10 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if matches!(suite, "r177-history" | "r177-unknown") {
+        prepare_r177(s, dir, suite == "r177-unknown");
+        return;
+    }
     if suite == "r46-paused-queue-after-stop" {
         prepare_r46_paused_queue_after_stop(s, dir);
         return;
@@ -2818,6 +2824,32 @@ fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot,
     s.column_widths = Some([248, 438]);
 }
 
+fn prepare_r177(s: &mut crate::state::RuntimeSnapshot, dir: &Path, unknown: bool) {
+    prepare_r46_paused_queue_after_stop(s, dir);
+    let bot = &mut s.bots[1];
+    bot.preview = "请帮我整理今天的会议记录。".into();
+    let ws = bot.workspace_id.clone();
+    let logical = bot.effective_conversation_id();
+    let thread = s.conversations.get_mut(&ws).unwrap();
+    thread.logical_conversation_id = logical.clone();
+    let mut messages = vec![
+        json!({"id":"m","inputId":"entry","role":"user","kind":"user_input","content":bot.preview}),
+    ];
+    if unknown {
+        let p = &mut s.projections.entry(ws).or_default().wire;
+        p.logical_conversation_id = logical;
+        p.attempts=vec![serde_json::from_value(json!({"inputId":"entry","state":"effect_unknown","attemptId":"turn","version":4,"retryable":false,"actionIds":["reconcile"]})).unwrap()];
+        p.actions=vec![serde_json::from_value(json!({"actionId":"reconcile","kind":"reconcile","subject":{"attemptId":"turn"},"enabled":true,"version":4,"display":{"zh":"","en":""},"target":"","priority":0})).unwrap()];
+    } else {
+        messages.push(json!({"id":"failure","kind":"system_card","card":"agent_unavailable","role":"assistant","turnId":"turn","replyTo":["m"],"meta":{"diagnostic":{"causeCode":"TIMELINE_FAILED","retryable":false}}}));
+    }
+    thread.messages = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({"ok":true,"messages":messages})).unwrap(),
+    )
+    .messages
+    .into();
+}
+
 fn prepare_r46_paused_queue_after_stop(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
     composer_capture::prepare(s, false, dir);
     s.locale = "zh".into();
@@ -3132,7 +3164,10 @@ pub(super) fn prepare_queues(
         return;
     };
     let ws = bot.workspace_id.clone();
-    if suite == "r46-paused-queue-after-stop" {
+    if matches!(
+        suite,
+        "r46-paused-queue-after-stop" | "r177-history" | "r177-unknown"
+    ) {
         use peer_contract::worker_delivery::{
             ExecutionSlotPhaseWire, QueueDeltaNotification, QueueDrainPolicyWire,
             QueuedMessageItem, WorkerDeliveryTargetKind,
@@ -3163,36 +3198,68 @@ pub(super) fn prepare_queues(
             head_state: "idle".into(),
             current_epoch: 1,
             revision: 3,
-            items: vec![QueuedMessageItem {
-                queue_id: "cap-r46-paused-1".into(),
-                target_kind: WorkerDeliveryTargetKind::MainChat,
-                target_id: conv,
-                seq: 1,
-                priority_rank: 0,
-                preview_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
-                full_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
-                attachment_count: 1,
-                attachments: vec![QueuedAttachmentMeta {
-                    id: "cap-r46-thumb".into(),
-                    kind: "image".into(),
-                    name: "header-spec.png".into(),
-                    mime_type: Some("image/png".into()),
-                    path: None,
-                    data_url: Some(format!("data:image/png;base64,{thumb_b64}")),
-                    size_bytes: Some(3840),
-                }],
-                created_at_ms: 1_798_247_400_000,
-                can_steer_live: false,
-                supports_mid_turn_steer: false,
-                engine_kind: WorkerDeliveryEngineKind::Acp,
-                status: "queued".into(),
-                version: 1,
-            }],
-            slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+            items: {
+                let item = QueuedMessageItem {
+                    queue_id: "cap-r46-paused-1".into(),
+                    target_kind: WorkerDeliveryTargetKind::MainChat,
+                    target_id: conv,
+                    seq: 1,
+                    priority_rank: 0,
+                    preview_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
+                    full_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
+                    attachment_count: 1,
+                    attachments: vec![QueuedAttachmentMeta {
+                        id: "cap-r46-thumb".into(),
+                        kind: "image".into(),
+                        name: "header-spec.png".into(),
+                        mime_type: Some("image/png".into()),
+                        path: None,
+                        data_url: Some(format!("data:image/png;base64,{thumb_b64}")),
+                        size_bytes: Some(3840),
+                    }],
+                    created_at_ms: 1_798_247_400_000,
+                    can_steer_live: false,
+                    supports_mid_turn_steer: false,
+                    engine_kind: WorkerDeliveryEngineKind::Acp,
+                    status: "queued".into(),
+                    version: 1,
+                };
+                if suite.starts_with("r177-") {
+                    let mut second = item.clone();
+                    second.queue_id = "cap-r177-second".into();
+                    second.seq = 2;
+                    second.attachments.clear();
+                    second.attachment_count = 0;
+                    second.preview_text = "列出下次会议前要完成的事项。".into();
+                    second.full_text = second.preview_text.clone();
+                    let mut first = item;
+                    first.preview_text = "请再看一下附件中的议程。".into();
+                    first.full_text = first.preview_text.clone();
+                    vec![first, second]
+                } else {
+                    vec![item]
+                }
+            },
+            slot_phase: Some(if suite.starts_with("r177-") {
+                ExecutionSlotPhaseWire::RecoveryBlocked
+            } else {
+                ExecutionSlotPhaseWire::Idle
+            }),
             active_turn_id: None,
             has_visible_text: Some(false),
-            drain_policy: Some(QueueDrainPolicyWire::PausedAfterStop),
-            drain_pause_reason: Some("user_stop".into()),
+            drain_policy: Some(if suite.starts_with("r177-") {
+                QueueDrainPolicyWire::PausedAfterFailure
+            } else {
+                QueueDrainPolicyWire::PausedAfterStop
+            }),
+            drain_pause_reason: Some(
+                match suite {
+                    "r177-history" => "HistoricalSourceUnavailable",
+                    "r177-unknown" => "effect_unknown:turn",
+                    _ => "user_stop",
+                }
+                .into(),
+            ),
             state_revision: Some(12),
             background: None,
         });

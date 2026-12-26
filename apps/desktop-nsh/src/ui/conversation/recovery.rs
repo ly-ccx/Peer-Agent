@@ -15,6 +15,76 @@ pub(crate) struct EngineSettings(pub Rc<dyn Fn()>);
 #[derive(Clone)]
 pub(super) struct Restore(pub Rc<dyn Fn(String)>, pub Signal<Option<String>>);
 
+/// A projection may name an attempt outside the current history window.
+/// Only a unique hydrated user input can own its inline action.
+#[derive(Clone)]
+pub(super) struct InlineCheck {
+    pub ws: String,
+    pub notice: Memo<Option<crate::state::delivery::Notice>>,
+}
+
+pub(super) fn inline_check(
+    theme: Signal<crate::ui::theme::FrostTheme>,
+    zh: bool,
+    input: String,
+    check: InlineCheck,
+) -> impl IntoElement {
+    use crate::ui::controls::{PeerAsyncAction, PeerButtonVariant, async_button};
+    dynamic(move || {
+        let n = check
+            .notice
+            .get()
+            .filter(|n| n.input_id.as_deref() == Some(input.as_str()))?;
+        let p = theme.get().palette();
+        let mut row = view()
+            .test_id("delivery-inline-check")
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(7.))
+            .child(
+                text(if zh {
+                    "还不能确认是否已发送"
+                } else {
+                    "Delivery is unconfirmed"
+                })
+                .text_color(p.state_danger),
+            );
+        if let Some(dispatch) = use_context::<crate::ui::shell_wave4::SettingsDispatch>()
+            && let Some(action) = n.confirmation.clone().or(n.action)
+        {
+            let label = match (n.confirmation.is_some(), zh) {
+                (false, true) => "核对记录",
+                (false, false) => "Check record",
+                (true, true) => "确认跳过本句",
+                (true, false) => "Confirm skip",
+            };
+            let lock = PeerAsyncAction::with_spinner_delay(180)
+                .with_lock_timeout(std::time::Duration::from_secs(10));
+            lock.sync_external_busy(n.busy, None);
+            let ws = check.ws.clone();
+            row = row.child(async_button(
+                theme,
+                PeerButtonVariant::Secondary,
+                lock,
+                label.to_owned(),
+                None,
+                move |_| {
+                    (dispatch.0)(crate::state::AppCommand::Recover(
+                        ws.clone(),
+                        action.clone(),
+                    ))
+                },
+            ));
+        }
+        let mut col = view().flex_col().items_end().gap(px(4.)).child(row);
+        if n.confirmation.is_some() {
+            col = col.child(text(n.reason).text_color(p.graphite_soft));
+        }
+        Some(col)
+    })
+}
+
 /// Scoped actions for removing one or all failed messages in the current conversation (r45f Fix 16B).
 #[derive(Clone)]
 pub(super) struct FailedInputActions {

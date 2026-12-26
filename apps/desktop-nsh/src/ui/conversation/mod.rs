@@ -187,6 +187,28 @@ pub fn bot_conversation_view(
     let busy = signal(generating);
     let next_before = signal(thread.next_before.clone());
     let notice = signal(thread.delivery.clone());
+    let inline_notice = computed(move || {
+        let n = notice
+            .get()
+            .filter(|n| n.unknown && !n.refresh && n.action.is_some())?;
+        let id = n.input_id.as_deref()?;
+        messages_sig
+            .with(|rows| {
+                rows.iter()
+                    .filter(|m| {
+                        m.role == crate::rpc::ConversationRole::User
+                            && m.input_id.as_deref() == Some(id)
+                    })
+                    .take(2)
+                    .count()
+                    == 1
+            })
+            .then_some(n)
+    });
+    provide_context(recovery::InlineCheck {
+        ws: bot.workspace_id.clone(),
+        notice: inline_notice,
+    });
     let banner_sig = signal(thread.needs_you_banner.clone());
 
     // Single authoritative pure derivation (ADR 176 Domain 1): when Core has published
@@ -463,6 +485,7 @@ pub fn bot_conversation_view(
                 .child(recovery::batch_entry(theme,strings.locale.is_zh()))
                 .child(dynamic(move || {
                     let n = notice.get()?;
+                    if inline_notice.get().is_some() {return None;}
                     let check = check.clone();
                     let ws = ws.clone();
                     use crate::state::delivery::Recovery;
