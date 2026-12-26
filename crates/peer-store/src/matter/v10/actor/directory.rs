@@ -8,13 +8,17 @@ type Entry = StoreResult<Option<DirectoryEntry>>;
 
 impl DirectoryReader {
     pub fn open(data_home: &Path) -> StoreResult<Self> {
-        Ok(Self(RoPool::existing(data_home)?))
+        let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
+        let pool = RoPool::route(data_home)?;
+        let owner = pool.clone();
+        pool.bounded(deadline, move |_| owner.verify())??;
+        Ok(Self(pool))
     }
 
     /// Entries retain input order, including missing and individually unusable
     /// registrations. An interrupted cursor or lost transaction fails the batch.
     pub fn lookup(&self, keys: &[(&str, &str)], details: bool) -> StoreResult<Vec<Entry>> {
-        if keys.is_empty() {
+        if keys.is_empty() && !crate::ReadDeadline::expired() {
             return Ok(Vec::new());
         }
         let budget = if details {

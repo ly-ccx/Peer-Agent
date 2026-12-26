@@ -34,7 +34,7 @@ struct State<T> {
     // Includes openings and readers being discarded outside the mutex.
     occupied: usize,
     closed: bool,
-    waiters: VecDeque<usize>,
+    waiters: VecDeque<(usize, Instant)>,
     next: usize,
     workers: usize,
 }
@@ -42,6 +42,7 @@ struct State<T> {
 pub(crate) struct Request<'a, T> {
     pool: &'a Arc<Pool<T>>,
     ticket: usize,
+    background: bool,
     deadline: Instant,
 }
 
@@ -82,13 +83,20 @@ impl<T> Pool<T> {
         if s.waiters.len() == 2 * self.capacity || Instant::now() >= deadline {
             return Err(Failure::Busy);
         }
+        let background = crate::ReadDeadline::is_background();
+        if background && (s.occupied + 1 >= self.capacity || !s.waiters.is_empty()) {
+            return Err(Failure::Busy);
+        }
+        let deadline = deadline.min(Instant::now() + Duration::from_millis(50));
         let ticket = s.next;
         s.next = s.next.wrapping_add(1);
-        s.waiters.push_back(ticket);
+        let pos = s.waiters.partition_point(|(_, d)| *d <= deadline);
+        s.waiters.insert(pos, (ticket, deadline));
         Ok(Request {
             pool: self,
             ticket,
-            deadline: deadline.min(Instant::now() + Duration::from_millis(50)),
+            deadline,
+            background,
         })
     }
 
@@ -153,7 +161,14 @@ impl<'a, T> Request<'a, T> {
                 self.cancel();
                 return Err(Failure::Busy);
             };
-            if s.waiters.front().copied() == Some(self.ticket) && s.occupied < self.pool.capacity {
+            if self.background && s.occupied + 1 >= self.pool.capacity {
+                drop(s);
+                self.cancel();
+                return Err(Failure::Busy);
+            }
+            if s.waiters.front().map(|entry| entry.0) == Some(self.ticket)
+                && s.occupied < self.pool.capacity
+            {
                 s.waiters.pop_front();
                 s.occupied += 1;
                 self.pool.ready.notify_all();
@@ -163,7 +178,7 @@ impl<'a, T> Request<'a, T> {
                     reader: s.idle.pop_front(),
                 });
             }
-            if !s.waiters.contains(&self.ticket) {
+            if !s.waiters.iter().any(|entry| entry.0 == self.ticket) {
                 return Err(Failure::Cancelled);
             }
             s = self
@@ -177,7 +192,7 @@ impl<'a, T> Request<'a, T> {
 
     pub(crate) fn cancel(&self) {
         let mut s = self.pool.lock();
-        if let Some(pos) = s.waiters.iter().position(|id| *id == self.ticket) {
+        if let Some(pos) = s.waiters.iter().position(|entry| entry.0 == self.ticket) {
             s.waiters.remove(pos);
             self.pool.ready.notify_all();
         }
@@ -351,6 +366,29 @@ mod tests {
             let accepted = ready && remaining(d, adopt).is_some();
             assert_eq!(accepted, success);
         }
+    }
+
+    #[test]
+    fn foreground_keeps_one_slot_and_shorter_waits_pass_longer_ones() {
+        let pool = Pool::<usize>::new(3);
+        let d = Instant::now() + Duration::from_secs(1);
+        let _held = {
+            let _background = crate::ReadDeadline::background(d);
+            let _child = crate::ReadDeadline::enter(d);
+            let slots = [
+                pool.request(d).unwrap().wait().unwrap(),
+                pool.request(d).unwrap().wait().unwrap(),
+            ];
+            assert!(matches!(pool.request(d), Err(Failure::Busy)));
+            slots
+        };
+        let long = pool.request(d).unwrap();
+        let short = pool
+            .request(Instant::now() + Duration::from_millis(30))
+            .unwrap();
+        let third = short.wait().unwrap();
+        drop(third);
+        assert!(long.wait().is_ok());
     }
 
     #[test]

@@ -723,7 +723,7 @@ pub struct SettledForegroundProcess {
 pub type BotTurnPresence = (bool, bool, Option<(String, i64)>);
 #[derive(Default, Clone)]
 pub struct TurnPresenceMemo {
-    verified: Option<(String, String, String, String, String, bool)>,
+    verified: Option<(String, String, String, String, bool)>,
 }
 impl crate::matter::MatterStore {
     pub fn bot_presence_facts(
@@ -735,8 +735,6 @@ impl crate::matter::MatterStore {
     {
         let deadline = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
         let _guard = crate::ReadDeadline::enter(deadline);
-        let stamp = self.observation_stamp();
-        let prior = stamp.clone();
         let mut next = memo.clone();
         let bot = bot.map(str::to_owned);
         let result = self.query(
@@ -745,7 +743,7 @@ impl crate::matter::MatterStore {
                 let turn = match bot.as_deref() {
                     None => Default::default(),
                     Some(bot) => {
-                        match read.cached_turn_presence(bot, &mut next, prior.as_deref()) {
+                        match read.cached_turn_presence(bot, &mut next) {
                             Ok(turn) => turn,
                             // A corrupt completion is not a successful terminal event.
                             Err(Error::DigestConflict) => Default::default(),
@@ -761,26 +759,22 @@ impl crate::matter::MatterStore {
         );
         memo.verified = None;
         let (facts, next) = result?.unwrap_or_default();
-        let current = self.observation_stamp();
         if crate::ReadDeadline::expired() {
             return Err(crate::matter::MatterStoreError::Busy);
         }
-        if stamp == current {
-            *memo = next;
-        }
+        *memo = next;
         Ok(facts)
     }
 }
 impl super::super::MatterRead<'_> {
     pub fn bot_turn_presence(&self, bot: &str) -> Result<BotTurnPresence> {
-        self.cached_turn_presence(bot, &mut TurnPresenceMemo::default(), None)
+        self.cached_turn_presence(bot, &mut TurnPresenceMemo::default())
     }
 
     fn cached_turn_presence(
         &self,
         bot: &str,
         memo: &mut TurnPresenceMemo,
-        stamp: Option<&str>,
     ) -> Result<BotTurnPresence> {
         let row=self.db.query_row("SELECT a.state,a.model_turn_id,a.updated_at,r.rowid,r.digest
           FROM logical_conversations c JOIN turn_attempts a USING(logical_conversation_id)
@@ -794,8 +788,17 @@ impl super::super::MatterRead<'_> {
         let completion = if let ("answered", Some(turn), Some(rowid), Some(digest)) =
             (state.as_str(), turn, record_row, digest)
         {
-            let valid = if let Some((old, w, b, id, d, valid)) = &memo.verified
-                && Some(old.as_str()) == stamp
+            // The memo skips decoding only. Recheck the actual bytes in this snapshot
+            // even if the stored digest and every index key stayed the same.
+            let raw: String = self.db.query_row(
+                "SELECT record_json FROM foreground_execution_records WHERE rowid=?",
+                [rowid],
+                |r| r.get(0),
+            )?;
+            if hash(raw.as_bytes()) != digest {
+                return Err(Error::DigestConflict);
+            }
+            let valid = if let Some((w, b, id, d, valid)) = &memo.verified
                 && w == self.scope
                 && b == bot
                 && id == &turn
@@ -804,28 +807,11 @@ impl super::super::MatterRead<'_> {
                 *valid
             } else {
                 memo.verified = None;
-                let raw: String = self.db.query_row(
-                    "SELECT record_json FROM foreground_execution_records WHERE rowid=?",
-                    [rowid],
-                    |r| r.get(0),
-                )?;
-                if hash(raw.as_bytes()) != digest {
-                    return Err(Error::DigestConflict);
-                }
                 let record: Value = serde_json::from_str(&raw)?;
                 let valid = record["kind"] == "agent_turn"
                     && record["turnId"] == turn
                     && record["meta"]["diagnosticTiming"]["completedForPresence"] == true;
-                if let Some(stamp) = stamp {
-                    memo.verified = Some((
-                        stamp.into(),
-                        self.scope.into(),
-                        bot.into(),
-                        turn.clone(),
-                        digest,
-                        valid,
-                    ));
-                }
+                memo.verified = Some((self.scope.into(), bot.into(), turn.clone(), digest, valid));
                 valid
             };
             valid.then(|| (format!("turn:{turn}"), at))

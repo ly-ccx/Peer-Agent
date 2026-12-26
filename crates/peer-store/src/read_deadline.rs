@@ -8,11 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-thread_local! { static LIMIT:Cell<Option<Instant>>=const{ Cell::new(None) }; }
+thread_local! { static BACKGROUND:Cell<bool>=const{Cell::new(false)}; static LIMIT:Cell<Option<Instant>>=const{ Cell::new(None) }; }
 
 #[must_use]
 pub struct ReadDeadline {
     previous: Option<Instant>,
+    was_background: bool,
     _thread: PhantomData<Rc<()>>,
 }
 impl ReadDeadline {
@@ -20,8 +21,18 @@ impl ReadDeadline {
         let until = Self::restrict(until);
         Self {
             previous: LIMIT.replace(Some(until)),
+            was_background: BACKGROUND.get(),
             _thread: PhantomData,
         }
+    }
+    /// Ancillary refreshes cannot borrow the last foreground slot.
+    pub fn background(until: Instant) -> Self {
+        let guard = Self::enter(until);
+        BACKGROUND.set(true);
+        guard
+    }
+    pub(crate) fn is_background() -> bool {
+        BACKGROUND.get()
     }
     pub fn restrict(until: Instant) -> Instant {
         LIMIT.get().map_or(until, |parent| parent.min(until))
@@ -35,6 +46,7 @@ impl ReadDeadline {
 }
 impl Drop for ReadDeadline {
     fn drop(&mut self) {
+        BACKGROUND.set(self.was_background);
         LIMIT.set(self.previous)
     }
 }
