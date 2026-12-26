@@ -1,7 +1,17 @@
 //! Atomic worker delivery mailbox, queue controls, and `running <-> settled`
 //! handoff transactions (ADR 175 §5–§7).
 
-use crate::matter::v10::{Error, Result};
+mod main_chat;
+pub use main_chat::{
+    MainChatAdmissionOutcome, MainChatConflictKind, MainChatDirectOrTray, MainChatOrdinaryReceipt,
+    admit_main_chat_in_tx,
+};
+pub(in crate::matter) use main_chat::{
+    MainChatDecisionMode, check_erasure_fence, check_schema_and_v11_completeness, decide_and_apply,
+    has_unclaimed_dual_retention,
+};
+
+use crate::matter::v10::{Error, Result, version};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -567,6 +577,7 @@ pub fn get_delivery_head(
     target_kind: DeliveryTargetKind,
     target_id: &str,
 ) -> Result<Option<WorkerDeliveryHead>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(None);
     }
@@ -583,6 +594,7 @@ pub fn get_delivery_head(
 }
 
 pub fn get_delivery_by_id(db: &Connection, delivery_id: &str) -> Result<Option<WorkerDeliveryRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(None);
     }
@@ -640,47 +652,53 @@ pub(crate) fn admit_main_chat_delivery(
     cmd: &EnqueueDeliveryCmd,
     active: bool,
 ) -> Result<EnqueueDeliveryOutcome> {
-    let owner = cmd
-        .claim_owner
-        .strip_prefix("main_chat:")
-        .filter(|s| !s.is_empty())
-        .ok_or(Error::Invalid)?;
-    if cmd.target_kind!=DeliveryTargetKind::MainChat || cmd.ack_unknown_risk ||
-        !db.prepare("SELECT 1 FROM logical_conversations WHERE workspace_id=?1 AND logical_conversation_id=?2")?.exists(params![cmd.scope,cmd.target_id])? {
-        return Err(Error::Fenced);
-    }
-    if let Some(outcome) = enqueue_main_chat_if_active(db, cmd, Some(&cmd.target_id), active)? {
-        return Ok(outcome);
-    }
-    // This transaction observed idle + empty. The worker supervisor may not
-    // independently rewrite that observation or transfer a later turn.
-    let outcome = enqueue_or_resume_delivery(db, cmd)?;
-    if let EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. } = &outcome {
-        if db
-            .prepare(
-                "SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=?2",
-            )?
-            .exists(params![cmd.target_id, cmd.delivery_id])?
-        {
-            return Err(Error::OperationConflict);
+    let outcome = decide_and_apply(
+        db,
+        MainChatDecisionMode::TrayOrClaimIdle {
+            cmd,
+            hint_active_in_memory: active,
+        },
+    )?;
+    match outcome {
+        MainChatAdmissionOutcome::QueuedTray { outcome, .. } => Ok(*outcome),
+        MainChatAdmissionOutcome::ClaimedDirect { row, head, .. } => {
+            Ok(EnqueueDeliveryOutcome::ResumedInPlaceClaimed {
+                new_epoch: head.current_epoch,
+                row: *row,
+                head: *head,
+                owner_reset_event_id: None,
+            })
         }
-        super::scheduler::set_slot_phase(
-            db,
-            &cmd.scope,
-            cmd.target_kind,
-            &cmd.target_id,
-            super::ExecutionSlotPhase::Preparing,
-            None,
-            Some(false),
-            Some(super::QueueDrainPolicy::Auto),
-            Some(None),
-            Some(owner),
-            cmd.engine_kind,
-            cmd.supports_mid_turn_steer,
-            cmd.now_ms,
-        )?;
+        MainChatAdmissionOutcome::ReplayedTray { row, head } => {
+            Ok(EnqueueDeliveryOutcome::Deduped {
+                row: *row,
+                head: *head,
+            })
+        }
+        MainChatAdmissionOutcome::ReplayedOrdinary(receipt) => {
+            if let Some(row) = receipt.legal_delivery {
+                let head = get_delivery_head(
+                    db,
+                    &row.scope,
+                    DeliveryTargetKind::MainChat,
+                    &row.target_id,
+                )?
+                .ok_or(Error::Corrupt)?;
+                Ok(EnqueueDeliveryOutcome::Deduped { row, head })
+            } else {
+                Err(Error::Replay(receipt.attempt_id))
+            }
+        }
+        MainChatAdmissionOutcome::Blocked { .. } => {
+            Ok(EnqueueDeliveryOutcome::EffectUnknownRequiresAck)
+        }
+        MainChatAdmissionOutcome::Conflict(_) | MainChatAdmissionOutcome::RejectedBusyPayload => {
+            Ok(EnqueueDeliveryOutcome::OperationConflict)
+        }
+        MainChatAdmissionOutcome::AdmittedDirect { .. }
+        | MainChatAdmissionOutcome::HandedOffClaim { .. }
+        | MainChatAdmissionOutcome::IdleDirectEligible { .. } => Err(Error::Conflict),
     }
-    Ok(outcome)
 }
 
 pub fn enqueue_main_chat_if_active(
@@ -689,118 +707,47 @@ pub fn enqueue_main_chat_if_active(
     logical_conversation_id: Option<&str>,
     hint_active_in_memory: bool,
 ) -> Result<Option<EnqueueDeliveryOutcome>> {
-    if !super::has_v11_schema(db)? {
-        return Ok(None);
-    }
-    let slot = super::scheduler::read_scheduler_slot(
+    let outcome = decide_and_apply(
         db,
-        &cmd.scope,
-        DeliveryTargetKind::MainChat,
-        &cmd.target_id,
+        MainChatDecisionMode::TrayIfActiveOrEnqueue {
+            cmd,
+            logical_hint: logical_conversation_id,
+            hint_active_in_memory,
+        },
     )?;
-    if slot.slot_phase == super::ExecutionSlotPhase::RecoveryBlocked {
-        return Ok(Some(EnqueueDeliveryOutcome::EffectUnknownRequiresAck));
+    match outcome {
+        MainChatAdmissionOutcome::IdleDirectEligible { .. } => Ok(None),
+        MainChatAdmissionOutcome::QueuedTray { outcome, .. } => Ok(Some(*outcome)),
+        MainChatAdmissionOutcome::ReplayedTray { row, head } => {
+            Ok(Some(EnqueueDeliveryOutcome::Deduped {
+                row: *row,
+                head: *head,
+            }))
+        }
+        MainChatAdmissionOutcome::ReplayedOrdinary(receipt) => {
+            if let Some(row) = receipt.legal_delivery {
+                let head = get_delivery_head(
+                    db,
+                    &row.scope,
+                    DeliveryTargetKind::MainChat,
+                    &row.target_id,
+                )?
+                .ok_or(Error::Corrupt)?;
+                Ok(Some(EnqueueDeliveryOutcome::Deduped { row, head }))
+            } else {
+                Err(Error::Replay(receipt.attempt_id))
+            }
+        }
+        MainChatAdmissionOutcome::Blocked { .. } => {
+            Ok(Some(EnqueueDeliveryOutcome::EffectUnknownRequiresAck))
+        }
+        MainChatAdmissionOutcome::Conflict(_) | MainChatAdmissionOutcome::RejectedBusyPayload => {
+            Ok(Some(EnqueueDeliveryOutcome::OperationConflict))
+        }
+        MainChatAdmissionOutcome::AdmittedDirect { .. }
+        | MainChatAdmissionOutcome::ClaimedDirect { .. }
+        | MainChatAdmissionOutcome::HandedOffClaim { .. } => Err(Error::Conflict),
     }
-    let existing_queued = super::scheduler::count_queued_for_target(
-        db,
-        &cmd.scope,
-        DeliveryTargetKind::MainChat,
-        &cmd.target_id,
-    )?;
-    let active_in_db = has_active_foreground_attempt(db, &cmd.scope, logical_conversation_id)?;
-    let must_enqueue =
-        slot.slot_phase.is_busy() || active_in_db || hint_active_in_memory || existing_queued > 0;
-    if !must_enqueue {
-        return Ok(None);
-    }
-    let existing_head =
-        get_delivery_head(db, &cmd.scope, DeliveryTargetKind::MainChat, &cmd.target_id)?;
-    let desired_head_state = if slot.slot_phase == super::scheduler::ExecutionSlotPhase::Stopping {
-        DeliveryHeadState::Stopping
-    } else if slot.slot_phase.is_busy() || active_in_db || hint_active_in_memory {
-        DeliveryHeadState::Running
-    } else {
-        // Idle + PausedAfterStop/PausedAfterFailure with existing queued items:
-        // temporarily enqueue as `queued_for_next_turn` without flipping idle head to running!
-        let _ = sync_delivery_head(
-            db,
-            &SyncHeadCmd {
-                scope: cmd.scope.clone(),
-                target_kind: DeliveryTargetKind::MainChat,
-                target_id: cmd.target_id.clone(),
-                matter_id: None,
-                run_id: None,
-                session_id: cmd.session_id.clone(),
-                state: DeliveryHeadState::Stopping,
-                engine_kind: cmd.engine_kind,
-                supports_mid_turn_steer: cmd.supports_mid_turn_steer,
-                active_turn_id: None,
-                pending_approval: false,
-                superseded_by_run_id: None,
-                now_ms: cmd.now_ms,
-            },
-        )?;
-        let outcome = enqueue_or_resume_delivery(db, cmd)?;
-        let _ = sync_delivery_head(
-            db,
-            &SyncHeadCmd {
-                scope: cmd.scope.clone(),
-                target_kind: DeliveryTargetKind::MainChat,
-                target_id: cmd.target_id.clone(),
-                matter_id: None,
-                run_id: None,
-                session_id: cmd.session_id.clone(),
-                state: DeliveryHeadState::Idle,
-                engine_kind: cmd.engine_kind,
-                supports_mid_turn_steer: cmd.supports_mid_turn_steer,
-                active_turn_id: None,
-                pending_approval: false,
-                superseded_by_run_id: None,
-                now_ms: cmd.now_ms,
-            },
-        )?;
-        let _ = super::scheduler::bump_slot_revision(
-            db,
-            &cmd.scope,
-            DeliveryTargetKind::MainChat,
-            &cmd.target_id,
-            cmd.now_ms,
-        )?;
-        return Ok(Some(outcome));
-    };
-    if existing_head
-        .as_ref()
-        .is_none_or(|h| h.state != desired_head_state)
-    {
-        sync_delivery_head(
-            db,
-            &SyncHeadCmd {
-                scope: cmd.scope.clone(),
-                target_kind: DeliveryTargetKind::MainChat,
-                target_id: cmd.target_id.clone(),
-                matter_id: None,
-                run_id: None,
-                session_id: cmd.session_id.clone(),
-                state: desired_head_state,
-                engine_kind: cmd.engine_kind,
-                supports_mid_turn_steer: cmd.supports_mid_turn_steer,
-                active_turn_id: existing_head.and_then(|h| h.active_turn_id),
-                pending_approval: slot.slot_phase
-                    == super::scheduler::ExecutionSlotPhase::AwaitingApproval,
-                superseded_by_run_id: None,
-                now_ms: cmd.now_ms,
-            },
-        )?;
-    }
-    let outcome = enqueue_or_resume_delivery(db, cmd)?;
-    let _ = super::scheduler::bump_slot_revision(
-        db,
-        &cmd.scope,
-        DeliveryTargetKind::MainChat,
-        &cmd.target_id,
-        cmd.now_ms,
-    )?;
-    Ok(Some(outcome))
 }
 
 /// Upsert or update a delivery head's live execution state (engine, active turn,
@@ -972,10 +919,17 @@ pub fn enqueue_or_resume_delivery(
     db: &Connection,
     cmd: &EnqueueDeliveryCmd,
 ) -> Result<EnqueueDeliveryOutcome> {
-    if cmd.delivery_id.is_empty()
-        || cmd.scope.is_empty()
-        || cmd.target_id.is_empty()
-        || cmd.sender_ref.is_empty()
+    if !check_schema_and_v11_completeness(db)? {
+        return Err(Error::Version(10));
+    }
+    if cmd.delivery_id.trim().is_empty()
+        || cmd.delivery_id.contains('\0')
+        || cmd.scope.trim().is_empty()
+        || cmd.scope.contains('\0')
+        || cmd.target_id.trim().is_empty()
+        || cmd.target_id.contains('\0')
+        || cmd.sender_ref.trim().is_empty()
+        || cmd.sender_ref.contains('\0')
         || cmd.body_text.len() > MAX_DELIVERY_BODY_BYTES
     {
         return Err(Error::Invalid);
@@ -986,16 +940,18 @@ pub fn enqueue_or_resume_delivery(
     }
     let digest = body_sha256_hex(&cmd.body_text);
 
-    // 1. Idempotency check on `delivery_id`.
+    // 1. Idempotency check on `delivery_id` (full content, sender, intent, and integrity).
     if let Some(existing) = get_delivery_by_id(db, &cmd.delivery_id)? {
-        if existing.scope == cmd.scope
-            && existing.target_kind == cmd.target_kind
-            && existing.target_id == cmd.target_id
-            && existing.body_sha256 == digest
-            && existing.attachments_json == cmd.attachments_json
-        {
+        let existing_atts = main_chat::verify_delivery_row_integrity(&existing)?;
+        if main_chat::tray_cmd_matches_delivery(
+            cmd,
+            &attachments,
+            &existing,
+            &existing_atts,
+            &cmd.target_id,
+        ) {
             let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
-                .ok_or(Error::Conflict)?;
+                .ok_or(Error::Corrupt)?;
             return Ok(EnqueueDeliveryOutcome::Deduped {
                 row: existing,
                 head,
@@ -1042,6 +998,16 @@ pub fn enqueue_or_resume_delivery(
         return Ok(EnqueueDeliveryOutcome::EffectUnknownRequiresAck);
     }
 
+    insert_fresh_delivery_in_tx(db, cmd, &head, &attachments, &digest)
+}
+
+pub(super) fn insert_fresh_delivery_in_tx(
+    db: &Connection,
+    cmd: &EnqueueDeliveryCmd,
+    head: &WorkerDeliveryHead,
+    attachments: &[Value],
+    digest: &str,
+) -> Result<EnqueueDeliveryOutcome> {
     // 4. Record audit event & retry reset for host-verified `user -> matter_run`.
     let linked_event_id = if cmd.sender_kind == DeliverySenderKind::User
         && cmd.target_kind == DeliveryTargetKind::MatterRun
@@ -1596,6 +1562,7 @@ pub fn list_queued_deliveries(
     target_kind: DeliveryTargetKind,
     target_id: &str,
 ) -> Result<Vec<WorkerDeliveryRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
     }
@@ -1620,6 +1587,7 @@ pub(super) fn projected_deliveries(
     target_kind: DeliveryTargetKind,
     target_id: &str,
 ) -> Result<Vec<WorkerDeliveryRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
     }
@@ -1639,6 +1607,7 @@ pub(super) fn projected_deliveries(
 }
 
 pub fn list_all_queued_for_scope(db: &Connection, scope: &str) -> Result<Vec<WorkerDeliveryRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
     }
@@ -2091,6 +2060,7 @@ pub fn reclaim_expired_claimed_deliveries(
     db: &Connection,
     now_ms: i64,
 ) -> Result<Vec<WorkerDeliveryRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
     }
@@ -2175,6 +2145,7 @@ pub fn latest_epoch_result_for_run(
     db: &Connection,
     run_id: &str,
 ) -> Result<Option<WorkerEpochResultRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(None);
     }
@@ -2198,6 +2169,7 @@ pub fn latest_epoch_result_for_matter(
     scope: &str,
     matter_id: &str,
 ) -> Result<Option<WorkerEpochResultRow>> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(None);
     }
@@ -2860,3 +2832,8 @@ mod tests {
         assert_eq!(blocked, EnqueueDeliveryOutcome::EffectUnknownRequiresAck);
     }
 }
+
+#[cfg(test)]
+mod main_chat_tests;
+#[cfg(test)]
+mod red_baseline_tests;

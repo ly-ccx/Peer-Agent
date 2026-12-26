@@ -2,7 +2,8 @@
 //! another host owns execution. This transaction cannot claim or execute it.
 use super::*;
 use crate::matter::v11::{
-    self, DeliveryTargetKind, ExecutionSlotPhase, QueueDrainPolicy, WorkerDeliveryRow,
+    self, DeliveryTargetKind, ExecutionSlotPhase, MainChatAdmissionOutcome, MainChatConflictKind,
+    MainChatDirectOrTray, QueueDrainPolicy, WorkerDeliveryRow,
 };
 
 pub struct ForegroundSubmission<'a> {
@@ -57,6 +58,7 @@ impl MatterKernelV10 {
         input: &str,
     ) -> Result<Option<Value>> {
         let tx = self.db.unchecked_transaction()?;
+        version(&tx)?;
         super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
         let found=tx.query_row("SELECT t.payload_json,t.payload_digest,i.binding_json FROM input_admissions i JOIN logical_conversations l USING(logical_conversation_id)
         JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref AND t.target_logical_conversation_id=l.logical_conversation_id
@@ -105,121 +107,72 @@ impl MatterKernelV10 {
         self.admit_delivery(request, message, None)
     }
 
+    /// Unified single-transaction MainChat admission on `MatterKernelV10`
+    /// (callable directly via existing `MatterActor::with_kernel`).
+    /// Commits strictly when state mutated; read-only replays and rejections
+    /// drop the transaction with zero WAL writes and zero `snapshot.seq` advance.
+    pub fn admit_main_chat(
+        &mut self,
+        request: MainChatDirectOrTray<'_>,
+    ) -> Result<MainChatAdmissionOutcome> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = v11::delivery::admit_main_chat_in_tx(&tx, request)?;
+        if outcome.mutated() {
+            tx.commit()?;
+        }
+        Ok(outcome)
+    }
+
     pub fn admit_delivery(
         &mut self,
         request: ForegroundSubmission<'_>,
         message: Option<&Value>,
         claim: Option<&WorkerDeliveryRow>,
     ) -> Result<String> {
-        let ForegroundSubmission {
-            workspace,
-            bot,
-            logical,
-            generation,
-            input,
-            text,
-            question,
-            admission,
-            now,
-        } = request;
-        if input.trim().is_empty()
-            || (text.trim().is_empty()
-                && message.is_none_or(|m| m["attachments"].as_array().is_none_or(Vec::is_empty)))
-            || message.is_some_and(|m| {
-                m["kind"] != "user_input"
-                    || m["role"] != "user"
-                    || m["inputId"] != input
-                    || m["content"] != text
-                    || m.get("lockedRuntime").is_some()
-                    || m.get("runtimeOverride").is_some()
-            })
-            || text.len() > 200000
-            || question.is_some_and(|q| q.trim().is_empty())
-            || admission.is_some_and(|a| a.bot != bot || a.generation != generation)
-        {
-            return Err(Error::Invalid);
-        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        version(&tx)?;
-        if !tx.prepare("SELECT 1 FROM logical_conversations l JOIN workspace_writer w USING(workspace_id)
-          WHERE w.workspace_id=? AND w.mode='active' AND l.bot_id=? AND l.logical_conversation_id=?
-          AND coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=l.logical_conversation_id),0)=?")?
-          .exists(params![workspace,bot,logical,generation])?{return Err(Error::Fenced)}
-        let key = hash(&serde_json::to_vec(&(
-            "foreground",
-            logical,
-            input,
-            text,
-            question,
-        ))?);
-        if let Some((attempt, old)) = tx
-            .query_row(
-                "SELECT attempt_id,idempotency_key FROM turn_attempts
-           WHERE logical_conversation_id=? AND input_id=? AND parent_attempt_id IS NULL",
-                params![logical, input],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        let mode = match claim {
+            Some(row) => v11::delivery::MainChatDecisionMode::ClaimedHandoff {
+                submission: request,
+                message,
+                claim: row,
+            },
+            None => v11::delivery::MainChatDecisionMode::DirectOnlyLegacy {
+                submission: request,
+                message,
+            },
+        };
+        let outcome = v11::delivery::decide_and_apply(&tx, mode)?;
+        if outcome.mutated() {
+            tx.commit()?;
+        }
+        match outcome {
+            MainChatAdmissionOutcome::AdmittedDirect { attempt_id, .. }
+            | MainChatAdmissionOutcome::HandedOffClaim { attempt_id, .. } => Ok(attempt_id),
+            MainChatAdmissionOutcome::ReplayedOrdinary(receipt) => Ok(receipt.attempt_id),
+            MainChatAdmissionOutcome::Blocked { .. } => Err(Error::Conflict),
+            MainChatAdmissionOutcome::Conflict(
+                MainChatConflictKind::CrossScopeKeyCollision
+                | MainChatConflictKind::UnclaimedDualRetention
+                | MainChatConflictKind::PayloadMismatch
+                | MainChatConflictKind::MissingEquivalenceProof
+                | MainChatConflictKind::MatterBoundKey,
+            ) => Err(Error::OperationConflict),
+            MainChatAdmissionOutcome::Conflict(
+                MainChatConflictKind::RuntimeBindingConflict
+                | MainChatConflictKind::QuestionClosed
+                | MainChatConflictKind::ClaimMismatch
+                | MainChatConflictKind::BusyDirectDisallowed,
             )
-            .optional()?
-        {
-            return if old == key {
-                Ok(attempt)
-            } else {
-                Err(Error::OperationConflict)
-            };
+            | MainChatAdmissionOutcome::RejectedBusyPayload => Err(Error::Conflict),
+            MainChatAdmissionOutcome::ClaimedDirect { .. }
+            | MainChatAdmissionOutcome::QueuedTray { .. }
+            | MainChatAdmissionOutcome::IdleDirectEligible { .. }
+            | MainChatAdmissionOutcome::ReplayedTray { .. } => Err(Error::Conflict),
         }
-        if let Some(a) = admission
-            && let Some(current) = foreground::head(&tx, workspace, bot, logical)?.runtime
-            && (current.binding != a.binding
-                || current.locked.account_scope_fingerprint != a.locked.account_scope_fingerprint
-                || current.locked.instance_id != a.locked.instance_id)
-        {
-            return Err(Error::Conflict);
-        }
-        if let Some(row) = claim {
-            if row.delivery_id != input
-                || row.scope != workspace
-                || row.target_id != logical
-                || row.body_text != text
-                || row.target_kind != DeliveryTargetKind::MainChat
-                || row.ack_unknown_risk
-                || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
-                || v11::get_delivery_by_id(&tx, input)?.as_ref() != Some(row)
-            {
-                return Err(Error::Conflict);
-            }
-            one(tx.execute("UPDATE worker_deliveries SET delivery_status='delivered',delivery_mode='queued_for_next_turn',claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=?1
-                WHERE delivery_id=?2 AND delivery_status='claimed' AND claim_lease_until>?1 AND EXISTS(SELECT 1 FROM worker_scheduler_slots s WHERE s.scope=?3 AND s.target_kind='main_chat' AND s.target_id=?4 AND s.slot_phase='preparing' AND s.drain_policy='auto' AND 'main_chat:'||s.owner_epoch=worker_deliveries.claim_owner)",
-                params![now,input,workspace,logical])?)?;
-            v11::bump_slot_revision(&tx, workspace, DeliveryTargetKind::MainChat, logical, now)?;
-        }
-        let attempt = id();
-        let at = crate::lease::stamp(now).map_err(|_| Error::Invalid)?;
-        let entity = hash(&serde_json::to_vec(&(logical, input))?);
-        let mut body = json!({"text":text,"input":input,"createdAt":at,"questionId":question});
-        if let Some(m) = message {
-            body["message"] = m.clone();
-        }
-        let message = v10_timeline::enqueue_pending(
-            &tx,
-            (workspace, now),
-            logical,
-            "input",
-            &entity,
-            "input",
-            &body,
-        )?;
-        tx.execute("INSERT INTO turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,'queued',?,?)",params![attempt,logical,input,message,key,hash(text.as_bytes()),now,now])?;
-        tx.execute("INSERT INTO input_admissions(logical_conversation_id,input_id,original_attempt_id,input_ref,generation,binding_json)
-           VALUES(?,?,?,?,?,?)",params![logical,input,attempt,message,generation,admission.map(serde_json::to_string).transpose()?])?;
-        if let Some(q) = question {
-            one(tx.execute("INSERT INTO foreground_answers VALUES(?,?,?) ON CONFLICT(logical_conversation_id,question_id) DO NOTHING",params![logical,q,input])?)?;
-        }
-        one(tx.execute("UPDATE workspace_writer SET projection_seq=projection_seq+1 WHERE workspace_id=? AND mode='active'",[workspace])?)?;
-        tx.commit()?;
-        Ok(attempt)
     }
 }
 
@@ -397,7 +350,9 @@ impl MatterKernelV10 {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        version(&tx)?;
+        if !v11::delivery::check_schema_and_v11_completeness(&tx)? {
+            return Err(Error::Version(10));
+        }
         let kind = DeliveryTargetKind::MainChat;
         let slot = v11::read_scheduler_slot(&tx, &row.scope, kind, &row.target_id)?;
         let head = v11::get_delivery_head(&tx, &row.scope, kind, &row.target_id)?

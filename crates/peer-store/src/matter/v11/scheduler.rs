@@ -10,11 +10,14 @@
 //!   `(Idle, PausedAfterStop)` and preserves queued messages until `ResumeQueue`
 //!   or explicit `SendNow` (`INV-16`).
 
-use crate::matter::v10::{Error, Result};
+use crate::matter::v10::{Error, Result, version};
 use crate::matter::v11::{
     DeliveryEngineKind, DeliveryHeadState, DeliveryTargetKind, SettleOrContinueCmd,
-    SettleOrContinueOutcome, SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow, get_delivery_head,
-    has_active_foreground_attempt, sync_delivery_head, try_settle_or_continue,
+    SettleOrContinueOutcome, SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow,
+    delivery::{
+        check_erasure_fence, check_schema_and_v11_completeness, has_unclaimed_dual_retention,
+    },
+    get_delivery_head, has_active_foreground_attempt, sync_delivery_head, try_settle_or_continue,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -261,14 +264,19 @@ pub fn read_scheduler_slot(
     target_kind: DeliveryTargetKind,
     target_id: &str,
 ) -> Result<WorkerSchedulerSlot> {
+    version(db)?;
     let head = get_delivery_head(db, scope, target_kind, target_id)?;
-    if !super::has_scheduler_slots_table(db)? {
+    let has_v11 = super::has_v11_schema(db)?;
+    if !has_v11 {
         return Ok(WorkerSchedulerSlot::default_for(
             scope,
             target_kind,
             target_id,
             head.as_ref(),
         ));
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let sql = format!(
         "SELECT {SLOT_COLS} FROM worker_scheduler_slots WHERE scope=?1 AND target_kind=?2 AND target_id=?3"
@@ -295,34 +303,29 @@ pub fn read_background_coord_summary(
     db: &Connection,
     scope: &str,
 ) -> Result<BackgroundCoordSummary> {
+    version(db)?;
     if scope.is_empty() {
         return Ok(BackgroundCoordSummary::default());
     }
-    let active_workers: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM matter_runs WHERE scope=?1 AND state IN ('reserved','running','waiting','stopping')",
-            [scope],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let ready_wakes: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM worker_mailbox wm
-             JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
-             WHERE r.scope=?1
-               AND wm.kind IN ('settled','question','escalation')
-               AND wm.state IN ('pending','leased')",
-            [scope],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let pending_user_gates: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM decision_gates WHERE scope=?1 AND status='open'",
-            [scope],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let active_workers: i64 = db.query_row(
+        "SELECT COUNT(*) FROM matter_runs WHERE scope=?1 AND state IN ('reserved','running','waiting','stopping')",
+        [scope],
+        |r| r.get(0),
+    )?;
+    let ready_wakes: i64 = db.query_row(
+        "SELECT COUNT(*) FROM worker_mailbox wm
+         JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
+         WHERE r.scope=?1
+           AND wm.kind IN ('settled','question','escalation')
+           AND wm.state IN ('pending','leased')",
+        [scope],
+        |r| r.get(0),
+    )?;
+    let pending_user_gates: i64 = db.query_row(
+        "SELECT COUNT(*) FROM decision_gates WHERE scope=?1 AND status='open'",
+        [scope],
+        |r| r.get(0),
+    )?;
     Ok(BackgroundCoordSummary {
         active_workers: active_workers.max(0) as u32,
         ready_wakes: ready_wakes.max(0) as u32,
@@ -331,23 +334,22 @@ pub fn read_background_coord_summary(
 }
 
 pub fn has_ready_parent_wake(db: &Connection, scope: &str, now_ms: i64) -> Result<bool> {
+    version(db)?;
     if scope.is_empty() {
         return Ok(false);
     }
-    let exists: i64 = db
-        .query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM worker_mailbox wm
-                 JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
-                 WHERE r.scope=?1
-                   AND wm.kind IN ('settled','question','escalation')
-                   AND wm.state='pending'
-                   AND wm.next_due_at<=?2
-             )",
-            params![scope, now_ms],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
+    let exists: i64 = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM worker_mailbox wm
+             JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
+             WHERE r.scope=?1
+               AND wm.kind IN ('settled','question','escalation')
+               AND wm.state='pending'
+               AND wm.next_due_at<=?2
+         )",
+        params![scope, now_ms],
+        |r| r.get(0),
+    )?;
     Ok(exists != 0)
 }
 
@@ -375,6 +377,7 @@ pub fn count_queued_for_target(
     target_kind: DeliveryTargetKind,
     target_id: &str,
 ) -> Result<usize> {
+    version(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(0);
     }
@@ -393,52 +396,35 @@ pub fn count_queued_for_target(
 /// ADR 176 §3.2 Priority 1/2 > Priority 3 and defers background child `Mail`
 /// wakes until the user queue finishes draining.
 pub fn has_auto_queued_main_chat_deliveries(db: &Connection, scope: &str) -> Result<bool> {
+    version(db)?;
     if scope.is_empty() || !super::has_v11_schema(db)? {
         return Ok(false);
     }
-    let has_slots = super::has_scheduler_slots_table(db)?;
-    let exists: i64 = if has_slots {
-        db.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM worker_deliveries d
-                 LEFT JOIN worker_scheduler_slots s
-                   ON s.scope=d.scope AND s.target_kind=d.target_kind AND s.target_id=d.target_id
-                 WHERE d.scope=?1
-                   AND d.target_kind='main_chat'
-                   AND d.delivery_status IN ('queued', 'claimed')
-                   AND COALESCE(s.drain_policy, 'auto') = 'auto'
-             ) OR EXISTS(
-                 SELECT 1 FROM turn_attempts a
-                 JOIN logical_conversations c
-                   ON c.logical_conversation_id=a.logical_conversation_id
-                 WHERE c.workspace_id=?1
-                   AND a.attempt_kind='foreground'
-                   AND a.superseded_by_attempt_id IS NULL
-                   AND a.state IN ('queued', 'preparing', 'running')
-                   AND a.input_id NOT LIKE 'auto-wake:%'
-             )",
-            [scope],
-            |r| r.get(0),
-        )?
-    } else {
-        db.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM worker_deliveries
-                 WHERE scope=?1 AND target_kind='main_chat' AND delivery_status IN ('queued', 'claimed')
-             ) OR EXISTS(
-                 SELECT 1 FROM turn_attempts a
-                 JOIN logical_conversations c
-                   ON c.logical_conversation_id=a.logical_conversation_id
-                 WHERE c.workspace_id=?1
-                   AND a.attempt_kind='foreground'
-                   AND a.superseded_by_attempt_id IS NULL
-                   AND a.state IN ('queued', 'preparing', 'running')
-                   AND a.input_id NOT LIKE 'auto-wake:%'
-             )",
-            [scope],
-            |r| r.get(0),
-        )?
-    };
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
+    }
+    let exists: i64 = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM worker_deliveries d
+             LEFT JOIN worker_scheduler_slots s
+               ON s.scope=d.scope AND s.target_kind=d.target_kind AND s.target_id=d.target_id
+             WHERE d.scope=?1
+               AND d.target_kind='main_chat'
+               AND d.delivery_status IN ('queued', 'claimed')
+               AND COALESCE(s.drain_policy, 'auto') = 'auto'
+         ) OR EXISTS(
+             SELECT 1 FROM turn_attempts a
+             JOIN logical_conversations c
+               ON c.logical_conversation_id=a.logical_conversation_id
+             WHERE c.workspace_id=?1
+               AND a.attempt_kind='foreground'
+               AND a.superseded_by_attempt_id IS NULL
+               AND a.state IN ('queued', 'preparing', 'running')
+               AND a.input_id NOT LIKE 'auto-wake:%'
+         )",
+        [scope],
+        |r| r.get(0),
+    )?;
     Ok(exists != 0)
 }
 
@@ -449,8 +435,12 @@ pub fn bump_slot_revision(
     target_id: &str,
     now_ms: i64,
 ) -> Result<i64> {
-    if !super::has_scheduler_slots_table(db)? {
+    version(db)?;
+    if !super::has_v11_schema(db)? {
         return Ok(0);
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let existing = read_scheduler_slot(db, scope, target_kind, target_id)?;
     let next_rev = existing.state_revision.saturating_add(1).max(1);
@@ -604,8 +594,12 @@ pub fn mark_slot_visible_text(
     turn_id: Option<&str>,
     now_ms: i64,
 ) -> Result<Option<WorkerSchedulerSlot>> {
-    if !super::has_scheduler_slots_table(db)? {
+    version(db)?;
+    if !super::has_v11_schema(db)? {
         return Ok(None);
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
     if !slot.slot_phase.is_busy() || slot.has_visible_text {
@@ -660,8 +654,12 @@ pub fn reset_drain_policy_if_empty(
     target_id: &str,
     now_ms: i64,
 ) -> Result<WorkerSchedulerSlot> {
-    if !super::has_scheduler_slots_table(db)? {
+    version(db)?;
+    if !super::has_v11_schema(db)? {
         return read_scheduler_slot(db, scope, target_kind, target_id);
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let remaining = count_queued_for_target(db, scope, target_kind, target_id)?;
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
@@ -708,8 +706,12 @@ pub(crate) fn settle_attempt_blocker(
     attempt: &str,
     now: i64,
 ) -> Result<()> {
-    if !super::has_scheduler_slots_table(db)? {
+    version(db)?;
+    if !super::has_v11_schema(db)? {
         return Ok(());
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let kind = DeliveryTargetKind::MainChat;
     let slot = read_scheduler_slot(db, scope, kind, logical)?;
@@ -752,8 +754,12 @@ pub fn resume_queue_policy(
     target_id: &str,
     now_ms: i64,
 ) -> Result<WorkerSchedulerSlot> {
-    if !super::has_scheduler_slots_table(db)? {
+    version(db)?;
+    if !super::has_v11_schema(db)? {
         return read_scheduler_slot(db, scope, target_kind, target_id);
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
     if slot.slot_phase != ExecutionSlotPhase::Idle || slot.drain_policy == QueueDrainPolicy::Auto {
@@ -804,8 +810,17 @@ pub fn finalize_and_advance(
     db: &Connection,
     cmd: &FinalizeAndAdvanceCmd,
 ) -> Result<FinalizeAndAdvanceOutcome> {
+    if !check_schema_and_v11_completeness(db)? {
+        return Err(Error::Version(10));
+    }
     if cmd.scope.is_empty() || cmd.target_id.is_empty() {
         return Err(Error::Invalid);
+    }
+    if cmd.target_kind == DeliveryTargetKind::MainChat
+        && has_unclaimed_dual_retention(db, &cmd.scope, &cmd.target_id)?
+    {
+        // Preserve both anomalous rows untouched and refuse automatic advancement.
+        return Err(Error::Conflict);
     }
     let existing = read_scheduler_slot(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
     if existing.slot_phase == ExecutionSlotPhase::RecoveryBlocked {
@@ -1001,8 +1016,13 @@ pub fn reconcile_startup_slots(
     current_owner_epoch: &str,
     now_ms: i64,
 ) -> Result<Vec<StartupReconcileTarget>> {
+    version(db)?;
+    check_erasure_fence(db)?;
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
+    }
+    if !super::has_scheduler_slots_table(db)? {
+        return Err(Error::Corrupt);
     }
     let expected_claim_prefix = format!("main_chat:{current_owner_epoch}");
     // Lease loss does not prove non-delivery. Preserve the original row
@@ -1059,6 +1079,10 @@ pub fn reconcile_startup_slots(
 
         let stale_claim=db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='main_chat' AND target_id=?2 AND delivery_status='claimed' AND (claim_owner!=?3 OR claim_lease_until<=?4 OR ack_unknown_risk=1)")?.exists(params![scope,target_id,expected_claim_prefix,now_ms])?;
         let uncertain=db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id) WHERE l.workspace_id=?1 AND l.logical_conversation_id=?2 AND a.state='effect_unknown' AND a.superseded_by_attempt_id IS NULL AND a.attempt_kind='foreground'")?.exists(params![scope,target_id])?;
+        if has_unclaimed_dual_retention(db, &scope, &target_id)? {
+            // Preserve both anomalous rows untouched and never auto-drain.
+            continue;
+        }
         if stale_claim
             || uncertain
             || head
