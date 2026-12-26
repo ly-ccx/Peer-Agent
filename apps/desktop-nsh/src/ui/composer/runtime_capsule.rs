@@ -41,6 +41,12 @@ use crate::{
     },
 };
 
+/// Optional `composer-card` element reference provided by MainChat's composer so
+/// `runtime-picker-popover` opens strictly 8pt above the composer card top edge
+/// rather than covering the editor text row (ADR 176 G3).
+#[derive(Clone, Copy)]
+pub(crate) struct ComposerCardAnchor(pub nsh_core::element::ElementRef);
+
 /// Deduplicates normalized effort tokens by both semantic bucket AND rendered localized label,
 /// returning `(wire_token, localized_label)` pairs with guaranteed zero duplicate labels.
 pub fn unique_effort_segments(raw_efforts: &[String], strings: UiStrings) -> Vec<(String, String)> {
@@ -369,13 +375,19 @@ pub fn unified_runtime_popover_overlay(
     });
     // Anchored NSH overlays can create a separate AppKit panel outside the
     // window. Keep the picker in the root and measure in scrolled page space.
+    let card_anchor = use_context::<ComposerCardAnchor>();
     let trigger = signal(None);
+    let card_bounds = signal(None);
     let height = signal(336_f32);
     effect(move || {
         let _viewport = nsh_core::element::window();
         let button = anchor.get();
+        let card_ref = card_anchor.map(|a| a.0);
         let _measure = spawn(async move {
             let _ = trigger.try_set(button.measure().await);
+            if let Some(cref) = card_ref {
+                let _ = card_bounds.try_set(cref.measure().await);
+            }
         });
     });
 
@@ -905,11 +917,18 @@ pub fn unified_runtime_popover_overlay(
                     }))
                 })
                 .top(move || {
-                    let limit =
-                        (nsh_core::element::window().height.0 - height.get() - 10.).max(10.);
+                    let h = height.get();
+                    let limit = (nsh_core::element::window().height.0 - h - 10.).max(10.);
+                    if let Some(card) = card_bounds.get() {
+                        // ADR 176 G3: MainChat Composer mode opens strictly 8pt above
+                        // `composer-card`'s top edge (clamped to viewport >= 10pt) so it
+                        // never overlaps the input text area.
+                        let above_card = card.page.y.0 - h - 8.0;
+                        return px(above_card.clamp(10., limit));
+                    }
                     px(trigger.get().map_or(limit, |m| {
                         let below = m.page.y.0 + m.frame.size.height.0 + 6.;
-                        let above = m.page.y.0 - height.get() - 6.;
+                        let above = m.page.y.0 - h - 6.;
                         if below <= limit {
                             below.max(10.)
                         } else {

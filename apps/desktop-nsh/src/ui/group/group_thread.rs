@@ -369,6 +369,7 @@ pub fn group_thread_view(
     let paste_warning = signal(false);
     let group_composer = view()
         .w_full()
+        .flex_shrink_0()
         .flex_col()
         .gap(px(6.0))
         .child(when(

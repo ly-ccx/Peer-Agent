@@ -1297,9 +1297,9 @@ impl ProjectHostRuntime {
         let (forwarder, rx) = activity::Forwarder::new();
         let producer = forwarder.clone();
         let rt_activity = Arc::downgrade(self);
-        let observed_edges: Arc<
-            Mutex<HashMap<String, (String, peer_store::matter::v11::ExecutionSlotPhase, bool)>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        type ObservedTurnEdges =
+            HashMap<String, (String, peer_store::matter::v11::ExecutionSlotPhase, bool)>;
+        let observed_edges: Arc<Mutex<ObservedTurnEdges>> = Arc::new(Mutex::new(HashMap::new()));
         self.host
             .runner()
             .set_activity_listener(Some(Arc::new(move |activity, status| {

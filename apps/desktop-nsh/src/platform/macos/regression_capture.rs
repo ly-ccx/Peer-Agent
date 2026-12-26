@@ -2,6 +2,18 @@
 use super::*;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
+        "r46-paused-queue-after-stop" => (
+            "r46-paused-queue-after-stop-paper-2x.png",
+            "r46-paused-queue-after-stop-obsidian-2x.png",
+        ),
+        "r46-runtime-picker-zero-composer-shrink" => (
+            "r46-runtime-picker-zero-composer-shrink-paper-2x.png",
+            "r46-runtime-picker-zero-composer-shrink-obsidian-2x.png",
+        ),
+        "r46-single-processing-and-auto-drain" => (
+            "r46-single-processing-and-auto-drain-paper-2x.png",
+            "r46-single-processing-and-auto-drain-obsidian-2x.png",
+        ),
         "r45h-single-processing-multi-step" => (
             "r45h-single-processing-multi-step-paper-2x.png",
             "r45h-single-processing-multi-step-obsidian-2x.png",
@@ -624,7 +636,12 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             ),
             popover: if matches!(suite, "r25-tray" | "r32-tray") {
                 CapturePopoverMode::TrayPopover
-            } else if suite == "tahoe-fast-mode-picker" || suite == "r28-composer-auto-model-acp" {
+            } else if matches!(
+                suite,
+                "tahoe-fast-mode-picker"
+                    | "r28-composer-auto-model-acp"
+                    | "r46-runtime-picker-zero-composer-shrink"
+            ) {
                 CapturePopoverMode::RuntimeCapsule
             } else {
                 CapturePopoverMode::None
@@ -731,6 +748,18 @@ fn scene(suite: &str) -> &str {
 }
 pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: &str) {
     let suite = scene(suite);
+    if suite == "r46-paused-queue-after-stop" {
+        prepare_r46_paused_queue_after_stop(s, dir);
+        return;
+    }
+    if suite == "r46-runtime-picker-zero-composer-shrink" {
+        prepare_r46_runtime_picker_zero_composer_shrink(s, dir);
+        return;
+    }
+    if suite == "r46-single-processing-and-auto-drain" {
+        prepare_r46_single_processing_and_auto_drain(s, dir);
+        return;
+    }
     if suite == "r45h-single-processing-multi-step" {
         prepare_r45h_single_processing_multi_step(s, dir);
         return;
@@ -2785,6 +2814,113 @@ fn prepare_r44_matter_threads_and_sidebar(s: &mut crate::state::RuntimeSnapshot,
     s.column_widths = Some([248, 438]);
 }
 
+fn prepare_r46_paused_queue_after_stop(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    composer_capture::prepare(s, false, dir);
+    s.locale = "zh".into();
+    s.column_widths = Some([248, 320]);
+    let bot = &mut s.bots[1];
+    let ws = bot.workspace_id.clone();
+    bot.name = Some("大皮".into());
+    bot.profile.display_name = "大皮".into();
+    bot.state = crate::rpc::BotStateSummary::default();
+    bot.active_runtime_binding = Some(crate::rpc::RuntimeBinding {
+        kind: "acp".into(),
+        acp_product_id: Some("antigravity-acp".into()),
+        instance_id: Some("antigravity-acp-default".into()),
+        model: Some("gemini-4-neon".into()),
+        effort: Some("xhigh".into()),
+        ..Default::default()
+    });
+    bot.preview = "已停止当前回合 · 排队消息已暂停".into();
+    let logical = bot.logical_conversation_id.clone();
+    let thread = s.conversations.entry(ws).or_default();
+    thread.loaded = true;
+    thread.logical_conversation_id = logical;
+    thread.active_runtime = bot.active_runtime_binding.clone();
+    thread.live_turn = None;
+    thread.has_preparing_attempt = false;
+    thread.draft_attachments.clear();
+    thread.draft_quote = None;
+    thread.messages = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({
+            "ok": true,
+            "messages": [
+                {
+                    "id": "r46-p-u1",
+                    "inputId": "r46-p-u1",
+                    "kind": "user_input",
+                    "createdAt": "2026-12-26T09:05:00Z",
+                    "content": "按单一状态机架构梳理主聊排队与停止后保队策略。"
+                },
+                {
+                    "id": "r46-p-a1",
+                    "kind": "agent_reply",
+                    "createdAt": "2026-12-26T09:05:18Z",
+                    "content": "已在上一轮收到停止指令并安全收尾。下方 1 条排队消息已暂停自动发送，可继续编辑、删除或点击「继续发送」。"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .messages
+    .into();
+}
+
+fn prepare_r46_runtime_picker_zero_composer_shrink(
+    s: &mut crate::state::RuntimeSnapshot,
+    dir: &Path,
+) {
+    composer_capture::prepare(s, false, dir);
+    s.locale = "zh".into();
+    s.column_widths = Some([248, 320]);
+    let bot = &mut s.bots[1];
+    let ws = bot.workspace_id.clone();
+    bot.name = Some("大皮".into());
+    bot.profile.display_name = "大皮".into();
+    bot.active_runtime_binding = Some(crate::rpc::RuntimeBinding {
+        kind: "acp".into(),
+        acp_product_id: Some("antigravity-acp".into()),
+        instance_id: Some("antigravity-acp-default".into()),
+        model: Some("gemini-4-neon".into()),
+        effort: Some("xhigh".into()),
+        ..Default::default()
+    });
+    let logical = bot.logical_conversation_id.clone();
+    let thread = s.conversations.entry(ws).or_default();
+    thread.loaded = true;
+    thread.logical_conversation_id = logical;
+    thread.active_runtime = bot.active_runtime_binding.clone();
+    thread.live_turn = None;
+    thread.has_preparing_attempt = false;
+    thread.messages = crate::rpc::decode_read_conversation(
+        serde_json::from_value(json!({
+            "ok": true,
+            "messages": [
+                {
+                    "id": "r46-g-u1",
+                    "inputId": "r46-g-u1",
+                    "kind": "user_input",
+                    "createdAt": "2026-12-26T09:08:00Z",
+                    "content": "验证打开模型选择浮层时，输入框高度 0 塌缩且浮层位于输入卡顶边上方 8pt 净空处。"
+                },
+                {
+                    "id": "r46-g-a1",
+                    "kind": "agent_reply",
+                    "createdAt": "2026-12-26T09:08:12Z",
+                    "content": "已锁定几何不变量 G1–G4：顶栏左胶囊已合并机器人设置入口、右侧已去重，模型浮层与输入坞保持 8pt 净空零遮挡。"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .messages
+    .into();
+}
+
+fn prepare_r46_single_processing_and_auto_drain(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
+    prepare_r45h_single_processing_multi_step(s, dir);
+}
+
 fn prepare_r45h_single_processing_multi_step(s: &mut crate::state::RuntimeSnapshot, dir: &Path) {
     composer_capture::prepare(s, false, dir);
     s.locale = "zh".into();
@@ -2992,7 +3128,116 @@ pub(super) fn prepare_queues(
         return;
     };
     let ws = bot.workspace_id.clone();
-    if suite == "r45g-mainchat-queued-tray" {
+    if suite == "r46-paused-queue-after-stop" {
+        use peer_contract::worker_delivery::{
+            ExecutionSlotPhaseWire, QueueDeltaNotification, QueueDrainPolicyWire,
+            QueuedMessageItem, WorkerDeliveryTargetKind,
+        };
+        let conv = bot.effective_conversation_id();
+        let pixels: Vec<u8> = (0..112 * 112)
+            .flat_map(|n| {
+                let (x, y) = ((n % 112) as f32, (n / 112) as f32);
+                if y < 22.0 {
+                    [236u8, 237, 241, 255]
+                } else if x > 18.0 && x < 94.0 && y > 34.0 && y < 90.0 {
+                    [248, 249, 251, 255]
+                } else {
+                    [222, 224, 230, 255]
+                }
+            })
+            .collect();
+        use base64::Engine;
+        let thumb_b64 = base64::engine::general_purpose::STANDARD
+            .encode(nsh_core::image::rgba_png(112, 112, &pixels));
+        bridge.worker_queues.apply_delta(QueueDeltaNotification {
+            workspace_id: ws,
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: conv.clone(),
+            engine_kind: WorkerDeliveryEngineKind::Acp,
+            supports_mid_turn_steer: false,
+            can_steer_live: false,
+            head_state: "idle".into(),
+            current_epoch: 1,
+            revision: 3,
+            items: vec![QueuedMessageItem {
+                queue_id: "cap-r46-paused-1".into(),
+                target_kind: WorkerDeliveryTargetKind::MainChat,
+                target_id: conv,
+                seq: 1,
+                priority_rank: 0,
+                preview_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
+                full_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
+                attachment_count: 1,
+                attachments: vec![QueuedAttachmentMeta {
+                    id: "cap-r46-thumb".into(),
+                    kind: "image".into(),
+                    name: "header-spec.png".into(),
+                    mime_type: Some("image/png".into()),
+                    path: None,
+                    data_url: Some(format!("data:image/png;base64,{thumb_b64}")),
+                    size_bytes: Some(3840),
+                }],
+                created_at_ms: 1_798_247_400_000,
+                can_steer_live: false,
+                supports_mid_turn_steer: false,
+                engine_kind: WorkerDeliveryEngineKind::Acp,
+                status: "queued".into(),
+                version: 1,
+            }],
+            slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+            active_turn_id: None,
+            has_visible_text: Some(false),
+            drain_policy: Some(QueueDrainPolicyWire::PausedAfterStop),
+            drain_pause_reason: Some("user_stop".into()),
+            state_revision: Some(12),
+            background: None,
+        });
+    } else if suite == "r46-single-processing-and-auto-drain" {
+        use peer_contract::worker_delivery::{
+            BackgroundCoordSummaryWire, ExecutionSlotPhaseWire, QueueDeltaNotification,
+            QueueDrainPolicyWire, QueuedMessageItem, WorkerDeliveryTargetKind,
+        };
+        let conv = bot.effective_conversation_id();
+        bridge.worker_queues.apply_delta(QueueDeltaNotification {
+            workspace_id: ws,
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: conv.clone(),
+            engine_kind: WorkerDeliveryEngineKind::Acp,
+            supports_mid_turn_steer: false,
+            can_steer_live: false,
+            head_state: "running".into(),
+            current_epoch: 1,
+            revision: 4,
+            items: vec![QueuedMessageItem {
+                queue_id: "cap-r46-auto-1".into(),
+                target_kind: WorkerDeliveryTargetKind::MainChat,
+                target_id: conv,
+                seq: 1,
+                priority_rank: 0,
+                preview_text: "本轮结束后请自动出队发送这条排队消息并核对 #92 提交记录。".into(),
+                full_text: "本轮结束后请自动出队发送这条排队消息并核对 #92 提交记录。".into(),
+                attachment_count: 0,
+                attachments: Vec::new(),
+                created_at_ms: 1_798_247_450_000,
+                can_steer_live: false,
+                supports_mid_turn_steer: false,
+                engine_kind: WorkerDeliveryEngineKind::Acp,
+                status: "queued".into(),
+                version: 1,
+            }],
+            slot_phase: Some(ExecutionSlotPhaseWire::StreamingOrTools),
+            active_turn_id: Some("r45h-live-turn".into()),
+            has_visible_text: Some(false),
+            drain_policy: Some(QueueDrainPolicyWire::Auto),
+            drain_pause_reason: None,
+            state_revision: Some(14),
+            background: Some(BackgroundCoordSummaryWire {
+                active_workers: 1,
+                ready_wakes: 0,
+                pending_user_gates: 0,
+            }),
+        });
+    } else if suite == "r45g-mainchat-queued-tray" {
         let pixels: Vec<u8> = (0..112 * 112)
             .flat_map(|n| {
                 let (x, y) = ((n % 112) as f32, (n / 112) as f32);

@@ -2684,6 +2684,7 @@ fn center_paper_card(
         .window_drag(true)
         .child(
             super::surface_effects::header_island(theme.get(), false)
+                .test_id("header-island-left")
                 .when(!sidebar_open.get(), |v| {
                     v.child(icon_button(
                         theme,
@@ -2695,28 +2696,38 @@ fn center_paper_card(
                         move || sidebar_open.set(true),
                     ))
                 })
-                .child(left_identity)
-                .when(bot_opt.is_some(), |v| {
+                .child(if bot_opt.is_some() {
                     let hover_bg = p.control_hover;
                     let active_bg = p.control_active;
-                    let ring = p.focus_ring;
-                    let identity_label = bot_opt
-                        .map(|b| b.display_name().to_owned())
-                        .unwrap_or_default();
-                    let _ = (hover_bg, active_bg, ring);
-                    v.child(
-                        super::controls::peer_pressable(theme, identity_label, move || {
+                    let transparent_bg = p.paper_sheet.opacity(0.0);
+                    super::controls::peer_pressable(
+                        theme,
+                        strings.bot_profile_settings,
+                        move || {
                             bot_drawer_tab.set(BotDrawerTab::Overview);
-                            bot_drawer_open.set(true);
-                        })
-                        .rounded(px(RADIUS_CHIP))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .min_w_0(),
+                            bot_drawer_open.update(|v| *v = !*v);
+                        },
                     )
+                    .test_id("header-bot-settings-trigger")
+                    .cursor_pointer()
+                    .h(px(28.0))
+                    .rounded(px(RADIUS_CHIP))
+                    .px(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .min_w_0()
+                    .bg(move || {
+                        if bot_drawer_open.get() {
+                            active_bg
+                        } else {
+                            transparent_bg
+                        }
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(move |s| s.bg(active_bg))
+                    .child(left_identity)
+                } else {
+                    left_identity
                 }),
         )
         .child(
@@ -2757,18 +2768,6 @@ fn center_paper_card(
                         workbench_tab.set(WorkbenchTabId::Files);
                         right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Files));
                         work_panel_open.set(true);
-                    },
-                ))
-                .child(icon_button(
-                    theme,
-                    PeerIconName::Settings,
-                    15.0,
-                    28.0,
-                    strings.bot_profile_settings,
-                    move || bot_drawer_open.get(),
-                    move || {
-                        bot_drawer_tab.set(BotDrawerTab::Overview);
-                        bot_drawer_open.update(|v| *v = !*v);
                     },
                 )),
         );
@@ -6235,4 +6234,381 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
     assert_eq!(count_processing(&app), 0);
     assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
     assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_8pt_above_card() {
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r46-g13".to_owned();
+    let conv = "conv-r46-g13".to_owned();
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.runtime_catalog = crate::rpc::RuntimeCatalogState {
+        engines: vec![crate::rpc::RuntimeEngineOption {
+            id: "antigravity-acp-default".into(),
+            kind: "acp".into(),
+            instance_id: Some("antigravity-acp-default".into()),
+            acp_product_id: Some("antigravity-acp".into()),
+            display_name: "Google Antigravity".into(),
+            models: vec![crate::rpc::RuntimeModelOption {
+                id: "gemini-4-neon".into(),
+                label: "Gemini Neon".into(),
+                is_default: true,
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r46-g13".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        active_runtime_binding: Some(crate::rpc::RuntimeBinding {
+            kind: "acp".into(),
+            acp_product_id: Some("antigravity-acp".into()),
+            instance_id: Some("antigravity-acp-default".into()),
+            model: Some("gemini-4-neon".into()),
+            effort: Some("xhigh".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "u-g13".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "检验打开模型浮层时输入卡不塌缩且浮层不遮挡输入文字".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_G13: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_G13.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn G1G3Harness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_G13.lock().unwrap().clone().unwrap();
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<G1G3Harness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("id:composer-card").unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+
+    let before = app
+        .screen()
+        .layout("id:composer-card")
+        .unwrap()
+        .expect("composer-card before open")
+        .bounds;
+
+    app.press("id:runtime-capsule").unwrap();
+    app.wait_for("id:runtime-picker-popover").unwrap();
+    app.wait(std::time::Duration::from_millis(120)).unwrap();
+
+    let after = app
+        .screen()
+        .layout("id:composer-card")
+        .unwrap()
+        .expect("composer-card after open")
+        .bounds;
+    let pop = app
+        .screen()
+        .layout("id:runtime-picker-popover")
+        .unwrap()
+        .expect("runtime-picker-popover bounds")
+        .bounds;
+
+    assert!(
+        (after.size.width.0 - before.size.width.0).abs() < 0.5,
+        "G1 width invariant violated: before={before:?} after={after:?}"
+    );
+    assert!(
+        (after.size.height.0 - before.size.height.0).abs() < 0.5,
+        "G1 height invariant violated (composer collapsed on popover open): before={before:?} after={after:?}"
+    );
+    let pop_bottom = pop.origin.y.0 + pop.size.height.0;
+    assert!(
+        pop_bottom <= after.origin.y.0 - 7.5,
+        "G3 popover must sit >=8pt above composer-card top edge: pop={pop:?} card={after:?}"
+    );
+}
+
+#[test]
+fn r46_g2_queue_tray_expand_0_to_3_zero_composer_shrink() {
+    use peer_contract::worker_delivery::WorkerDeliveryEngineKind;
+
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r46-g2".to_owned();
+    let conv = "conv-r46-g2".to_owned();
+    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r46-g2".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "u-g2".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "检验排队托盘展开 0 -> 3 条时输入卡零塌缩".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_G2: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_G2.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn G2Harness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_G2.lock().unwrap().clone().unwrap();
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<G2Harness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("id:composer-card").unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+
+    let before = app
+        .screen()
+        .layout("id:composer-card")
+        .unwrap()
+        .expect("composer-card at 0 queued")
+        .bounds;
+
+    for idx in 1..=3u64 {
+        bridge.worker_queues.optimistic_enqueue(
+            &qkey,
+            format!("q-g2-{idx}"),
+            format!("第 {idx} 条排队测试消息"),
+            Vec::new(),
+            WorkerDeliveryEngineKind::Acp,
+            false,
+            1_700_000_000_000 + idx as i64 * 1000,
+        );
+    }
+    app.wait_for("第 3 条排队测试消息").unwrap();
+    app.wait(std::time::Duration::from_millis(60)).unwrap();
+
+    let after = app
+        .screen()
+        .layout("id:composer-card")
+        .unwrap()
+        .expect("composer-card at 3 queued")
+        .bounds;
+    let tray = app
+        .screen()
+        .layout("id:queued-messages-tray")
+        .unwrap()
+        .expect("queued-messages-tray")
+        .bounds;
+
+    assert!(
+        (after.size.width.0 - before.size.width.0).abs() < 0.5,
+        "G2 composer width drifted: before={before:?} after={after:?}"
+    );
+    assert!(
+        (after.size.height.0 - before.size.height.0).abs() < 0.5,
+        "G2 composer height shrank when tray expanded: before={before:?} after={after:?}"
+    );
+    assert!(
+        (tray.size.width.0 - after.size.width.0).abs() < 1.0,
+        "G2 tray width must match composer-card width: tray={tray:?} card={after:?}"
+    );
+}
+
+#[test]
+fn r46_g4_header_bot_settings_merged_into_left_capsule_and_deduped_from_right() {
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r46-g4".to_owned();
+    let conv = "conv-r46-g4".to_owned();
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r46-g4".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "u-g4".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "检验顶栏左侧身份胶囊合并机器人设置且右侧去重".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_G4: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_G4.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn G4Harness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_G4.lock().unwrap().clone().unwrap();
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<G4Harness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("id:header-bot-settings-trigger").unwrap();
+
+    let left_island = app
+        .screen()
+        .layout("id:header-island-left")
+        .unwrap()
+        .expect("header-island-left")
+        .bounds;
+    let right_island = app
+        .screen()
+        .layout("id:header-island-right")
+        .unwrap()
+        .expect("header-island-right")
+        .bounds;
+    let trigger = app
+        .screen()
+        .layout("id:header-bot-settings-trigger")
+        .unwrap()
+        .expect("header-bot-settings-trigger")
+        .bounds;
+
+    assert!(
+        trigger.origin.x.0 >= left_island.origin.x.0 - 0.5
+            && trigger.origin.x.0 + trigger.size.width.0
+                <= left_island.origin.x.0 + left_island.size.width.0 + 0.5,
+        "G4 bot settings trigger must live inside header-island-left: trigger={trigger:?} left={left_island:?}"
+    );
+    // Ensure the single header "机器人设置" control is the left merged trigger (NOT inside header-island-right).
+    let settings_node = app
+        .screen()
+        .layout("label:机器人设置")
+        .unwrap()
+        .expect("single header '机器人设置' trigger");
+    assert!(
+        (settings_node.bounds.origin.x.0 - trigger.origin.x.0).abs() < 0.5
+            && (settings_node.bounds.size.width.0 - trigger.size.width.0).abs() < 0.5,
+        "G4 '机器人设置' label must resolve to the merged left capsule trigger: label={:?} trigger={trigger:?}",
+        settings_node.bounds
+    );
+    assert!(
+        settings_node.bounds.origin.x.0 < right_island.origin.x.0,
+        "G4 '机器人设置' trigger must NOT be inside header-island-right"
+    );
+    // Count children inside header-island-right: 1 glass surface + strictly 3 controls (Blocks, WorkPanel, PanelRight; 0 Settings).
+    let all_nodes = app.screen().layout_nodes();
+    let right_island_id = all_nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("header-island-right"))
+        .expect("header-island-right node")
+        .id;
+    let right_children = all_nodes
+        .iter()
+        .filter(|n| !n.hidden && n.parent == right_island_id)
+        .count();
+    assert_eq!(
+        right_children, 4,
+        "G4 header-island-right must have 1 glass backdrop + 3 controls (Blocks, WorkPanel, PanelRight), no duplicate Settings"
+    );
+
+    // Clicking `[🐱 大皮 >]` opens the Bot Settings drawer!
+    app.press("id:header-bot-settings-trigger").unwrap();
+    app.wait_for("身份与工作目录").unwrap();
 }

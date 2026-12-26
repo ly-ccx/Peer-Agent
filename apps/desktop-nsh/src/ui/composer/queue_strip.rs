@@ -83,6 +83,7 @@ pub fn queue_strip_slot(
 
     view()
         .w_full()
+        .flex_shrink_0()
         .test_id("queued-messages-slot")
         .child(dynamic(move || {
             let st = state.get();

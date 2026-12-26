@@ -113,11 +113,17 @@ pub(crate) fn dock_frame() -> View {
         .flex_shrink_0()
 }
 pub(crate) fn dock_column() -> View {
-    view().w_full().max_w(px(680.)).min_w_0().flex_col()
+    view()
+        .w_full()
+        .max_w(px(680.))
+        .min_w_0()
+        .flex_shrink_0()
+        .flex_col()
 }
 pub(crate) fn dock_card(theme: Signal<FrostTheme>, dragging_files: Signal<bool>) -> View {
     super::surface_effects::island(theme.get(), super::theme::RADIUS_DOCK)
         .w_full()
+        .flex_shrink_0()
         .pl(px(12.0))
         .pr(px(10.0))
         .py(px(10.0))
@@ -181,6 +187,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let active_runtime =
         crate::ui::runtime_fields::RuntimeFields::binding(workspace_id.clone(), active_runtime);
     let runtime_anchor = signal(nsh_core::element::element_ref());
+    let composer_card_ref = nsh_core::element::element_ref();
+    provide_context(runtime_capsule::ComposerCardAnchor(composer_card_ref));
     let usage = telemetry::indicator(
         theme,
         strings.locale.is_zh(),
@@ -340,6 +348,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     let card = dock_card(theme, dragging_files)
         .test_id("composer-card")
+        .element_ref(&composer_card_ref)
         .on_file_drag_enter(move |_: &FileDragEvent| dragging_files.set(true))
         .on_file_drag_leave(move || dragging_files.set(false))
         .on_file_drop(move |ev: &FileDropEvent| {
@@ -412,9 +421,11 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         .child({
             let composing = signal(false);
             let editor_occluded = computed(move || airspace.is_active() && !composing.get());
+            let editor_height = signal(36.0_f32);
             let placeholder_overlay = placeholder.clone();
             view()
                 .w_full()
+                .min_h(move || px(editor_height.get().max(36.0)))
                 .relative()
                 .child(
                     continuity::editor(
@@ -430,6 +441,14 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .submit_behavior(SubmitBehavior::Submit)
                     .test_id("message-editor")
                     .element_ref(&editor)
+                    .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                        if !editor_occluded.get_untracked()
+                            && b.size.height.0 >= 36.0
+                            && (editor_height.get_untracked() - b.size.height.0).abs() > 0.5
+                        {
+                            editor_height.set(b.size.height.0);
+                        }
+                    })
                     .pointer_events(move || {
                         if editor_occluded.get() {
                             nsh_core::PointerEvents::None
@@ -936,6 +955,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     view()
         .w_full()
+        .flex_shrink_0()
         .flex_col()
         .child(queue_tray)
         .child(card)

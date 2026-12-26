@@ -829,6 +829,9 @@ mod collaboration_rpc {
 
         let mut ids = Vec::with_capacity(150);
         for n in 1..=150u64 {
+            if n % 25 == 0 {
+                host.ensure_lease(&workspace).unwrap();
+            }
             let created = service
                 .matter_dispatch(
                     &workspace,

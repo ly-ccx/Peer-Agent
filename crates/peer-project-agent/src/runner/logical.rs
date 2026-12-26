@@ -683,7 +683,7 @@ impl crate::NativeProjectHost {
                 },
                 _ => db::BackgroundEnd::Unknown,
             };
-            match ctx.with_kernel(true, |k| k.end_background(ctx.token(), end.clone())) {
+            match ctx.with_kernel(true, |k| k.end_background(ctx.token(), end)) {
                 Ok(()) => (),
                 Err(_) if matches!(&result,Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT")) =>
                     {}

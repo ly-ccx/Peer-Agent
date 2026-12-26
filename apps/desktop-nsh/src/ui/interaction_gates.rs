@@ -1205,7 +1205,7 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
                 <= island.origin.x.0 + island.size.width.0 + 0.5,
         "work-panel-toggle with badge clipped outside header-island-right: toggle={toggle:?} island={island:?}"
     );
-    for label in ["扩展能力", "分栏工作台", "机器人设置"] {
+    for label in ["扩展能力", "分栏工作台"] {
         let sel = format!("label:{label}");
         if let Ok(Some(node)) = app.screen().layout(&sel) {
             assert!(
@@ -1216,6 +1216,16 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
                 node.bounds
             );
         }
+    }
+    if let Some(left_island) = node_bounds(&app, "header-island-left")
+        && let Some(bot_btn) = node_bounds(&app, "header-bot-settings-trigger")
+    {
+        assert!(
+            bot_btn.origin.x.0 >= left_island.origin.x.0 - 0.5
+                && bot_btn.origin.x.0 + bot_btn.size.width.0
+                    <= left_island.origin.x.0 + left_island.size.width.0 + 0.5,
+            "header-bot-settings-trigger clipped outside header-island-left: btn={bot_btn:?} island={left_island:?}"
+        );
     }
     app.press("id:work-panel-toggle").unwrap();
     app.wait(Duration::from_millis(120)).unwrap();
