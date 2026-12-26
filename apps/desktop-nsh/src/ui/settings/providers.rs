@@ -502,23 +502,19 @@ pub fn providers_settings_view(
         let selected=prov.clone();
         let current=computed(move ||rows.get().into_iter().find(|p|super::channel::identity(p)==super::channel::identity(&selected)).unwrap_or_else(||selected.clone()));
         let protocol_label=protocol_display_label(&prov.protocol,zh);
-        let header_cbs=detail_cbs.clone();
         let is_new=draft.is_some();
-        let overview=dynamic(move || {
-        let detail_cbs=&header_cbs;
-        let prov=&current.get();
-        let prov_save = prov.clone();
         let save_cb = Rc::clone(&detail_cbs.on_save_provider);
-        let test_cb = Rc::clone(&detail_cbs.on_test_provider);
-        let remove_cb = Rc::clone(&detail_cbs.on_remove_provider);
-        let fetch_cb_menu = Rc::clone(&detail_cbs.on_fetch_models);
+        let menu_cbs=detail_cbs.clone();
+        let menu_entries=move || {
+        let prov=current.get_untracked();
+        let test_cb = Rc::clone(&menu_cbs.on_test_provider);
+        let remove_cb = Rc::clone(&menu_cbs.on_remove_provider);
+        let fetch_cb_menu = Rc::clone(&menu_cbs.on_fetch_models);
         let pid_test = prov.id.clone();
-        let removal = ChannelDraft::removal(source,prov,catalog.get());
+        let origin=rows.get_untracked().contains(&prov).then(||catalog.get_untracked()).flatten();
+        let removal = ChannelDraft::removal(source,&prov,origin);
         let pid_fetch_menu = prov.id.clone();
         let gid_fetch_menu = prov.group_id.clone();
-
-        let auth_label = auth_method_display_label(&prov.auth_method, zh);
-
         let overflow_items = vec![
             OverflowMenuAction {
                 key: "test".to_owned(),
@@ -544,6 +540,8 @@ pub fn providers_settings_view(
                 on_select: Rc::new(move || remove_cb(removal.clone())),
             },
         ];
+        overflow_items.into_iter().map(Into::into).collect()
+        };
 
         // Header: Brand SVG + Name + human-readable auth badge + 1 primary CTA + `···` overflow menu
         let header = view()
@@ -552,7 +550,9 @@ pub fn providers_settings_view(
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
+            .child(dynamic(move || {
+                let prov=&current.get();
+                let auth_label=auth_method_display_label(&prov.auth_method,zh);
                 view()
                     .flex_row()
                     .items_center()
@@ -608,8 +608,8 @@ pub fn providers_settings_view(
                                 .truncate()
                                 .text_color(pal.graphite_soft),
                             ),
-                    ),
-            )
+                    )
+            }))
             .child(
                 view()
                     .flex_row()
@@ -621,7 +621,7 @@ pub fn providers_settings_view(
                         if zh { "保存渠道" } else { "Save provider" },
                         Some(PeerIconName::Check),
                         move || {
-                            let mut next = prov_save.clone(); if next.id.starts_with("prov-custom-"){let model=new_model_draft.get_untracked();if !model.trim().is_empty(){next.models.push(model.trim().to_owned());}}
+                            let mut next = current.get_untracked(); if next.id.starts_with("prov-custom-"){let model=new_model_draft.get_untracked();if !model.trim().is_empty(){next.models.push(model.trim().to_owned());}}
                             next.name = editing_name.get_untracked();
                             next.base_url = editing_url.get_untracked();
                             next.api_key_masked=editing_key.get_untracked();
@@ -630,17 +630,19 @@ pub fn providers_settings_view(
                             }
                         },
                     ))
-                    .when(!is_new, |v|v.child(crate::ui::native_menu::overflow(
+                    .when(!is_new, |v|v.child(crate::ui::native_menu::overflow_on_open(
                         theme,
                         airspace,
                         prov.id.clone(),
                         if zh { "更多操作" } else { "More actions" },
                         32.,
-                        overflow_items.into_iter().map(Into::into).collect(),
+                        menu_entries,
                     ))),
             );
 
         // 3-column full-width summary grid (100% human-readable values)
+        let summary=dynamic(move || {
+        let prov=&current.get();
         let status_value = if prov.supports_oauth {
             oauth_status_display_label(prov.oauth_status.as_deref(), zh)
         } else if prov.connected {
@@ -716,8 +718,9 @@ pub fn providers_settings_view(
                 budget_sub,
             ));
 
-        view().w_full().flex_col().gap(px(18.)).child(header).child(summary_grid)
+        summary_grid
         });
+        let overview=view().w_full().flex_col().gap(px(18.)).child(header).child(summary);
 
         // Connection form card
         let key_desc = if prov.api_key_configured {
