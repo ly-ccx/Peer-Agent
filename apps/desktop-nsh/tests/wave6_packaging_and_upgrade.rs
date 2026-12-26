@@ -97,10 +97,47 @@ fn build_synthetic_nsh_dir(
     root
 }
 
+// Node is a build/test tool (README: 22+). Never prepend its directory to
+// PATH: the updater and native child must keep the product launch environment.
+fn node_tool() -> Command {
+    static NODE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let path = NODE.get_or_init(|| {
+        let tool = std::env::var_os("PEER_WAVE6_NODE").map_or_else(
+            || PathBuf::from("node"),
+            |path| {
+                let path = PathBuf::from(path);
+                assert!(
+                    path.is_absolute(),
+                    "PEER_WAVE6_NODE must be an absolute path"
+                );
+                path
+            },
+        );
+        let check = Command::new(&tool)
+            .args(["-p", "process.versions.node"])
+            .output()
+            .expect("Wave 6 requires Node.js 22+ on PATH or an absolute PEER_WAVE6_NODE");
+        let version = String::from_utf8(check.stdout).expect("Node version");
+        assert!(
+            check.status.success()
+                && version
+                    .trim()
+                    .split('.')
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|v| v >= 22),
+            "Wave 6 requires Node.js 22+, found {version:?} at {tool:?}"
+        );
+        eprintln!("Wave 6 test tool {tool:?} {}", version.trim());
+        tool
+    });
+    Command::new(path)
+}
+
 fn gzip_bytes_via_node(raw_tar: &[u8], out_path: &Path) {
     let tmp_in = out_path.with_extension("raw.tar");
     fs::write(&tmp_in, raw_tar).expect("write raw tar");
-    let status = Command::new("node")
+    let status = node_tool()
         .args([
             "-e",
             "const fs=require('node:fs'),z=require('node:zlib');fs.writeFileSync(process.argv[2],z.gzipSync(fs.readFileSync(process.argv[1])));",
@@ -330,7 +367,7 @@ async fn wave6_node_signed_dual_manifests_interoperate_with_rust_nsh_updater_del
     let generator_script = repo_root()
         .join("scripts")
         .join("generate-nsh-update-manifests.mjs");
-    let out = Command::new("node")
+    let out = node_tool()
         .arg(&generator_script)
         .args([
             "--version",
@@ -591,7 +628,7 @@ fn wave6_three_platform_packaging_contracts_appimage_nsis_and_zero_jit_entitleme
     fs::write(&new_appimage_src, new_bytes).expect("write new appimage");
 
     let generator = root.join("scripts/generate-nsh-update-manifests.mjs");
-    let out = Command::new("node")
+    let out = node_tool()
         .arg(&generator)
         .args([
             "--version",
@@ -633,6 +670,7 @@ fn wave6_three_platform_packaging_contracts_appimage_nsis_and_zero_jit_entitleme
 async fn wave6_real_signed_macos_app_bundle_updater_swap_when_env_set() {
     let Some(real_build_dir) = std::env::var_os("PEER_WAVE6_REAL_APP_DIR").map(PathBuf::from)
     else {
+        eprintln!("UNVERIFIED: real signed macOS bundle swap requires PEER_WAVE6_REAL_APP_DIR");
         return;
     };
     let src_app = real_build_dir.join("Peer Agent.app");
@@ -691,7 +729,7 @@ async fn wave6_real_signed_macos_app_bundle_updater_swap_when_env_set() {
     )
     .expect("write deltas.json");
 
-    let out = Command::new("node")
+    let out = node_tool()
         .arg(repo_root().join("scripts/generate-nsh-update-manifests.mjs"))
         .args([
             "--version",
