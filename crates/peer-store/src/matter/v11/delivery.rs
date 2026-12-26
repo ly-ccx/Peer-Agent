@@ -655,7 +655,7 @@ pub(crate) fn admit_main_chat_delivery(
     // This transaction observed idle + empty. The worker supervisor may not
     // independently rewrite that observation or transfer a later turn.
     let outcome = enqueue_or_resume_delivery(db, cmd)?;
-    if let EnqueueDeliveryOutcome::ResumedInPlaceClaimed { row, .. } = &outcome {
+    if let EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. } = &outcome {
         if db
             .prepare(
                 "SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?1 AND input_id=?2",

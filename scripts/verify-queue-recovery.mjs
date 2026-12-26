@@ -171,6 +171,22 @@ async function run(mode) {
       assert.equal(new Set(raw.map(m=>m.id)).size,raw.length);
       assert.equal(received().length,4);
       emit({same:50,roundTrips:50,boundaries,visible:screen.length,paginated:raw.length});
+      // Even on an idle target a second RPC with the same operation cannot
+      // create a second attempt or transfer an attachment a second time.
+      const direct = {...key,text:'[queue:DIRECT]',operationId:randomUUID(),attachments};
+      await core.ok('worker.delivery.send',direct);
+      const duplicate = await core.ok('worker.delivery.send',direct);
+      assert.equal(duplicate.deduped,true);
+      await until('idle direct delivery',async()=>{
+        const {attempts} = await project.projection();
+        return attempts.some(a=>a.inputId===direct.operationId && a.state==='answered')
+          && (await list()).slotPhase==='idle';
+      },40_000);
+      const appended = await snapshot('direct');
+      assert.equal(appended.items.length,0);
+      assert.equal(received().length,5);
+      assert.equal(received()[4].tag,'[queue:DIRECT]');
+      assert.ok(received()[4].parts.includes('image'));
     }
   } finally {
     await core.shutdown();
