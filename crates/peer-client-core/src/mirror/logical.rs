@@ -21,13 +21,24 @@ pub struct ResolvedLinkV2 {
     pub cached: Option<D3Entity>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OfflineMutationV2 {
     pub operation_id: String,
     pub action_id: String,
     pub expected_version: u64,
     pub answers: Option<serde_json::Value>,
+}
+
+impl OfflineMutationV2 {
+    pub fn decode_answers(bytes: &[u8]) -> Result<serde_json::Value> {
+        peer_protocol::decode_operation_json(bytes, MAX_PROJECTION_BYTES)
+            .map_err(|_| Error::Invalid)
+    }
+
+    fn from_body(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_value(Self::decode_answers(bytes)?).map_err(|_| Error::Invalid)
+    }
 }
 
 impl OfflineMirror {
@@ -161,10 +172,26 @@ impl OfflineMirror {
             return Err(Error::Invalid);
         }
         let bytes = bounded(m)?;
+        // V2 encodes both absent answers and Some(null) as null. Decode both
+        // sides at that boundary, never coalesce missing nested members.
+        let candidate = OfflineMutationV2::from_body(&bytes)?;
         let mut db = self.db.lock().map_err(|_| Error::Offline)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let added=tx.execute("INSERT INTO logical_operations SELECT host_id,workspace_id,logical_id,?,? FROM logical_snapshots WHERE host_id=? AND workspace_id=? AND logical_id=? ON CONFLICT DO NOTHING",params![m.operation_id,bytes,host,w,l])?==1;
-        if !added&&!tx.prepare("SELECT 1 FROM logical_operations WHERE host_id=? AND workspace_id=? AND logical_id=? AND operation_id=? AND body=?")?.exists(params![host,w,l,m.operation_id,bytes])?{return Err(Error::Conflict)}
+        if !added {
+            let stored: Option<Vec<u8>> = tx.query_row(
+                "SELECT body FROM logical_operations WHERE host_id=? AND workspace_id=? AND logical_id=? AND operation_id=?
+                 AND typeof(body)='blob' AND length(body)<=?",
+                params![host,w,l,m.operation_id,MAX_PROJECTION_BYTES], |r| r.get(0),
+            ).optional()?;
+            let original = stored
+                .as_deref()
+                .ok_or(Error::Conflict)
+                .and_then(|body| OfflineMutationV2::from_body(body).map_err(|_| Error::Conflict))?;
+            if original.operation_id != m.operation_id || original != candidate {
+                return Err(Error::Conflict);
+            }
+        }
         tx.commit()?;
         Ok(added)
     }
@@ -174,6 +201,92 @@ impl OfflineMirror {
 mod tests {
     use super::*;
     use crate::{ConversationMessage, LegacyIdMapping, LogicalConversationProjectionV2, Message};
+    #[test]
+    fn logical_operation_replay_checks_the_entire_body_without_rewriting() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mirror.sqlite");
+        let db = OfflineMirror::open(&path).unwrap();
+        db.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO logical_snapshots VALUES('h','w','l',1,1,x'01')",
+                [],
+            )
+            .unwrap();
+        let m = OfflineMutationV2 {
+            operation_id: "o".into(),
+            action_id: "act".into(),
+            expected_version: u64::MAX,
+            answers: Some(json!({"n": {"x":1,"y":null}, "a":[{"k":2,"j":3},4]})),
+        };
+        let body = bounded(&m).unwrap();
+        assert!(db.enqueue_logical("h", "w", "l", &m).unwrap());
+        drop(db);
+        let db = OfflineMirror::open(&path).unwrap();
+        let submit = |m: &OfflineMutationV2| db.enqueue_logical("h", "w", "l", m);
+        let answers = |v| OfflineMutationV2 {
+            answers: Some(v),
+            ..m.clone()
+        };
+        for v in [
+            m.answers.clone().unwrap(),
+            json!({"a":[{"k":2,"j":3},4],"n":{"x":1,"y":null}}),
+            json!({"n":{"y":null,"x":1},"a":[{"k":2,"j":3},4]}),
+            json!({"n":{"x":1,"y":null},"a":[{"j":3,"k":2},4]}),
+        ] {
+            assert!(!submit(&answers(v)).unwrap());
+        }
+        for other in [
+            answers(json!({"n":{"x":1},"a":[{"k":2,"j":3},4]})),
+            answers(json!({"n":{"x":1.0,"y":null},"a":[{"k":2,"j":3},4]})),
+            answers(json!({"n":{"x":1,"y":null},"a":[4,{"k":2,"j":3}]})),
+            answers(json!({"n":{"x":1,"y":null},"a":[{"k":2,"j":7},4]})),
+            OfflineMutationV2 {
+                action_id: "other".into(),
+                ..m.clone()
+            },
+            OfflineMutationV2 {
+                expected_version: u64::MAX - 1,
+                ..m.clone()
+            },
+        ] {
+            assert!(matches!(submit(&other), Err(Error::Conflict)));
+        }
+        assert!(matches!(
+            db.enqueue_logical("other", "w", "l", &m),
+            Err(Error::Conflict)
+        ));
+        let read = || {
+            db.db
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*),body FROM logical_operations", [], |r| {
+                    Ok((r.get::<_, usize>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .unwrap()
+        };
+        assert_eq!(read(), (1, body.clone()));
+        let text = String::from_utf8(body).unwrap();
+        for corrupt in [
+            b"{".to_vec(),
+            vec![0xff],
+            vec![0; MAX_PROJECTION_BYTES + 1],
+            text.replace("\"o\"", "\"x\"").into_bytes(),
+            text.replacen('{', "{\"version\":3,", 1).into_bytes(),
+            text.replace("\"x\":1", r#""x":9,"\u0078":1"#).into_bytes(),
+        ] {
+            db.db
+                .lock()
+                .unwrap()
+                .execute("UPDATE logical_operations SET body=?", [&corrupt])
+                .unwrap();
+            assert!(matches!(submit(&m), Err(Error::Conflict)));
+            assert_eq!(read(), (1, corrupt));
+        }
+    }
+
     #[test]
     fn cached_actions_are_read_only_even_when_mixed_with_malformed_targets() {
         let tmp = tempfile::tempdir().unwrap();

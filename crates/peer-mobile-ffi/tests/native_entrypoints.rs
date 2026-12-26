@@ -191,6 +191,41 @@ fn e03_binding_isolates_legacy_links_and_local_receipts() {
             assert!(enqueue());
             assert!(!enqueue());
         }
+        let enqueue = |answers: Option<&str>, op: &str| {
+            handle.enqueue_logical_v2(
+                host.into(),
+                "w".into(),
+                "L".into(),
+                ffi::OfflineMutationV2 {
+                    operation_id: op.into(),
+                    action_id: "review".into(),
+                    expected_version: 7,
+                    answers_json: answers.map(String::from),
+                },
+            )
+        };
+        assert!(
+            enqueue(Some(r#"{"a":[{"x":1,"y":2}],"b":null}"#), "order")
+                .unwrap()
+                .newly_queued
+        );
+        let repeat = enqueue(Some(r#"{"b":null,"a":[{"y":2,"x":1}]}"#), "order").unwrap();
+        assert_eq!(repeat.operation_id, "order");
+        assert!(!repeat.newly_queued);
+        assert!(enqueue(Some(r#"{"a":[{"x":1,"y":2}]}"#), "order").is_err());
+        assert!(enqueue(None, "empty").unwrap().newly_queued);
+        assert!(!enqueue(Some("null"), "empty").unwrap().newly_queued);
+        for raw in [
+            r#"{"a":[{"x":0,"\u0078":1}]}"#,
+            "[",
+            "1e999",
+            "18446744073709551616",
+        ] {
+            assert!(matches!(
+                enqueue(Some(raw), "invalid"),
+                Err(ffi::RemoteOperationError::InvalidInput)
+            ));
+        }
         handle.snapshot(Some(host.into())).unwrap();
     }
 }

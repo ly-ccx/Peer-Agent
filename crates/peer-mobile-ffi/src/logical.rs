@@ -221,7 +221,7 @@ impl MobileCoreHandle {
             expected_version: mutation.expected_version,
             answers: mutation
                 .answers_json
-                .map(|v| serde_json::from_str(&v))
+                .map(|v| core::OfflineMutationV2::decode_answers(v.as_bytes()))
                 .transpose()
                 .map_err(|_| RemoteOperationError::InvalidInput)?,
         };
