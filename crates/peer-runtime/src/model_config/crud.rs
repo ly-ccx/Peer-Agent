@@ -1138,6 +1138,10 @@ pub fn list_providers(home: &Path) -> Result<Vec<Value>, String> {
 pub fn list_groups(home: &Path) -> Result<Vec<Value>, String> {
     let raw = read_stored_raw(home)?;
     let normalized = normalize_document(raw)?;
+    project_groups(home, &normalized)
+}
+
+fn project_groups(home: &Path, normalized: &NormalizedConfig) -> Result<Vec<Value>, String> {
     let mut by_group: HashMap<String, Vec<&Value>> = HashMap::new();
     for model in &normalized.items {
         by_group.entry(group_key(model)).or_default().push(model);
@@ -1993,11 +1997,104 @@ pub async fn add_provider(
     }
 }
 
+pub struct EditCondition<'a> {
+    pub scope: Uuid,
+    pub group_id: &'a str,
+    pub expected: &'a str,
+}
+
+/// A rename deliberately excludes the address. Other model/account identity
+/// fields are part of both stamps. Selection is bound to the entire source.
+fn edit_stamp(scope: Uuid, item: &Value, revision: &str, kind: &str) -> String {
+    let mut identity = item.clone();
+    let mut hash = Sha256::new()
+        .chain_update(scope.as_bytes())
+        .chain_update(kind);
+    if kind == "complete" {
+        hash.update(revision.as_bytes());
+    } else if let Some(obj) = identity.as_object_mut() {
+        obj.remove(if kind == "rename" { "baseUrl" } else { "name" });
+    }
+    identity.sort_all_objects();
+    format!("{:x}", hash.chain_update(identity.to_string()).finalize())
+}
+impl EditCondition<'_> {
+    fn verify(&self, item: &Value, revision: &str, kind: &str) -> Result<(), String> {
+        if group_key(item) != self.group_id
+            || self.expected != edit_stamp(self.scope, item, revision, kind)
+        {
+            return Err("MODEL_TARGET_CHANGED".into());
+        }
+        Ok(())
+    }
+}
+/// Keep the configuration stable until a separate binding owner has committed.
+/// No waiting for another model transaction and no credential discovery.
+pub fn binding_guard(
+    home: &Path,
+    scope: Uuid,
+    group: &str,
+    entry: &str,
+    expected: &str,
+    key: &str,
+) -> Result<peer_store::ModelConfigTransaction, &'static str> {
+    let guard = ModelConfigStore::new(home)
+        .begin(std::time::Duration::ZERO, None)
+        .map_err(|_| "MODEL_CONFIG_UNAVAILABLE")?;
+    let snapshot = guard.snapshot();
+    let normalized =
+        normalize_document(snapshot.value.clone()).map_err(|_| "MODEL_CONFIG_UNAVAILABLE")?;
+    let mut matches = normalized.items.iter().filter(|m| {
+        let slug = m["model"].as_str().unwrap_or("");
+        !slug.trim().is_empty()
+            && m["enabled"] != false
+            && (m["id"] == key || format!("{}::{slug}", group_key(m)) == key)
+    });
+    let item = matches.next().ok_or("MODEL_TARGET_CHANGED")?;
+    if matches.next().is_some() || item["id"] != entry {
+        return Err("MODEL_TARGET_CHANGED");
+    }
+    EditCondition {
+        scope,
+        group_id: group,
+        expected,
+    }
+    .verify(item, &snapshot.source_revision, "complete")
+    .map_err(|_| "MODEL_TARGET_CHANGED")?;
+    Ok(guard)
+}
+pub fn edit_directory(home: &Path, scope: Uuid) -> Result<(Value, String), String> {
+    let snapshot = ModelConfigStore::new(home)
+        .read()
+        .map_err(|e| e.code().to_owned())?;
+    let normalized = normalize_document(snapshot.value)?;
+    let mut conditions = Map::new();
+    for item in &normalized.items {
+        let id = item["id"].as_str().ok_or("MODEL_TARGET_CHANGED")?;
+        let stamp = |kind| edit_stamp(scope, item, &snapshot.source_revision, kind);
+        if conditions.insert(id.into(),json!({"complete":stamp("complete"),"rename":stamp("rename"),"address":stamp("address")})).is_some(){
+            return Err("MODEL_TARGET_CHANGED".into())
+        }
+    }
+    Ok((
+        json!({"providers":project_groups(home,&normalized)?,"conditions":conditions}),
+        snapshot.source_revision,
+    ))
+}
 pub async fn update_provider(
     home: &Path,
     id: &str,
     patch: &Value,
     cancel: &CancellationToken,
+) -> Result<Value, String> {
+    update_provider_checked(home, id, patch, cancel, None).await
+}
+pub async fn update_provider_checked(
+    home: &Path,
+    id: &str,
+    patch: &Value,
+    cancel: &CancellationToken,
+    condition: Option<EditCondition<'_>>,
 ) -> Result<Value, String> {
     if let Some(code) = retired_model_config_code(patch) {
         return Err(code.to_owned());
@@ -2021,6 +2118,16 @@ pub async fn update_provider(
         .iter()
         .position(|i| i["id"].as_str() == Some(id))
         .ok_or_else(|| format!("Provider {id} not found"))?;
+    if let Some(check) = condition {
+        let kind = if patch_obj.len() == 1 && patch_obj.contains_key("name") {
+            "rename"
+        } else if patch_obj.len() == 1 && patch_obj.contains_key("baseUrl") {
+            "address"
+        } else {
+            "complete"
+        };
+        check.verify(&items[idx], &expected, kind)?;
+    }
     let mut item = items[idx].as_object().cloned().unwrap_or_default();
     let gid = group_key(&items[idx]);
     let prev_auth = normalize_auth_method(item.get("authMethod").and_then(Value::as_str));
@@ -2627,13 +2734,33 @@ pub async fn set_default(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<Vec<Value>, String> {
+    set_default_checked(home, id, cancel, None).await
+}
+pub async fn set_default_checked(
+    home: &Path,
+    id: &str,
+    cancel: &CancellationToken,
+    condition: Option<EditCondition<'_>>,
+) -> Result<Vec<Value>, String> {
     let guard = super::transaction(home, cancel)
         .await
         .map_err(|e| e.code.to_owned())?;
     let expected = guard.snapshot().source_revision.clone();
     let normalized = normalize_document(guard.snapshot().value.clone())?;
     let mut items = normalized.items.clone();
-    if let Some(target) = items.iter().find(|i| i["id"].as_str() == Some(id)) {
+    {
+        let mut matches = items.iter().filter(|i| i["id"].as_str() == Some(id));
+        let target = matches.next().ok_or("MODEL_TARGET_CHANGED")?;
+        if matches.next().is_some()
+            || target["enabled"] == false
+            || target["model"].as_str().is_none_or(|m| m.trim().is_empty())
+            || retired_binding_code_in(&normalized, id).is_some()
+        {
+            return Err("MODEL_TARGET_CHANGED".into());
+        }
+        if let Some(check) = condition {
+            check.verify(target, &expected, "complete")?;
+        }
         let auth = target
             .get("authMethod")
             .and_then(Value::as_str)
@@ -2836,4 +2963,66 @@ pub(crate) async fn commit_backfill_items(
         .commit(&expected, &doc, None)
         .map_err(|e| format!("model_config_commit_failed:{e:?}"))?;
     Ok((updated, examined))
+}
+
+#[cfg(test)]
+mod default_target_tests {
+    use super::*;
+
+    #[test]
+    fn edit_conditions_ignore_only_key_order_and_the_unedited_sibling() {
+        let scope = Uuid::new_v4();
+        let v = json!({"id":"Y","groupId":"X","name":"Old","baseUrl":"https://old.invalid","authMethod":"api_key","enabled":true,"account":"a","metadata":{"a":1,"b":[{"i":1,"j":2},3]}});
+        let original = v.to_string();
+        let reordered = json!({"metadata":{"b":[{"j":2,"i":1},3],"a":1},"account":"a","enabled":true,"authMethod":"api_key","baseUrl":"https://old.invalid","name":"Old","groupId":"X","id":"Y"});
+        let stamp = |item: &Value, kind| edit_stamp(scope, item, "source-1", kind);
+        for kind in ["rename", "address"] {
+            let expected = stamp(&v, kind);
+            assert_eq!(stamp(&reordered, kind), expected);
+            assert_ne!(edit_stamp(Uuid::new_v4(), &v, "source-1", kind), expected);
+            for (key, value) in [
+                ("groupId", json!("Z")),
+                ("id", json!("X")),
+                ("account", json!("b")),
+                ("authMethod", json!("other")),
+                ("enabled", json!(false)),
+                ("extra", Value::Null),
+                ("name", json!("New")),
+                ("baseUrl", json!("https://new.invalid")),
+            ] {
+                let mut changed = v.clone();
+                changed[key] = value;
+                assert_eq!(
+                    stamp(&changed, kind) == expected,
+                    matches!((kind, key), ("rename", "baseUrl") | ("address", "name")),
+                    "{kind}/{key}"
+                );
+            }
+            let mut changed = v.clone();
+            changed["metadata"]["b"].as_array_mut().unwrap().reverse();
+            assert_ne!(stamp(&changed, kind), expected);
+        }
+        assert_ne!(
+            edit_stamp(scope, &v, "source-2", "complete"),
+            stamp(&v, "complete")
+        );
+        assert_eq!(v.to_string(), original);
+    }
+
+    #[tokio::test]
+    async fn missing_default_target_is_a_zero_write_error() {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let before = super::super::transaction(root.path(), &cancel)
+            .await
+            .unwrap();
+        let revision = before.snapshot().source_revision.clone();
+        before.finish().unwrap();
+        assert!(set_default(root.path(), "removed", &cancel).await.is_err());
+        let after = super::super::transaction(root.path(), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(revision, after.snapshot().source_revision);
+        after.finish().unwrap();
+    }
 }
