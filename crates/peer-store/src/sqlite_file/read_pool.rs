@@ -258,6 +258,8 @@ impl<T: Send + 'static> Pool<T> {
         wait_until: Instant,
         run: impl FnOnce(Slot<T>) -> R + Send + 'static,
     ) -> Result<R, Failure> {
+        #[cfg(test)]
+        trace("deadline", deadline);
         let slot = self.request(wait_until.min(deadline))?.wait()?;
         self.ensure_worker()?;
         let result = Arc::new(Mutex::new(None));
@@ -282,26 +284,48 @@ impl<T: Send + 'static> Pool<T> {
                 return Err(Failure::Closed);
             }
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                #[cfg(test)]
+                trace("decision", Instant::now());
                 return Err(Failure::Busy);
             };
             if let Some(answer) = result.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 drop(state);
                 return Ok(answer.unwrap_or_else(|p| std::panic::resume_unwind(p)));
             }
+            #[cfg(test)]
+            trace("wait", Instant::now());
             state = self
                 .ready
                 .wait_timeout(state, left)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
+            #[cfg(test)]
+            trace("wake", Instant::now());
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn await_return(&self) {
+        let (state, _) = self
+            .ready
+            .wait_timeout_while(self.lock(), Duration::from_secs(2), |s| s.occupied != 0)
+            .unwrap();
+        assert_eq!(state.occupied, 0);
+    }
     #[cfg(test)]
     pub(crate) fn occupied(&self) -> usize {
         self.lock().occupied
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRACE: std::cell::RefCell<Vec<(&'static str, Instant)>>=const {std::cell::RefCell::new(Vec::new())};
+}
+#[cfg(test)]
+fn trace(label: &'static str, at: Instant) {
+    TRACE.with(|v| v.borrow_mut().push((label, at)));
+}
 #[cfg(test)]
 mod tests {
     use super::*;

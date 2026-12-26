@@ -92,6 +92,10 @@ impl RoPool {
     }
 
     #[cfg(test)]
+    pub(super) fn await_return(&self) {
+        self.slots.await_return()
+    }
+    #[cfg(test)]
     pub(super) fn occupied(&self) -> usize {
         self.slots.occupied()
     }

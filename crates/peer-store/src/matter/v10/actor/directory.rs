@@ -293,10 +293,7 @@ mod tests {
             assert_eq!(reader.0.occupied(), 1);
             assert_eq!(actor.current_seq(), seq);
             release.send(()).unwrap();
-            while reader.0.occupied() != 0 {
-                assert!(clock.elapsed() < Duration::from_secs(2));
-                std::thread::yield_now();
-            }
+            reader.0.await_return();
             eprintln!(
                 "admitted=0 entered={executing:?} returned={end:?} reclaimed={:?}",
                 clock.elapsed()
@@ -314,6 +311,100 @@ mod tests {
             id
         );
         assert_eq!(actor.current_seq(), seq);
+        evict_actor(root.path());
+    }
+    #[test]
+    fn every_late_worker_counts_until_its_own_transaction_ends() {
+        use crate::sqlite_file::read_pool::TRACE;
+        let root = tempfile::tempdir().unwrap();
+        let key = ("ws", "11111111-1111-4111-8111-111111111111");
+        let id = MatterKernelV10::open_live(root.path())
+            .unwrap()
+            .register_bot(key.0, key.1)
+            .unwrap();
+        let actor = actor_for(root.path()).unwrap();
+        let seq = actor.current_seq();
+        let view = &DirectoryReader::open(root.path()).unwrap();
+        for ms in [120, 20, 30, 20, 20, 20, 20, 5000] {
+            let origin = Instant::now();
+            let (entered, started) = mpsc::channel();
+            let (reply, answers) = mpsc::channel();
+            let mut gates = Vec::new();
+            std::thread::scope(|scope| {
+                for n in 0..RO_POOL_SIZE {
+                    let (release, held) = mpsc::sync_channel(1);
+                    gates.push(release);
+                    let (entered, reply) = (entered.clone(), reply.clone());
+                    scope.spawn(move || {
+                        AFTER_CHUNK.with(|hook| {
+                            hook.set(Some(Box::new(move || {
+                                entered.send((n, origin.elapsed())).unwrap();
+                                held.recv_timeout(Duration::from_secs(10)).unwrap();
+                            })))
+                        });
+                        let start = Instant::now();
+                        let deadline = start + Duration::from_millis(ms);
+                        let result = view.lookup_until(&[key], true, deadline);
+                        let returned = Instant::now();
+                        let times = TRACE.take();
+                        assert_eq!(times[0], ("deadline", deadline));
+                        let stamps = ["wait", "wake", "decision"]
+                            .map(|label| times.iter().rev().find(|(s, _)| *s == label).unwrap().1);
+                        assert!(returned >= deadline);
+                        assert!(result.unwrap_err().is_busy());
+                        reply.send((n, start, deadline, stamps, returned)).unwrap();
+                    });
+                }
+                let mut entries = [Duration::ZERO; RO_POOL_SIZE];
+                for _ in 0..RO_POOL_SIZE {
+                    let (n, t) = started.recv_timeout(Duration::from_secs(2)).unwrap();
+                    entries[n] = t;
+                }
+                let stamps = (0..RO_POOL_SIZE)
+                    .map(|_| answers.recv_timeout(Duration::from_secs(7)).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(view.0.occupied(), RO_POOL_SIZE);
+                assert!(
+                    view.lookup_until(&[key], true, Instant::now() + Duration::from_millis(3))
+                        .unwrap_err()
+                        .is_busy()
+                );
+                assert_eq!(view.0.occupied(), RO_POOL_SIZE);
+                let release = origin.elapsed();
+                for gate in gates {
+                    gate.send(()).unwrap();
+                }
+                view.0.await_return();
+                let drained = origin.elapsed();
+                for (n, start, deadline, [wait, wake, decision], returned) in stamps {
+                    let ts = [start, deadline, wait, wake, decision, returned]
+                        .map(|t| (t - origin).as_nanos());
+                    eprintln!(
+                        "timeline_ns ms={ms} slot={n} start={} deadline={} entered={} wait={} wake={} decision={} returned={} release={} drained={}",
+                        ts[0],
+                        ts[1],
+                        entries[n].as_nanos(),
+                        ts[2],
+                        ts[3],
+                        ts[4],
+                        ts[5],
+                        release.as_nanos(),
+                        drained.as_nanos()
+                    );
+                }
+                assert!(answers.try_recv().is_err());
+            });
+            assert_eq!(actor.current_seq(), seq);
+            assert_eq!(
+                view.lookup(&[key], true)
+                    .unwrap()
+                    .remove(0)
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                id
+            );
+        }
         evict_actor(root.path());
     }
 }
