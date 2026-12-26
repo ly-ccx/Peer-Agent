@@ -93,9 +93,23 @@ test('Layer 2-B rejects duplicated policy backflow and oversize approval bridges
     await t.test(file + ' ' + reason, () => {
       const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
       assert.deepEqual(gate.run(file, source), []);
-      assert.deepEqual(gate.run(file, addition + '\n' + source), [file + ' Layer 2-B ' + reason]);
+      // Exercise policy independently of the production line ceiling.
+      const [prod] = source.split(/#\[cfg\(test\)\]\s+mod (?:shell_)?tests\b/, 1);
+      const injected = prod.replace(/^[ \t]*(?=\r?\n)/m, () => addition);
+      assert.notEqual(injected, prod, file + ' has no blank production line for policy injection');
+      assert.equal(injected.split('\n').length, prod.split('\n').length);
+      assert.deepEqual(gate.run(file, injected + source.slice(prod.length)), [file + ' Layer 2-B ' + reason]);
     });
   }
+  await t.test('Codex approval bridge enforces the line ceiling before reporting duplicated policy', () => {
+    const file = 'crates/peer-runtime/src/harness/codex_approval.rs';
+    const atLimit = 'use super::approval_kernel;\n' + '\n'.repeat(754);
+    const oversize = file + ' Layer 2-B prod lines 756 > 755';
+    const blacklist = file + ' Layer 2-B forbidden duplicated approval policy: private secret path blacklist';
+    assert.deepEqual(gate.run(file, atLimit), []);
+    assert.deepEqual(gate.run(file, atLimit + '\n'), [oversize]);
+    assert.deepEqual(gate.run(file, atLimit + 'const S: &str = ".ssh";\n'), [oversize, blacklist]);
+  });
   await t.test('bypassing approval_kernel fails', () => {
     const file = 'crates/peer-runtime/src/harness/claude/approval.rs';
     const stripped = readFileSync(new URL('../' + file, import.meta.url), 'utf8').replaceAll('approval_kernel', 'bypass');
