@@ -1666,8 +1666,10 @@ fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, fram
         {
             // Match peer-core-client.mjs fallback: fail sole waiter when server
             // returns an unattributed frame error with id: null.
-            if let Some(only_id) = map.keys().next().copied()
-                && let Some((false, tx)) = map.remove(&only_id)
+            // A strict operation remains pending for its own ID. Inspect the
+            // kind first: removing a strict sender would synthesize disconnect.
+            if let Some((&only_id, (false, _))) = map.iter().next()
+                && let Some((_, tx)) = map.remove(&only_id)
             {
                 let _ = tx.send(reply);
             }
