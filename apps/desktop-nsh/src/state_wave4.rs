@@ -10,6 +10,7 @@ mod install;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod onboarding;
 mod pairing;
+pub mod provider_save;
 mod surfaces;
 use crate::{
     rpc::{
@@ -100,6 +101,10 @@ pub(crate) fn redact_settings_error_detail(raw: &str) -> String {
 
 pub async fn refresh_providers_and_catalog(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
     let ticket = edits::Read::issue(rpc, bridge, true, false);
+    refresh_directory(rpc, bridge, ticket).await;
+}
+
+async fn refresh_directory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: edits::Read) {
     if !ticket.directory(rpc, &bridge.snapshot()) {
         return;
     }
@@ -462,14 +467,17 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         if let Ok(rows) = proposals {
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
+        edits::install_directory(s, providers_groups_res.as_ref().ok());
         if rt_instances_val
             .as_ref()
             .and_then(|v| v.revision)
             .is_some_and(|r| r < s.runtime_directory.revision)
         {
+            if raw_providers.is_some() {
+                edits::replace_peer(s, &mut initial_catalog);
+            }
             return;
         }
-        edits::install_directory(s, providers_groups_res.as_ref().ok());
         if raw_providers.is_none() {
             edits::clear_peer(&mut initial_catalog);
         } else if rt_instances_val.is_none() {
@@ -791,6 +799,10 @@ pub async fn handle_wave4_worker_command(
     Box::pin(dispatch_domain(rpc, bridge, cmd)).await;
 }
 async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: AppCommand) {
+    if let AppCommand::SaveProvider(row, edit) = cmd {
+        provider_save::save(rpc, bridge, *row, edit).await;
+        return;
+    }
     if surfaces::handle(rpc, bridge, &cmd).await {
         return;
     }
@@ -872,7 +884,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 | AppCommand::ToggleSkillEnabled { .. }
                 | AppCommand::InstallMarketSkill { .. }
                 | AppCommand::CreateAutomation(_)
-                | AppCommand::SaveProvider(..)
                 | AppCommand::SaveChannelBudget { .. }
                 | AppCommand::SetBotMemorySwitches { .. }
                 | AppCommand::SetEmergencyStopHotkey(_)
@@ -1123,55 +1134,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         }
         AppCommand::ReleaseIdleRuntimePool => {
             crate::state::delivery::check(bridge, rpc.runtime_pool_release_all().await);
-        }
-        AppCommand::SaveProvider(provider, original) => {
-            let is_new_draft = provider.id.starts_with("prov-custom-");
-            if is_new_draft {
-                let mut payload = serde_json::Map::new();
-                payload.insert("name".to_owned(), json!(provider.name));
-                payload.insert("channelId".to_owned(), json!(provider.channel_id));
-                payload.insert("provider".to_owned(), json!("openai"));
-                payload.insert("baseUrl".to_owned(), json!(provider.base_url));
-                payload.insert("authMethod".to_owned(), json!(provider.auth_method));
-                if !provider.api_key_masked.trim().is_empty()
-                    && !provider.api_key_masked.contains('•')
-                    && !provider.api_key_masked.contains('*')
-                {
-                    payload.insert("apiKey".to_owned(), json!(provider.api_key_masked.trim()));
-                }
-                if let Some(first_model) = provider.models.first() {
-                    payload.insert("model".to_owned(), json!(first_model));
-                }
-                let result = rpc.llm_provider_add(Value::Object(payload)).await;
-                if let Ok(saved) = &result {
-                    let group = saved.group_id.as_deref().unwrap_or(saved.id.as_str());
-                    refresh_providers_and_catalog(rpc, bridge).await;
-                    bridge.update_snapshot(|s| {
-                        if source.valid(rpc, s) && s.providers.iter().any(|p| p.group_id == group) {
-                            s.model_feedback
-                                .insert(provider.id, json!({"savedGroup":group}));
-                        }
-                    });
-                    return;
-                }
-                crate::state::delivery::check(bridge, result);
-            } else {
-                let Some(patch) = original.as_ref().and_then(|b| b.patch(&provider)) else {
-                    fail(
-                        "请核对更改或更新服务，输入已保留。 / Check the edit or update Core. Your input was kept.",
-                    );
-                    return;
-                };
-                let result = rpc
-                    .checked_request::<peer_contract::registry::ProviderApply>(patch)
-                    .await;
-                if !result.as_ref().is_ok_and(|r| r.id == provider.id) {
-                    fail(
-                        "这个模型已不可用，请重新选择。 / This model is no longer available. Choose again.",
-                    );
-                }
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
         }
         AppCommand::RemoveProvider(provider_id) => {
             let group_id = bridge

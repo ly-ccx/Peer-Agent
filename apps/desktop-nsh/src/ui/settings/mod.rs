@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
+mod channel;
 mod session;
 
 use nsh_core::{
@@ -83,7 +84,7 @@ pub struct SettingsCenterCallbacks {
     pub on_install_runtime: Rc<dyn Fn(String, Option<String>, u64)>,
     pub on_release_runtime_pool: Rc<dyn Fn()>,
     pub on_save_provider:
-        Rc<dyn Fn(LlmProviderRecord, Option<crate::state_wave4::edits::ProviderBaseline>)>,
+        Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
     pub on_add_provider_model: Rc<dyn Fn(String, String, Option<String>)>,
@@ -247,16 +248,26 @@ pub fn settings_center_view(
     };
 
     provide_context(session::EngineDraft::new());
-    provide_context(session::ChannelDraft::new());
+    let channel_draft = channel::ChannelDraft::new(fields.live);
+    provide_context(channel_draft);
     provide_context(session::OtherDraft {
         relay_enabled: signal(snapshot.with_untracked(|s| s.remote_access.relay_enabled)),
         relay: signal(snapshot.with_untracked(|s| s.remote_access.relay_url.clone())),
         recording: signal(false),
     });
-    let providers = computed(move || {
-        fields
-            .live
-            .with(|s| (s.providers.clone(), s.oauth_session.clone()))
+    // Only transitions that change the form identity may replace its inputs.
+    let provider_page = computed(move || {
+        fields.live.with(|s| {
+            (
+                s.edits.source,
+                s.providers
+                    .iter()
+                    .map(channel::identity)
+                    .collect::<Vec<_>>(),
+                s.settings_domain_errors.get("providers").cloned(),
+                s.oauth_session.clone(),
+            )
+        })
     });
     let routing_revision = computed(move || fields.live.with(|s| s.edits.routing_revision.clone()));
     let model_count = computed(move || {
@@ -549,7 +560,11 @@ pub fn settings_center_view(
                             let mut snap = snapshot.get_untracked();
                             match sec {
                                 SettingsSection::Providers => {
-                                    (snap.providers, snap.oauth_session) = providers.get()
+                                    let _ = provider_page.get();
+                                    (snap.providers, snap.oauth_session) =
+                                        fields.live.with_untracked(|s| {
+                                            (s.providers.clone(), s.oauth_session.clone())
+                                        })
                                 }
                                 SettingsSection::Rules => {
                                     (snap.security_state, snap.os_permissions) = security.get()
@@ -663,7 +678,6 @@ pub fn settings_center_view(
                                     zh,
                                     snap.providers,
                                     snap.oauth_session,
-                                    dirty,
                                     airspace,
                                     webview_available_override,
                                     ProvidersCallbacks {
@@ -819,7 +833,8 @@ pub fn settings_center_view(
                 .rounded(px(crate::ui::theme::RADIUS_SHEET))
                 .overflow_hidden()
                 .pointer_events(nsh_core::PointerEvents::None);
-            if outstanding.get().is_none()
+            if (active_section.get() != SettingsSection::Providers || !channel_draft.dirty())
+                && outstanding.get().is_none()
                 && !editing.get()
                 && let Some(left) = saved
                     .and_then(|t| std::time::Duration::from_millis(1500).checked_sub(t.elapsed()))

@@ -817,7 +817,7 @@ pub enum AppCommand {
     ReleaseIdleRuntimePool,
     SaveProvider(
         Box<LlmProviderRecord>,
-        Option<crate::state_wave4::edits::ProviderBaseline>,
+        crate::state_wave4::provider_save::ProviderSave,
     ),
     RemoveProvider(String),
     TestProvider(String),
@@ -1683,10 +1683,20 @@ impl RuntimeBridge {
             }
             return;
         }
+        if let AppCommand::SaveProvider(row, edit) = &cmd {
+            use crate::state_wave4::provider_save::{Outcome, Writes};
+            let tx = self.worker_tx.lock().ok().and_then(|tx| tx.clone());
+            self.update_snapshot(|s| {
+                if Writes::admit(s, row, edit) && !tx.is_some_and(|tx| tx.send(cmd.clone()).is_ok())
+                {
+                    Writes::finish(s, Outcome::Rejected);
+                }
+            });
+            return;
+        }
         if matches!(
             cmd,
-            AppCommand::SaveProvider(..)
-                | AppCommand::RemoveProvider(_)
+            AppCommand::RemoveProvider(_)
                 | AppCommand::AddProviderModel { .. }
                 | AppCommand::RemoveProviderModel { .. }
                 | AppCommand::SetDefaultProviderModel { .. }

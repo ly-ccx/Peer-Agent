@@ -104,6 +104,7 @@ pub(super) fn changed(old: &RuntimeSnapshot, s: &mut RuntimeSnapshot) {
         s.edits.directory += 1;
         s.edits.probe += 1;
         s.edits.conditions.clear();
+        s.edits.providers = Default::default();
         s.edits.routing_revision.clear();
         s.edits.revisions.clear();
         s.model_feedback.clear();

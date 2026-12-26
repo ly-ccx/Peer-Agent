@@ -170,3 +170,127 @@ fn provider_patch_does_not_resend_unedited_sibling() {
     row.id = "Y".into();
     assert_eq!(frozen.patch(&row), None);
 }
+
+#[tokio::test]
+async fn provider_save_advances_only_its_confirmed_fields_and_stops_after_conflict() {
+    use provider_save::{Outcome, ProviderSave, Writes};
+    let home = tempfile::tempdir().unwrap();
+    let rpc = connect(home.path()).await;
+    let other = connect(home.path()).await;
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+    });
+    rpc.llm_provider_add(json!({"channelId":"openai-compatible","provider":"openai","authMethod":"api_key","name":"A","baseUrl":"https://a.invalid/v1","model":"m"})).await.unwrap();
+    refresh_providers_and_catalog(&rpc, &bridge).await;
+    let state = bridge.snapshot();
+    let mut row = state.providers[0].clone();
+    let source = state.edits.source;
+    let mut basis = ProviderBaseline::from(&row, state.edits.conditions.get(&row.id).cloned());
+    let start = basis.clone();
+    for (op, name, url) in [
+        ("one", "B", "https://a.invalid/v1"),
+        ("two", "C", "https://a.invalid/v1"),
+        ("three", "C", "https://b.invalid/v1"),
+        ("four", "C", "https://a.invalid/v1"),
+        ("five", "A", "https://a.invalid/v1"),
+    ] {
+        row.name = name.into();
+        row.base_url = url.into();
+        let edit = ProviderSave {
+            source,
+            operation: op.into(),
+            original: Some(basis.clone()),
+        };
+        bridge.update_snapshot(|s| {
+            assert!(Writes::admit(s, &row, &edit));
+            assert!(!Writes::admit(s, &row, &edit));
+        });
+        provider_save::save(&rpc, &bridge, row.clone(), edit).await;
+        let current = bridge.snapshot();
+        let (ack, result) = &current.edits.providers.results[&row.id];
+        assert_eq!(op, ack);
+        let Outcome::Confirmed(next) = result else {
+            panic!("unconfirmed {op}")
+        };
+        assert_eq!((&next.name, &next.url), (&row.name, &row.base_url));
+        assert_eq!(next.patch(&row), None);
+        basis = next.as_ref().clone();
+    }
+    let external = directory(&other).await.unwrap();
+    let external_name = external.conditions[&row.id].rename.clone();
+    other.checked_request::<peer_contract::registry::ProviderApply>(json!({
+        "selection":{"id":row.id,"groupId":row.group_id,"expected":external_name},"name":"Another"
+    })).await.unwrap();
+    refresh_providers_and_catalog(&rpc, &bridge).await;
+    row.name = "Keep draft".into();
+    let edit = ProviderSave {
+        source,
+        operation: "old".into(),
+        original: Some(basis),
+    };
+    bridge.update_snapshot(|s| assert!(Writes::admit(s, &row, &edit)));
+    provider_save::save(&rpc, &bridge, row.clone(), edit.clone()).await;
+    assert_eq!(
+        bridge.snapshot().edits.providers.results[&row.id].1,
+        Outcome::Rejected
+    );
+    assert_eq!(bridge.snapshot().providers[0].name, "Another");
+    bridge.update_snapshot(|s| {
+        assert!(Writes::admit(s, &row, &edit));
+        Writes::finish(s, Outcome::Unknown);
+        assert!(!Writes::admit(s, &row, &edit));
+    });
+    refresh_providers_and_catalog(&other, &bridge).await;
+    provider_save::save(&rpc, &bridge, row.clone(), edit.clone()).await;
+    bridge.update_snapshot(|s| assert!(!Writes::admit(s, &row, &edit)));
+    assert!(bridge.snapshot().edits.providers.results.is_empty());
+    assert_eq!(bridge.snapshot().providers[0].name, "Another");
+    assert_eq!(start.name, "A");
+}
+
+#[tokio::test]
+async fn provider_disconnect_and_revocation_invalidate_pending_before_late_reply() {
+    use provider_save::{Outcome, ProviderSave, Writes};
+    let home = tempfile::tempdir().unwrap();
+    let rpc = connect(home.path()).await;
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+    });
+    rpc.llm_provider_add(json!({"channelId":"openai-compatible","provider":"openai","authMethod":"api_key","name":"A","baseUrl":"https://a.invalid/v1","model":"m"})).await.unwrap();
+    refresh_providers_and_catalog(&rpc, &bridge).await;
+    let state = bridge.snapshot();
+    let mut row = state.providers[0].clone();
+    let edit = ProviderSave {
+        source: state.edits.source,
+        operation: "stale".into(),
+        original: Some(ProviderBaseline::from(
+            &row,
+            state.edits.conditions.get(&row.id).cloned(),
+        )),
+    };
+    row.name = "B".into();
+    bridge.update_snapshot(|s| assert!(Writes::admit(s, &row, &edit)));
+    let request = provider_save::save(&rpc, &bridge, row.clone(), edit.clone());
+    tokio::pin!(request);
+    std::future::poll_fn(|cx| {
+        assert!(request.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let _ = directory(&rpc).await.unwrap();
+    bridge.update_snapshot(|s| install_directory(s, None));
+    assert!(bridge.snapshot().providers.is_empty());
+    assert_eq!(
+        bridge.snapshot().edits.providers.results[&row.id].1,
+        Outcome::Unknown
+    );
+    bridge.update_snapshot(|s| s.connected = false);
+    request.await;
+    assert!(bridge.snapshot().edits.providers.results.is_empty());
+    assert!(bridge.snapshot().settings_saved.is_none());
+    assert!(bridge.snapshot().providers.is_empty());
+}

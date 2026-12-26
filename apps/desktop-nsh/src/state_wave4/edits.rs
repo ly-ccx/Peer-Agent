@@ -40,6 +40,7 @@ pub struct Publication {
     pub directory: u64,
     pub revisions: Revisions,
     pub conditions: BTreeMap<String, ProviderConditions>,
+    pub providers: provider_save::Writes,
     pub routing_revision: String,
     pub confirmed: u64,
     pub failed: BTreeMap<String, u64>,
@@ -556,6 +557,7 @@ pub fn install_directory(
     s: &mut RuntimeSnapshot,
     dir: Option<&peer_contract::responses::ProviderDirectory>,
 ) {
+    provider_save::Writes::reconcile(s, dir);
     s.edits.conditions.clear();
     s.edits.routing_revision.clear();
     s.providers.clear();
@@ -613,6 +615,7 @@ pub async fn budgets(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: Read) 
 pub struct ProviderBaseline {
     pub id: String,
     pub group: String,
+    pub model: Option<String>,
     pub name: String,
     pub url: String,
     pub conditions: Option<ProviderConditions>,
@@ -623,6 +626,7 @@ impl ProviderBaseline {
         Self {
             id: row.id.clone(),
             group: row.group_id.clone(),
+            model: row.model_entries.first().map(|m| m.model.clone()),
             name: row.name.clone(),
             url: row.base_url.clone(),
             conditions,
@@ -644,6 +648,9 @@ impl ProviderBaseline {
             (false, true, false) => &c.address,
             _ => &c.complete,
         };
+        if expected.is_empty() {
+            return None;
+        }
         let mut patch =
             json!({"selection":{"id":row.id,"groupId":row.group_id,"expected":expected}});
         if name {
