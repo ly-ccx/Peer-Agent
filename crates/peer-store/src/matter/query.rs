@@ -228,13 +228,16 @@ mod tests {
         let home = temp.path();
         let mut missing = MatterStore::new(home);
         missing.begin_read_request().unwrap();
-        assert_eq!(missing.query("ws", MatterQuery::get("missing")), Ok(None));
+        assert!(matches!(
+            missing.query("ws", MatterQuery::get("missing")),
+            Ok(None)
+        ));
         assert!(!home.join(MATTER_DATABASE).exists());
         let mut registered = super::super::tests::live(home, &["ws"]);
-        assert_eq!(
+        assert!(matches!(
             missing.query("ws", MatterQuery::get("missing")),
             Err(E::Unavailable)
-        );
+        ));
         registered.begin_read_request().unwrap();
         let caller = || {
             MatterQuery::new(|r| {
@@ -248,9 +251,9 @@ mod tests {
         let unbound = MatterStore::new(home);
         let unknown = MatterStore::new(home).with_registration(|_, _| None);
         for _ in 0..7 {
-            assert_eq!(registered.require("ws", caller()), Ok(1));
-            assert_eq!(unbound.require("ws", caller()), Ok(0));
-            assert_eq!(unknown.query("ws", caller()), Ok(None));
+            assert!(matches!(registered.require("ws", caller()), Ok(1)));
+            assert!(matches!(unbound.require("ws", caller()), Ok(0)));
+            assert!(matches!(unknown.query("ws", caller()), Ok(None)));
         }
         let writer = Connection::open(home.join(MATTER_DATABASE)).unwrap();
         writer
@@ -259,8 +262,14 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert_eq!(unknown.query("ws", caller()), Err(E::ErasurePending));
-        assert_eq!(registered.query("ws", caller()), Err(E::ErasurePending));
+        assert!(matches!(
+            unknown.query("ws", caller()),
+            Err(E::ErasurePending)
+        ));
+        assert!(matches!(
+            registered.query("ws", caller()),
+            Err(E::ErasurePending)
+        ));
     }
 
     #[test]
@@ -279,17 +288,17 @@ mod tests {
         let now = Instant::now();
         let deadline = now + Duration::from_millis(120);
         let guard = ReadDeadline::enter(deadline);
-        assert_eq!(store.require("ws", q), Err(E::Busy));
+        assert!(matches!(store.require("ws", q), Err(E::Busy)));
         drop(guard);
         entered.try_recv().unwrap();
         let returned = Instant::now();
         assert!(returned >= deadline);
         assert!(returned < deadline + Duration::from_secs(1));
         release.send(()).unwrap();
-        assert_eq!(
+        assert!(matches!(
             store.require("ws", MatterQuery::new(|r| r.counts())),
             Ok((0, 0))
-        );
+        ));
         eprintln!(
             "scope request limit=120ms return={:?} release after return",
             returned - now
