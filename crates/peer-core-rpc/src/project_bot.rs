@@ -271,6 +271,25 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
         return Ok(ok_fail("NOT_FOUND"));
     }
 
+    let mut _guard = None;
+    if let Some(Some(b)) = &binding {
+        _guard = match crate::project_bot_live::binding_guard(ctx, &params_val, b) {
+            Ok(guard) => guard,
+            Err(code) => return Ok(ok_fail(code)),
+        };
+    }
+    if obj
+        .get("modelPolicy")
+        .is_some_and(|v| !v.is_null() && Some(v) != existing.model_policy.as_ref())
+        && _guard.is_none()
+    {
+        _guard = match peer_store::ModelConfigStore::new(&ctx.config.data_home)
+            .begin(std::time::Duration::ZERO, None)
+        {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(ok_fail("MODEL_CONFIG_UNAVAILABLE")),
+        };
+    }
     // Pre-validate all policy & profile fields before writing any mutation.
     let auto_handoff = match obj.get("autoHandoffOnPolicyAccept") {
         None => None,
@@ -513,6 +532,7 @@ pub fn handle_profile_update(ctx: &ServerContext, params_val: Value) -> Result<V
             return Ok(ok_fail(err.code));
         }
     }
+    drop(_guard);
 
     if model_changed {
         let host = ctx.project_host.host();

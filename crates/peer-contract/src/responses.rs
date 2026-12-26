@@ -177,3 +177,32 @@ fn polymorphic_shapes() {
         );
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreferenceView {
+    pub settings: UserSettings,
+    pub revisions: BTreeMap<String, String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreferenceReceipt {
+    pub operation: String,
+    pub fields: Vec<String>,
+    pub confirmed: PreferenceView,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderConditions {
+    pub complete: String,
+    pub rename: String,
+    pub address: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderDirectory {
+    pub providers: Vec<Provider>,
+    pub conditions: BTreeMap<String, ProviderConditions>,
+    pub routing_revision: String,
+}

@@ -42,8 +42,8 @@ use crate::{
         RemoteAccessState, ResourceEditDraftState, RuntimeBinding, RuntimeCatalogState,
         RuntimeDirectoryState, RuntimeEngineOption, RuntimeModelOption, SecurityCenterState,
         SelectionFeedbackItem, SendGroupChatRequest, SetConversationRuntimeRequest,
-        SettingsAppearanceMode, SettingsSection, SubmitInputRequest, UnifiedUsageState,
-        UpdateCenterState, UpdateChannelPreference, UpdateGroupChatRequest, WorkbenchDocumentState,
+        SettingsSection, SubmitInputRequest, UnifiedUsageState, UpdateCenterState,
+        UpdateChannelPreference, UpdateGroupChatRequest, WorkbenchDocumentState,
         WorkbenchPageDetail, WorkbenchPageFormat, WorkbenchPageRevision, WorkbenchPageSummary,
         WorkbenchPlanItem, WorkbenchWorkspaceState, WorkspaceAccessLevel, WorkspaceSummary,
         build_client_config, build_nsh_reverse_host_handler, detect_language_from_path,
@@ -293,6 +293,7 @@ pub struct RuntimeSnapshot {
     pub resource_windows: ResourceWindowManager,
     // ── Wave 4 domain states ──
     pub settings_state: FullSettingsState,
+    pub edits: crate::state_wave4::edits::Publication,
     pub appearance_seq: u64,
     pub runtime_directory: RuntimeDirectoryState,
     pub install_log: crate::state_wave4::InstallLog,
@@ -445,6 +446,7 @@ impl Default for RuntimeSnapshot {
             workbench_workspaces: Default::default(),
             resource_windows: ResourceWindowManager::default(),
             settings_state: FullSettingsState::default(),
+            edits: Default::default(),
             appearance_seq: 0,
             runtime_directory: RuntimeDirectoryState::default(),
             revision: 0,
@@ -590,6 +592,7 @@ pub enum AppCommand {
         action: String,
     },
     SwitchConversationRuntime {
+        selection: Option<peer_contract::params::ProviderSelection>,
         workspace_id: String,
         conversation_id: Option<String>,
         binding: RuntimeBinding,
@@ -781,10 +784,9 @@ pub enum AppCommand {
     RefreshSettings,
     DismissSettingsDomainError(String),
     DismissCommandError,
-    SaveFullSettings(FullSettingsState),
     SavePreferencesAt {
         seq: u64,
-        next: FullSettingsState,
+        edit: crate::state_wave4::edits::Intent,
     },
     SetLocale {
         revision: u64,
@@ -813,19 +815,24 @@ pub enum AppCommand {
         id: String,
     },
     ReleaseIdleRuntimePool,
-    SaveProvider(LlmProviderRecord),
-    RemoveProvider(String),
+    SaveProvider(
+        Box<LlmProviderRecord>,
+        crate::state_wave4::provider_save::ProviderSave,
+    ),
+    RemoveProvider(crate::state_wave4::provider_save::ProviderSave),
     TestProvider(String),
     AddProviderModel {
-        group_id: String,
+        edit: crate::state_wave4::provider_save::ProviderSave,
         model: String,
         label: Option<String>,
     },
     RemoveProviderModel {
         provider_id: String,
-        group_id: String,
+        edit: crate::state_wave4::provider_save::ProviderSave,
     },
     SetDefaultProviderModel {
+        source: crate::state_wave4::edits::Source,
+        expected: String,
         provider_id: String,
         group_id: String,
     },
@@ -846,12 +853,14 @@ pub enum AppCommand {
         session_id: Option<String>,
     },
     SaveChannelBudget {
+        edit: crate::state_wave4::provider_save::ProviderSave,
         provider_id: String,
         monthly_limit: String,
         currency: String,
         calibration_note: Option<String>,
     },
     UpdateModelRouting {
+        expected: String,
         slot_id: String,
         binding: RuntimeBinding,
     },
@@ -974,7 +983,7 @@ pub struct RuntimeBridge {
     read_client: OnceLock<(PeerRpcClient, tokio::runtime::Handle)>,
     decision_requests: Mutex<std::collections::HashSet<(String, String)>>,
     checkout_requests: Mutex<std::collections::HashSet<String>>,
-    pending_picks: Mutex<std::collections::VecDeque<AppCommand>>,
+    pending_picks: Mutex<std::collections::VecDeque<(u64, bool, AppCommand)>>,
     ordered: Mutex<HashMap<String, ordered::OrderedProjectionStore>>,
     snapshot: Mutex<RuntimeSnapshot>,
     ui_tx: Sender<AppCommand>,
@@ -1217,6 +1226,11 @@ impl RuntimeBridge {
         out
     }
 
+    pub(crate) fn current_reader(&self, rpc: &PeerRpcClient) -> bool {
+        self.read_client
+            .get()
+            .is_none_or(|(reader, _)| reader.instance() == rpc.instance())
+    }
     pub(crate) fn attach_reader(&self, rpc: &PeerRpcClient) {
         let _ = self
             .read_client
@@ -1670,6 +1684,36 @@ impl RuntimeBridge {
             }
             return;
         }
+        static NEXT_PICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if matches!(
+            &cmd,
+            AppCommand::SaveProvider(..)
+                | AppCommand::RemoveProvider(_)
+                | AppCommand::RemoveProviderModel { .. }
+                | AppCommand::AddProviderModel { .. }
+                | AppCommand::SaveChannelBudget { .. }
+        ) {
+            use crate::state_wave4::provider_save::{Outcome, Writes};
+            let tx = self.worker_tx.lock().ok().and_then(|tx| tx.clone());
+            let mut preview =
+                runtime_picks::previews(&cmd).then(|| self.pending_picks.lock().unwrap());
+            self.update_snapshot(|s| {
+                if Writes::admit_command(s, &cmd) {
+                    if !tx.is_some_and(|tx| tx.send(cmd.clone()).is_ok()) {
+                        Writes::finish(s, Outcome::Rejected);
+                    } else if let Some(queue) = preview.as_mut() {
+                        queue.push_back((NEXT_PICK.fetch_add(1, Ordering::Relaxed), false, cmd));
+                    }
+                }
+            });
+            return;
+        }
+        if matches!(
+            cmd,
+            AppCommand::SetDefaultProviderModel { .. } | AppCommand::UpdateModelRouting { .. }
+        ) {
+            self.update_snapshot(|s| s.edits.directory += 1);
+        }
         let pick = runtime_picks::previews(&cmd);
         if let Ok(guard) = self.worker_tx.lock()
             && let Some(tx) = guard.as_ref()
@@ -1813,7 +1857,7 @@ impl RuntimeBridge {
             if let Ok(mut queue) = self.pending_picks.lock()
                 && tx.send(cmd.clone()).is_ok()
             {
-                queue.push_back(cmd);
+                queue.push_back((NEXT_PICK.fetch_add(1, Ordering::Relaxed), false, cmd));
                 self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
                 return;
@@ -1857,14 +1901,30 @@ impl RuntimeBridge {
         let mut s = self.snapshot();
         receipts::present(&mut s);
         delivery::present(&mut s);
-        for pick in queue.iter() {
+        for (_, _, pick) in queue.iter() {
             runtime_picks::preview(&mut s, pick);
         }
         s
     }
 
+    fn claim_pick(&self) -> u64 {
+        let mut pending = self.pending_picks.lock().unwrap();
+        let Some((id, claimed, _)) = pending.iter_mut().find(|(_, claimed, _)| !*claimed) else {
+            return 0;
+        };
+        *claimed = true;
+        *id
+    }
+    #[cfg(test)]
     pub(crate) fn settle_pick(&self) {
-        self.pending_picks.lock().unwrap().pop_front();
+        let id = self.claim_pick();
+        self.finish_pick(id);
+    }
+    fn finish_pick(&self, id: u64) {
+        self.pending_picks
+            .lock()
+            .unwrap()
+            .retain(|(op, _, _)| *op != id);
         self.snapshot_version.fetch_add(1, Ordering::Release);
         self.ui_wake.notify_waiters();
     }
@@ -1886,6 +1946,12 @@ impl RuntimeBridge {
         let bridge = Self::new_isolated();
         let mut config = crate::updater::UpdaterConfig::from_compiled_defaults();
         config.auto_check_enabled = false;
+        if let ConnectionState::Connected { generation, .. } = rpc.state() {
+            bridge.update_snapshot(|s| {
+                s.generation = generation;
+                s.connected = true;
+            });
+        }
         let (tx, _) = crate::updater::bridge::start(bridge.clone(), Some(rpc), config);
         *bridge.worker_tx.lock().unwrap() = Some(tx);
         bridge
@@ -1982,6 +2048,15 @@ impl RuntimeBridge {
                         hydrate_sidecars(&rpc_bg, &bridge_bg, bots_snapshot).await;
                     });
 
+                    // One ordered consumer for preference intents. The event loop remains responsive.
+                    let (preference_tx,mut preference_rx)=tokio::sync::mpsc::unbounded_channel();
+                    let preference_bridge=bridge.clone();
+                    let preference_rpc=rpc.clone();
+                    tokio::spawn(async move{
+                        while let Some(cmd)=preference_rx.recv().await{
+                            Box::pin(crate::state_wave4::handle_wave4_worker_command(&preference_rpc,&preference_bridge,cmd)).await;
+                        }
+                    });
                     let mut leases = HashMap::<String, crate::rpc::editor::Lease>::new();
                     let failed=|cn:&str,en:&str|bridge.update_snapshot(|s|s.command_error=Some(if s.locale.starts_with("zh"){cn}else{en}.into()));
                     let echoes = Arc::new(Mutex::new(runtime_picks::Echoes::default()));
@@ -1992,6 +2067,7 @@ impl RuntimeBridge {
                             biased;
                             cmd = rx.recv() => {
                                 let mut pick=cmd.as_ref().is_some_and(runtime_picks::previews);
+                                let pick_id=if pick{bridge.claim_pick()}else{0};
                                 if pick {
                                     bridge.update_snapshot(|s| s.command_error = None);
                                 }
@@ -2338,6 +2414,7 @@ impl RuntimeBridge {
                                         hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
                                     }
                                     Some(AppCommand::SwitchConversationRuntime {
+                                        selection,
                                         workspace_id,
                                         conversation_id,
                                         binding,
@@ -2348,12 +2425,22 @@ impl RuntimeBridge {
                                         pick = false;
                                         tokio::spawn(async move {
                                             let scope=delivery::Scope::bot(&bridge_c.snapshot(),&workspace_id);let clean_binding = binding.sanitized_for_rpc();
+                                            let source=bridge_c.snapshot().edits.source;
+                                            if clean_binding.kind=="peer" && clean_binding.model.is_some() && selection.is_none(){
+                                                bridge_c.finish_pick(pick_id);
+                                                bridge_c.update_snapshot(|s|s.chat_error=Some((scope,if s.locale.starts_with("zh"){"这个模型已不可用，请重新选择。"}else{"This model is no longer available. Choose again."}.into())));
+                                                return;
+                                            }
                                             let deadline=std::time::Duration::from_secs(10);
                                             let reply=tokio::time::timeout(deadline,rpc_c.set_conversation_runtime(&SetConversationRuntimeRequest{
+                                                selection,
                                                 workspace_id:workspace_id.clone(),
                                                 conversation_id:conversation_id.clone(),
                                                 runtime_binding:clean_binding.clone(),
                                             })).await.unwrap_or_else(|_|Err(peer_core_rpc::LocalCoreError::Timeout{method:"project.conversation.setRuntime".into(),timeout:deadline}));
+                                            if !source.valid(&rpc_c,&bridge_c.snapshot()){
+                                                bridge_c.finish_pick(pick_id);return;
+                                            }
                                             match reply {
                                                 Ok(v) if v.ok => {
                                                     let actual = v
@@ -2370,10 +2457,10 @@ impl RuntimeBridge {
                                                         e.record(&workspace_id);
                                                     }
                                                     bridge_c.update_snapshot(|s|runtime_picks::bind(s,&workspace_id,conversation_id.as_deref(),&actual));
-                                                    bridge_c.settle_pick();
+                                                    bridge_c.finish_pick(pick_id);
                                                 }
                                                 other=>{
-                                                    bridge_c.settle_pick();
+                                                    bridge_c.finish_pick(pick_id);
                                                     bridge_c.update_snapshot(|s|{
                                                         let reason=match &other{
                                                             Ok(v)=>runtime_picks::rejection(v.code.as_deref().unwrap_or("SWITCH_REJECTED"),s.locale.starts_with("zh")),
@@ -3069,12 +3156,12 @@ impl RuntimeBridge {
                                             let _ = s.resource_windows.go_forward(&window_id);
                                         });
                                     }
+                                    Some(cmd @ (AppCommand::SavePreferencesAt{..}|AppCommand::SetLocale{..}|AppCommand::SetEmergencyStopHotkey(_)|AppCommand::SetSyncRuntimeQuotas(_)))=>{let _=preference_tx.send(cmd);}
                                     Some(AppCommand::SetTheme(mode)) => {
-                                        let api_mode = match mode {
-                                            FrostTheme::Paper => SettingsAppearanceMode::Light,
-                                            FrostTheme::Obsidian => SettingsAppearanceMode::Dark,
-                                        };
-                                        let _ = rpc.update_appearance_mode(api_mode).await;
+                                        let s=bridge.snapshot();
+                                        let mut edit=crate::state_wave4::edits::Intent::new(s.edits.source);
+                                        edit.push(&s.edits.revisions,"appearance.mode",serde_json::json!(if mode==FrostTheme::Paper{"light"}else{"dark"}));
+                                        let _=preference_tx.send(AppCommand::SavePreferencesAt{seq:s.appearance_seq,edit});
                                     }
                                     Some(AppCommand::Shutdown { shutdown_if_last }) => {
                                         let _ = if shutdown_if_last {rpc.shutdown(true).await}else{rpc.shutdown_if_idle().await};
@@ -3114,12 +3201,12 @@ impl RuntimeBridge {
                                             ))
                                             .await;
                                             if settle_after {
-                                                bridge_c.settle_pick();
+                                                bridge_c.finish_pick(pick_id);
                                             }
                                         });
                                     }
                                 }
-                                if pick{bridge.settle_pick();}
+                                if pick{bridge.finish_pick(pick_id);}
                             }
                             ev = events.recv() => {
                                 if !matches!(ev,Ok(LocalCoreEvent::Notification{..}))
@@ -4462,11 +4549,6 @@ async fn hydrate_single_projection_inner(
 }
 
 fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
-    let default_theme = match snap.settings.appearance.mode {
-        SettingsAppearanceMode::Dark => Some(FrostTheme::Obsidian),
-        SettingsAppearanceMode::Light => Some(FrostTheme::Paper),
-        SettingsAppearanceMode::System => None,
-    };
     bridge.update_snapshot(|s| {
         if snap.connection_generation.max(1) < s.generation {
             return;
@@ -4476,17 +4558,19 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
         s.generation = snap.connection_generation.max(1);
         s.server_version = snap.server_version;
         s.daemon_pid = snap.daemon_pid;
-        s.locale = snap.settings.effective_locale().to_owned();
-        crate::rpc::apply_settings_json(
-            &mut s.settings_state,
-            snap.settings.raw_json.as_ref(),
-            None,
-        );
-        if let Some(raw) = &snap.settings.raw_json {
-            layout::apply(s, raw);
+        if s.edits.preferences == 0 || s.edits.source.generation != s.generation {
+            s.locale = snap.settings.effective_locale().to_owned();
+            crate::rpc::apply_settings_json(
+                &mut s.settings_state,
+                snap.settings.raw_json.as_ref(),
+                None,
+            );
+            if let Some(raw) = &snap.settings.raw_json {
+                layout::apply(s, raw);
+            }
+            s.settings_state.locale = s.locale.clone();
+            s.settings_state.appearance_mode = snap.settings.appearance.mode;
         }
-        s.settings_state.locale = s.locale.clone();
-        s.settings_state.appearance_mode = snap.settings.appearance.mode;
         s.bots = snap.bots;
         groups::merge(s, snap.groups);
         s.workspace_count = snap.workspaces.len();
@@ -4495,11 +4579,6 @@ fn apply_bootstrap(bridge: &RuntimeBridge, snap: BootstrapSnapshot) {
         s.last_error = None;
         s.ready = true;
     });
-    if let Some(theme) = default_theme
-        && !bridge.is_embedded_capture()
-    {
-        bridge.send_ui_command(AppCommand::SetTheme(theme));
-    }
 }
 
 /// Builds a rich, realistic multi-Bot + active Matters + Group Chats dataset for

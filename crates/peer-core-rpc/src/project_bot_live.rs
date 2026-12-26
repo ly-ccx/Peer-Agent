@@ -304,6 +304,33 @@ fn conversation_runtime_error(error: peer_project_agent::ProjectError) -> Value 
     response
 }
 
+pub(crate) fn binding_guard(
+    ctx: &ServerContext,
+    params: &Value,
+    binding: &peer_protocol::runtime_harness::RuntimeBinding,
+) -> Result<Option<peer_store::ModelConfigTransaction>, &'static str> {
+    let Some(key) = binding
+        .model
+        .as_deref()
+        .filter(|_| binding.kind == peer_protocol::runtime_harness::RuntimeKind::Peer)
+    else {
+        return Ok(None);
+    };
+    let sel = serde_json::from_value::<peer_contract::params::ProviderSelection>(
+        params["selection"].clone(),
+    )
+    .map_err(|_| "CONDITIONAL_EDIT_REQUIRED")?;
+    peer_runtime::model_config::crud::binding_guard(
+        &ctx.config.data_home,
+        ctx.edit_scope,
+        &sel.group_id,
+        &sel.id,
+        &sel.expected,
+        key,
+    )
+    .map(Some)
+}
+
 pub fn handle_set_conversation_runtime(
     ctx: &ServerContext,
     params: Value,
@@ -331,11 +358,16 @@ pub fn handle_set_conversation_runtime(
     if let Err(code) = binding.validate() {
         return Ok(ok_fail(code));
     }
+    let guard = match binding_guard(ctx, &params, &binding) {
+        Ok(guard) => guard,
+        Err(code) => return Ok(ok_fail(code)),
+    };
     let result = ctx
         .project_host
         .host()
         .set_direct_thread_runtime(workspace_id, conversation_id, &binding)
         .unwrap_or_else(conversation_runtime_error);
+    drop(guard);
     if result["ok"] == true {
         let host = ctx.project_host.host();
         host.runner().reset_circuit_breaker_for(workspace_id);

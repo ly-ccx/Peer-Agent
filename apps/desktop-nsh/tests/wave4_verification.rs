@@ -35,10 +35,10 @@ use nsh_core::{
 };
 use peer_desktop_nsh::{
     rpc::{
-        AutomationRoutineItem, CapabilityWorkbenchTab, FullSettingsState, OAuthSessionPhase,
-        PeerRpcClient, QuotaChannelCard, QuotaHealth, QuotaWindowItem, RemoteAccessState,
-        SettingsSection, UpdateChannelPreference, build_client_config,
-        build_nsh_reverse_host_handler, build_redacted_diagnostics_json, sort_quota_channels,
+        AutomationRoutineItem, CapabilityWorkbenchTab, OAuthSessionPhase, PeerRpcClient,
+        QuotaChannelCard, QuotaHealth, QuotaWindowItem, RemoteAccessState, SettingsSection,
+        UpdateChannelPreference, build_client_config, build_nsh_reverse_host_handler,
+        build_redacted_diagnostics_json, sort_quota_channels,
     },
     state::{
         AppCommand, RuntimeSnapshot, ShellViewMode, apply_wave4_verification_fixture,
@@ -276,26 +276,27 @@ fn preferences_flush_on_navigation_and_save_on_change() {
             on_toggle_sync_quotas: Rc::new(|_| {}),
             on_set_theme: Rc::new(|_| {}),
             on_set_locale: Rc::new(|_| {}),
-            on_save_settings: Rc::new(move |next: FullSettingsState| {
-                snap.update(|s| s.settings_state = next);
+            on_save_settings: Rc::new(move |edit| {
+                assert!(!edit.keys().is_empty());
+                snap.update(|s| s.edits.confirmed = edit.operation);
                 c_save.fetch_add(1, Ordering::SeqCst);
             }),
             on_set_default_runtime: Rc::new(|_| {}),
             on_probe_runtime: Rc::new(|_| {}),
             on_install_runtime: Rc::new(|_, _, _| {}),
             on_release_runtime_pool: Rc::new(|| {}),
-            on_save_provider: Rc::new(|_| {}),
+            on_save_provider: Rc::new(|_, _| {}),
             on_remove_provider: Rc::new(|_| {}),
             on_test_provider: Rc::new(|_| {}),
             on_add_provider_model: Rc::new(|_, _, _| {}),
             on_remove_provider_model: Rc::new(|_, _| {}),
-            on_set_default_provider_model: Rc::new(|_, _| {}),
+            on_set_default_provider_model: Rc::new(|_, _, _, _| {}),
             on_fetch_provider_models: Rc::new(|_, _| {}),
             on_start_oauth: Rc::new(|_, _| {}),
             on_submit_oauth_code: Rc::new(|_, _| {}),
             on_cancel_oauth: Rc::new(|_| {}),
-            on_save_budget: Rc::new(|_, _, _, _| {}),
-            on_update_routing: Rc::new(|_, _| {}),
+            on_save_budget: Rc::new(|_, _, _, _, _| {}),
+            on_update_routing: Rc::new(|_, _, _| {}),
             on_toggle_computer_use: Rc::new(|_| {}),
             on_set_emergency_hotkey: Rc::new(|_| {}),
             on_trigger_emergency_stop: Rc::new(|| {}),

@@ -641,6 +641,8 @@ pub struct ProjectMemorySetSwitchesParams {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectProfileUpdateParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<ProviderSelection>,
     pub workspace_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -1300,4 +1302,56 @@ fn polymorphic_shapes() {
             "AppearancePreference {raw}"
         );
     }
+}
+
+/// Absence from the change list means untouched. Reset removes a stored leaf;
+/// Set(Reset) is the explicit JSON null supported by appearance and shortcuts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "action",
+    content = "value",
+    rename_all = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PreferenceAction {
+    Set(AppearancePreference),
+    Reset,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreferenceChange {
+    pub field: String,
+    pub expected: String,
+    pub change: PreferenceAction,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyPreferencesParams {
+    pub operation: String,
+    pub changes: Vec<PreferenceChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderSelection {
+    pub id: String,
+    pub group_id: String,
+    pub expected: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderChanges {
+    pub selection: ProviderSelection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoutingChanges {
+    pub expected: String,
+    pub patch: ModelRoutingUpdateParams,
 }

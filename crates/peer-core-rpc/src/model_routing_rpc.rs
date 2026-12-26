@@ -4,7 +4,7 @@
 use crate::{
     protocol::RpcError,
     server::ServerContext,
-    settings_rpc::{read_settings, update_settings_and_notify},
+    settings_rpc::{broadcast_settings_changed, read_settings},
 };
 use chrono::{DateTime, Local, TimeZone, Utc};
 use peer_protocol::{
@@ -1413,9 +1413,14 @@ fn validate_target(
     if peer && mid.is_empty() {
         return Err(RpcError::invalid_params("INVALID_MODEL_ROUTING"));
     }
+    if !peer {
+        return Err(RpcError::invalid_request("MODEL_SOURCE_UNVERIFIABLE"));
+    }
     let provider = if peer {
         providers.iter().find(|p| {
-            p.get("id").and_then(Value::as_str) == Some(mid.as_str()) && is_routable_provider(p)
+            p.get("id").and_then(Value::as_str) == Some(mid.as_str())
+                && p["enabled"] != false
+                && p["model"].as_str().is_some_and(|m| !m.trim().is_empty())
         })
     } else {
         None
@@ -1445,8 +1450,7 @@ fn validate_target(
     }
     let model = if peer { provider } else { ext_model };
     let Some(model) = model else {
-        // Stale references are kept for recovery.
-        return Ok(());
+        return Err(RpcError::invalid_params("MODEL_TARGET_CHANGED"));
     };
     if vision && model.get("supportsVision") != Some(&Value::Bool(true)) {
         return Err(RpcError::invalid_params("INVALID_MODEL_ROUTING"));
@@ -1516,10 +1520,8 @@ fn read_today_role_spend(data_home: &Path) -> HashMap<String, f64> {
 
 pub(crate) async fn handle_get(ctx: &ServerContext) -> Result<Value, RpcError> {
     let home = ctx.config.data_home.clone();
-    let providers = crate::classic_llm::handle_providers_list(ctx)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let providers = peer_runtime::model_config::crud::list_providers(&ctx.config.data_home)
+        .map_err(|_| RpcError::internal_error("MODEL_CONFIG_UNAVAILABLE"))?;
     let runtimes = read_routing_runtime_directory(ctx);
     let settings = tokio::task::spawn_blocking(move || read_settings(&home))
         .await
@@ -1531,23 +1533,85 @@ pub(crate) async fn handle_get(ctx: &ServerContext) -> Result<Value, RpcError> {
     ))
 }
 
+fn routing_stamp(ctx: &ServerContext, revision: &str, raw: &Map<String, Value>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut value = json!([
+        revision,
+        raw.contains_key("modelRouting"),
+        raw.get("modelRouting")
+    ]);
+    value.sort_all_objects();
+    format!(
+        "{:x}",
+        Sha256::new()
+            .chain_update(ctx.edit_scope.as_bytes())
+            .chain_update(value.to_string())
+            .finalize()
+    )
+}
+pub(crate) fn edit_revision(ctx: &ServerContext, revision: &str) -> Result<String, RpcError> {
+    let raw = crate::settings_rpc::edits::document(&ctx.config.data_home)?;
+    Ok(routing_stamp(ctx, revision, &raw))
+}
+pub(crate) async fn handle_apply(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let input: peer_contract::params::RoutingChanges = serde_json::from_value(params)
+        .map_err(|_| RpcError::invalid_params("INVALID_MODEL_ROUTING"))?;
+    let partial = serde_json::to_value(input.patch)
+        .map_err(|_| RpcError::invalid_params("INVALID_MODEL_ROUTING"))?;
+    update(ctx, partial, Some(input.expected)).await
+}
 pub(crate) async fn handle_update(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    update(ctx, params, None).await
+}
+async fn update(
+    ctx: &ServerContext,
+    params: Value,
+    expected: Option<String>,
+) -> Result<Value, RpcError> {
     let partial = params
         .get("partial")
         .and_then(Value::as_object)
         .or_else(|| params.as_object())
         .cloned()
-        .unwrap_or_default();
-    let providers = crate::classic_llm::handle_providers_list(ctx)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+        .ok_or_else(|| RpcError::invalid_params("INVALID_MODEL_ROUTING"))?;
+    if expected.is_none()
+        && ["newBotDefaults", "tiers", "roles"]
+            .iter()
+            .any(|k| partial.contains_key(*k))
+    {
+        return Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED"));
+    }
     let runtimes = read_routing_runtime_directory(ctx);
-    let home = ctx.config.data_home.clone();
-    let settings = tokio::task::spawn_blocking(move || read_settings(&home))
-        .await
-        .map_err(|_| RpcError::internal_error("model_routing.update read failed"))??;
+    let (description, change) = commit_routing(ctx, partial, expected.as_deref(), runtimes)?;
+    if let Some((update, next)) = change {
+        broadcast_settings_changed(ctx, update, &next).await;
+    }
+    Ok(description)
+}
 
+type RoutingCommit = (Value, Option<(Map<String, Value>, Value)>);
+fn commit_routing(
+    ctx: &ServerContext,
+    partial: Map<String, Value>,
+    expected: Option<&str>,
+    runtimes: Vec<Value>,
+) -> Result<RoutingCommit, RpcError> {
+    // Model before settings, both zero-wait. Neither lock crosses an await,
+    // a notification or discovery. Only the settings file is replaced.
+    let home = &ctx.config.data_home;
+    let model = peer_store::ModelConfigStore::new(home)
+        .begin(std::time::Duration::ZERO, None)
+        .map_err(|e| RpcError::internal_error(e.code()))?;
+    let lock = peer_store::DirectoryLock::acquire_settings(home, std::time::Duration::ZERO)
+        .map_err(|e| RpcError::internal_error(e.code()))?;
+    let mut settings = crate::settings_rpc::edits::document(home)?;
+    if expected
+        .is_some_and(|e| e != routing_stamp(ctx, &model.snapshot().source_revision, &settings))
+    {
+        return Err(RpcError::invalid_request("MODEL_TARGET_CHANGED"));
+    }
+    let providers = peer_runtime::model_config::crud::list_providers(home)
+        .map_err(|_| RpcError::internal_error("MODEL_CONFIG_UNAVAILABLE"))?;
     let current = settings
         .get("modelRouting")
         .and_then(Value::as_object)
@@ -1559,7 +1623,30 @@ pub(crate) async fn handle_update(ctx: &ServerContext, params: Value) -> Result<
         let seed: peer_protocol::model_routing::NewBotDefaults =
             serde_json::from_value(raw.clone())
                 .map_err(|_| RpcError::invalid_params("INVALID_MODEL_ROUTING"))?;
-        for target in seed.primary_target.iter().chain(&seed.fallback_targets) {
+        let previous = current
+            .get("newBotDefaults")
+            .cloned()
+            .map(serde_json::from_value::<peer_protocol::model_routing::NewBotDefaults>)
+            .transpose()
+            .map_err(|_| RpcError::invalid_params("INVALID_MODEL_ROUTING"))?
+            .unwrap_or_default();
+        if seed.primary_target.is_none() && !seed.fallback_targets.is_empty() {
+            return Err(RpcError::invalid_params("INVALID_MODEL_ROUTING"));
+        }
+        for (target, prior) in seed
+            .primary_target
+            .iter()
+            .map(|t| (t, previous.primary_target.as_ref()))
+            .chain(
+                seed.fallback_targets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (t, previous.fallback_targets.get(i))),
+            )
+        {
+            if Some(target) == prior {
+                continue;
+            }
             let value = json!(target);
             if normalize_routing_target(&value).is_none() {
                 return Err(RpcError::invalid_params("INVALID_MODEL_ROUTING"));
@@ -1717,7 +1804,7 @@ pub(crate) async fn handle_update(ctx: &ServerContext, params: Value) -> Result<
                         p.get("id").and_then(Value::as_str) == Some(id.as_str())
                             && is_routable_provider(p)
                     }) else {
-                        continue;
+                        return Err(RpcError::invalid_params("MODEL_TARGET_CHANGED"));
                     };
                     if let Some(eff) = b_obj.get("reasoningEffort").and_then(Value::as_str)
                         && !model_reasoning_levels(prov).iter().any(|l| l == eff)
@@ -1743,6 +1830,17 @@ pub(crate) async fn handle_update(ctx: &ServerContext, params: Value) -> Result<
             let Some(s_obj) = setting.as_object() else {
                 return Err(RpcError::invalid_params("INVALID_MODEL_ROUTING"));
             };
+            if s_obj.get("mode").and_then(Value::as_str) == Some("fixed")
+                && s_obj.get("target").is_none_or(Value::is_null)
+            {
+                let id = text(s_obj.get("modelProviderId"));
+                if !providers
+                    .iter()
+                    .any(|p| p["id"] == id && is_routable_provider(p))
+                {
+                    return Err(RpcError::invalid_params("MODEL_TARGET_CHANGED"));
+                }
+            }
             if s_obj.get("mode").and_then(Value::as_str) == Some("fixed")
                 && let Some(target) = s_obj.get("target")
                 && !target.is_null()
@@ -1795,23 +1893,31 @@ pub(crate) async fn handle_update(ctx: &ServerContext, params: Value) -> Result<
 
     let next_val = Value::Object(next);
     let current_val = Value::Object(current);
-    if next_val != current_val {
+    let change = if next_val != current_val {
         let mut update_map = Map::new();
         update_map.insert("modelRouting".into(), next_val.clone());
-        let _ = update_settings_and_notify(ctx, update_map).await?;
-    }
-    Ok(describe_model_routing(
-        Some(&next_val),
-        &providers,
-        &runtimes,
+        settings.insert("modelRouting".into(), next_val.clone());
+        let doc = Value::Object(settings);
+        crate::settings_rpc::write_settings_locked(
+            &lock,
+            &crate::settings_rpc::settings_path(home),
+            &doc,
+        )?;
+        Some((update_map, doc))
+    } else {
+        None
+    };
+    drop(lock);
+    drop(model);
+    Ok((
+        describe_model_routing(Some(&next_val), &providers, &runtimes),
+        change,
     ))
 }
 
 pub(crate) async fn handle_preview(ctx: &ServerContext) -> Result<Value, RpcError> {
-    let providers = crate::classic_llm::handle_providers_list(ctx)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let providers = peer_runtime::model_config::crud::list_providers(&ctx.config.data_home)
+        .map_err(|_| RpcError::internal_error("MODEL_CONFIG_UNAVAILABLE"))?;
     let runtimes = read_routing_runtime_directory(ctx);
     let home = ctx.config.data_home.clone();
     let (settings, spent_by_role) = tokio::task::spawn_blocking(move || {
@@ -2346,8 +2452,8 @@ pub(crate) fn validate_profile_model_policy_against_providers(
     let Some(obj) = policy.as_object() else {
         return Err("INVALID_MODEL_POLICY");
     };
-    let raw_providers =
-        peer_runtime::model_config::crud::list_providers(data_home).unwrap_or_default();
+    let raw_providers = peer_runtime::model_config::crud::list_providers(data_home)
+        .map_err(|_| "MODEL_CONFIG_UNAVAILABLE")?;
     let enabled_providers: Vec<&Value> = raw_providers
         .iter()
         .filter(|m| m.get("enabled") != Some(&Value::Bool(false)))
@@ -2372,7 +2478,6 @@ pub(crate) fn validate_profile_model_policy_against_providers(
             .and_then(|s| s.get("modelProviderIds"));
         let unchanged = same_json(Some(ids_val), current_ids);
         if !unchanged
-            && !allowed_ids.is_empty()
             && arr
                 .iter()
                 .any(|v| v.as_str().is_none_or(|id| !allowed_ids.contains(id)))
@@ -2391,7 +2496,7 @@ pub(crate) fn validate_profile_model_policy_against_providers(
                 .and_then(|o| o.get(role));
             let unchanged = same_json(Some(setting_val), current_setting);
             let mode = setting.get("mode").and_then(Value::as_str).unwrap_or("");
-            if !unchanged && !allowed_ids.is_empty() {
+            if !unchanged {
                 match mode {
                     "fixed" => {
                         let pid = setting

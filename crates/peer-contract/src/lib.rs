@@ -38,6 +38,7 @@ pub fn decode_notification<N: NotificationSpec>(
     serde_json::from_value(params)
 }
 pub mod browser;
+pub mod directory;
 pub mod driver_ir;
 pub mod errors;
 pub mod events;

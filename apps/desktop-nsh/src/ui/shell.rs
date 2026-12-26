@@ -378,11 +378,12 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let snapshot = signal(initial);
     let columns = super::columns::Columns::new(fields.column_widths);
     provide_context(columns);
-    provide_context(super::shell_wave4::SurfaceState(snapshot));
+    provide_context(super::shell_wave4::SurfaceState(fields.live));
     let dispatch_bridge = bridge.clone();
     provide_context(super::shell_wave4::SettingsDispatch(Rc::new(move |cmd| {
         dispatch_bridge.send_worker_command(cmd)
     })));
+    let display_profile = computed(move || snapshot.with(|s| s.edits.source.client));
     let display_locale = computed(move || snapshot.with(|s| s.locale.clone()));
     let view_mode = signal(props.initial_view_mode);
     let selection = signal(initial_sel);
@@ -794,7 +795,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let last_wake = signal(0u32);
     let web_ref = element_ref();
 
-    super::appearance::mount(theme, snapshot, props.subscribe_bridge && !embedded);
+    super::appearance::mount(theme, fields.live, props.subscribe_bridge && !embedded);
 
     // Keep Airspace occlusion coordinator in lockstep with shell-level overlays.
     effect(move || {
@@ -1669,13 +1670,13 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let glass_opacity = signal(snapshot.with_untracked(|s| s.settings_state.glass_opacity));
     effect(move || {
         if view_mode.get() != ShellViewMode::SettingsCenter {
-            ambient.prefs.set(snapshot.with(|s| {
+            ambient.prefs.set(fields.live.with(|s| {
                 (
                     s.settings_state.chat_ambient_style,
                     s.settings_state.chat_ambient_flow,
                 )
             }));
-            glass_opacity.set(snapshot.with(|s| s.settings_state.glass_opacity));
+            glass_opacity.set(fields.live.with(|s| s.settings_state.glass_opacity));
         }
     });
     let center_bridge = bridge.clone();
@@ -1854,7 +1855,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         // background matter updates, decisions, approvals, and resizes never tear them down.
         .child(when(
             move || boot.ready.get(),
-            move || {
+            move || nsh_core::element::untracked(|| {
                 super::runtime_fields::SHELL_FRAME_MOUNT_COUNT
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(test)]
@@ -2274,6 +2275,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                             .flex_col()
                             .child(dynamic(move || {
                                 let _ = display_locale.get();
+                                let _ = display_profile.get();
                                 let cbs = build_settings_center_callbacks(
                                     theme,
                                     snapshot,
@@ -2282,7 +2284,9 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     archive_expanded,
                                     settings_bridge_layer.clone(),
                                 );
-                                settings_motion.bind(settings_center_view(
+                                // Only a locale or profile switch may replace the editor owner.
+                                // Palette reads in descendant constructors must not subscribe it.
+                                nsh_core::element::untracked(||settings_motion.bind(settings_center_view(
                                     theme,
                                     glass_opacity,
                                     snapshot,
@@ -2292,7 +2296,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     airspace,
                                     webview_available_override,
                                     cbs,
-                                ))
+                                )))
                             }))
                             .into_element()
                     },
@@ -2495,7 +2499,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     .child(onboarding_layer)
                     .child(alt_mode_layer)
                     .into_element()
-            },
+            }),
         ))
         .child(super::shell_wave4::usage_overlay(
             theme,
@@ -3089,8 +3093,9 @@ fn center_paper_card(
                         turn_id,
                     });
                 }),
-                on_switch_runtime: Rc::new(move |binding: RuntimeBinding| {
+                on_switch_runtime: Rc::new(move |binding: RuntimeBinding, selection| {
                     b_rt.send_worker_command(AppCommand::SwitchConversationRuntime {
+                        selection,
                         workspace_id: ws_rt.clone(),
                         conversation_id: fields
                             .live

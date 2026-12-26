@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 const desktop = "apps/desktop-nsh/src";
 const core = "crates/peer-core-rpc/src";
 const contract = "crates/peer-contract/src";
+const protocol = "crates/peer-protocol/src";
 const read = (path) => readFileSync(path, "utf8");
 const registry = contract + "/registry.rs";
 const source = read(registry);
@@ -32,7 +33,7 @@ const ui = sources(desktop);
 const server = sources(core);
 const rpcs = entries.filter((m) => m[4].includes("=>"));
 const notices = entries.filter((m) => !m[4].includes("=>"));
-assert.equal(rpcs.length, 191, "unexpected RPC inventory");
+assert.equal(rpcs.length, 199, "unexpected RPC inventory");
 assert.equal(notices.length, 48, "unexpected notification inventory");
 assert(!/\bReceipt\b/.test(source), "generic Receipt response");
 
@@ -62,14 +63,35 @@ for (const [path, text] of server) {
   }
 }
 
+// Preserve byte positions for checking real match arms. In particular, a
+// string, comment or test body must not stand in for a production call.
+function rustCode(text) {
+  return text.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|\br(#+)"[\s\S]*?"\1|"(?:\\[\s\S]|[^"\\])*"|'(?:\\.|[^'\\\n])'/g,
+    literal => literal.replace(/[^\n]/g, " "));
+}
+
+function production(text) {
+  const code = rustCode(text);
+  const tests = /#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:tokio::)?test)\s*\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:mod|fn|impl|struct|enum)\b[^{;]*\{/g;
+  let next, result = "", start = 0;
+  while ((next = tests.exec(code))) {
+    let depth = 1, end = tests.lastIndex;
+    while (depth && end < code.length) {
+      if (code[end] === "{") depth++;
+      if (code[end] === "}") depth--;
+      end++;
+    }
+    result += code.slice(start, next.index) + " ".repeat(end - next.index);
+    start = tests.lastIndex = end;
+  }
+  return result + code.slice(start);
+}
+
 function typedSites(files, operation, methods) {
   const sites = new Map(methods.map((m) => [m[1], new Set()]));
   const pattern = new RegExp("\\b(?:" + operation + ")\\s*::\\s*<\\s*(?:peer_contract::registry::)?(\\w+)\\s*,?\\s*>\\s*\\(", "g");
   for (const [path, text] of files) {
-    // Inline test calls must not satisfy the production inventory. An external
-    // "mod tests;" declaration does not end a production source file.
-    const production = text.split(/#\[cfg\(test\)\]\s*mod tests\s*\{/)[0];
-    for (const [, marker] of production.matchAll(pattern)) {
+    for (const [, marker] of production(text).matchAll(pattern)) {
       if (marker === "E" && path === "rpc/mod.rs" && text.includes("self.call::<E>(&request)")) continue;
       assert(sites.has(marker), "unregistered typed site " + path + " " + marker);
       sites.get(marker).add(path);
@@ -80,16 +102,83 @@ function typedSites(files, operation, methods) {
   }
   return sites;
 }
-const calls = typedSites(ui, "call|call_control|checked_request|edit_request", rpcs);
+
+// ADR 182 mixed versions. Remove each row with its registry entry and
+// server route when support for the corresponding legacy client ends.
+// A read may only project the stored file. A write cannot express both
+// the original menu and the operation, so its only allowed route is denial.
+const compatibility = new Map([
+  ["ClassicLlmProvidersList", ["CLASSIC_LLM_PROVIDERS_LIST", "list", "handle_providers_list"]],
+  ["ClassicLlmProvidersGroups", ["CLASSIC_LLM_PROVIDERS_GROUPS", "groups", "handle_providers_groups"]],
+  ["ClassicLlmProvidersAdd", ["CLASSIC_LLM_PROVIDERS_ADD", "add"]], // no new-target proof
+  ["ClassicLlmProvidersAddModel", ["CLASSIC_LLM_PROVIDERS_ADD_MODEL", "add_model"]], // no member set
+  ["ProviderApply", ["PROVIDER_APPLY", "applyChanges"]], // no successor condition
+  ["ClassicLlmProvidersRemove", ["CLASSIC_LLM_PROVIDERS_REMOVE", "remove"]], // bare row ID
+  ["ClassicLlmProvidersRemoveGroup", ["CLASSIC_LLM_PROVIDERS_REMOVE_GROUP", "remove_group"]], // bare group ID
+  ["ClassicLlmProvidersSetDefault", ["CLASSIC_LLM_PROVIDERS_SET_DEFAULT", "set_default"]], // use ProviderSelect
+  ["ClassicLlmProvidersUpdate", ["CLASSIC_LLM_PROVIDERS_UPDATE", "update"]], // dynamic patch
+]);
+const pinnedMethods = new Map([
+  ["ReadDirectory", ["READ_DIRECTORY", "readDirectory", "rpc/directory.rs", /\brpc\s*\.inner\(\)\s*\.read_directory\(generation\)\s*\.await\b/]],
+  ["MutateDirectory", ["MUTATE_DIRECTORY", "mutateDirectory", "state_wave4/provider_save.rs", /\brpc\s*\.inner\(\)\s*\.mutate_directory\(generation,\s*&request,\s*Default::default\(\)\)\s*\.await\b/]],
+]);
+const registration = (marker, constant, suffix) => {
+  const entry = rpcs.find(r => r[1] === marker);
+  assert(entry && entry[2] === constant && entry[3] === "classic.llm.providers." + suffix,
+    "missing or changed registration " + marker);
+  return entry;
+};
+const directory = [...pinnedMethods].map(([marker, [constant, suffix]]) => registration(marker, constant, suffix));
+const desktopCode = new Map(ui.map(([file, text]) => [file, production(text)]));
+const routes = read(core + "/classic_compat/routes.rs");
+const routesCode = production(routes);
+const arm = /((?:peer_contract::registry::[A-Z_]+(?:\s*\|)+\s*)*peer_contract::registry::[A-Z_]+)\s*=>\s*\{([^{}]*)\}/g;
+const arms = [...routesCode.matchAll(arm)];
+const productionUi = [...desktopCode.values()].join("\n");
+for (const [marker, [constant, suffix, handler]] of compatibility) {
+  registration(marker, constant, suffix);
+  const token = new RegExp("\\b" + constant + "\\b");
+  assert(!token.test(productionUi) && !new RegExp("\\b" + marker + "\\b").test(productionUi),
+    "retired production call " + marker);
+  const matched = arms.filter(m => token.test(m[1]));
+  assert.equal(matched.length, 1, "missing compatibility route " + marker);
+  const match = matched[0];
+  const body = routes.slice(match.index, match.index + match[0].length).split("=>").at(-1).replace(/\s/g, "");
+  const expected = handler ? "{ready_rpc(classic_llm::" + handler + "(self))}"
+    : '{ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))}';
+  assert.equal(body, expected, "wrong compatibility route " + marker);
+}
+assert(/#\[cfg\(test\)\]\s*mod legacy_tests;/.test(read(desktop + "/rpc/mod.rs")), "legacy test module must be isolated");
+const calls = typedSites(ui, "call|call_control|checked_request|edit_request",
+  rpcs.filter(m => !compatibility.has(m[1]) && !pinnedMethods.has(m[1])));
+const pinned = typedSites(server.filter(([p]) => p === "local_client/directory.rs"), "directory_request", directory);
+for (const [marker, [, , file, pattern]] of pinnedMethods) {
+  assert(pattern.test(desktopCode.get(file)), "missing pinned consumer " + marker);
+  calls.set(marker, new Set([file, ...pinned.get(marker)]));
+}
+const wire = production(read(protocol + "/directory.rs"));
+const adapter = production(read(core + "/local_client/directory.rs"));
+assert(/matches!\(method, READ_DIRECTORY \| MUTATE_DIRECTORY\)/.test(wire)
+  && /READ_DIRECTORY =>/.test(wire) && /MUTATE_DIRECTORY =>/.test(wire), "missing directory protocol route");
+assert(/generation != conn\.generation/.test(adapter) && /send_request_on_connection\(\s*&self\.inner,\s*&conn,\s*E::METHOD,/.test(adapter)
+  && /active_connection\(&self\.inner\)\?\.generation != generation/.test(adapter), "missing pinned directory transport");
+const dispatch = production(read(core + "/server.rs"));
+const service = production(read(core + "/server/directory.rs"));
+assert(/return self\.dispatch_classic_llm_rpc\(method, params\)/.test(dispatch), "missing classic dispatch");
+assert(/return self\.dispatch_directory_rpc\(method, params, cancel, deadline\)/.test(dispatch)
+  && /self\.directory_rpc\(method, params, &cancel, deadline\)\.await/.test(routesCode)
+  && /service\.read\(&caller\)/.test(service) && /service\.mutate\(&caller, &req\)/.test(service)
+  && /peer_protocol::directory::handles\(method\)/.test(service), "missing directory Core dispatch");
+assert.equal(calls.size + compatibility.size, rpcs.length, "unclassified registration");
 const emissions = typedSites(server, "emit|emit_caller", notices);
 const decodes = typedSites(ui, "decode_notification", notices);
-console.log("NSH typed RPC " + calls.size + "/191, Receipt 0");
+console.log("NSH and local client typed RPC " + calls.size + "/199, server compatibility " + compatibility.size + ", Receipt 0");
 console.log("Core typed emit " + emissions.size + "/48, NSH typed decode " + decodes.size + "/48");
 if (process.argv.includes("--inventory")) {
   console.log("\n| 方法 | 契约 | 关联类型 | 调用或发射 | 接收 |\n|---|---|---|---|---|");
   for (const [, marker, , method, types] of entries) {
-    console.log("| " + [method, marker, "\x60" + types + "\x60", [...(calls.get(marker) ?? emissions.get(marker))].join(", "),
-      decodes.has(marker) ? [...decodes.get(marker)].join(", ") : "NSH E::Response"].join(" | ") + " |");
+    console.log("| " + [method, marker, "\x60" + types + "\x60", [...(calls.get(marker) ?? emissions.get(marker) ?? ["server compatibility"])].join(", "),
+      compatibility.has(marker) ? (compatibility.get(marker)[2] ?? "CONDITIONAL_EDIT_REQUIRED") : decodes.has(marker) ? [...decodes.get(marker)].join(", ") : "NSH E::Response"].join(" | ") + " |");
   }
 }
 
@@ -119,7 +208,7 @@ assert.equal(open.size, 0, "stale open field exceptions");
 const values = readdirSync(desktop + "/rpc", { recursive: true })
   .filter((p) => p.endsWith(".rs"))
   .reduce((n, p) => n + (read(desktop + "/rpc/" + p).match(/\bValue\b/g)?.length ?? 0), 0);
-assert(values <= 18, "NSH RPC Value count rose to " + values);
+assert(values <= 16, "NSH RPC Value count rose to " + values);
 console.log("NSH RPC Value references " + values);
 
 if (process.env.NODE_TEST_CONTEXT) {
@@ -127,7 +216,7 @@ if (process.env.NODE_TEST_CONTEXT) {
     test(name, () => {
       const dir = mkdtempSync(join(tmpdir(), "peer-contract-"));
       try {
-        for (const root of [contract, desktop, core]) cpSync(root, join(dir, root), { recursive: true });
+        for (const root of [contract, desktop, core, protocol]) cpSync(root, join(dir, root), { recursive: true });
         const original = read(file);
         const changed = mutate(original);
         assert.notEqual(original, changed);
@@ -142,6 +231,17 @@ if (process.env.NODE_TEST_CONTEXT) {
       }
     });
   }
+  rejects("unclassified orphan", desktop + "/rpc/mod.rs", s => s.replaceAll("call::<peer_contract::registry::ClassicLlmProvidersTest>", "missing::<peer_contract::registry::ClassicLlmProvidersTest>"), /orphan registration ClassicLlmProvidersTest/);
+  rejects("duplicate registration", registry, s => s + "\n" + s.match(/^ProviderApply .*;/m)[0], /duplicate contract/);
+  rejects("retired write returns", desktop + "/rpc/mod.rs", s => s + "\nfn old() { self.call::<ProviderApply>(&params); }", /retired production call ProviderApply/);
+  rejects("lost old read route", core + "/classic_compat/routes.rs", s => s.replace("CLASSIC_LLM_PROVIDERS_LIST =>", "GONE =>"), /missing compatibility route ClassicLlmProvidersList/);
+  rejects("lost old write denial", core + "/classic_compat/routes.rs", s => s.replace("CONDITIONAL_EDIT_REQUIRED", "OK"), /wrong compatibility route/);
+  rejects("missing protocol dispatch", protocol + "/directory.rs", s => s.replace("READ_DIRECTORY | MUTATE_DIRECTORY", "READ_DIRECTORY"), /missing directory protocol route/);
+  rejects("missing generation check", core + "/local_client/directory.rs", s => s.replace("generation != conn.generation", "false"), /missing pinned directory transport/);
+  rejects("lost new Core dispatch", core + "/server/directory.rs", s => s.replace("service.mutate(&caller", "service.other(&caller"), /missing directory Core dispatch/);
+  rejects("missing real read consumer", desktop + "/rpc/directory.rs", s => s.replace(".read_directory(generation)", ".other(generation)") + '\nconst FAKE: &str = "rpc.inner().read_directory(generation).await";', /missing pinned consumer ReadDirectory/);
+  rejects("missing real write consumer", desktop + "/state_wave4/provider_save.rs", s => s.replace(".mutate_directory(generation", ".other(generation") + "\n#[cfg(test)] mod fake { fn write(){rpc.inner().mutate_directory(generation, &request, Default::default()).await;} }", /missing pinned consumer MutateDirectory/);
+  rejects("missing pinned directory call", core + "/local_client/directory.rs", s => s.replace("directory_request::<MutateDirectory>", "missing::<MutateDirectory>"), /orphan registration MutateDirectory/);
   rejects("generic response", registry, s => s.replace("=> Vec<ConversationMeta>;", "=> Receipt;"), /generic Receipt response/);
   rejects("untyped emit", core + "/server.rs", s => "peer.notify(peer_contract::registry::BUS_EVENT, json!({}));\n" + s, /Unregistered call or emission/);
   rejects("raw JSON envelope", core + "/server.rs", s => 'writer.send_value(&json!({"method":peer_contract::registry::BUS_EVENT,"params":{}}));\n' + s, /raw method constant/);

@@ -1,3 +1,4 @@
+mod directory;
 use crate::{
     classic::ModelLoader,
     classic_conversations,
@@ -98,7 +99,7 @@ mod probe_receipt_tests {
         )
         .expect("engine");
         let ctx = engine.context_for_client(1);
-        let fut = ctx.handle_request(peer_contract::registry::CORE_PING, Value::Null);
+        let fut = ctx.handle_request(peer_contract::registry::CORE_PING, Value::Null, None);
         let sz = future_size(&fut);
         assert!(
             sz <= 4_096,
@@ -974,6 +975,7 @@ impl LocalBackgroundSpawner {
 }
 
 pub struct CoreEngine {
+    directory: directory::Directory,
     admission: Arc<Mutex<bool>>,
     pub config: CoreServerConfig,
     pub started_at: Instant,
@@ -1124,6 +1126,7 @@ impl CoreEngine {
             &config.data_home,
         ));
         let engine = Arc::new(Self {
+            directory: Default::default(),
             config,
             started_at: Instant::now(),
             hub,
@@ -1272,6 +1275,7 @@ impl CoreEngine {
             config: self.config.clone(),
             started_at: self.started_at,
             engine: Arc::clone(self),
+            edit_scope: uuid::Uuid::new_v4(),
             client_id,
             browser_discovery_stop: self.shutdown.child_token(),
             computer_use_disconnect: self.shutdown.child_token(),
@@ -1355,6 +1359,7 @@ pub struct ServerContext {
     pub started_at: Instant,
     engine: Arc<CoreEngine>,
     client_id: u64,
+    pub(crate) edit_scope: uuid::Uuid,
     pub(crate) browser_discovery_stop: CancellationToken,
     computer_use_disconnect: CancellationToken,
     pub peer: RpcPeer,
@@ -1648,6 +1653,7 @@ impl ServerContext {
         self: &Arc<Self>,
         method: &str,
         params: Value,
+        directory: Option<(CancellationToken, Instant)>,
     ) -> Result<Value, RpcError> {
         if self.engine.daemon_meta.is_some()
             && self.engine.hub.is_client_initialized(self.client_id)
@@ -1657,16 +1663,29 @@ impl ServerContext {
             }
             self.engine.recovery.admit(method, &params).await?;
         }
-        self.dispatch_request(method, params).await
+        self.dispatch_request(method, params, directory).await
     }
 
     #[inline(never)]
-    fn dispatch_request<'a>(self: &'a Arc<Self>, method: &'a str, params: Value) -> RpcFuture<'a> {
+    fn dispatch_request<'a>(
+        self: &'a Arc<Self>,
+        method: &'a str,
+        params: Value,
+        directory: Option<(CancellationToken, Instant)>,
+    ) -> RpcFuture<'a> {
         if self.engine.is_draining() {
             return ready_rpc(Err(RpcError::shutting_down()));
         }
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return ready_rpc(Err(RpcError::not_initialized()));
+        }
+        if directory::handles(method) {
+            let Some((cancel, deadline)) = directory else {
+                return ready_rpc(Err(RpcError::invalid_request(
+                    "DIRECTORY_CONNECTION_REQUIRED",
+                )));
+            };
+            return self.dispatch_directory_rpc(method, params, cancel, deadline);
         }
         if crate::computer_use_rpc::ComputerUseService::handles(method) {
             return Box::pin(self.handle_computer_use_request(method, params));
@@ -2242,6 +2261,12 @@ impl ServerContext {
             peer_contract::registry::SETTINGS_GET => {
                 Box::pin(crate::settings_rpc::handle_settings_get(self))
             }
+            peer_contract::registry::READ_PREFERENCES => {
+                Box::pin(crate::settings_rpc::edits::read(self))
+            }
+            peer_contract::registry::APPLY_PREFERENCES => {
+                Box::pin(crate::settings_rpc::edits::apply(self, params))
+            }
             peer_contract::registry::SETTINGS_UPDATE => {
                 Box::pin(crate::settings_rpc::handle_settings_update(self, params))
             }
@@ -2278,6 +2303,9 @@ impl ServerContext {
             "pending_task.clear" => Box::pin(crate::settings_rpc::handle_pending_task_clear(self)),
             peer_contract::registry::MODEL_ROUTING_GET => {
                 Box::pin(crate::model_routing_rpc::handle_get(self))
+            }
+            peer_contract::registry::ROUTING_APPLY => {
+                Box::pin(crate::model_routing_rpc::handle_apply(self, params))
             }
             peer_contract::registry::MODEL_ROUTING_UPDATE => {
                 Box::pin(crate::model_routing_rpc::handle_update(self, params))
@@ -2537,6 +2565,8 @@ where
     let context = engine.context_for_client(client_id);
     let shutdown = engine.shutdown.clone();
     let mut tasks = JoinSet::new();
+    let directory_cancel = shutdown.child_token();
+    let directory_jobs = Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new()));
     let mut stop_daemon = false;
     let mut disconnecting = false;
 
@@ -2671,7 +2701,17 @@ where
 
         // The ordinary compatibility decoder permits duplicate members. Check
         // command material against the original bytes before choosing any
-        // decision or operation branch.
+        // directory, decision, projection, or operation branch.
+        if directory::handles(method) && !peer_protocol::directory::frame(&frame, false) {
+            let id = reply_id.flatten().unwrap_or(Value::Null);
+            if let Err(write_err) = client_writer
+                .send_value(&RpcError::invalid_params("INVALID_DIRECTORY_FRAME").to_response(id))
+                .await
+            {
+                break Err(write_err);
+            }
+            continue;
+        }
         let raw_limits = JsonLimits {
             bytes: MAX_FRAME_BYTES,
             nodes: 32_768,
@@ -2725,6 +2765,13 @@ where
             }
             // Notification (no `"id"` field).
             None => {
+                if method == "$/cancelRequest"
+                    && let Some(id) = params.get("id")
+                    && let Ok(jobs) = directory_jobs.lock()
+                    && let Some(token) = jobs.get(&id.to_string())
+                {
+                    token.cancel();
+                }
                 if method == "core.shutdown"
                     && let Ok((_, will_stop)) =
                         context.begin_shutdown(&params, tasks.is_empty()).await
@@ -2743,6 +2790,7 @@ where
                     }
                 }
                 "core.rebindBundle" if engine.hub.is_client_initialized(client_id) => {
+                    engine.directory.disconnect(context.edit_scope);
                     let result = match serde_json::from_value(params) {
                         Ok(bundle) => context
                             .authenticate_bundle(bundle, pid)
@@ -2750,7 +2798,11 @@ where
                             .map(|h| json!({"boundCdhash":h})),
                         Err(_) => Err(RpcError::invalid_params("Invalid bundle")),
                     };
-                    client_writer.send_value(&format_reply(id, result)).await?;
+                    if let Err(write_err) =
+                        client_writer.send_value(&format_reply(id, result)).await
+                    {
+                        break Err(write_err);
+                    }
                 }
                 "core.shutdown" => match context.begin_shutdown(&params, tasks.is_empty()).await {
                     Ok((val, will_stop)) => {
@@ -2771,8 +2823,39 @@ where
                     let ctx = Arc::clone(&context);
                     let w = client_writer.clone();
                     let method_owned = method.to_owned();
+                    let ticket = if directory::handles(method) {
+                        let token = directory_cancel.child_token();
+                        let key = id.to_string();
+                        let ready = directory_jobs.lock().is_ok_and(|mut jobs| {
+                            if jobs.len() >= 64 || jobs.contains_key(&key) {
+                                return false;
+                            }
+                            jobs.insert(key.clone(), token.clone());
+                            true
+                        });
+                        if !ready {
+                            if let Err(write_err) = client_writer
+                                .send_value(
+                                    &RpcError::invalid_request("DIRECTORY_BUSY").to_response(id),
+                                )
+                                .await
+                            {
+                                break Err(write_err);
+                            }
+                            continue;
+                        }
+                        Some((token, Instant::now() + Duration::from_secs(30)))
+                    } else {
+                        None
+                    };
+                    let pending = ticket.as_ref().map(|_| Arc::clone(&directory_jobs));
                     tasks.spawn(async move {
-                        let res = ctx.handle_request(&method_owned, params).await;
+                        let res = ctx.handle_request(&method_owned, params, ticket).await;
+                        if let Some(pending) = pending
+                            && let Ok(mut jobs) = pending.lock()
+                        {
+                            jobs.remove(&id.to_string());
+                        }
                         let response = format_reply(id.clone(), res);
                         if let Err(err) = w.send_value(&response).await
                             && err.kind() == io::ErrorKind::InvalidData
@@ -2789,6 +2872,8 @@ where
         }
     };
 
+    directory_cancel.cancel();
+    engine.directory.disconnect(context.edit_scope);
     drop(line_reader);
     // The shutdown reply is queued. Begin draining without waiting for
     // requests on this connection to time out; the writer still flushes it.

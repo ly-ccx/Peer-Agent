@@ -5,8 +5,7 @@
 use super::{
     catalog_data::{is_oauth_auth_method, resolve_channel_view, retired_model_config_code},
     crud::{
-        derive_oauth_status, group_key, now_iso, now_ms, persist_test_diagnostic,
-        read_group_api_key, read_normalized_items,
+        derive_oauth_status, group_key, now_iso, now_ms, read_group_api_key, read_normalized_items,
     },
 };
 use crate::{CancellationToken, model::gemini_error, network::Network};
@@ -946,6 +945,6 @@ pub async fn test_connection(
         }
     };
 
-    persist_test_diagnostic(home, id, &item, &result, cancel).await;
+    // A connectivity result is not authority to mutate the directory.
     Ok(result)
 }

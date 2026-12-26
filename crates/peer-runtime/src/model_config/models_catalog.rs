@@ -1208,55 +1208,69 @@ pub(crate) fn fill_missing_pricing_from_registry(
     (Value::Object(obj), true)
 }
 
-/// Lock-free check followed by conditional write-locked backfill.
-/// Never acquires the write lock when no saved model actually needs backfill.
+/// A direct caller cannot establish either ownership or an operation scope.
 pub async fn backfill_missing_pricing(
-    home: &Path,
-    cancel: &CancellationToken,
+    _home: &Path,
+    _cancel: &CancellationToken,
 ) -> Result<Value, String> {
-    let normalized = read_normalized_items(home)?;
-    let items = &normalized.items;
-    let examined = items.len();
-    let candidates: Vec<&Value> = items
+    Err("DIRECTORY_ISOLATION_REQUIRED".into())
+}
+
+/// Explicit maintenance is evaluated against the admitted snapshot using
+/// only the bundled reference. No catalog refresh or network under the lock.
+pub fn plan_offline_backfill(doc: &Value) -> Result<(Value, usize), String> {
+    let mut next = doc.clone();
+    let channels: std::collections::HashMap<_, _> = doc["channels"]
+        .as_array()
+        .ok_or("INVALID_DIRECTORY")?
         .iter()
-        .filter(|i| can_backfill_from_registry(i))
+        .filter_map(|ch| Some((ch["id"].as_str()?, ch)))
         .collect();
-    if candidates.is_empty() {
-        return Ok(json!({ "updated": 0, "examined": examined }));
+    let mut updated = 0;
+    for row in next["models"].as_array_mut().ok_or("INVALID_DIRECTORY")? {
+        let group = row["groupId"].as_str().ok_or("INVALID_DIRECTORY")?;
+        let channel = channels.get(group).ok_or("INVALID_DIRECTORY")?;
+        let mut merged = channel.as_object().cloned().ok_or("INVALID_DIRECTORY")?;
+        let row = row.as_object_mut().ok_or("INVALID_DIRECTORY")?;
+        merged.extend(row.clone());
+        let item = Value::Object(merged);
+        if !can_backfill_from_registry(&item) {
+            continue;
+        }
+        let (filled, changed) = fill_missing_pricing_from_registry(&item, offline_registry());
+        if !changed {
+            continue;
+        }
+        for field in [
+            "inputPrice",
+            "outputPrice",
+            "cacheReadPrice",
+            "cacheWritePrice",
+            "currency",
+            "pricingSource",
+            "metadataSource",
+            "metadataSyncedAt",
+            "supportsVision",
+            "supportsReasoning",
+            "contextWindow",
+            "maxOutputTokens",
+            "reasoningEffortValues",
+        ] {
+            if item.get(field) == filled.get(field) {
+                continue;
+            }
+            if channel.get(field).is_some() {
+                return Err("AMBIGUOUS_CHANNEL_METADATA".into());
+            }
+            if let Some(v) = filled.get(field) {
+                row.insert(field.into(), v.clone());
+            } else {
+                row.remove(field);
+            }
+        }
+        updated += 1;
     }
-
-    let mut registry = fetch_models_dev_registry(home, false, cancel).await;
-    let has_miss = candidates.iter().any(|item| {
-        let model_id = item
-            .get("model")
-            .or_else(|| item.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        lookup_models_dev_metadata(
-            &registry,
-            model_id,
-            item.get("baseUrl").and_then(Value::as_str),
-        )
-        .is_none()
-    });
-    if has_miss {
-        registry = fetch_models_dev_registry(home, true, cancel).await;
-    }
-
-    let would_update = candidates
-        .iter()
-        .any(|item| fill_missing_pricing_from_registry(item, &registry).1);
-    if !would_update {
-        return Ok(json!({ "updated": 0, "examined": examined }));
-    }
-
-    let (updated, examined) = super::crud::commit_backfill_items(
-        home,
-        |item| fill_missing_pricing_from_registry(item, &registry),
-        cancel,
-    )
-    .await?;
-    Ok(json!({ "updated": updated, "examined": examined }))
+    Ok((next, updated))
 }
 
 fn is_likely_chat_model(id: &str) -> bool {

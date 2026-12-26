@@ -15,7 +15,10 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
         return;
     }
     let generation = bridge.usage_generation.fetch_add(1, Ordering::Relaxed) + 1;
-    let sync_runtime = bridge.snapshot().settings_state.sync_runtime_quotas;
+    let snapshot = bridge.snapshot();
+    let source = snapshot.edits.source;
+    let ticket = snapshot.edits.directory;
+    let sync_runtime = snapshot.settings_state.sync_runtime_quotas;
     bridge.update_snapshot(|s| {
         s.usage_state.quota_loading = true;
         s.usage_state.quota_error = false;
@@ -36,7 +39,9 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
         );
         let failed = snap.is_err() || stats.is_err() || daily.is_err();
         local.update_snapshot(|s| {
-            if local.usage_generation.load(Ordering::Relaxed) == generation {
+            if local.usage_generation.load(Ordering::Relaxed) == generation
+                && source.valid(&reader, s)
+            {
                 merge_usage_snapshot(
                     &mut s.usage_state,
                     snap.ok().as_ref(),
@@ -56,7 +61,7 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
         let current = || bridge.usage_generation.load(Ordering::Relaxed) == generation;
         let snap = bridge.snapshot();
         let sync_runtime = snap.settings_state.sync_runtime_quotas;
-        let providers = snap.providers;
+        let providers = snapshot.providers;
         let mut tasks = tokio::task::JoinSet::new();
         let provider_targets: Vec<Option<crate::rpc::LlmProviderRecord>> = if sync_runtime {
             std::iter::once(None)
@@ -106,6 +111,8 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
             error |= raw.refresh_in_progress == Some(true);
             bridge.update_snapshot(|s| {
                 if current()
+                    && source.valid(&rpc, s)
+                    && ticket == s.edits.directory
                     && provider.as_ref().is_none_or(|p| {
                         s.providers
                             .iter()
@@ -132,14 +139,21 @@ pub(crate) fn start(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>, force: bool)
             if !p.group_id.is_empty()
                 && let Ok(raw) = rpc.usage_channel_budget(&p.group_id).await
             {
+                let prior = p.budget_revision.clone();
                 apply_channel_budget_response(&mut p, &raw);
                 bridge.update_snapshot(|s| {
                     if current()
-                        && let Some(entry) = s
-                            .providers
-                            .iter_mut()
-                            .find(|v| v.group_id == p.group_id && v.channel_id == p.channel_id)
+                        && source.valid(&rpc, s)
+                        && ticket == s.edits.directory
+                        && let Some(entry) = s.providers.iter_mut().find(|v| {
+                            v.id == p.id
+                                && v.group_id == p.group_id
+                                && v.channel_id == p.channel_id
+                                && v.budget_revision == prior
+                        })
                     {
+                        entry.budget_revision = p.budget_revision;
+                        entry.budget_currency = p.budget_currency;
                         entry.monthly_budget_limit = p.monthly_budget_limit;
                         entry.budget_percent_used = p.budget_percent_used;
                         entry.estimated_spend_usd = p.estimated_spend_usd;

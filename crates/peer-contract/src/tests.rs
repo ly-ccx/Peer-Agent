@@ -247,6 +247,29 @@ fn example(name: &str) -> Value {
         "FileReadParams" => {
             json!({"senderId":"s","documentReference":{"workspaceId":"w","path":"a","kind":"file"},"previewToken":null})
         }
+        "DirectoryRead" => json!({"version":"v1"}),
+        "DirectoryView" => {
+            json!({"version":"v1","access":"conditional","scope":"s","nextOperation":1,"create":"t","actions":["create","removeRow"],"groups":[]})
+        }
+        "DirectoryMutation" => {
+            json!({"version":"v1","scope":"s","operation":1,"target":"t","change":{"action":"removeRow"}})
+        }
+        "DirectoryResult" => {
+            json!({"version":"v1","scope":"s","operation":1,"target":"t","action":"removeRow","outcome":{"status":"rejected","reason":"stale"}})
+        }
+        "ProviderDirectory" => {
+            json!({"providers":[],"conditions":{"p":{"complete":"a","rename":"b","address":"c"}},"routingRevision":"r"})
+        }
+        "ProviderSelection" => json!({"id":"p","groupId":"g","expected":"s"}),
+        "ProviderChanges" => json!({"selection":example("ProviderSelection"),"name":"edited"}),
+        "RoutingChanges" => json!({"expected":"s","patch":{}}),
+        "PreferenceView" => json!({"settings":{},"revisions":{"appearance.mode":"r"}}),
+        "ApplyPreferencesParams" => {
+            json!({"operation":"o","changes":[{"field":"appearance.mode","expected":"r","change":{"action":"set","value":"dark"}}]})
+        }
+        "PreferenceReceipt" => {
+            json!({"operation":"o","fields":["appearance.mode"],"confirmed":example("PreferenceView")})
+        }
         "SettingsUpdateParams" => {
             json!({"appearance":{"bodyFontSize":13,"mode":"light","glassOpacity":98},"locale":"zh-CN"})
         }
@@ -1282,4 +1305,19 @@ fn roster_patch_keeps_the_discriminated_edit_and_full_receipt() {
         "changed":true,"replayed":false,"allowChatRosterEdit":true,"state":"connected"});
     let result: responses::RosterPatchResult = serde_json::from_value(receipt.clone()).unwrap();
     assert_eq!(json!(result), receipt);
+}
+
+#[test]
+fn directory_v1_golden() {
+    use crate::directory::*;
+    let data: Value = serde_json::from_str(include_str!("directory.golden.json")).unwrap();
+    fn roundtrip<T: DeserializeOwned + Serialize>(input: &Value) {
+        let item: T = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(json!(item), *input);
+    }
+    roundtrip::<DirectoryRead>(&data["read"]);
+    roundtrip::<DirectoryView>(&data["view"]);
+    roundtrip::<DirectoryView>(&data["locked"]);
+    roundtrip::<DirectoryMutation>(&data["write"]);
+    roundtrip::<DirectoryResult>(&data["result"]);
 }

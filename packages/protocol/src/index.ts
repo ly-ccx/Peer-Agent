@@ -1284,3 +1284,4 @@ export * from "./event-wait.ts";
 export * from './runtime-manifest.ts';
 export * from './quiet-feed.js';
 export * from './projection.ts';
+export type * from './model-directory.js'

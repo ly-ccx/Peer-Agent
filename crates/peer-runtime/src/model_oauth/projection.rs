@@ -82,6 +82,7 @@ pub(crate) fn persist(
     token: Option<&Token>,
     cancel: &CancellationToken,
 ) -> Result<ModelMetadataState, ModelError> {
+    crate::model_config::require_direct_writer()?;
     let hints = hints(token, auth)?;
     let mut config = guard.snapshot().value.clone();
     if !apply(&mut config, id, &hints)? {

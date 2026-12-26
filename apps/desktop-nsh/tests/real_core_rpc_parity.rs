@@ -608,8 +608,20 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     // Verify sanitized RuntimeBinding passes real `project.conversation.setRuntime` validation!
     // Peer Core `resolve_harness_model` expects canonical `<providerId>::<modelId>` (e.g.
     // `grp-openai::gpt-5.4` or `grp-opencode-go::glm-5`), NOT bare UUIDs.
+    let directory = rpc
+        .call::<peer_contract::registry::ProviderDirectoryRead>(&peer_contract::wire::Empty {})
+        .await
+        .unwrap();
+    let selection = |id: &str, group: &str| {
+        Some(peer_contract::params::ProviderSelection {
+            id: id.into(),
+            group_id: group.into(),
+            expected: directory.conditions[id].complete.clone(),
+        })
+    };
     let set_rt_res = rpc
         .set_conversation_runtime(&SetConversationRuntimeRequest {
+            selection: selection(OPENAI_1_UUID, "grp-openai"),
             workspace_id: ws_id.clone(),
             conversation_id: None,
             runtime_binding: RuntimeBinding {
@@ -641,6 +653,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     // Also verify disambiguation when two channels (`grp-glm-cn` & `grp-opencode-go`) share `glm-5`:
     let set_glm_res = rpc
         .set_conversation_runtime(&SetConversationRuntimeRequest {
+            selection: selection(OPENCODE_1_UUID, "grp-opencode-go"),
             workspace_id: ws_id.clone(),
             conversation_id: None,
             runtime_binding: RuntimeBinding {
@@ -672,6 +685,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     // Switch back to grp-openai::gpt-5.4 (high effort) for UI assertion below.
     let _ = rpc
         .set_conversation_runtime(&SetConversationRuntimeRequest {
+            selection: selection(OPENAI_1_UUID, "grp-openai"),
             workspace_id: ws_id.clone(),
             conversation_id: None,
             runtime_binding: RuntimeBinding {
@@ -1269,6 +1283,7 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         &rpc,
         &bridge,
         peer_desktop_nsh::state::AppCommand::UpdateModelRouting {
+            expected: bridge.snapshot().edits.routing_revision,
             slot_id: "session_worker".into(),
             binding: RuntimeBinding {
                 kind: "peer".into(),
@@ -1293,18 +1308,42 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
     saved.memory_auto_organize = false;
     saved.memory_preference_learning = false;
     saved.git_branch_prefix = "test/".into();
+    saved.modified.extend(
+        [
+            "appearance.diffStyle",
+            "appearance.glassOpacity",
+            "appearance.bodyFontSize",
+            "appearance.codeFontSize",
+            "systemInstructions",
+            "autoCurate",
+            "learn",
+            "git.branchPrefix",
+            &saved.shortcuts[0].id,
+        ]
+        .map(str::to_owned),
+    );
+    let baseline = bridge.snapshot().edits;
+    let edit = peer_desktop_nsh::state_wave4::edits::Intent::capture(
+        &saved,
+        baseline.source,
+        &baseline.revisions,
+        &Default::default(),
+    );
     peer_desktop_nsh::state_wave4::handle_wave4_worker_command(
         &rpc,
         &bridge,
-        peer_desktop_nsh::state::AppCommand::SaveFullSettings(saved),
+        peer_desktop_nsh::state::AppCommand::SavePreferencesAt { edit, seq: 0 },
     )
     .await;
     assert_eq!(
         bridge.snapshot().command_error,
         None,
-        "SaveFullSettings failed"
+        "conditional save failed"
     );
-    rpc.update_appearance_mode(SettingsAppearanceMode::Dark)
+    let baseline = bridge.snapshot().edits;
+    let mut edit = peer_desktop_nsh::state_wave4::edits::Intent::new(baseline.source);
+    edit.push(&baseline.revisions, "appearance.mode", json!("dark"));
+    peer_desktop_nsh::state_wave4::edits::write(&rpc, &bridge, edit, 1)
         .await
         .unwrap();
     use peer_desktop_nsh::{state::AppCommand, state_wave4::handle_wave4_worker_command};
@@ -1361,9 +1400,16 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         .await
         .unwrap();
     }
-    let bot_fast=rpc.update_bot_profile(json!({"workspaceId":ws_id,"runtimeBinding":{"kind":"peer","model":"grp-openai::gpt-5.4","fastMode":true}})).await.unwrap();
+    let bot_fast=rpc.update_bot_profile(json!({"selection":selection(OPENAI_1_UUID,"grp-openai"),"workspaceId":ws_id,"runtimeBinding":{"kind":"peer","model":"grp-openai::gpt-5.4","fastMode":true}})).await.unwrap();
     assert!(bot_fast.ok, "{bot_fast:?}");
-    let route_fast=rpc.model_routing_update(json!({"roles":{"project_agent":{"mode":"fixed","target":{"runtimeId":"local:peer","modelId":OPENAI_1_UUID,"fastMode":true}}}})).await.unwrap();
+    let expected = rpc
+        .call::<peer_contract::registry::ProviderDirectoryRead>(&peer_contract::wire::Empty {})
+        .await
+        .unwrap()
+        .routing_revision;
+    let route_fast=rpc.call::<peer_contract::registry::RoutingApply>(&peer_contract::params::RoutingChanges{
+        expected,patch:serde_json::from_value(json!({"roles":{"project_agent":{"mode":"fixed","target":{"runtimeId":"local:peer","modelId":OPENAI_1_UUID,"fastMode":true}}}})).unwrap()
+    }).await.unwrap();
     assert_eq!(
         route_fast
             .routing
@@ -1837,7 +1883,18 @@ fn discovered_engine_round_trip() {
         }
         .sanitized_for_rpc();
         eprintln!("switch {}", json!(binding));
+        let selection = s.providers.iter().find_map(|provider| {
+            let row = provider.model_entries.iter().find(|row| {
+                engine.kind == "peer" && format!("{}::{}", provider.group_id, row.model) == model
+            })?;
+            Some(peer_contract::params::ProviderSelection {
+                group_id: provider.group_id.clone(),
+                id: row.id.clone(),
+                expected: s.edits.conditions.get(&row.id)?.complete.clone(),
+            })
+        });
         bridge.send_worker_command(AppCommand::SwitchConversationRuntime {
+            selection,
             workspace_id: ws.clone(),
             conversation_id: Some(bot.logical_conversation_id.clone()),
             binding: binding.clone(),

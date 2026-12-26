@@ -16,7 +16,7 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 static BRIDGE: std::sync::Mutex<Option<Arc<RuntimeBridge>>> = std::sync::Mutex::new(None);
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[component]
 fn ConversationHarness() -> impl IntoElement {
     peer_shell_with_bridge(
@@ -30,7 +30,7 @@ fn ConversationHarness() -> impl IntoElement {
 fn mount(raw: serde_json::Value, height: f32) -> (Headless, Arc<RuntimeBridge>, String) {
     mount_with(raw, height, RuntimeBridge::new_isolated())
 }
-fn mount_with(
+pub(crate) fn mount_with(
     raw: serde_json::Value,
     height: f32,
     b: Arc<RuntimeBridge>,
@@ -1299,6 +1299,7 @@ fn bot_drawer_keeps_brain_during_refresh_and_applies_runtime_before_save() {
         Some("Legacy")
     );
     b.send_worker_command(AppCommand::SwitchConversationRuntime {
+        selection: None,
         workspace_id: ws.clone(),
         conversation_id: None,
         binding: RuntimeBinding {
@@ -1785,7 +1786,15 @@ async fn check_backfill_event(home: &std::path::Path) {
     let mut events = rpc.subscribe_events();
     let before = rpc.llm_providers_groups().await.unwrap();
     assert_eq!(before[0].supports_reasoning, None);
-    b.update_snapshot(|s| s.providers = crate::rpc::decode_providers_list(&before));
+    // Exercise the same connected reader fence as the settings worker.
+    let peer_core_rpc::ConnectionState::Connected { generation, .. } = rpc.state() else {
+        panic!("backfill requires a connected Core")
+    };
+    b.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = generation;
+        s.providers = crate::rpc::decode_providers_list(&before);
+    });
     // Control the instant of the real Core backfill. No timer or online directory
     // determines which side of the metadata transition this assertion sees.
     let receipt = rpc
@@ -1931,6 +1940,9 @@ fn r19_real_model_actions() {
         if action == "add" {
             assert!(raw.contains("local-extra"));
             app.wait_for("local-extra").unwrap();
+            app.wait_for("渠道可用模型（3）").unwrap();
+        } else if action == "remove" {
+            app.wait_for("渠道可用模型（2）").unwrap();
         }
     }
     // No vault or credentials are present. Both network actions must report the failure.
@@ -3704,3 +3716,6 @@ fn first_read_switch_back_keeps_draft_and_scopes_late_failure() {
         Some("B 的草稿")
     );
 }
+
+#[cfg(unix)]
+mod joint;

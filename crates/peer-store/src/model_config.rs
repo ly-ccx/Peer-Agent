@@ -21,13 +21,8 @@ pub struct ModelConfigTransaction {
     lock: DirectoryLock,
     snapshot: ModelConfigSnapshot,
 }
-fn decode(bytes: &[u8], binding: bool) -> Result<Value, StoreError> {
-    let decoder = if binding {
-        peer_protocol::decode_operation_bounded
-    } else {
-        peer_protocol::decode_json_bounded
-    };
-    let value = decoder(
+fn unique(bytes: &[u8]) -> Result<Value, StoreError> {
+    peer_protocol::decode_unique_json(
         bytes,
         peer_protocol::JsonLimits {
             bytes: MAX_BYTES,
@@ -36,8 +31,25 @@ fn decode(bytes: &[u8], binding: bool) -> Result<Value, StoreError> {
             string_bytes: MAX_BYTES,
         },
     )
-    .map_err(|_| StoreError::InvalidInput)?
-    .value;
+    .map(|v| v.value)
+    .map_err(|_| StoreError::InvalidInput)
+}
+fn decode(bytes: &[u8], binding: bool) -> Result<Value, StoreError> {
+    let value = if binding {
+        peer_protocol::decode_operation_bounded(
+            bytes,
+            peer_protocol::JsonLimits {
+                bytes: MAX_BYTES,
+                nodes: 16384,
+                depth: 32,
+                string_bytes: MAX_BYTES,
+            },
+        )
+        .map(|v| v.value)
+        .map_err(|_| StoreError::InvalidInput)?
+    } else {
+        unique(bytes)?
+    };
     if value["version"] != 2
         || !["channels", "models"].iter().all(|key| {
             value[*key]
@@ -55,16 +67,44 @@ impl ModelConfigStore {
             file: home.as_ref().join("llm-providers.json"),
         }
     }
-    pub fn read(&self) -> Result<ModelConfigSnapshot, StoreError> {
-        self.read_snapshot(false)
+    /// Legacy files can be inspected but never supply v2 write conditions.
+    pub fn read_legacy(&self) -> Result<Value, StoreError> {
+        let before = files::identity(&self.file)?;
+        let raw = files::read(&self.file, MAX_BYTES)?.ok_or(StoreError::ReadFailed)?;
+        if files::identity(&self.file)? != before {
+            return Err(StoreError::VersionChanged);
+        }
+        let v = unique(&raw)?;
+        if v.is_array()
+            || (v.get("providers").is_some_and(Value::is_array)
+                && v.get("version").is_none_or(|version| version == 1)
+                && v.get("channels").is_none()
+                && v.get("models").is_none())
+        {
+            Ok(v)
+        } else {
+            Err(StoreError::InvalidInput)
+        }
     }
-    fn read_snapshot(&self, binding: bool) -> Result<ModelConfigSnapshot, StoreError> {
+    pub fn read(&self) -> Result<ModelConfigSnapshot, StoreError> {
+        self.read_inner(false, false)
+    }
+    /// Reconciliation never mistakes a missing source for an empty directory.
+    pub fn read_existing(&self) -> Result<ModelConfigSnapshot, StoreError> {
+        self.read_inner(true, false)
+    }
+    fn read_inner(
+        &self,
+        require_existing: bool,
+        binding: bool,
+    ) -> Result<ModelConfigSnapshot, StoreError> {
         let before = files::identity(&self.file)?;
         let raw = files::read(&self.file, MAX_BYTES)?;
         if files::identity(&self.file)? != before {
             return Err(StoreError::VersionChanged);
         }
         let value = match &raw {
+            None if require_existing => return Err(StoreError::ReadFailed),
             None => json!({"version":2,"channels":[],"models":[]}),
             Some(bytes) => decode(bytes, binding)?,
         };
@@ -102,7 +142,7 @@ impl ModelConfigStore {
         let home = durable_jsonl::directory(self.file.parent().ok_or(StoreError::InvalidInput)?)?;
         let store = Self::new(home);
         let lock = DirectoryLock::acquire_recoverable(&store.file, timeout, cancel)?;
-        let snapshot = store.read_snapshot(binding)?;
+        let snapshot = store.read_inner(false, binding)?;
         Ok(ModelConfigTransaction {
             store,
             lock,
@@ -131,21 +171,45 @@ impl ModelConfigTransaction {
         value: &Value,
         cancel: Option<&AtomicBool>,
     ) -> Result<ModelConfigSnapshot, StoreError> {
+        self.commit_checked(expected, value, cancel, || Ok(()))
+    }
+    /// Repeat the owner's cancellation and authority check immediately before
+    /// publication, under the same source and directory lock as the byte CAS.
+    pub fn commit_checked(
+        self,
+        expected: &str,
+        value: &Value,
+        cancel: Option<&AtomicBool>,
+        mut admit: impl FnMut() -> Result<(), StoreError>,
+    ) -> Result<ModelConfigSnapshot, StoreError> {
         self.lock.check_owned()?;
         if self.snapshot.source_revision != expected {
             return Err(StoreError::VersionChanged);
         }
         let bytes = serde_json::to_vec_pretty(value).map_err(|_| StoreError::InvalidInput)?;
-        decode(&bytes, false)?;
+        let decoded = decode(&bytes, false)?;
+        if serde_json::to_vec_pretty(&decoded).map_err(|_| StoreError::InvalidInput)? != bytes {
+            return Err(StoreError::InvalidInput);
+        }
+        admit()?;
         durable_jsonl::check_cancel(cancel)?;
         self.lock.check_owned()?;
         durable_jsonl::replace_checked(&self.store.file, &bytes, cancel, || {
             if self.store.read()?.source_revision != expected {
                 return Err(StoreError::VersionChanged);
             }
+            self.lock.check_owned()?;
+            admit()?;
             self.lock.check_owned()
         })?;
         let next = self.store.read().map_err(|_| StoreError::CommitUncertain)?;
+        if serde_json::to_vec_pretty(&next.value).map_err(|_| StoreError::CommitUncertain)? != bytes
+            || !next
+                .source_revision
+                .ends_with(&format!(":{:x}", Sha256::digest(&bytes)))
+        {
+            return Err(StoreError::CommitUncertain);
+        }
         self.lock
             .release()
             .map_err(|_| StoreError::CommitUncertain)?;
@@ -156,6 +220,64 @@ impl ModelConfigTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_late_revocation_and_lock_loss_before_replacement() {
+        for lose_lock in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("llm-providers.json");
+            let bytes = br#"{"version":2,"channels":[],"models":[]}"#;
+            std::fs::write(&source, bytes).unwrap();
+            let store = ModelConfigStore::new(root.path());
+            let guard = store.begin(Duration::ZERO, None).unwrap();
+            let rev = guard.snapshot().source_revision.clone();
+            let mut doc = guard.snapshot().value.clone();
+            doc["new"] = json!(true);
+            let mut count = 0;
+            let result = guard.commit_checked(&rev, &doc, None, || {
+                count += 1;
+                if count == 2 {
+                    if !lose_lock {
+                        return Err(StoreError::Cancelled);
+                    }
+                    let lock = root.path().join("llm-providers.json.lock");
+                    std::fs::rename(&lock, root.path().join("previous")).unwrap();
+                    std::fs::create_dir(&lock).unwrap();
+                }
+                Ok(())
+            });
+            assert_eq!(count, 2);
+            if lose_lock {
+                assert!(matches!(result, Err(StoreError::LockOwnershipChanged)));
+            } else {
+                assert!(matches!(result, Err(StoreError::Cancelled)));
+            }
+            assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        }
+    }
+    #[test]
+    fn directory_read_only_does_not_migrate_or_guess_at_duplicate_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("llm-providers.json");
+        let store = ModelConfigStore::new(root.path());
+        assert!(store.read_existing().is_err());
+        assert!(!source.exists());
+        for (raw, legacy) in [
+            (r#"[]"#, true),
+            (r#"{"providers":[]}"#, true),
+            (r#"{"version":12,"providers":[]}"#, false),
+            (r#"{"providers":[],"providers":[]}"#, false),
+            (
+                r#"{"version":2,"channels":[],"models":[],"models":[]}"#,
+                false,
+            ),
+        ] {
+            std::fs::write(&source, raw).unwrap();
+            assert!(store.read_existing().is_err());
+            assert_eq!(store.read_legacy().is_ok(), legacy);
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), raw);
+        }
+    }
+
     #[test]
     fn guarded_external_operations_detect_changed_source_and_preserve_replacement_lock_owners() {
         let root = tempfile::tempdir().unwrap();

@@ -8,7 +8,7 @@ use crate::{
         wire::{GenerationOptions, Wire},
     },
 };
-use peer_protocol::{JsonLimits, decode_json_bounded};
+use peer_protocol::JsonLimits;
 use serde_json::Value;
 use std::{io::Read, path::Path, time::Duration};
 pub mod account_usage;
@@ -18,13 +18,17 @@ mod channel;
 pub use channel::supports_fast_channel;
 pub mod connectivity;
 pub mod crud;
+pub mod directory;
 pub mod local_ollama;
 pub mod models_catalog;
 mod transaction;
+pub use transaction::require_direct_writer;
 #[cfg(test)]
 mod wave1a_tests;
 pub(crate) use binding::ModelBinding;
-pub(crate) use transaction::{acquire as transaction, acquire_binding as binding_transaction};
+#[cfg(test)]
+pub(crate) use transaction::acquire as transaction;
+pub(crate) use transaction::acquire_binding as binding_transaction;
 /// Legacy stored rows may still carry retired identifiers. Never resolve those rows as custom API keys.
 pub(crate) fn check_retired_model(row: &Value) -> Result<(), ModelError> {
     let matches = |fields: &[&str], value: &str| {
@@ -110,7 +114,7 @@ fn read_config(path: &Path, binding: bool) -> Result<Value, ModelError> {
     let decoder = if binding {
         peer_protocol::decode_operation_bounded
     } else {
-        decode_json_bounded
+        peer_protocol::decode_unique_json
     };
     decoder(
         &bytes,

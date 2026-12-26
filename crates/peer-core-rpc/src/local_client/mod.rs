@@ -5,6 +5,7 @@
 //! directly over UDS / Windows Named Pipe (`TransportMode::Daemon`) or `--stdio`
 //! (`TransportMode::Stdio`) with zero Electron dependencies.
 
+mod directory;
 pub mod host_handler;
 pub mod lifecycle;
 pub mod p01_bundle;
@@ -477,7 +478,7 @@ impl FilteredEventReceiver {
     }
 }
 
-type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, LocalCoreError>>>;
+type PendingMap = HashMap<u64, (bool, oneshot::Sender<Result<Value, LocalCoreError>>)>;
 type ReverseCancelMap = HashMap<String, CancellationToken>;
 
 #[derive(Clone)]
@@ -501,6 +502,7 @@ struct SessionState {
 }
 
 struct ClientInner {
+    instance: u64,
     config: LocalCoreClientConfig,
     host_handler: Arc<dyn ReverseHostHandler>,
     events_tx: broadcast::Sender<LocalCoreEvent>,
@@ -738,7 +740,9 @@ impl LocalCoreClient {
             .unwrap_or_else(|| Arc::new(DefaultReverseHostHandler::new()));
         let lifecycle_cancel = CancellationToken::new();
 
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let inner = Arc::new(ClientInner {
+            instance: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             config,
             host_handler,
             events_tx,
@@ -843,6 +847,11 @@ impl LocalCoreClient {
             "method": method,
             "params": params,
         });
+        if peer_protocol::directory::handles(method) {
+            return Err(LocalCoreError::Protocol {
+                message: "Directory messages require a response".into(),
+            });
+        }
         let priority = write_priority_for_method(method);
         conn.writer
             .send_value_with_priority(
@@ -1084,6 +1093,9 @@ impl LocalCoreClient {
     }
 
     /// Returns the current [`ConnectionState`].
+    pub fn instance(&self) -> u64 {
+        self.inner.instance
+    }
     pub fn state(&self) -> ConnectionState {
         self.inner
             .session
@@ -1414,13 +1426,33 @@ async fn send_request_on_connection(
     if read_until.is_some_and(|d| tokio::time::Instant::now() >= d) {
         return Err(timed_out());
     }
+    let strict = peer_protocol::directory::handles(method);
+    if strict && !peer_protocol::directory::request(method, &params) {
+        return Err(LocalCoreError::Protocol {
+            message: "Invalid directory request".into(),
+        });
+    }
     let req_id = inner.next_req_id.fetch_add(1, Ordering::Relaxed);
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": method,
+        "params": params,
+    });
+    if strict
+        && !serde_json::to_vec(&payload)
+            .is_ok_and(|bytes| peer_protocol::directory::frame(&bytes, false))
+    {
+        return Err(LocalCoreError::Protocol {
+            message: "Directory request limit".into(),
+        });
+    }
     let (tx, rx) = oneshot::channel();
     {
         let mut guard = conn.pending.lock().map_err(|_| LocalCoreError::Protocol {
             message: "pending request table poisoned".to_owned(),
         })?;
-        guard.insert(req_id, tx);
+        guard.insert(req_id, (strict, tx));
     }
 
     let mut slot_guard = PendingSlotGuard {
@@ -1428,13 +1460,6 @@ async fn send_request_on_connection(
         id: req_id,
         armed: true,
     };
-
-    let payload = json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "method": method,
-        "params": params,
-    });
     let priority = write_priority_for_method(method);
     let send = conn.writer.send_value_with_priority(
         &payload,
@@ -1484,6 +1509,7 @@ async fn send_request_on_connection(
             slot_guard.disarm();
             if read_until.is_some_and(|d|tokio::time::Instant::now()>=d){return Err(timed_out());}
             match reply {
+                Ok(Ok(value)) if strict && !peer_protocol::directory::matches_reply(method,&params,&value)=>Err(LocalCoreError::Protocol{message:"Unconfirmed directory response".into()}),
                 Ok(res) => res,
                 Err(_) => Err(LocalCoreError::Disconnected {
                     reason: format!("connection closed while waiting for '{method}'"),
@@ -1550,7 +1576,7 @@ fn canonical_reverse_id(id: &Value) -> String {
 
 fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, err: LocalCoreError) {
     if let Ok(mut map) = pending.lock() {
-        for (_, tx) in map.drain() {
+        for (_, (_, tx)) in map.drain() {
             let _ = tx.send(Err(err.clone()));
         }
     }
@@ -1648,9 +1674,15 @@ fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, fram
 
         if let Some(id) = obj.get("id").and_then(Value::as_u64) {
             if let Ok(mut map) = conn.pending.lock()
-                && let Some(tx) = map.remove(&id)
+                && let Some((strict, tx)) = map.remove(&id)
             {
-                let _ = tx.send(reply);
+                if strict && !peer_protocol::directory::frame(frame, true) {
+                    let _ = tx.send(Err(LocalCoreError::Protocol {
+                        message: "Invalid directory frame".into(),
+                    }));
+                } else {
+                    let _ = tx.send(reply);
+                }
             }
         } else if obj.get("error").is_some()
             && let Ok(mut map) = conn.pending.lock()
@@ -1658,8 +1690,10 @@ fn process_inbound_frame(inner: &Arc<ClientInner>, conn: &ActiveConnection, fram
         {
             // Match peer-core-client.mjs fallback: fail sole waiter when server
             // returns an unattributed frame error with id: null.
-            if let Some(only_id) = map.keys().next().copied()
-                && let Some(tx) = map.remove(&only_id)
+            // A strict operation remains pending for its own ID. Inspect the
+            // kind first: removing a strict sender would synthesize disconnect.
+            if let Some((&only_id, (false, _))) = map.iter().next()
+                && let Some((_, tx)) = map.remove(&only_id)
             {
                 let _ = tx.send(reply);
             }

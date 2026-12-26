@@ -2,6 +2,7 @@
 mod bot_direct_step;
 pub mod browser;
 pub mod design_selection;
+pub mod directory;
 pub mod group_chat;
 pub mod handoff;
 pub mod model_routing;

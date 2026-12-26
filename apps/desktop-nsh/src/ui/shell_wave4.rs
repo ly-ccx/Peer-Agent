@@ -12,7 +12,7 @@ use nsh_core::{element::View, prelude::*};
 use crate::{
     rpc::{
         AutomationRoutineItem, BotAvatarModel, BotMemoryState, CapabilityWorkbenchTab,
-        FullSettingsState, LlmProviderRecord, McpServerRecord, RuntimeBinding, SettingsSection,
+        LlmProviderRecord, McpServerRecord, RuntimeBinding, SettingsSection,
         UpdateChannelPreference,
     },
     state::{AppCommand, RightPanelRoute, RuntimeBridge, RuntimeSnapshot, ShellViewMode},
@@ -198,16 +198,12 @@ pub fn build_settings_center_callbacks(
                 s.settings_state.locale = locale;
             });
         }),
-        on_save_settings: Rc::new(move |next: FullSettingsState| {
+        on_save_settings: Rc::new(move |edit| {
             let seq = appearance.map_or(0, |a| a.seq());
             dispatch_wave4(
                 snapshot,
                 &b_save,
-                if seq == 0 {
-                    AppCommand::SaveFullSettings(next)
-                } else {
-                    AppCommand::SavePreferencesAt { seq, next }
-                },
+                AppCommand::SavePreferencesAt { seq, edit },
             );
         }),
         on_set_default_runtime: Rc::new(move |instance_id: String| {
@@ -238,48 +234,47 @@ pub fn build_settings_center_callbacks(
         on_release_runtime_pool: Rc::new(move || {
             dispatch_wave4(snapshot, &b_rel_rt, AppCommand::ReleaseIdleRuntimePool);
         }),
-        on_save_provider: Rc::new(move |prov: LlmProviderRecord| {
-            dispatch_wave4(snapshot, &b_save_prov, AppCommand::SaveProvider(prov));
+        on_save_provider: Rc::new(move |prov: LlmProviderRecord, original| {
+            dispatch_wave4(
+                snapshot,
+                &b_save_prov,
+                AppCommand::SaveProvider(Box::new(prov), original),
+            );
         }),
-        on_remove_provider: Rc::new(move |pid: String| {
+        on_remove_provider: Rc::new(move |pid| {
             dispatch_wave4(snapshot, &b_rm_prov, AppCommand::RemoveProvider(pid));
         }),
         on_test_provider: Rc::new(move |pid: String| {
             dispatch_wave4(snapshot, &b_test_prov, AppCommand::TestProvider(pid));
         }),
-        on_add_provider_model: Rc::new(
-            move |group_id: String, model: String, label: Option<String>| {
+        on_add_provider_model: Rc::new(move |edit, model: String, label: Option<String>| {
+            dispatch_wave4(
+                snapshot,
+                &b_add_model,
+                AppCommand::AddProviderModel { edit, model, label },
+            );
+        }),
+        on_remove_provider_model: Rc::new(move |provider_id: String, edit| {
+            dispatch_wave4(
+                snapshot,
+                &b_rm_model,
+                AppCommand::RemoveProviderModel { provider_id, edit },
+            );
+        }),
+        on_set_default_provider_model: Rc::new(
+            move |provider_id: String, group_id: String, expected, source| {
                 dispatch_wave4(
                     snapshot,
-                    &b_add_model,
-                    AppCommand::AddProviderModel {
+                    &b_def_model,
+                    AppCommand::SetDefaultProviderModel {
+                        source,
+                        expected,
+                        provider_id,
                         group_id,
-                        model,
-                        label,
                     },
                 );
             },
         ),
-        on_remove_provider_model: Rc::new(move |provider_id: String, group_id: String| {
-            dispatch_wave4(
-                snapshot,
-                &b_rm_model,
-                AppCommand::RemoveProviderModel {
-                    provider_id,
-                    group_id,
-                },
-            );
-        }),
-        on_set_default_provider_model: Rc::new(move |provider_id: String, group_id: String| {
-            dispatch_wave4(
-                snapshot,
-                &b_def_model,
-                AppCommand::SetDefaultProviderModel {
-                    provider_id,
-                    group_id,
-                },
-            );
-        }),
         on_fetch_provider_models: Rc::new(move |provider_id: String, group_id: String| {
             dispatch_wave4(
                 snapshot,
@@ -319,11 +314,13 @@ pub fn build_settings_center_callbacks(
             move |provider_id: String,
                   monthly_limit: String,
                   currency: String,
-                  calibration_note: Option<String>| {
+                  calibration_note: Option<String>,
+                  edit| {
                 dispatch_wave4(
                     snapshot,
                     &b_budget,
                     AppCommand::SaveChannelBudget {
+                        edit,
                         provider_id,
                         monthly_limit,
                         currency,
@@ -332,11 +329,15 @@ pub fn build_settings_center_callbacks(
                 );
             },
         ),
-        on_update_routing: Rc::new(move |slot_id: String, binding: RuntimeBinding| {
+        on_update_routing: Rc::new(move |slot_id: String, binding: RuntimeBinding, expected| {
             dispatch_wave4(
                 snapshot,
                 &b_routing,
-                AppCommand::UpdateModelRouting { slot_id, binding },
+                AppCommand::UpdateModelRouting {
+                    slot_id,
+                    binding,
+                    expected,
+                },
             );
         }),
         on_toggle_computer_use: Rc::new(move |enabled: bool| {
@@ -576,8 +577,9 @@ pub(super) fn bot_drawer_layer(
                             signals.capabilities_open.set(true)
                         }
                     }),
-                    on_switch_runtime: Rc::new(move |binding: RuntimeBinding| {
+                    on_switch_runtime: Rc::new(move |binding: RuntimeBinding, selection| {
                         b_rt.send_worker_command(AppCommand::SwitchConversationRuntime {
+                            selection,
                             workspace_id: ws_rt.clone(),
                             conversation_id: conv_rt.clone(),
                             binding,

@@ -1640,7 +1640,6 @@ impl<'a> BotShellState<'a> {
     }
 
     async fn shutdown_background_tasks(&mut self) {
-        self.model_connection.shutdown().await;
         self.approval = None;
         self.queued_ticks.clear();
         let ticks: Vec<_> = self
@@ -2817,7 +2816,6 @@ impl<'a> BotShellState<'a> {
             }
             let mut dirty = self.coordination.receive(&self.home).await;
             dirty |= self.bot_bus.refresh();
-            dirty |= self.poll_model_connection().await;
             dirty |= self.directory.refresh_group(&self.home, &self.bots).await;
             if self
                 .matter_panel
@@ -3096,8 +3094,8 @@ impl<'a> BotShellState<'a> {
                             self.directory.paste(pasted);
                             dirty = true;
                         } else if self.model_connection.is_open() {
-                            self.model_connection.paste(pasted);
-                            dirty = true;
+                            // The read-only notice must not forward paste to the draft.
+                            continue;
                         } else if (self.current_approval().is_none() || self.direct_approval_hidden)
                             && !self.model_picker.open
                             && !self.overlay.is_open()
@@ -3162,7 +3160,7 @@ impl<'a> BotShellState<'a> {
                             continue;
                         }
                         if self.model_connection.is_open() {
-                            self.model_connection.key(key, &self.home);
+                            self.model_connection.key(key);
                             dirty = true;
                         } else if self.model_picker.open {
                             if key.code == KeyCode::Char('n')

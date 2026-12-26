@@ -6,6 +6,31 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 impl ServerContext {
+    pub(crate) fn dispatch_directory_rpc<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        cancel: peer_runtime::CancellationToken,
+        deadline: std::time::Instant,
+    ) -> RpcFuture<'a> {
+        Box::pin(async move {
+            match method {
+                peer_contract::registry::PROVIDER_SELECT => {
+                    classic_llm::handle_providers_set_default(self, params, &cancel, deadline).await
+                }
+                peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET => {
+                    classic_usage::handle_save_channel_budget(self, params, &cancel, deadline)
+                }
+                "classic.llm.pricing.backfill" => {
+                    if !params.as_object().is_some_and(|o| o.is_empty()) {
+                        return Err(RpcError::invalid_params("INVALID_BACKFILL_REQUEST"));
+                    }
+                    classic_llm::handle_pricing_backfill(self, &cancel, deadline).await
+                }
+                _ => self.directory_rpc(method, params, &cancel, deadline).await,
+            }
+        })
+    }
     #[inline(never)]
     pub(crate) fn dispatch_classic_chat_and_workbench_rpc<'a>(
         self: &'a Arc<Self>,
@@ -329,29 +354,21 @@ impl ServerContext {
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_GROUPS => {
                 ready_rpc(classic_llm::handle_providers_groups(self))
             }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD => {
-                Box::pin(classic_llm::handle_providers_add(self, params))
+            peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_UPDATE
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD_MODEL
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE
+            | peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE_GROUP
+            | "classic.llm.providers.duplicate"
+            | "classic.llm.providers.duplicate_model"
+            | peer_contract::registry::PROVIDER_APPLY => {
+                ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))
             }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_UPDATE => {
-                Box::pin(classic_llm::handle_providers_update(self, params))
-            }
-            "classic.llm.providers.duplicate" => {
-                Box::pin(classic_llm::handle_providers_duplicate(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_ADD_MODEL => {
-                Box::pin(classic_llm::handle_providers_add_model(self, params))
-            }
-            "classic.llm.providers.duplicate_model" => {
-                Box::pin(classic_llm::handle_providers_duplicate_model(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE => {
-                Box::pin(classic_llm::handle_providers_remove(self, params))
-            }
-            peer_contract::registry::CLASSIC_LLM_PROVIDERS_REMOVE_GROUP => {
-                Box::pin(classic_llm::handle_providers_remove_group(self, params))
+            peer_contract::registry::PROVIDER_DIRECTORY_READ => {
+                ready_rpc(classic_llm::handle_directory(self))
             }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_SET_DEFAULT => {
-                Box::pin(classic_llm::handle_providers_set_default(self, params))
+                ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))
             }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_TEST => {
                 Box::pin(classic_llm::handle_providers_test(self, params))
@@ -360,7 +377,6 @@ impl ServerContext {
                 Box::pin(classic_llm::handle_models_list(self, params))
             }
             "classic.llm.models.fetch" => Box::pin(classic_llm::handle_models_fetch(self, params)),
-            "classic.llm.pricing.backfill" => Box::pin(classic_llm::handle_pricing_backfill(self)),
             "classic.llm.account_usage" => {
                 Box::pin(classic_llm::handle_account_usage(self, params))
             }
@@ -394,9 +410,6 @@ impl ServerContext {
             "classic.usage.day" => Box::pin(classic_usage::handle_day(self, params)),
             peer_contract::registry::CLASSIC_USAGE_CHANNEL_BUDGET => {
                 Box::pin(classic_usage::handle_channel_budget(self, params))
-            }
-            peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET => {
-                ready_rpc(classic_usage::handle_save_channel_budget(self, params))
             }
             "classic.usage.cacheHitRate" => Box::pin(classic_usage::handle_cache_hit_rate(self)),
             _ => ready_rpc(Err(RpcError::method_not_found(method))),

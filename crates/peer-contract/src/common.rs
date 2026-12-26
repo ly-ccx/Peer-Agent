@@ -308,6 +308,9 @@ where
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetConversationRuntimeRequest {
+    /// Frozen at picker open, mandatory for an explicit Peer model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::params::ProviderSelection>,
     pub workspace_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,

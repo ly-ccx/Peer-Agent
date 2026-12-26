@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::rc::Rc;
+mod channel;
 mod session;
 
 use nsh_core::{
@@ -66,6 +67,12 @@ pub enum NavigationTarget {
     CloseSettings,
 }
 
+pub type BudgetCallback = Rc<
+    dyn Fn(String, String, String, Option<String>, crate::state_wave4::provider_save::ProviderSave),
+>;
+pub type ModelCallback =
+    Rc<dyn Fn(crate::state_wave4::provider_save::ProviderSave, String, Option<String>)>;
+
 /// Callback bundle connecting the 10-section Settings Center to `shell.rs` and `RuntimeBridge`.
 #[derive(Clone)]
 pub struct SettingsCenterCallbacks {
@@ -75,23 +82,26 @@ pub struct SettingsCenterCallbacks {
     pub on_toggle_sync_quotas: Rc<dyn Fn(bool)>,
     pub on_set_theme: Rc<dyn Fn(crate::rpc::SettingsAppearanceMode)>,
     pub on_set_locale: Rc<dyn Fn(String)>,
-    pub on_save_settings: Rc<dyn Fn(FullSettingsState)>,
+    pub on_save_settings: Rc<dyn Fn(crate::state_wave4::edits::Intent)>,
     pub on_set_default_runtime: Rc<dyn Fn(String)>,
     pub on_probe_runtime: Rc<dyn Fn(String)>,
     pub on_install_runtime: Rc<dyn Fn(String, Option<String>, u64)>,
     pub on_release_runtime_pool: Rc<dyn Fn()>,
-    pub on_save_provider: Rc<dyn Fn(LlmProviderRecord)>,
-    pub on_remove_provider: Rc<dyn Fn(String)>,
+    pub on_save_provider:
+        Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
+    pub on_remove_provider: Rc<dyn Fn(crate::state_wave4::provider_save::ProviderSave)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
-    pub on_add_provider_model: Rc<dyn Fn(String, String, Option<String>)>,
-    pub on_remove_provider_model: Rc<dyn Fn(String, String)>,
-    pub on_set_default_provider_model: Rc<dyn Fn(String, String)>,
+    pub on_add_provider_model: ModelCallback,
+    pub on_remove_provider_model:
+        Rc<dyn Fn(String, crate::state_wave4::provider_save::ProviderSave)>,
+    pub on_set_default_provider_model:
+        Rc<dyn Fn(String, String, String, crate::state_wave4::edits::Source)>,
     pub on_fetch_provider_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
     pub on_cancel_oauth: Rc<dyn Fn(Option<String>)>,
-    pub on_save_budget: Rc<dyn Fn(String, String, String, Option<String>)>,
-    pub on_update_routing: Rc<dyn Fn(String, RuntimeBinding)>,
+    pub on_save_budget: BudgetCallback,
+    pub on_update_routing: Rc<dyn Fn(String, RuntimeBinding, String)>,
     pub on_toggle_computer_use: Rc<dyn Fn(bool)>,
     pub on_set_emergency_hotkey: Rc<dyn Fn(String)>,
     pub on_trigger_emergency_stop: Rc<dyn Fn()>,
@@ -123,18 +133,40 @@ pub fn settings_center_view(
 ) -> View {
     let fields = use_context::<super::runtime_fields::RuntimeFields>()
         .unwrap_or_else(|| snapshot.with_untracked(super::runtime_fields::RuntimeFields::new));
-    let initial_settings = snapshot.with_untracked(|s| s.settings_state.clone());
+    let initial_settings = fields.live.with_untracked(|s| s.settings_state.clone());
+    let baseline = signal(
+        fields
+            .live
+            .with_untracked(|s| (s.edits.source, s.edits.revisions.clone())),
+    );
     let draft = signal(initial_settings);
     let dirty = signal(false);
     // Do not replace the active thumb on background snapshots or older save replies.
     let slider_pending = signal(false);
     let editing = signal(false);
-    let outstanding = signal(None::<FullSettingsState>);
+    let outstanding = signal(None::<u64>);
+    let previous_writes = signal(std::collections::BTreeMap::<String, u64>::new());
     let commit = callbacks.on_save_settings.clone();
     let save: Rc<dyn Fn(FullSettingsState)> = Rc::new(move |next| {
         editing.set(false);
-        outstanding.set(Some(next.clone()));
-        commit(next);
+        if next.modified.is_empty() {
+            return;
+        }
+        let (source, rev) = baseline.get_untracked();
+        let edit = crate::state_wave4::edits::Intent::capture(
+            &next,
+            source,
+            &rev,
+            &previous_writes.get_untracked(),
+        );
+        previous_writes.update(|ops| {
+            for key in edit.keys() {
+                ops.insert(key, edit.operation);
+            }
+        });
+        outstanding.set(Some(edit.operation));
+        draft.update(|d| d.modified.clear());
+        commit(edit);
     });
     // Text editing stays mounted. Only the most recent draft may flush.
     let flush = save.clone();
@@ -155,20 +187,35 @@ pub fn settings_center_view(
         cleanup(move || task.cancel());
     });
     effect(move || {
-        let saved = snapshot.with(|s| s.settings_state.clone());
+        let (saved, confirmed, failed, source, revisions) = fields.live.with(|s| {
+            (
+                s.settings_state.clone(),
+                s.edits.confirmed,
+                s.edits.failed.clone(),
+                s.edits.source,
+                s.edits.revisions.clone(),
+            )
+        });
+        let previous = baseline.get_untracked().0;
+        if previous.client != 0 && source.client != 0 && previous.client != source.client {
+            outstanding.set(None);
+            previous_writes.update(|ops| ops.clear());
+            editing.set(false);
+            slider_pending.set(false);
+            draft.set(saved.clone());
+        }
         if editing.get() {
             return;
         }
-        if let Some(mut next) = outstanding.get() {
-            next.global_rules_revision = saved.global_rules_revision.clone();
-            next.memory_markdown_dir = saved.memory_markdown_dir.clone();
-            next.update_channel = saved.update_channel;
-            if saved != next {
+        if let Some(op) = outstanding.get() {
+            if op != confirmed || !failed.is_empty() {
                 return;
             }
             outstanding.set(None);
+            previous_writes.update(|ops| ops.clear());
             slider_pending.set(false);
         }
+        baseline.set((source, revisions));
         if !slider_pending.get_untracked() {
             glass_opacity.set(saved.glass_opacity);
             if draft.get_untracked() != saved {
@@ -207,17 +254,28 @@ pub fn settings_center_view(
     };
 
     provide_context(session::EngineDraft::new());
-    provide_context(session::ChannelDraft::new());
+    let channel_draft = channel::ChannelDraft::new(fields.live);
+    provide_context(channel_draft);
     provide_context(session::OtherDraft {
         relay_enabled: signal(snapshot.with_untracked(|s| s.remote_access.relay_enabled)),
         relay: signal(snapshot.with_untracked(|s| s.remote_access.relay_url.clone())),
         recording: signal(false),
     });
-    let providers = computed(move || {
-        fields
-            .live
-            .with(|s| (s.providers.clone(), s.oauth_session.clone()))
+    // Only transitions that change the form identity may replace its inputs.
+    let provider_page = computed(move || {
+        fields.live.with(|s| {
+            (
+                s.edits.source,
+                s.providers
+                    .iter()
+                    .map(channel::identity)
+                    .collect::<Vec<_>>(),
+                s.settings_domain_errors.get("providers").cloned(),
+                s.oauth_session.clone(),
+            )
+        })
     });
+    let routing_revision = computed(move || fields.live.with(|s| s.edits.routing_revision.clone()));
     let model_count = computed(move || {
         fields
             .live
@@ -323,7 +381,7 @@ pub fn settings_center_view(
             let dispatch_retry = dispatch_dismiss.clone();
             let copy_bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>();
             let copy_msg = msg.clone();
-            let has_pending = outstanding.get().is_some();
+            let has_pending = !draft.with_untracked(|d| d.modified.is_empty());
             view()
                 .w_full()
                 .flex_shrink_0()
@@ -508,7 +566,11 @@ pub fn settings_center_view(
                             let mut snap = snapshot.get_untracked();
                             match sec {
                                 SettingsSection::Providers => {
-                                    (snap.providers, snap.oauth_session) = providers.get()
+                                    let _ = provider_page.get();
+                                    (snap.providers, snap.oauth_session) =
+                                        fields.live.with_untracked(|s| {
+                                            (s.providers.clone(), s.oauth_session.clone())
+                                        })
                                 }
                                 SettingsSection::Rules => {
                                     (snap.security_state, snap.os_permissions) = security.get()
@@ -528,35 +590,41 @@ pub fn settings_center_view(
                             let zh = locale.is_zh();
 
                             match sec {
-                                SettingsSection::General => general_settings_view(
-                                    theme,
-                                    zh,
-                                    draft,
-                                    editing,
-                                    locate_git.get(),
-                                    Rc::clone(&cbs_content.on_set_locale),
-                                    save.clone(),
-                                    Rc::clone(&cbs_content.on_open_archive),
-                                    Rc::clone(&cbs_content.on_open_onboarding),
-                                ),
+                                SettingsSection::General => nsh_core::element::untracked(|| {
+                                    general_settings_view(
+                                        theme,
+                                        zh,
+                                        draft,
+                                        editing,
+                                        locate_git.get(),
+                                        Rc::clone(&cbs_content.on_set_locale),
+                                        save.clone(),
+                                        Rc::clone(&cbs_content.on_open_archive),
+                                        Rc::clone(&cbs_content.on_open_onboarding),
+                                    )
+                                }),
                                 SettingsSection::Appearance => appearance_settings_view(
                                     theme,
                                     glass_opacity,
                                     slider_pending,
-                                    snapshot,
+                                    fields.live,
                                     zh,
                                     draft,
                                     editing,
                                     Rc::clone(&cbs_content.on_set_theme),
                                     save.clone(),
                                 ),
-                                SettingsSection::Instructions => instructions_settings_view(
-                                    theme,
-                                    zh,
-                                    draft,
-                                    editing,
-                                    save.clone(),
-                                ),
+                                SettingsSection::Instructions => {
+                                    nsh_core::element::untracked(|| {
+                                        instructions_settings_view(
+                                            theme,
+                                            zh,
+                                            draft,
+                                            editing,
+                                            save.clone(),
+                                        )
+                                    })
+                                }
                                 SettingsSection::Shortcuts => shortcuts_settings_view(
                                     theme,
                                     zh,
@@ -580,7 +648,14 @@ pub fn settings_center_view(
                                             fields.routing.get_untracked(),
                                             fields.catalog.get_untracked(),
                                             airspace,
-                                            Rc::clone(&cbs_content.on_update_routing),
+                                            {
+                                                let commit =
+                                                    Rc::clone(&cbs_content.on_update_routing);
+                                                let expected = routing_revision.get();
+                                                Rc::new(move |slot, binding| {
+                                                    commit(slot, binding, expected.clone())
+                                                })
+                                            },
                                         ),
                                         RuntimesCallbacks {
                                             on_set_default: Rc::clone(
@@ -609,7 +684,6 @@ pub fn settings_center_view(
                                     zh,
                                     snap.providers,
                                     snap.oauth_session,
-                                    dirty,
                                     airspace,
                                     webview_available_override,
                                     ProvidersCallbacks {
@@ -756,7 +830,7 @@ pub fn settings_center_view(
         })
         .child(dynamic(move || {
             let _ = retry;
-            let saved = snapshot.with(|s| s.settings_saved);
+            let saved = fields.live.with(|s| s.settings_saved);
             let pal = theme.get().palette();
             let mut feedback = view()
                 .absolute()
@@ -765,7 +839,8 @@ pub fn settings_center_view(
                 .rounded(px(crate::ui::theme::RADIUS_SHEET))
                 .overflow_hidden()
                 .pointer_events(nsh_core::PointerEvents::None);
-            if outstanding.get().is_none()
+            if (active_section.get() != SettingsSection::Providers || !channel_draft.dirty())
+                && outstanding.get().is_none()
                 && !editing.get()
                 && let Some(left) = saved
                     .and_then(|t| std::time::Duration::from_millis(1500).checked_sub(t.elapsed()))
@@ -812,18 +887,18 @@ mod r45_settings_banner_tests {
             on_probe_runtime: Rc::new(|_| {}),
             on_install_runtime: Rc::new(|_, _, _| {}),
             on_release_runtime_pool: Rc::new(|| {}),
-            on_save_provider: Rc::new(|_| {}),
+            on_save_provider: Rc::new(|_, _| {}),
             on_remove_provider: Rc::new(|_| {}),
             on_test_provider: Rc::new(|_| {}),
             on_add_provider_model: Rc::new(|_, _, _| {}),
             on_remove_provider_model: Rc::new(|_, _| {}),
-            on_set_default_provider_model: Rc::new(|_, _| {}),
+            on_set_default_provider_model: Rc::new(|_, _, _, _| {}),
             on_fetch_provider_models: Rc::new(|_, _| {}),
             on_start_oauth: Rc::new(|_, _| {}),
             on_submit_oauth_code: Rc::new(|_, _| {}),
             on_cancel_oauth: Rc::new(|_| {}),
-            on_save_budget: Rc::new(|_, _, _, _| {}),
-            on_update_routing: Rc::new(|_, _| {}),
+            on_save_budget: Rc::new(|_, _, _, _, _| {}),
+            on_update_routing: Rc::new(|_, _, _| {}),
             on_toggle_computer_use: Rc::new(|_| {}),
             on_set_emergency_hotkey: Rc::new(|_| {}),
             on_trigger_emergency_stop: Rc::new(|| {}),

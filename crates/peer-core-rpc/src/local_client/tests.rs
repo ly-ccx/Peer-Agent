@@ -2041,3 +2041,97 @@ fn raw_projection_actions_reject_escaped_duplicate_keys_before_value_conversion(
         }
     }
 }
+
+#[tokio::test]
+async fn directory_unattributed_errors_do_not_consume_strict_waiters() {
+    use peer_contract::directory::*;
+    for mode in ["single", "multiple", "timeout", "disconnect"] {
+        let home = TempDir::new().unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let (cr, cw) = tokio::io::split(client);
+        let (sr, mut sw) = tokio::io::split(server);
+        let mut lines = BufReader::new(sr).lines();
+        let cfg = LocalCoreClientConfig::new(home.path())
+            .with_heartbeat_interval(None)
+            .with_max_reconnect_attempts(0)
+            .with_request_timeout(Duration::from_millis(if mode == "timeout" {
+                100
+            } else {
+                3000
+            }));
+        let init = async {
+            let msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            write_json_line(&mut sw,&json!({"jsonrpc":"2.0","id":msg["id"],"result":mock_init_result("0.1.0-rc.55",16,false)})).await;
+        };
+        let (c, _) = tokio::join!(LocalCoreClient::connect_io(cr, cw, cfg), init);
+        let client = c.unwrap();
+        let ConnectionState::Connected { generation, .. } = client.state() else {
+            panic!()
+        };
+        let count = if mode == "multiple" { 2 } else { 1 };
+        let mut tasks = tokio::task::JoinSet::new();
+        for operation in 1..=count {
+            let client = client.clone();
+            tasks.spawn(async move {
+                let req = DirectoryMutation {
+                    version: Version::V1,
+                    scope: "s".into(),
+                    target: "t".into(),
+                    operation,
+                    change: Change::RemoveRow {},
+                };
+                (
+                    operation,
+                    client
+                        .mutate_directory(generation, &req, CancellationToken::new())
+                        .await,
+                )
+            });
+        }
+        let mut requests = vec![];
+        for _ in 0..count {
+            let msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(msg["method"], peer_contract::registry::MUTATE_DIRECTORY);
+            requests.push(msg);
+        }
+        for msg in [
+            json!({"jsonrpc":"2.0","error":{"code":-32603,"message":"unowned"}}),
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"unowned"}}),
+        ] {
+            write_json_line(&mut sw, &msg).await;
+        }
+        if mode == "timeout" {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if mode == "disconnect" {
+            sw.shutdown().await.unwrap();
+        } else {
+            for msg in requests.iter().rev() {
+                write_json_line(&mut sw,&json!({"jsonrpc":"2.0","id":msg["id"],"result":{"version":"v1","scope":"s","target":"t","operation":msg["params"]["operation"],"action":"removeRow","outcome":{"status":"rejected","reason":"stale"}}})).await;
+            }
+        }
+        while let Some(job) = tasks.join_next().await {
+            let (operation, result) = job.unwrap();
+            match mode {
+                "timeout" => assert!(
+                    matches!(result, Err(LocalCoreError::Timeout { .. })),
+                    "{result:?}"
+                ),
+                "disconnect" => assert!(
+                    matches!(result, Err(LocalCoreError::Disconnected { .. })),
+                    "{result:?}"
+                ),
+                _ => assert_eq!(result.unwrap().operation, operation),
+            }
+        }
+        let next = tokio::time::timeout(Duration::from_millis(15), lines.next_line()).await;
+        assert!(
+            !matches!(next, Ok(Ok(Some(_)))),
+            "unexpected replay {next:?}"
+        );
+        println!("unowned error {mode} writes={count} replay=0");
+        let _ = client.shutdown(false).await;
+    }
+}

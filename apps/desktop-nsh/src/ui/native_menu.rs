@@ -78,6 +78,7 @@ pub(super) enum Anchor {
     Point(Point<Points>),
     Button(ElementRef),
 }
+#[derive(Clone)]
 pub(super) struct Item {
     pub label: String,
     pub disabled: bool,
@@ -242,6 +243,19 @@ pub(super) fn overflow(
     size: f32,
     entries: Vec<Item>,
 ) -> View {
+    overflow_on_open(theme, airspace, id, label, size, move || entries.clone())
+}
+
+// Resolve the displayed model once per opening. After this point the native
+// tracking loop owns those entries even if the underlying directory changes.
+pub(super) fn overflow_on_open(
+    theme: Signal<FrostTheme>,
+    airspace: OverlayAirspaceCoordinator,
+    id: String,
+    label: &str,
+    size: f32,
+    entries: impl Fn() -> Vec<Item> + 'static,
+) -> View {
     let button = element_ref();
     let open = signal(false);
     icon_button(
@@ -255,17 +269,7 @@ pub(super) fn overflow(
             if open.get_untracked() {
                 return;
             }
-            let items = entries
-                .iter()
-                .map(|item| {
-                    Some(Item {
-                        label: item.label.clone(),
-                        disabled: item.disabled,
-                        checked: item.checked,
-                        action: item.action.clone(),
-                    })
-                })
-                .collect();
+            let items = entries().into_iter().map(Some).collect();
             if show(
                 airspace,
                 id.clone(),

@@ -149,7 +149,7 @@ pub(crate) mod tests {
                     }),
                     on_stop: Rc::new(|| {}),
                     on_locate_quote: Rc::new(|_| {}),
-                    on_switch_runtime: Rc::new(|_| {}),
+                    on_switch_runtime: Rc::new(|_, _| {}),
                     on_set_access: Rc::new(|_| {}),
                     on_set_git_base: Rc::new(|_, _| {}),
                     on_request_prediction: Rc::new(|_| {}),

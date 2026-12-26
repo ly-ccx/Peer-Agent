@@ -34,29 +34,6 @@ impl EngineDraft {
     }
 }
 #[derive(Clone, Copy)]
-pub(super) struct ChannelDraft {
-    pub selected_group_id: Signal<String>,
-    pub editing_name: Signal<String>,
-    pub editing_url: Signal<String>,
-    pub editing_key: Signal<String>,
-    pub new_model_draft: Signal<String>,
-    pub budget_draft: Signal<String>,
-    pub adding: Signal<Option<LlmProviderRecord>>,
-}
-impl ChannelDraft {
-    pub fn new() -> Self {
-        Self {
-            selected_group_id: signal(String::new()),
-            editing_name: signal(String::new()),
-            editing_url: signal(String::new()),
-            editing_key: signal(String::new()),
-            new_model_draft: signal(String::new()),
-            budget_draft: signal(String::new()),
-            adding: signal(None),
-        }
-    }
-}
-#[derive(Clone, Copy)]
 pub(super) struct OtherDraft {
     pub relay_enabled: Signal<bool>,
     pub relay: Signal<String>,

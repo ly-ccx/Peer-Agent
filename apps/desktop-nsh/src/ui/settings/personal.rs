@@ -87,7 +87,6 @@ pub fn general_settings_view(
     on_open_archive: Rc<dyn Fn()>,
     on_open_onboarding: Rc<dyn Fn()>,
 ) -> View {
-    let p = theme.get().palette();
     let cur = draft.get_untracked();
     let lang_sig = signal(if cur.locale.to_ascii_lowercase().starts_with("en") {
         1usize
@@ -122,7 +121,7 @@ pub fn general_settings_view(
                         text(if zh { "通用" } else { "General" })
                             .text_size(px(FONT_SIZE_DISPLAY))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.graphite_base),
+                            .text_color(move || theme.get().palette().graphite_base),
                     )
                     .child(
                         text(if zh {
@@ -131,7 +130,7 @@ pub fn general_settings_view(
                             "Interface language, default worktree preferences, and history archive."
                         })
                         .text_size(px(FONT_SIZE_META))
-                        .text_color(p.graphite_soft),
+                        .text_color(move || theme.get().palette().graphite_soft),
                     ),
             ),
         )
@@ -211,7 +210,10 @@ pub fn general_settings_view(
                             2 => "en",
                             _ => "auto",
                         };
-                        draft.update(|d| d.reply_language = val.to_owned());
+                        draft.update(|d| {
+                            d.modified.insert("replyLanguage".into());
+                            d.reply_language = val.to_owned();
+                        });
                         save_cb(draft.get_untracked());
                     }),
                 ),
@@ -266,7 +268,10 @@ pub fn general_settings_view(
                         "Default base ref"
                     },
                     move |v| {
-                        draft.update(|d| d.default_worktree_base = v.to_owned());
+                        draft.update(|d| {
+                            d.modified.insert("git.defaultWorktreeBase".into());
+                            d.default_worktree_base = v.to_owned();
+                        });
                         dirty.set(true);
                     },
                 )),
@@ -296,7 +301,10 @@ pub fn general_settings_view(
                         "Branch prefix"
                     },
                     move |v| {
-                        draft.update(|d| d.git_branch_prefix = v.to_owned());
+                        draft.update(|d| {
+                            d.modified.insert("git.branchPrefix".into());
+                            d.git_branch_prefix = v.to_owned();
+                        });
                         dirty.set(true);
                     },
                 )),
@@ -421,11 +429,27 @@ pub fn appearance_settings_view(
 
     let style = signal(cur.chat_ambient_style);
     let flow = signal(cur.chat_ambient_flow);
+    effect(move || {
+        draft.with(|state| {
+            diff_sig.set(match state.diff_style {
+                AppearanceDiffStyle::Unified => 0,
+                AppearanceDiffStyle::Split => 1,
+            });
+            style.set(state.chat_ambient_style);
+            flow.set(state.chat_ambient_flow);
+        })
+    });
     let ambient = use_context::<crate::ui::ambient::Ambient>();
     let save = on_save.clone();
     let commit = Rc::new(move || {
         let pair = (style.get_untracked(), flow.get_untracked());
         draft.update(|d| {
+            if d.chat_ambient_style != pair.0 {
+                d.modified.insert("appearance.chatAmbientStyle".into());
+            }
+            if d.chat_ambient_flow != pair.1 {
+                d.modified.insert("appearance.chatAmbientFlow".into());
+            }
             d.chat_ambient_style = pair.0;
             d.chat_ambient_flow = pair.1;
         });
@@ -511,7 +535,10 @@ pub fn appearance_settings_view(
                             _ => SettingsAppearanceMode::System,
                         };
                         batch(|| {
-                            draft.update(|d| d.appearance_mode = api_mode);
+                            draft.update(|d| {
+                                d.modified.insert("appearance.mode".into());
+                                d.appearance_mode = api_mode;
+                            });
                             theme_cb(api_mode);
                             save_cb(draft.get_untracked());
                         });
@@ -616,7 +643,10 @@ pub fn appearance_settings_view(
                     slider_pending.set(true);
                     let val = val.clamp(40, 100) as u8;
                     glass_opacity.set(val);
-                    draft.update(|d| d.glass_opacity = val);
+                    draft.update(|d| {
+                        d.modified.insert("appearance.glassOpacity".into());
+                        d.glass_opacity = val;
+                    });
                 }),
                 save_sliders.clone(),
             ))
@@ -631,7 +661,10 @@ pub fn appearance_settings_view(
                 1,
                 "pt",
                 Rc::new(move |val| {
-                    draft.update(|d| d.body_font_size = val);
+                    draft.update(|d| {
+                        d.modified.insert("appearance.bodyFontSize".into());
+                        d.body_font_size = val;
+                    });
                     if let Some(s) = chat {
                         s.0.update(|p| p.0 = val)
                     }
@@ -650,7 +683,10 @@ pub fn appearance_settings_view(
                 1,
                 "pt",
                 Rc::new(move |val| {
-                    draft.update(|d| d.code_font_size = val);
+                    draft.update(|d| {
+                        d.modified.insert("appearance.codeFontSize".into());
+                        d.code_font_size = val;
+                    });
                     if let Some(s) = chat {
                         s.0.update(|p| p.1 = val)
                     }
@@ -697,7 +733,10 @@ pub fn appearance_settings_view(
                         } else {
                             AppearanceDiffStyle::Unified
                         };
-                        draft.update(|d| d.diff_style = style);
+                        draft.update(|d| {
+                            d.modified.insert("appearance.diffStyle".into());
+                            d.diff_style = style;
+                        });
                         on_save(draft.get_untracked());
                     }),
                 ),
@@ -850,7 +889,6 @@ pub fn instructions_settings_view(
     dirty: Signal<bool>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
-    let p = theme.get().palette();
     let cur = draft.get_untracked();
     let auto_org_sig = signal(cur.memory_auto_organize);
     let pref_learn_sig = signal(cur.memory_preference_learning);
@@ -878,7 +916,7 @@ pub fn instructions_settings_view(
                             })
                             .text_size(px(FONT_SIZE_DISPLAY))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.graphite_base),
+                            .text_color(move||theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
@@ -887,7 +925,7 @@ pub fn instructions_settings_view(
                                 "Global instructions, local Markdown memory directory, and auto-curation."
                             })
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
+                            .text_color(move||theme.get().palette().graphite_soft),
                         ),
                 ),
         )
@@ -911,20 +949,20 @@ pub fn instructions_settings_view(
                     .p(px(12.0))
                     .multiline(true)
                     .rounded(px(RADIUS_CONTROL))
-                    .bg(p.control_fill)
+                    .bg(move||theme.get().palette().control_fill)
                     .text_size(px(FONT_SIZE_BODY))
-                    .text_color(p.graphite_base)
+                    .text_color(move||theme.get().palette().graphite_base)
                     .placeholder(if zh {
                         "输入你希望所有机器人长期遵守的沟通偏好、工程规范与输出标准…"
                     } else {
                         "Describe coding standards, communication style, and working preferences…"
                     })
-                    .placeholder_color(p.graphite_mute)
-                    .caret_color(p.graphite_base)
+                    .placeholder_color(move||theme.get().palette().graphite_mute)
+                    .caret_color(move||theme.get().palette().graphite_base)
                     .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
                     .value(move || draft.with(|d| d.system_instructions.clone()))
                     .on_change(move |v: &str| {
-                        draft.update(|d| d.system_instructions = v.to_owned());
+                        draft.update(|d| {d.modified.insert("systemInstructions".into());d.system_instructions = v.to_owned();});
                         dirty.set(true);
                     })
                     .label(if zh { "全局指示" } else { "Global instructions" }),
@@ -970,7 +1008,7 @@ pub fn instructions_settings_view(
                     auto_org_sig,
                     if zh { "启用" } else { "Enabled" },
                     Rc::new(move |next| {
-                        draft.update(|d| d.memory_auto_organize = next);
+                        draft.update(|d| {d.modified.insert("autoCurate".into());d.memory_auto_organize = next;});
                         save_cb(draft.get_untracked());
                     }),
                 ),
@@ -992,7 +1030,7 @@ pub fn instructions_settings_view(
                     if zh { "启用" } else { "Enabled" },
                     Rc::new(move |next| {
                         draft.update(|d| {
-                            d.memory_preference_learning = next;
+                            d.modified.insert("learn".into());d.memory_preference_learning = next;
                         });
                         on_save(draft.get_untracked());
                     }),
@@ -1197,7 +1235,7 @@ pub fn shortcuts_settings_view(
                             if zh { "恢复默认" } else { "Restore defaults" },
                             Some(PeerIconName::RestoreHistory),
                             move || {
-                                draft.update(|d| d.shortcuts = default_shortcut_bindings());
+                                draft.update(|d| {let defaults=default_shortcut_bindings();for key in &defaults{if !d.shortcuts.contains(key){d.modified.insert(key.id.clone());}}d.shortcuts=defaults;});
                                 recording_id.set(None);
                                 recording_shortcut.set(false);
                                 conflict_notice.set(None);
@@ -1308,7 +1346,7 @@ pub fn shortcuts_settings_view(
                                 if let Some(item) =
                                     d.shortcuts.iter_mut().find(|s| s.id == sid_change)
                                 {
-                                    item.accelerator = accel.clone();
+                                    d.modified.insert(item.id.clone());item.accelerator = accel.clone();
                                 }
                             });
                             save_row(draft.get_untracked());

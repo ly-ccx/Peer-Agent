@@ -3,6 +3,13 @@
 use super::{CancellationToken, ModelError};
 use peer_store::{ModelConfigStore, ModelConfigTransaction, StoreError};
 use std::{path::Path, time::Duration};
+/// Legacy and direct hosts have neither the Core owner nor an exclusive
+/// credential namespace. Do not gate on a process flag or a file marker.
+pub fn require_direct_writer() -> Result<(), ModelError> {
+    Err(ModelError::new("model_directory_isolation_required"))
+}
+
+#[cfg(test)]
 pub(crate) async fn acquire(
     home: &Path,
     cancel: &CancellationToken,

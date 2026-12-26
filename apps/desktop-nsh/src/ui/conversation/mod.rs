@@ -15,7 +15,7 @@ use nsh_core::{element::View, geometry::px, prelude::*};
 use crate::{
     rpc::{
         BotListItem, GitOverviewState, InputPredictionCandidate, InputPredictionRequest,
-        QuoteReference, RuntimeBinding, RuntimeCatalogState, WorkspaceAccessLevel,
+        QuoteReference, RuntimeCatalogState, WorkspaceAccessLevel,
     },
     state::ConversationThreadState,
     ui::{
@@ -65,7 +65,7 @@ pub struct BotConversationCallbacks {
     pub on_decide_approval: Rc<dyn Fn(String, bool, String)>,
     pub on_act_handoff: Rc<dyn Fn(String, String)>,
     pub on_retry_turn: Rc<dyn Fn(String)>,
-    pub on_switch_runtime: Rc<dyn Fn(RuntimeBinding)>,
+    pub on_switch_runtime: crate::ui::composer::runtime_capsule::DirectCommit,
     pub on_set_access: Rc<dyn Fn(WorkspaceAccessLevel)>,
     pub on_set_git_base: Rc<dyn Fn(String, String)>,
     pub on_request_prediction: Rc<dyn Fn(InputPredictionRequest)>,

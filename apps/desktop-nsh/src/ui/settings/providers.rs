@@ -69,17 +69,18 @@ pub fn resolve_billing_calibration_state(
 /// Callback bundle for the Model Providers (`providers`) settings section.
 #[derive(Clone)]
 pub struct ProvidersCallbacks {
-    pub on_save_provider: Rc<dyn Fn(LlmProviderRecord)>,
-    pub on_remove_provider: Rc<dyn Fn(String)>,
+    pub on_save_provider:
+        Rc<dyn Fn(LlmProviderRecord, crate::state_wave4::provider_save::ProviderSave)>,
+    pub on_remove_provider: Rc<dyn Fn(crate::state_wave4::provider_save::ProviderSave)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
-    pub on_add_model: Rc<dyn Fn(String, String, Option<String>)>,
-    pub on_remove_model: Rc<dyn Fn(String, String)>,
-    pub on_set_default_model: Rc<dyn Fn(String, String)>,
+    pub on_add_model: super::ModelCallback,
+    pub on_remove_model: Rc<dyn Fn(String, crate::state_wave4::provider_save::ProviderSave)>,
+    pub on_set_default_model: Rc<dyn Fn(String, String, String, crate::state_wave4::edits::Source)>,
     pub on_fetch_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
     pub on_cancel_oauth: Rc<dyn Fn(Option<String>)>,
-    pub on_save_budget: Rc<dyn Fn(String, String, String, Option<String>)>,
+    pub on_save_budget: super::BudgetCallback,
 }
 
 fn provider_directory_subtitle(prov: &LlmProviderRecord, zh: bool) -> (String, StatusTone) {
@@ -143,262 +144,249 @@ pub fn providers_settings_view(
     zh: bool,
     providers: Vec<LlmProviderRecord>,
     oauth_session: Option<OAuthSessionState>,
-    dirty: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
     _webview_available_override: Option<bool>,
     callbacks: ProvidersCallbacks,
 ) -> View {
-    use super::session::ChannelDraft;
-    let ChannelDraft {
-        selected_group_id,
-        editing_name,
-        editing_url,
-        editing_key,
-        new_model_draft,
-        budget_draft,
-        adding,
-    } = use_context::<ChannelDraft>().unwrap_or_else(ChannelDraft::new);
-    if adding.get_untracked().is_none()
-        && !providers
-            .iter()
-            .any(|p| p.group_id == selected_group_id.get_untracked())
+    use super::channel::{ChannelDraft, Form};
+    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let drafts = use_context::<ChannelDraft>().expect("settings owns channel inputs");
+    let adding = drafts.adding;
+    let source = drafts.source();
+    let catalog = computed(move || {
+        fields.and_then(|f| {
+            f.live.with(|s| {
+                (s.edits.source == source)
+                    .then(|| s.edits.catalog.clone())
+                    .flatten()
+            })
+        })
+    });
+    if drafts.selected.get_untracked().is_none()
         && let Some(p) = providers.first()
     {
-        selected_group_id.set(p.group_id.clone());
-        editing_name.set(p.name.clone());
-        editing_url.set(p.base_url.clone());
-        editing_key.set(String::new());
-        budget_draft.set(p.monthly_budget_limit.clone().unwrap_or_default());
+        drafts.choose(source, p, false, catalog.get_untracked());
     }
-    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let rows = computed(move || {
+        fields
+            .map(|f| f.live.with(|s| s.providers.clone()))
+            .unwrap_or_else(|| providers.clone())
+    });
+    let stamps = computed(move || {
+        fields
+            .map(|f| f.live.with(|s| s.edits.conditions.clone()))
+            .unwrap_or_default()
+    });
     let feedback = computed(move || {
         fields
             .map(|f| f.live.with(|s| s.model_feedback.clone()))
             .unwrap_or_default()
     });
-    effect(move || {
-        if let Some(new) = adding.get()
-            && let Some(saved) = feedback.get().get(&new.id)
-            && let Some(gid) = saved["savedGroup"].as_str()
-        {
-            selected_group_id.set(gid.to_owned());
-            editing_key.set(String::new());
-            new_model_draft.set(String::new());
-            budget_draft.set(String::new());
-            adding.set(None);
-        }
-    });
-    let p = theme.get().palette();
-    let providers_for_add = providers.clone();
-
+    let p = theme.get_untracked().palette();
     let fields_ctx = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let dispatch_ctx = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
     let providers_load_error = fields_ctx.and_then(|f| {
         f.live
-            .with(|s| s.settings_domain_errors.get("providers").cloned())
+            .with_untracked(|s| s.settings_domain_errors.get("providers").cloned())
     });
-    let providers_load_failed = providers_load_error.is_some() && providers.is_empty();
-    let total_channels = providers.len();
+    let providers_load_failed = providers_load_error.is_some() && rows.get_untracked().is_empty();
+    let master_column = dynamic(move || {
+        let providers = rows.get();
+        let providers_for_add = providers.clone();
+        let creation = catalog.get();
+        let total_channels = providers.len();
 
-    // Left 276pt master column (grouped by channel, 1:1 with v0.1.0 ProviderDirectory)
-    let mut list_rows = view().w_full().flex_col().gap(px(4.0));
-    for prov in &providers {
-        let gid = prov.group_id.clone();
-        let prov_clone = prov.clone();
-        let _hover_bg = p.paper_hover;
-        let (subtitle_text, tone) = provider_directory_subtitle(prov, zh);
+        // Left 276pt master column (grouped by channel, 1:1 with v0.1.0 ProviderDirectory)
+        let mut list_rows = view().w_full().flex_col().gap(px(4.0));
+        for prov in &providers {
+            let prov_clone = prov.clone();
+            let _hover_bg = p.paper_hover;
+            let (subtitle_text, tone) = provider_directory_subtitle(prov, zh);
 
-        list_rows = list_rows.child(dynamic(move || {
-            let pal = theme.get().palette();
-            let dark = theme.get().is_dark();
-            let is_sel = selected_group_id.get() == gid;
-            let snap = prov_clone.clone();
-            let sub = subtitle_text.clone();
+            list_rows = list_rows.child(dynamic(move || {
+                let pal = theme.get().palette();
+                let dark = theme.get().is_dark();
+                let is_sel = drafts
+                    .selected
+                    .get()
+                    .is_some_and(|(_, k)| k == super::channel::identity(&prov_clone));
+                let snap = prov_clone.clone();
+                let shown = catalog.get();
+                let sub = subtitle_text.clone();
 
-            crate::ui::controls::PeerSelectableRow::new(
-                theme,
-                crate::ui::controls::RowSurface::Paper,
-                prov_clone.name.clone(),
-            )
-            .selected(is_sel)
-            .radius(RADIUS_ROW)
-            .on_press(move || {
-                adding.set(None);
-                selected_group_id.set(snap.group_id.clone());
-                editing_name.set(snap.name.clone());
-                editing_url.set(snap.base_url.clone());
-                editing_key.set(String::new());
-                new_model_draft.set(String::new());
-                budget_draft.set(snap.monthly_budget_limit.clone().unwrap_or_default());
-                dirty.set(false);
-            })
-            .build()
-            .px(px(10.0))
-            .py(px(9.0))
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .when(is_sel, |r| r.bg(theme.get().selected_on_card()))
-            .child(
-                view()
-                    .w(px(30.0))
-                    .h(px(30.0))
-                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                    .bg(if is_sel {
-                        pal.control_fill
-                    } else {
-                        pal.paper_sunken
-                    })
-                    .flex_shrink_0()
-                    .items_center()
-                    .justify_center()
-                    .child(llm_provider_brand_icon(
-                        Some(prov_clone.channel_id.as_str()),
-                        Some(prov_clone.name.as_str()),
-                        prov_clone.service_template_id.as_deref(),
-                        Some(prov_clone.base_url.as_str()),
-                        None,
-                        18.0,
-                        dark,
-                    )),
-            )
-            .child(
-                view()
-                    .flex_1()
-                    .min_w_0()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                text(prov_clone.name.clone())
-                                    .text_size(px(FONT_SIZE_BODY))
-                                    .font_weight(if is_sel {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .truncate()
-                                    .flex_1()
-                                    .text_color(pal.graphite_base),
-                            )
-                            .when(prov_clone.is_default, |r| {
-                                r.child(neutral_badge(theme, if zh { "默认" } else { "Default" }))
-                            }),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(status_dot(tone, 6.0, None, pal))
-                            .child(
-                                text(sub)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .truncate()
-                                    .flex_1()
-                                    .text_color(pal.graphite_soft),
-                            ),
-                    ),
-            )
-        }));
-    }
-
-    let master_column = view()
-        .w(px(SETTINGS_MASTER_WIDTH))
-        .flex_shrink_0()
-        .flex_col()
-        .gap(px(12.0))
-        .child(
-            view()
-                .w_full()
+                crate::ui::controls::PeerSelectableRow::new(
+                    theme,
+                    crate::ui::controls::RowSurface::Paper,
+                    prov_clone.name.clone(),
+                )
+                .selected(is_sel)
+                .radius(RADIUS_ROW)
+                .on_press(move || {
+                    drafts.choose(source, &snap, false, shown.clone());
+                })
+                .build()
+                .px(px(10.0))
+                .py(px(9.0))
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .gap(px(10.0))
+                .when(is_sel, |r| r.bg(theme.get().selected_on_card()))
                 .child(
-                    text(if providers_load_failed {
-                        if zh {
-                            "已接入提供商（待加载）".to_owned()
+                    view()
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                        .bg(if is_sel {
+                            pal.control_fill
                         } else {
-                            "Providers (unavailable)".to_owned()
-                        }
-                    } else if zh {
-                        format!("已接入提供商（{total_channels}）")
-                    } else {
-                        format!("Providers ({total_channels})")
-                    })
-                    .text_size(px(FONT_SIZE_TITLE))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .flex_1()
-                    .text_color(p.graphite_base),
+                            pal.paper_sunken
+                        })
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .child(llm_provider_brand_icon(
+                            Some(prov_clone.channel_id.as_str()),
+                            Some(prov_clone.name.as_str()),
+                            prov_clone.service_template_id.as_deref(),
+                            Some(prov_clone.base_url.as_str()),
+                            None,
+                            18.0,
+                            dark,
+                        )),
                 )
                 .child(
-                    secondary_button(
-                        theme,
-                        if zh { "新增渠道" } else { "Add" },
-                        Some(PeerIconName::Plus),
-                        move || {
-                            let idx = providers_for_add.len() + 1;
-                            let new_rec = LlmProviderRecord {
-                                id: crate::ui::shell::next_op_id("prov-custom"),
-                                group_id: format!("grp-custom-{idx}"),
-                                name: if zh {
-                                    format!("OpenAI 兼容接口 #{idx}")
-                                } else {
-                                    format!("OpenAI-compatible #{idx}")
-                                },
-                                channel_id: "openai-compatible".to_owned(),
-                                service_template_id: None,
-                                protocol: "openai".to_owned(),
-                                auth_method: "api_key".to_owned(),
-                                base_url: String::new(),
-                                api_key_configured: false,
-                                api_key_masked: String::new(),
-                                is_default: false,
-                                connected: false,
-                                model_count: 0,
-                                models: Vec::new(),
-                                model_entries: Vec::new(),
-                                supports_oauth: false,
-                                oauth_flow: None,
-                                oauth_status: None,
-                                last_test_summary: None,
-                                monthly_budget_limit: None,
-                                estimated_spend_usd: None,
-                                budget_percent_used: None,
-                                budget_currency: "USD".to_owned(),
-                                budget_revision: String::new(),
-                                billing_portal_url: None,
-                                last_calibration_note: None,
-                            };
-                            selected_group_id.set(new_rec.group_id.clone());
-                            editing_name.set(new_rec.name.clone());
-                            editing_url.set(new_rec.base_url.clone());
-                            editing_key.set(String::new());
-                            new_model_draft.set(String::new());
-                            budget_draft.set(String::new());
-                            adding.set(Some(new_rec));
-                        },
-                    )
-                    .test_id("providers-add-btn"),
-                ),
-        )
-        .child(
-            raised_section_card(theme)
-                .w_full()
-                .p(px(8.0))
-                .child(scroll().max_h(px(560.0)).child(list_rows)),
-        );
+                    view()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    text(prov_clone.name.clone())
+                                        .text_size(px(FONT_SIZE_BODY))
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .truncate()
+                                        .flex_1()
+                                        .text_color(pal.graphite_base),
+                                )
+                                .when(prov_clone.is_default, |r| {
+                                    r.child(neutral_badge(
+                                        theme,
+                                        if zh { "默认" } else { "Default" },
+                                    ))
+                                }),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(status_dot(tone, 6.0, None, pal))
+                                .child(
+                                    text(sub)
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .truncate()
+                                        .flex_1()
+                                        .text_color(pal.graphite_soft),
+                                ),
+                        ),
+                )
+            }));
+        }
 
-    let detail_providers = providers;
+        view()
+            .w(px(SETTINGS_MASTER_WIDTH))
+            .flex_shrink_0()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(if providers_load_failed {
+                            if zh {
+                                "已接入提供商（待加载）".to_owned()
+                            } else {
+                                "Providers (unavailable)".to_owned()
+                            }
+                        } else if zh {
+                            format!("已接入提供商（{total_channels}）")
+                        } else {
+                            format!("Providers ({total_channels})")
+                        })
+                        .text_size(px(FONT_SIZE_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .flex_1()
+                        .text_color(p.graphite_base),
+                    )
+                    .child(
+                        secondary_button(
+                            theme,
+                            if zh { "新增渠道" } else { "Add" },
+                            Some(PeerIconName::Plus),
+                            move || {
+                                let idx = providers_for_add.len() + 1;
+                                let new_rec = LlmProviderRecord {
+                                    id: crate::ui::shell::next_op_id("prov-custom"),
+                                    group_id: format!("grp-custom-{idx}"),
+                                    name: if zh {
+                                        format!("OpenAI 兼容接口 #{idx}")
+                                    } else {
+                                        format!("OpenAI-compatible #{idx}")
+                                    },
+                                    channel_id: "openai-compatible".to_owned(),
+                                    service_template_id: None,
+                                    protocol: "openai".to_owned(),
+                                    auth_method: "api_key".to_owned(),
+                                    base_url: String::new(),
+                                    api_key_configured: false,
+                                    api_key_masked: String::new(),
+                                    is_default: false,
+                                    connected: false,
+                                    model_count: 0,
+                                    models: Vec::new(),
+                                    model_entries: Vec::new(),
+                                    supports_oauth: false,
+                                    oauth_flow: None,
+                                    oauth_status: None,
+                                    last_test_summary: None,
+                                    monthly_budget_limit: None,
+                                    estimated_spend_usd: None,
+                                    budget_percent_used: None,
+                                    budget_currency: "USD".to_owned(),
+                                    budget_revision: String::new(),
+                                    billing_portal_url: None,
+                                    last_calibration_note: None,
+                                };
+                                drafts.choose(source, &new_rec, true, creation.clone());
+                            },
+                        )
+                        .test_id("providers-add-btn"),
+                    ),
+            )
+            .child(
+                raised_section_card(theme)
+                    .w_full()
+                    .p(px(8.0))
+                    .child(scroll().max_h(px(560.0)).child(list_rows)),
+            )
+    });
     let detail_cbs = callbacks;
     let detail_oauth = oauth_session;
     let detail_dispatch = dispatch_ctx.clone();
@@ -406,11 +394,12 @@ pub fn providers_settings_view(
     let detail_column = view().flex_1().min_w_0().flex_col().child(dynamic(move || {
         let pal = theme.get().palette();
         let dark = theme.get().is_dark();
-        let cur_gid = selected_group_id.get();
+        let detail_providers = rows.get_untracked();
         let draft=adding.get();
-        let Some(prov) = draft.as_ref().into_iter().chain(detail_providers.iter())
-            .find(|pr| pr.group_id == cur_gid || pr.id == cur_gid)
-            .or_else(|| detail_providers.first())
+        let retained=drafts.retained();
+        let Some(prov) = draft.as_ref().into_iter().chain(detail_providers.iter()).chain(retained.as_ref())
+            .find(|pr| drafts.active(pr).is_some())
+
         else {
             if providers_load_failed {
                 let detail_msg = match providers_load_error.as_deref() {
@@ -508,19 +497,24 @@ pub fn providers_settings_view(
             );
         };
 
-        let prov_save = prov.clone();
+        let form=drafts.active(prov).expect("selected above");
+        let Form{original,editing_name,editing_url,editing_key,new_model_draft,budget_draft,dirty,..}=form;
+        let selected=prov.clone();
+        let current=computed(move ||rows.get().into_iter().find(|p|super::channel::identity(p)==super::channel::identity(&selected)).unwrap_or_else(||selected.clone()));
+        let protocol_label=protocol_display_label(&prov.protocol,zh);
+        let is_new=draft.is_some();
         let save_cb = Rc::clone(&detail_cbs.on_save_provider);
-        let test_cb = Rc::clone(&detail_cbs.on_test_provider);
-        let remove_cb = Rc::clone(&detail_cbs.on_remove_provider);
-        let fetch_cb_menu = Rc::clone(&detail_cbs.on_fetch_models);
+        let menu_cbs=detail_cbs.clone();
+        let menu_entries=move || {
+        let prov=current.get_untracked();
+        let test_cb = Rc::clone(&menu_cbs.on_test_provider);
+        let remove_cb = Rc::clone(&menu_cbs.on_remove_provider);
+        let fetch_cb_menu = Rc::clone(&menu_cbs.on_fetch_models);
         let pid_test = prov.id.clone();
-        let gid_remove = prov.group_id.clone();
+        let origin=rows.get_untracked().contains(&prov).then(||catalog.get_untracked()).flatten();
+        let removal = ChannelDraft::removal(source,&prov,origin);
         let pid_fetch_menu = prov.id.clone();
         let gid_fetch_menu = prov.group_id.clone();
-
-        let protocol_label = protocol_display_label(&prov.protocol, zh);
-        let auth_label = auth_method_display_label(&prov.auth_method, zh);
-
         let overflow_items = vec![
             OverflowMenuAction {
                 key: "test".to_owned(),
@@ -543,9 +537,11 @@ pub fn providers_settings_view(
                 label: if zh { "删除该渠道" } else { "Remove provider" }.to_owned(),
                 icon: Some(PeerIconName::Trash),
                 danger: true,
-                on_select: Rc::new(move || remove_cb(gid_remove.clone())),
+                on_select: Rc::new(move || remove_cb(removal.clone())),
             },
         ];
+        overflow_items.into_iter().map(Into::into).collect()
+        };
 
         // Header: Brand SVG + Name + human-readable auth badge + 1 primary CTA + `···` overflow menu
         let header = view()
@@ -554,7 +550,9 @@ pub fn providers_settings_view(
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .child(
+            .child(dynamic(move || {
+                let prov=&current.get();
+                let auth_label=auth_method_display_label(&prov.auth_method,zh);
                 view()
                     .flex_row()
                     .items_center()
@@ -610,8 +608,8 @@ pub fn providers_settings_view(
                                 .truncate()
                                 .text_color(pal.graphite_soft),
                             ),
-                    ),
-            )
+                    )
+            }))
             .child(
                 view()
                     .flex_row()
@@ -623,29 +621,28 @@ pub fn providers_settings_view(
                         if zh { "保存渠道" } else { "Save provider" },
                         Some(PeerIconName::Check),
                         move || {
-                            let mut next = prov_save.clone(); if next.id.starts_with("prov-custom-"){let model=new_model_draft.get_untracked();if !model.trim().is_empty(){next.models.push(model.trim().to_owned());}}
+                            let mut next = current.get_untracked(); if next.id.starts_with("prov-custom-"){let model=new_model_draft.get_untracked();if !model.trim().is_empty(){next.models.push(model.trim().to_owned());}}
                             next.name = editing_name.get_untracked();
                             next.base_url = editing_url.get_untracked();
-                            let entered_key = editing_key.get_untracked();
-                            if !entered_key.trim().is_empty() {
-                                next.api_key_masked = entered_key;
-                                next.api_key_configured = true;
+                            next.api_key_masked=editing_key.get_untracked();
+                            if let Some(edit)=drafts.begin(form,&next){
+                                save_cb(next,edit);
                             }
-                            dirty.set(false);
-                            save_cb(next);
                         },
                     ))
-                    .when(draft.is_none(), |v|v.child(crate::ui::native_menu::overflow(
+                    .when(!is_new, |v|v.child(crate::ui::native_menu::overflow_on_open(
                         theme,
                         airspace,
                         prov.id.clone(),
                         if zh { "更多操作" } else { "More actions" },
                         32.,
-                        overflow_items.into_iter().map(Into::into).collect(),
+                        menu_entries,
                     ))),
             );
 
         // 3-column full-width summary grid (100% human-readable values)
+        let summary=dynamic(move || {
+        let prov=&current.get();
         let status_value = if prov.supports_oauth {
             oauth_status_display_label(prov.oauth_status.as_deref(), zh)
         } else if prov.connected {
@@ -688,7 +685,7 @@ pub fn providers_settings_view(
             })
             ;
 
-        let summary_grid = view()
+        view()
             .w_full()
             .flex_row()
             .items_stretch()
@@ -719,7 +716,9 @@ pub fn providers_settings_view(
                 if zh { "月度预算上限" } else { "Monthly budget" },
                 budget_value,
                 budget_sub,
-            ));
+            ))
+        });
+        let overview=view().w_full().flex_col().gap(px(18.)).child(header).child(summary);
 
         // Connection form card
         let key_desc = if prov.api_key_configured {
@@ -827,14 +826,12 @@ pub fn providers_settings_view(
 
         // Channel Models management card (with Set Default / Test / Delete / Add Model / Fetch)
         let add_model_cb = Rc::clone(&detail_cbs.on_add_model);
-        let gid_for_add = prov.group_id.clone();
 
         let mut models_card = settings_section_card(
             theme,
-            if zh {
-                format!("渠道可用模型（{}）", prov.model_count)
-            } else {
-                format!("Channel Models ({})", prov.model_count)
+            move || {
+                let count = current.with(|p| p.model_count);
+                if zh {format!("渠道可用模型（{count}）")} else {format!("Channel Models ({count})")}
             },
             Some(
                 if zh {
@@ -846,6 +843,12 @@ pub fn providers_settings_view(
             ),
         );
 
+        let model_cbs=detail_cbs.clone();
+        models_card=models_card.child(dynamic(move || {
+        let detail_cbs=&model_cbs;
+        let conditions=stamps.get();
+        let prov=&current.get();
+        let mut models_card=view().w_full().flex_col();
         if prov.model_entries.is_empty() {
             models_card = models_card.child(
                 view()
@@ -865,12 +868,16 @@ pub fn providers_settings_view(
             );
         } else {
             let mut rows_col = view().w_full().flex_col().gap(px(6.0));
+            let origin=catalog.get();
+            let prov_save_for_removal=Rc::new(prov.clone());
             for entry in &prov.model_entries {
                 let mid_default = entry.id.clone();
                 let gid_default = prov.group_id.clone();
                 let mid_test = entry.id.clone();
                 let mid_remove = entry.id.clone();
-                let gid_remove = prov.group_id.clone();
+                let origin=origin.clone();
+                let shown=prov_save_for_removal.clone();
+                let expected=conditions.get(&entry.id).map(|c|c.complete.clone()).unwrap_or_default();
                 let set_def_cb = Rc::clone(&detail_cbs.on_set_default_model);
                 let test_model_cb = Rc::clone(&detail_cbs.on_test_provider);
                 let rm_model_cb = Rc::clone(&detail_cbs.on_remove_model);
@@ -967,7 +974,7 @@ pub fn providers_settings_view(
                                         if zh { "设为默认" } else { "Set default" },
                                         None,
                                         move || {
-                                            set_def_cb(mid_default.clone(), gid_default.clone());
+                                            set_def_cb(mid_default.clone(), gid_default.clone(),expected.clone(),source);
                                         },
                                     ).test_id(&format!("default-model-{}",entry.id)))
                                 })
@@ -981,7 +988,7 @@ pub fn providers_settings_view(
                                     theme,
                                     if zh { "移除" } else { "Remove" },
                                     Some(PeerIconName::Trash),
-                                    move || rm_model_cb(mid_remove.clone(), gid_remove.clone()),
+                                    move || rm_model_cb(mid_remove.clone(), ChannelDraft::removal(source,&shown,origin.clone())),
                                 ).test_id(&format!("remove-model-{}",entry.id))),
                         ),
                 );
@@ -989,6 +996,8 @@ pub fn providers_settings_view(
             models_card = models_card.child(rows_col);
         }
 
+        models_card
+        }));
         if draft.is_some(){
             models_card=models_card.child(text(if zh{"请输入首个模型标识，再保存渠道。"}else{"Enter the first model ID, then save the provider."}).text_color(pal.graphite_soft).text_size(px(12.)));
         }
@@ -996,20 +1005,22 @@ pub fn providers_settings_view(
         let add=Rc::new(move|raw:&str|{
             let model=raw.trim();
             if adding.get_untracked().is_some(){return;}
-            if !model.is_empty(){
-                add_model_cb(gid_for_add.clone(),model.to_owned(),None);
-                new_model_draft.set(String::new());
+            if !model.is_empty() && let Some(edit)=drafts.related(form,&current.get_untracked()){
+                add_model_cb(edit,model.to_owned(),None);
             }
         });
         let enter=add.clone();
-        if let Some(result)=feedback.get().get(&prov.group_id){
+        let feedback_gid=prov.group_id.clone();
+        models_card=models_card.child(dynamic(move ||{
+        if let Some(result)=feedback.get().get(&feedback_gid){
             let msg=if result["busy"]==true{if zh{"正在拉取目录…"}else{"Fetching catalog…"}.into()}
             else if let Some(models)=result["models"].as_array(){
                 let names=models.iter().filter_map(|m|m["id"].as_str().or(m.as_str())).take(6).collect::<Vec<_>>().join(", ");
                 if zh{format!("已发现 {} 个模型  {names}",models.len())}else{format!("{} models found  {names}",models.len())}
             }else{if zh{"目录拉取失败，请检查渠道连接"}else{"Catalog unavailable. Check the connection."}.into()};
-            models_card=models_card.child(text(msg).truncate().text_size(px(12.)).text_color(pal.graphite_soft));
-        }
+            view().child(text(msg).truncate().text_size(px(12.)).text_color(pal.graphite_soft))
+        }else{view()}
+        }));
         models_card = models_card.child(
             view()
                 .w_full()
@@ -1194,6 +1205,7 @@ pub fn providers_settings_view(
 
         // Core accepts USD limits for API-key groups only.
         let budget_gid = prov.group_id.clone();
+
         let budget_save_cb = Rc::clone(&detail_cbs.on_save_budget);
         let editable=prov.auth_method=="api_key" && (prov.monthly_budget_limit.is_none() || prov.budget_currency=="USD");
         let budget_card = settings_section_card(
@@ -1218,18 +1230,20 @@ pub fn providers_settings_view(
                     move || budget_draft.get(),
                     "100.00",
                     "budget-limit",
-                    move |v| budget_draft.set(v.to_owned()),
+                    move |v| {if let Some(mut prior)=original.get_untracked() && prior.budget.is_empty(){prior.budget=current.get_untracked().budget_revision;original.set(Some(prior));}budget_draft.set(v.to_owned());},
                 )))
                 .child(secondary_button(
                     theme,
                     if zh { "保存预算" } else { "Save budget" },
                     None,
                     move || {
+                        if !form.budget_changed() { return; }
+                        let Some(edit)=drafts.related(form,&current.get_untracked()) else { return; };
                         budget_save_cb(
                             budget_gid.clone(),
                             budget_draft.get_untracked(),
                             "USD".into(),
-                            None,
+                            None,edit,
                         );
                     },
                 )),
@@ -1247,8 +1261,7 @@ pub fn providers_settings_view(
             .w_full()
             .flex_col()
             .gap(px(18.0))
-            .child(header)
-            .child(summary_grid)
+            .child(overview)
             .child(form_card)
             .child(models_card)
             .when_some(oauth_section, |col, card| col.child(card))

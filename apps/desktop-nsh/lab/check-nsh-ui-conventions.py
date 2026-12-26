@@ -487,6 +487,18 @@ def check_rust_source(rel_path: str, source: str) -> list:
     allow_hex = is_hex_allowed_path(rel_path)
     is_ui_file = is_ui_source_path(rel_path)
 
+    # Channel inputs outlive the provider list. Selection and Save handlers
+    # must not turn a directory refresh or a click into an edit receipt.
+    if rel_path.endswith("ui/settings/providers.rs"):
+        for violation in re.finditer(
+            r"\b(?:dirty\s*\.\s*set\s*\(\s*false\b|new_model_draft\s*\.\s*set\s*\(\s*String\s*::\s*new|ProviderBaseline\s*::\s*from\s*\()",
+            prod,
+        ):
+            lineno = prod.count("\n", 0, violation.start()) + 1
+            errors.append(
+                f"{rel_path}:{lineno}: keep provider baselines and settlement in the channel draft owner"
+            )
+
     # Rule 9: forbid writing positive confirmation phrases to command_error.
     for m in SUCCESS_IN_COMMAND_ERROR_RE.finditer(prod):
         lineno = prod.count("\n", 0, m.start()) + 1
@@ -628,6 +640,12 @@ def load_ratchet(path: Path) -> dict:
 
 
 def run_self_tests() -> None:
+    providers = "src/ui/settings/providers.rs"
+    assert len(check_rust_source(providers, "form.dirty.set(false); save_cb(row);")) == 1
+    assert len(check_rust_source(providers, "original.set(ProviderBaseline::from(row, c));")) == 1
+    assert len(check_rust_source(providers, "new_model_draft.set(String::new());")) == 1
+    assert not check_rust_source(providers, "dirty.set(true); drafts.choose(src, row, false);")
+    assert not check_rust_source("src/ui/settings/channel.rs", "form.dirty.set(false);")
     assert check_rust_source("src/ui/shell.rs", 'let x = text("Peer Agent");') == []
     assert len(check_rust_source("src/ui/shell.rs", 'let x = text("Cat \U0001F431");')) == 1
     assert len(check_rust_source("src/ui/shell.rs", 'let x = text("Next \u2192");')) == 1

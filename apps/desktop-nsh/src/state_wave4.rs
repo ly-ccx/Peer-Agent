@@ -5,10 +5,12 @@
 #![forbid(unsafe_code)]
 
 mod directories;
+pub mod edits;
 mod install;
 #[cfg(any(test, target_os = "macos"))]
 pub(crate) mod onboarding;
 mod pairing;
+pub mod provider_save;
 mod surfaces;
 use crate::{
     rpc::{
@@ -98,33 +100,54 @@ pub(crate) fn redact_settings_error_detail(raw: &str) -> String {
 }
 
 pub async fn refresh_providers_and_catalog(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
-    let (groups_res, list_fallback, catalog_res) = tokio::join!(
-        rpc.llm_providers_groups(),
-        rpc.llm_providers_list(),
-        rpc.load_runtime_catalog(),
-    );
-    let raw_providers = groups_res.ok().or_else(|| list_fallback.ok());
-    let mut parsed_providers = raw_providers
-        .as_ref()
-        .map(|rows| decode_providers_list(rows))
-        .unwrap_or_default();
+    let ticket = edits::Read::issue(rpc, bridge, true, false);
+    refresh_directory(rpc, bridge, ticket).await;
+}
 
-    for prov in &mut parsed_providers {
-        if !prov.group_id.trim().is_empty()
-            && let Ok(budget_val) = rpc.usage_channel_budget(&prov.group_id).await
-        {
-            apply_channel_budget_response(prov, &budget_val);
-        }
+async fn refresh_directory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ticket: edits::Read) {
+    if !ticket.directory(rpc, &bridge.snapshot()) {
+        return;
     }
-
+    let directory = rpc.read_providers(ticket.source.connection).await;
     bridge.update_snapshot(|s| {
-        if raw_providers.is_some() {
-            s.providers = parsed_providers;
-        }
-        if let Ok(cat) = catalog_res {
-            s.runtime_catalog = cat;
+        if ticket.directory(rpc, s) {
+            edits::publish_directory(s, &directory);
         }
     });
+    if let Ok(dir) = directory {
+        refresh_provider_details(rpc, bridge, ticket, &dir.selection.providers).await;
+    }
+}
+
+async fn refresh_provider_details(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    ticket: edits::Read,
+    rows: &[peer_contract::responses::Provider],
+) {
+    if !ticket.directory(rpc, &bridge.snapshot()) {
+        return;
+    }
+    let (catalog, instances, manifests) = tokio::join!(
+        rpc.llm_catalog(),
+        rpc.runtime_instances_list(),
+        rpc.runtime_manifests_list()
+    );
+    bridge.update_snapshot(|s| {
+        if !ticket.directory(rpc, s) {
+            return;
+        }
+        let mut next = decode_runtime_catalog_with_llm(
+            None,
+            instances.as_ref().ok(),
+            manifests.as_ref().ok(),
+            &[],
+            catalog.as_ref().ok().map(Vec::as_slice),
+            Some(rows),
+        );
+        edits::replace_peer(s, &mut next);
+    });
+    edits::budgets(rpc, bridge, ticket).await;
 }
 
 // Only carry observations across the same configuration. Newly disabled, replaced
@@ -296,20 +319,28 @@ fn login_dispatched(s: &mut RuntimeSnapshot, id: &str, revision: u64) {
     }
 }
 async fn hydrate_instance(rpc: &PeerRpcClient, bridge: &RuntimeBridge, id: &str) {
-    bridge.update_snapshot(|s| s.probing_instance = Some(id.into()));
+    let mut probe = 0;
+    bridge.update_snapshot(|s| {
+        s.edits.probe += 1;
+        probe = s.edits.probe;
+        s.probing_instance = Some(id.into());
+    });
     Box::pin(hydrate_domains(rpc, bridge, Some(id))).await;
     bridge.update_snapshot(|s| {
-        if s.probing_instance.as_deref() == Some(id) {
+        if s.edits.probe == probe && s.probing_instance.as_deref() == Some(id) {
             s.probing_instance = None
         }
     });
 }
 async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Option<&str>) {
     bridge.attach_reader(rpc);
+    let ticket = edits::Read::issue(rpc, bridge, true, true);
+    if !ticket.source.valid(rpc, &bridge.snapshot()) {
+        return;
+    }
     // Phase 1: fast local-JSON / SQLite RPCs (zero external CLI subprocess spawning).
     let (
         providers_groups_res,
-        providers_list_res,
         llm_catalog_res,
         settings_raw_res,
         global_rules_res,
@@ -329,10 +360,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         mcp_inst,
         mcp_caps,
     ) = tokio::join!(
-        rpc.llm_providers_groups(),
-        rpc.llm_providers_list(),
+        rpc.read_providers(ticket.source.connection),
         rpc.llm_catalog(),
-        rpc.get_settings_raw(),
+        edits::read(rpc),
         rpc.vault_global_rules_get(),
         rpc.runtime_instances_list(),
         rpc.runtime_manifests_list(),
@@ -366,9 +396,8 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         };
         domain_errors.insert(domain.to_owned(), msg);
     };
-    if let (Err(eg), Err(el)) = (&providers_groups_res, &providers_list_res) {
-        record_err("providers", "classic.llm.providers", "模型提供商", eg);
-        tracing::warn!(domain = "providers", rpc = "classic.llm.providers.list", error = %el, "provider fallback failed");
+    if let Err(e) = &providers_groups_res {
+        record_err("providers", "classic.llm.providers", "模型提供商", e);
     }
     if let Err(e) = &llm_catalog_res {
         record_err("catalog", "classic.llm.catalog", "模型目录", e);
@@ -402,26 +431,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
     }
     let core_settings_failed = settings_raw_res.is_err();
     let raw_providers = providers_groups_res
+        .as_ref()
         .ok()
-        .or_else(|| providers_list_res.ok());
+        .map(|d| &d.selection.providers);
     let llm_catalog_val = llm_catalog_res.ok();
     let rt_instances_val = rt_instances_res.ok();
     let rt_manifests_val = rt_manifests_res.ok();
     let rt_pool_val = rt_pool_res.ok();
-
-    let mut parsed_providers = raw_providers
-        .as_ref()
-        .map(|rows| decode_providers_list(rows))
-        .unwrap_or_default();
-
-    // Hydrate real ADR 142 channel budgets for every grouped channel.
-    for prov in &mut parsed_providers {
-        if !prov.group_id.trim().is_empty()
-            && let Ok(budget_val) = rpc.usage_channel_budget(&prov.group_id).await
-        {
-            apply_channel_budget_response(prov, &budget_val);
-        }
-    }
 
     // Build immediate dynamic runtime catalog (Peer Core models + registered instances)
     // before external CLI probes complete so Composer & Settings never stall on cold start.
@@ -431,12 +447,33 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         rt_manifests_val.as_ref(),
         &[],
         llm_catalog_val.as_deref(),
-        raw_providers.as_deref(),
+        raw_providers.map(Vec::as_slice),
     );
 
     let proposals = rpc.proposal_metadata().await;
     let mut skip_probe = false;
     bridge.update_snapshot(|s| {
+        if !ticket.source.valid(rpc, s) {
+            return;
+        }
+        if ticket.preferences(rpc, s) {
+            if let Ok(ref view) = settings_raw_res {
+                edits::publish(s, view);
+            } else {
+                s.edits.revisions.clear();
+            }
+            if let Ok(ref rules) = global_rules_res {
+                apply_settings_json(&mut s.settings_state, None, Some(rules));
+            }
+        } else {
+            domain_errors.remove("settings");
+            if let Some(error) = s.settings_domain_errors.get("settings") {
+                domain_errors.insert("settings".into(), error.clone());
+            }
+        }
+        if !ticket.directory(rpc, s) {
+            return;
+        }
         // Auto-clear stale global settings warning banner once core settings load or
         // when isolating optional sub-domain failures to their own Settings section (r45 Chain G).
         if matches!(
@@ -449,16 +486,21 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         if let Ok(rows) = proposals {
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
-        let preferences = settings_raw_res.as_ref().ok();
-        if settings_raw_res.is_ok() || global_rules_res.is_ok() {
-            apply_settings_json(
-                &mut s.settings_state,
-                preferences,
-                global_rules_res.ok().as_ref(),
-            );
+        edits::publish_directory(s, &providers_groups_res);
+        if rt_instances_val
+            .as_ref()
+            .and_then(|v| v.revision)
+            .is_some_and(|r| r < s.runtime_directory.revision)
+        {
+            if raw_providers.is_some() {
+                edits::replace_peer(s, &mut initial_catalog);
+            }
+            return;
         }
-        if raw_providers.is_some() {
-            s.providers = parsed_providers;
+        if raw_providers.is_none() {
+            edits::clear_peer(&mut initial_catalog);
+        } else if rt_instances_val.is_none() {
+            edits::replace_peer(s, &mut initial_catalog);
         }
         let previous_failure = s.runtime_directory.load_failed;
         s.runtime_directory.load_failed = true;
@@ -492,18 +534,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
                     row.status_label = "正在检测".into();
                 }
             }
-            if llm_catalog_val.is_none()
-                && let Some(peer) = initial_catalog
-                    .engines
-                    .iter_mut()
-                    .find(|e| e.kind == "peer")
-                && let Some(prev) = s.runtime_catalog.engines.iter().find(|e| e.kind == "peer")
-            {
-                peer.clone_from(prev)
-            }
-            if !initial_catalog.engines.is_empty() {
-                s.runtime_catalog = initial_catalog;
-            }
+            s.runtime_catalog = initial_catalog;
             if dir.entries.iter().any(|e| e.is_builtin) {
                 apply_directory(s, dir, rt_pool_val.is_none() || rt_manifests_val.is_none());
             }
@@ -521,8 +552,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             sandbox_hooks_res.ok().as_ref(),
             computer_use_res.ok().as_ref(),
         );
-        if let Some(raw) = preferences
-            && let Some(key) = raw.emergency_stop_hotkey.as_deref()
+        if ticket.preferences(rpc, s)
+            && let Ok(view) = &settings_raw_res
+            && let Some(key) = view.settings.emergency_stop_hotkey.as_deref()
         {
             s.security_state.emergency_stop_hotkey = key.into();
         }
@@ -572,6 +604,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         }
     });
 
+    if !ticket.directory(rpc, &bridge.snapshot()) {
+        return;
+    }
+    edits::budgets(rpc, bridge, ticket).await;
+    if !ticket.directory(rpc, &bridge.snapshot()) {
+        return;
+    }
     if skip_probe {
         return;
     }
@@ -601,7 +640,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             rt_manifests_val.as_ref(),
             &typed_probes,
             llm_catalog_val.as_deref(),
-            raw_providers.as_deref(),
+            raw_providers.map(Vec::as_slice),
         );
         let dir = decode_runtime_directory(
             rt_instances_val.as_ref(),
@@ -610,6 +649,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             rt_pool_val.as_ref(),
         );
         bridge.update_snapshot(|s| {
+            if !ticket.directory(rpc, s) {
+                return;
+            }
             for v in &typed_probes {
                 let id = v.instance_id.as_str();
                 if target.is_some_and(|t| t != id)
@@ -648,6 +690,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
     };
     if !probes.as_ref().is_ok_and(publish) {
         bridge.update_snapshot(|s| {
+            if !ticket.directory(rpc, s) {
+                return;
+            }
             if rt_instances_val
                 .as_ref()
                 .is_some_and(|v| v.revision == Some(s.runtime_directory.revision))
@@ -664,6 +709,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
         });
     } else {
         let snap = bridge.snapshot();
+        if !ticket.directory(rpc, &snap) {
+            return;
+        }
         let dir = snap.runtime_directory;
         if target.is_none()
             && !dir.load_failed
@@ -673,9 +721,14 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             && rt_instances_val
                 .as_ref()
                 .is_some_and(|v| v.revision == Some(dir.revision))
-            && let Ok(mut last) = bridge.last_probe.lock()
         {
-            *last = Some((snap.generation, dir.revision, std::time::Instant::now()));
+            bridge.update_snapshot(|s| {
+                if ticket.directory(rpc, s)
+                    && let Ok(mut last) = bridge.last_probe.lock()
+                {
+                    *last = Some((snap.generation, dir.revision, std::time::Instant::now()));
+                }
+            });
         }
         for row in dir.entries.iter().filter(|r| {
             !r.admitted
@@ -705,6 +758,9 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             .await
             {
                 bridge.update_snapshot(|s| {
+                    if !ticket.directory(rpc, s) {
+                        return;
+                    }
                     if s.runtime_directory.revision == dir.revision
                         && let Some(dest) =
                             s.runtime_directory.entries.iter_mut().find(|v| *v == row)
@@ -715,177 +771,14 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             }
         }
     }
-    if let Ok(mut loaded) = bridge.settings_loaded.lock() {
-        // Optional sub-domain errors must not leave `settings_loaded` permanently `None`
-        // and cause an infinite re-hydration banner loop on every Settings open.
-        *loaded = (!core_settings_failed).then(std::time::Instant::now);
-    }
-}
-
-/// Core shallow-merges the top level. Preserve unknown nested fields and submit only changed keys.
-async fn save_preferences(
-    rpc: &PeerRpcClient,
-    bridge: &RuntimeBridge,
-    next: &FullSettingsState,
-) -> Result<(), String> {
-    let snapshot = bridge.snapshot();
-    let zh = snapshot.locale.starts_with("zh");
-    let invalid = || {
-        if zh {
-            "无法确认设置，请检查偏好值或版本".to_string()
-        } else {
-            "Invalid preferences or stale version".to_string()
-        }
-    };
-    let explain = |e| crate::state::delivery::error(&e, zh);
-    let prior = &snapshot.settings_state;
-    let mut patch = json!({});
-    if prior.locale != next.locale {
-        patch["locale"] = json!(next.locale);
-    }
-    if prior.appearance_mode != next.appearance_mode
-        || prior.diff_style != next.diff_style
-        || prior.chat_ambient_style != next.chat_ambient_style
-        || prior.chat_ambient_flow != next.chat_ambient_flow
-        || prior.glass_opacity != next.glass_opacity
-        || prior.body_font_size != next.body_font_size
-        || prior.code_font_size != next.code_font_size
-    {
-        let mut appearance = rpc
-            .appearance_patch(next.appearance_mode, Some(next.glass_opacity))
-            .await
-            .map_err(explain)?;
-        appearance["chatAmbientStyle"] = json!(crate::ui::ambient::STYLES[next.chat_ambient_style]);
-        appearance["chatAmbientFlow"] = json!(next.chat_ambient_flow);
-        appearance["diffStyle"] = json!(next.diff_style.as_api_str());
-        appearance["bodyFontSize"] = json!(next.body_font_size.clamp(12, 20));
-        appearance["codeFontSize"] = json!(next.code_font_size.clamp(11, 18));
-        patch["appearance"] = appearance;
-    }
-    if prior.reply_language != next.reply_language {
-        patch["replyLanguage"] = json!(next.reply_language);
-    }
-    if prior.system_instructions != next.system_instructions {
-        patch["systemInstructions"] = json!(next.system_instructions);
-    }
-    if prior.sync_runtime_quotas != next.sync_runtime_quotas {
-        patch["syncRuntimeQuotas"] = json!(next.sync_runtime_quotas);
-    }
-    if prior.git_branch_prefix != next.git_branch_prefix
-        || prior.default_worktree_base != next.default_worktree_base
-        || prior.shortcuts != next.shortcuts
-    {
-        let current = serde_json::to_value(rpc.get_settings_raw().await.map_err(explain)?)
-            .unwrap_or(Value::Null);
-        if prior.git_branch_prefix != next.git_branch_prefix
-            || prior.default_worktree_base != next.default_worktree_base
+    bridge.update_snapshot(|s| {
+        if ticket.directory(rpc, s)
+            && ticket.preferences(rpc, s)
+            && let Ok(mut loaded) = bridge.settings_loaded.lock()
         {
-            patch["git"] = current["git"].clone();
-            if !patch["git"].is_null() && !patch["git"].is_object() {
-                return Err(invalid());
-            }
-            patch["git"]["branchPrefix"] = json!(next.git_branch_prefix);
-            patch["git"]["defaultWorktreeBase"] = json!(next.default_worktree_base);
+            *loaded = (!core_settings_failed).then(std::time::Instant::now);
         }
-        if prior.shortcuts != next.shortcuts {
-            let mut keys = current["shortcuts"].clone();
-            if !keys.is_null() && !keys.is_object() {
-                return Err(invalid());
-            }
-            for key in &next.shortcuts {
-                if prior.shortcuts.iter().any(|b| b == key) {
-                    continue;
-                }
-                if key.id == "computer_use_emergency_stop" {
-                    crate::platform::hotkeys::normalize_nsh_accelerator(
-                        &key.accelerator,
-                        cfg!(target_os = "macos"),
-                    )
-                    .map_err(|_| invalid())?;
-                    patch["emergencyStopHotkey"] = json!(key.accelerator);
-                } else {
-                    keys[&key.id] = json!(key.accelerator);
-                }
-            }
-            if keys != current["shortcuts"] {
-                patch["shortcuts"] = keys;
-            }
-        }
-    }
-    if patch != json!({}) {
-        let raw = rpc
-            .update_settings_patch(patch.clone())
-            .await
-            .map_err(explain)?;
-        let raw_json = serde_json::to_value(&raw).unwrap_or(Value::Null);
-        fn subset(actual: &Value, expected: &Value) -> bool {
-            match (actual, expected) {
-                (Value::Object(a), Value::Object(e)) => e
-                    .iter()
-                    .all(|(k, v)| a.get(k).is_some_and(|av| subset(av, v))),
-                _ => actual == expected,
-            }
-        }
-        if !subset(&raw_json, &patch) {
-            return Err(crate::state::delivery::rejection(&raw_json, zh));
-        }
-        bridge.update_snapshot(|s| {
-            apply_settings_json(&mut s.settings_state, Some(&raw), None);
-            s.locale = s.settings_state.locale.clone();
-            if let Some(key) = raw.emergency_stop_hotkey.as_deref() {
-                s.security_state.emergency_stop_hotkey = key.into();
-            }
-        });
-    }
-    if prior.memory_auto_organize != next.memory_auto_organize
-        || prior.memory_preference_learning != next.memory_preference_learning
-    {
-        let ws = &snapshot
-            .bots
-            .iter()
-            .find(|b| b.is_global())
-            .or_else(|| snapshot.bots.first())
-            .ok_or_else(invalid)?
-            .workspace_id;
-        let record = rpc.project_memory_list(ws).await.map_err(explain)?;
-        let revision = record
-            .policy
-            .as_ref()
-            .and_then(|p| p.settings_revision.as_deref())
-            .ok_or_else(invalid)?;
-        let receipt = rpc
-            .call::<peer_contract::registry::ProjectMemorySetSwitches>(
-                &peer_contract::params::ProjectMemorySetSwitchesParams {
-                    workspace_id: Some(ws.to_owned()),
-                    global_enabled: None,
-                    project_enabled: None,
-                    patch: Some(peer_contract::params::MemorySwitchesPatch {
-                        global_enabled: None,
-                        project_enabled: None,
-                        auto_curate: (prior.memory_auto_organize != next.memory_auto_organize)
-                            .then_some(next.memory_auto_organize),
-                        learn_preferences: (prior.memory_preference_learning
-                            != next.memory_preference_learning)
-                            .then_some(next.memory_preference_learning),
-                    }),
-                    expected: Some(peer_contract::params::MemoryExpectedRevisions {
-                        settings_revision: Some(revision.to_owned()),
-                        profile_revision: None,
-                    }),
-                },
-            )
-            .await
-            .map_err(explain)?;
-        if !receipt.ok {
-            return Err(crate::state::delivery::rejection(
-                &serde_json::to_value(&receipt).unwrap_or_default(),
-                zh,
-            ));
-        }
-        let raw = rpc.get_settings_raw().await.map_err(explain)?;
-        bridge.update_snapshot(|s| apply_settings_json(&mut s.settings_state, Some(&raw), None));
-    }
-    Ok(())
+    });
 }
 
 async fn refresh_memory(rpc: &PeerRpcClient, bridge: &RuntimeBridge, workspace_id: String) {
@@ -925,6 +818,40 @@ pub async fn handle_wave4_worker_command(
     Box::pin(dispatch_domain(rpc, bridge, cmd)).await;
 }
 async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: AppCommand) {
+    match cmd {
+        AppCommand::RemoveProvider(edit) => return edit.delete(rpc, bridge, None).await,
+        AppCommand::RemoveProviderModel { provider_id, edit } => {
+            return edit.delete(rpc, bridge, Some(&provider_id)).await;
+        }
+        AppCommand::QuickAddProviderAndVerify(_) => {
+            // v1 cannot bind credentials, diagnostics and compensation together.
+            bridge.update_snapshot(|s| {
+                s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
+                    pending: false,
+                    ok: false,
+                    message: provider_save::read_only(s).into(),
+                });
+            });
+            return;
+        }
+        AppCommand::SaveProvider(row, edit) => {
+            return provider_save::save(rpc, bridge, *row, edit).await;
+        }
+        AppCommand::AddProviderModel { edit, model, label } => {
+            return provider_save::add_model(rpc, bridge, edit, model, label).await;
+        }
+        AppCommand::SaveChannelBudget {
+            edit,
+            provider_id,
+            monthly_limit,
+            currency,
+            ..
+        } => {
+            return provider_save::budget(rpc, bridge, edit, provider_id, monthly_limit, currency)
+                .await;
+        }
+        _ => {}
+    }
     if surfaces::handle(rpc, bridge, &cmd).await {
         return;
     }
@@ -943,7 +870,9 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         return;
     }
     if matches!(cmd, AppCommand::DismissCommandError) {
-        bridge.update_snapshot(|s| s.command_error = None);
+        bridge.update_snapshot(|s| {
+            s.command_error = None;
+        });
         return;
     }
     if matches!(cmd, AppCommand::RefreshSettingsIfStale) {
@@ -957,10 +886,18 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         }
         return;
     }
-    bridge.update_snapshot(|s| s.command_error = None);
+    bridge.update_snapshot(|s| {
+        if s.edits.failed.is_empty() {
+            s.command_error = None;
+        }
+    });
+    let source = edits::Source::of(rpc, &bridge.snapshot());
     let fail =
         |msg: &str| {
             bridge.update_snapshot(|s| {
+                if source != edits::Source::of(rpc, s) || !bridge.current_reader(rpc) {
+                    return;
+                }
                 let localized = msg.split_once(" / ").map_or(msg, |(cn, en)| {
                     if s.locale.starts_with("zh") { cn } else { en }
                 });
@@ -980,7 +917,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             | AppCommand::EnableRemoteAndCreatePairing
             | AppCommand::CompleteOnboarding
             | AppCommand::ProbeLocalOllama
-            | AppCommand::QuickAddProviderAndVerify(_)
             | AppCommand::DiscoverLocalProjects
             | AppCommand::BatchCreateProjectBots(_)
             | AppCommand::SetSyncRuntimeQuotas(_)
@@ -988,9 +924,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
     let saving = refresh
         || matches!(
             &cmd,
-            AppCommand::SaveFullSettings(_)
-                | AppCommand::SavePreferencesAt { .. }
-                | AppCommand::UpdateBotProfile { .. }
+            AppCommand::UpdateBotProfile { .. }
                 | AppCommand::SetLocale { .. }
                 | AppCommand::ToggleAutomationPaused { .. }
                 | AppCommand::ToggleMcpServerEnabled { .. }
@@ -998,8 +932,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 | AppCommand::ToggleSkillEnabled { .. }
                 | AppCommand::InstallMarketSkill { .. }
                 | AppCommand::CreateAutomation(_)
-                | AppCommand::SaveProvider(_)
-                | AppCommand::SaveChannelBudget { .. }
                 | AppCommand::SetBotMemorySwitches { .. }
                 | AppCommand::SetEmergencyStopHotkey(_)
                 | AppCommand::SetComputerUseEnabled(_)
@@ -1050,7 +982,11 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 .await
                 .is_ok_and(|raw| raw.emergency_stop_hotkey.as_deref() == Some(key.as_str()))
             {
-                bridge.update_snapshot(|s| s.security_state.emergency_stop_hotkey = key.clone());
+                bridge.update_snapshot(|s| {
+                    if source.valid(rpc, s) {
+                        s.security_state.emergency_stop_hotkey = key.clone();
+                    }
+                });
             } else {
                 fail("快捷键未保存 / Shortcut was not saved")
             }
@@ -1125,27 +1061,41 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         AppCommand::HydrateWave4Domains => {
             hydrate_wave4_domains_rpc(rpc, bridge).await;
         }
-        AppCommand::SavePreferencesAt { seq, next } => {
-            if seq >= bridge.snapshot().appearance_seq {
-                match save_preferences(rpc, bridge, &next).await {
-                    Ok(()) => {
-                        bridge.update_snapshot(|s| s.appearance_seq = s.appearance_seq.max(seq))
+        AppCommand::SavePreferencesAt { seq, edit } => {
+            let source = edit.source;
+            let op = edit.operation;
+            let keys = edit.keys();
+            let result = edits::write(rpc, bridge, edit, seq).await;
+            bridge.update_snapshot(|s| {
+                if source.valid(rpc, s) {
+                    s.edits.settle(op, keys, result.is_ok());
+                    match result {
+                        Ok(()) if s.edits.failed.is_empty() => {
+                            s.settings_saved = Some(std::time::Instant::now());
+                            s.command_error = None;
+                        }
+                        Ok(()) => {
+                            s.settings_saved = None;
+                        }
+                        Err(error) => {
+                            s.settings_saved = None;
+                            s.command_error = Some(error);
+                        }
                     }
-                    Err(reason) => fail(&reason),
                 }
-            }
-        }
-        AppCommand::SaveFullSettings(next) => {
-            if let Err(reason) = save_preferences(rpc, bridge, &next).await {
-                fail(&reason);
-            }
+            });
+            return;
         }
         AppCommand::SetLocale { revision, locale } => {
             let ok = rpc
                 .update_settings_patch(json!({"locale":locale}))
                 .await
                 .is_ok_and(|v| v.locale.as_deref() == Some(locale.as_str()));
-            bridge.locale_saved(revision, locale, ok);
+            if source == edits::Source::of(rpc, &bridge.snapshot()) && bridge.current_reader(rpc) {
+                bridge.locale_saved(revision, locale, ok);
+            } else {
+                return;
+            }
         }
         AppCommand::LoginRuntime {
             id,
@@ -1232,84 +1182,18 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         AppCommand::ReleaseIdleRuntimePool => {
             crate::state::delivery::check(bridge, rpc.runtime_pool_release_all().await);
         }
-        AppCommand::SaveProvider(provider) => {
-            let is_new_draft = provider.id.starts_with("prov-custom-");
-            if is_new_draft {
-                let mut payload = serde_json::Map::new();
-                payload.insert("name".to_owned(), json!(provider.name));
-                payload.insert("channelId".to_owned(), json!(provider.channel_id));
-                payload.insert("provider".to_owned(), json!("openai"));
-                payload.insert("baseUrl".to_owned(), json!(provider.base_url));
-                payload.insert("authMethod".to_owned(), json!(provider.auth_method));
-                if !provider.api_key_masked.trim().is_empty()
-                    && !provider.api_key_masked.contains('•')
-                    && !provider.api_key_masked.contains('*')
-                {
-                    payload.insert("apiKey".to_owned(), json!(provider.api_key_masked.trim()));
-                }
-                if let Some(first_model) = provider.models.first() {
-                    payload.insert("model".to_owned(), json!(first_model));
-                }
-                let result = rpc.llm_provider_add(Value::Object(payload)).await;
-                if let Ok(saved) = &result {
-                    let group = saved.group_id.as_deref().unwrap_or(saved.id.as_str());
-                    refresh_providers_and_catalog(rpc, bridge).await;
-                    bridge.update_snapshot(|s| {
-                        s.model_feedback
-                            .insert(provider.id, json!({"savedGroup":group}));
-                    });
-                    return;
-                }
-                crate::state::delivery::check(bridge, result);
-            } else {
-                let mut patch = serde_json::Map::new();
-                patch.insert("name".to_owned(), json!(provider.name));
-                patch.insert("baseUrl".to_owned(), json!(provider.base_url));
-                let trimmed_key = provider.api_key_masked.trim();
-                // Only send `apiKey` when the user actually typed a new unmasked key.
-                if !trimmed_key.is_empty()
-                    && !trimmed_key.contains('•')
-                    && !trimmed_key.contains('*')
-                {
-                    patch.insert("apiKey".to_owned(), json!(trimmed_key));
-                }
-                crate::state::delivery::check(
-                    bridge,
-                    rpc.llm_provider_update(json!({
-                        "id": provider.id,
-                        "patch": Value::Object(patch),
-                    }))
-                    .await,
-                );
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
-        }
-        AppCommand::RemoveProvider(provider_id) => {
-            let group_id = bridge
-                .snapshot()
-                .providers
-                .iter()
-                .find(|p| p.id == provider_id || p.group_id == provider_id)
-                .map(|p| p.group_id.clone())
-                .unwrap_or_else(|| provider_id.clone());
-            if !rpc
-                .llm_provider_remove_group(&group_id)
-                .await
-                .as_ref()
-                .is_ok()
-            {
-                fail("未能删除服务商 / Provider removal unconfirmed")
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
-        }
         AppCommand::TestProvider(id) => {
             let start = std::time::Instant::now();
             bridge.update_snapshot(|s| {
                 s.model_feedback.insert(id.clone(), json!({"busy":true}));
             });
+            let ticket = edits::Read::issue(rpc, bridge, false, false);
             let result = rpc.llm_provider_test(&id).await;
             let ok = result.as_ref().is_ok_and(|v| v.success);
             bridge.update_snapshot(|s| {
+                if !ticket.directory(rpc, s) {
+                    return;
+                }
                 s.model_feedback
                     .insert(id, json!({"ok":ok,"ms":start.elapsed().as_millis()}));
             });
@@ -1322,56 +1206,92 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 s.model_feedback
                     .insert(group_id.clone(), json!({"busy":true}));
             });
+            let ticket = edits::Read::issue(rpc, bridge, false, false);
             let result = rpc.llm_models_list(&provider_id, true).await;
             let models = result.ok().filter(|v| v.success).and_then(|v| v.models);
             bridge.update_snapshot(|s| {
+                if !ticket.directory(rpc, s) {
+                    return;
+                }
                 s.model_feedback
                     .insert(group_id, json!({"ok":models.is_some(),"models":models}));
             });
         }
-        AppCommand::AddProviderModel {
+        AppCommand::SetDefaultProviderModel {
+            source: shown,
+            provider_id,
             group_id,
-            model,
-            label,
+            expected,
         } => {
-            let mut patch = json!({"model":model.trim()});
-            if let Some(lbl) = label {
-                patch["modelLabel"] = json!(lbl);
+            let lane = rpc.directory.lock().await;
+            let snap = bridge.snapshot();
+            if !shown.valid(rpc, &snap) || !bridge.current_reader(rpc) {
+                return;
             }
-            let result = rpc.llm_provider_add_model(&group_id, patch).await;
-            if !result.as_ref().is_ok_and(|a| {
-                a.iter().any(|m| {
-                    m.group_id.as_deref() == Some(group_id.as_str())
-                        && m.model.as_deref() == Some(model.trim())
-                })
-            }) {
-                fail(
-                    "添加未确认，请检查模型标识和渠道配置 / Could not confirm addition. Check the model ID and channel.",
-                )
-            }
-            refresh_providers_and_catalog(rpc, bridge).await;
-        }
-        AppCommand::RemoveProviderModel { provider_id, .. } => {
-            let result = rpc.llm_provider_remove(&provider_id).await;
-            if !result
-                .as_ref()
-                .is_ok_and(|a| a.iter().all(|m| m.id != provider_id))
+            if snap.edits.uncertain
+                || snap
+                    .edits
+                    .catalog
+                    .as_ref()
+                    .is_none_or(|c| !lane.writable(shown.connection, &c.scope))
             {
-                fail(
-                    "移除未确认，请检查渠道配置后重试 / Removal unconfirmed. Check the channel and try again.",
+                fail(provider_save::read_only(&snap));
+                return;
+            }
+            if expected.is_empty()
+                || snap
+                    .edits
+                    .conditions
+                    .get(&provider_id)
+                    .is_none_or(|c| c.complete != expected)
+                || snap.edits.catalog.as_ref().is_none_or(|c| {
+                    c.unverified.contains(&group_id)
+                        || c.group(&group_id).is_none_or(|g| {
+                            !g.rows
+                                .iter()
+                                .any(|r| r.id == provider_id && r.conditions.complete.is_some())
+                        })
+                })
+            {
+                fail(provider_save::changed(&snap));
+                return;
+            }
+            let result = rpc
+                .call::<peer_contract::registry::ProviderSelect>(
+                    &peer_contract::params::ProviderSelection {
+                        id: provider_id.clone(),
+                        group_id: group_id.clone(),
+                        expected,
+                    },
                 )
+                .await;
+            drop(lane);
+            if !shown.valid(rpc, &bridge.snapshot()) || !bridge.current_reader(rpc) {
+                return;
             }
+            let confirmed = result.as_ref().is_ok_and(|a| {
+                let mut defaults = a.iter().filter(|m| m.is_default == Some(true));
+                defaults
+                    .next()
+                    .is_some_and(|m| m.id == provider_id && m.group_id.as_ref() == Some(&group_id))
+                    && defaults.next().is_none()
+            });
             refresh_providers_and_catalog(rpc, bridge).await;
-        }
-        AppCommand::SetDefaultProviderModel { provider_id, .. } => {
-            let result = rpc.llm_provider_set_default(&provider_id).await;
-            if !result.as_ref().is_ok_and(|a| {
-                a.iter()
-                    .any(|m| m.id == provider_id && m.is_default == Some(true))
-            }) {
-                fail("默认模型未保存，请检查渠道连接 / Default model not saved. Check the channel.")
+            let after = bridge.snapshot();
+            if !shown.valid(rpc, &after) || !bridge.current_reader(rpc) {
+                return;
             }
-            refresh_providers_and_catalog(rpc, bridge).await;
+            if !confirmed
+                || !after
+                    .edits
+                    .catalog
+                    .as_ref()
+                    .and_then(|c| c.group(&group_id))
+                    .is_some_and(|g| g.rows.iter().any(|r| r.id == provider_id && r.is_default))
+            {
+                fail(provider_save::changed(&after));
+                return;
+            }
         }
         AppCommand::StartOAuthFlow {
             domain, target_id, ..
@@ -1416,72 +1336,15 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 fail("取消未确认 / Cancellation unconfirmed")
             }
         }
-        AppCommand::SaveChannelBudget {
-            provider_id,
-            monthly_limit,
-            currency,
-            ..
+        AppCommand::UpdateModelRouting {
+            slot_id,
+            binding,
+            expected,
         } => {
-            let Some((group_id, rev)) = bridge
-                .snapshot()
-                .providers
-                .iter()
-                .find(|p| p.id == provider_id || p.group_id == provider_id)
-                .map(|p| (p.group_id.clone(), p.budget_revision.clone()))
-            else {
-                fail("未找到渠道，请刷新后重试 / Provider unavailable. Refresh first.");
+            if expected.is_empty() || bridge.snapshot().edits.routing_revision != expected {
+                fail("请更新服务或重新选择模型。 / Update Core or select a model again.");
                 return;
-            };
-            let Some(limit_str) = usd_limit(&monthly_limit, &currency) else {
-                fail(
-                    "请输入大于零的美元金额，最多两位小数 / Enter a positive USD amount with at most two decimal places.",
-                );
-                return;
-            };
-            let Some(config) = rpc
-                .usage_channel_budget(&group_id)
-                .await
-                .ok()
-                .and_then(|prior| serde_json::to_value(prior).ok())
-                .and_then(|prior| edit_budget(&prior, &rev, limit_str))
-            else {
-                fail(
-                    "未能核对原预算，未保存。请刷新后重试 / Could not verify current budget. Refresh first.",
-                );
-                return;
-            };
-            match rpc.usage_save_channel_budget(&group_id, &rev, config).await {
-                Ok(saved) if !saved.revision.is_empty() => {
-                    let refreshed = rpc
-                        .usage_channel_budget(&group_id)
-                        .await
-                        .ok()
-                        .filter(|v| v.revision == saved.revision);
-                    if refreshed.is_none() {
-                        fail(
-                            "预算已保存，暂时无法回读，请刷新核对 / Budget saved. Refresh to verify.",
-                        );
-                        return;
-                    }
-                    bridge.update_snapshot(|s| {
-                        if let Some(p) = s
-                            .providers
-                            .iter_mut()
-                            .find(|p| p.group_id == group_id || p.id == provider_id)
-                        {
-                            p.budget_revision = saved.revision.clone();
-                            if let Some(ref val) = refreshed {
-                                apply_channel_budget_response(p, val);
-                            }
-                        }
-                    });
-                }
-                _ => fail(
-                    "预算保存未确认，请刷新核对后重试 / Budget save unconfirmed. Refresh and verify before retrying.",
-                ),
             }
-        }
-        AppCommand::UpdateModelRouting { slot_id, binding } => {
             let runtime_id = if binding.kind == "peer" {
                 "local:peer"
             } else if let Some(id) = binding.instance_id.as_deref() {
@@ -1498,11 +1361,21 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .snapshot()
                     .runtime_catalog
                     .engine_for_binding(Some(&binding))
-                    .and_then(|e| e.models.iter().find(|m| m.matches_key(selected)))
+                    .and_then(|e| {
+                        e.models
+                            .iter()
+                            .find(|m| m.id == selected || m.entry_id.as_deref() == Some(selected))
+                    })
                     .and_then(|m| m.entry_id.clone())
             } else {
                 None
             };
+            if binding.kind == "peer" && entry.is_none() {
+                fail(
+                    "这个模型已不可用，请重新选择。 / This model is no longer available. Choose again.",
+                );
+                return;
+            }
             let model = entry.as_deref().unwrap_or(selected);
             let mut target = json!({"runtimeId":runtime_id,"modelId":model,"fastMode":binding.fast_mode.unwrap_or(false)});
             if let Some(effort) = binding.effort.as_deref() {
@@ -1536,12 +1409,22 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             } else {
                 json!({"roles":{(slot_id):{"mode":"fixed","target":target}}})
             };
-            match rpc.model_routing_update(patch).await {
+            match rpc
+                .checked_request::<peer_contract::registry::RoutingApply>(
+                    json!({"expected":expected,"patch":patch}),
+                )
+                .await
+            {
                 Ok(val) => bridge.update_snapshot(|s| {
-                    s.model_routing = decode_model_routing(&val, &s.model_routing)
+                    if source.valid(rpc, s) && s.edits.routing_revision == expected {
+                        s.model_routing = decode_model_routing(&val, &s.model_routing);
+                    }
                 }),
-                _ => fail("分工设置未保存，请重试 / Could not save routing. Try again."),
+                _ => fail(
+                    "这个模型已不可用，请重新选择。 / This model is no longer available. Choose again.",
+                ),
             }
+            refresh_providers_and_catalog(rpc, bridge).await;
         }
         AppCommand::SetComputerUseEnabled(enabled) => {
             let security = bridge.snapshot().security_state;
@@ -1779,125 +1662,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 }
             });
         }
-        AppCommand::QuickAddProviderAndVerify(input) => {
-            let zh = bridge.snapshot().locale.starts_with("zh");
-            bridge.update_snapshot(|s| {
-                s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
-                    pending: true,
-                    ok: false,
-                    message: if zh {
-                        "正在验证连接并保存配置…"
-                    } else {
-                        "Verifying connection…"
-                    }
-                    .into(),
-                });
-            });
-            let legacy_provider = match input.channel_id.as_str() {
-                "anthropic"
-                | "anthropic-compatible"
-                | "glm-coding-plan-cn"
-                | "glm-coding-plan-global"
-                | "minimax-cn"
-                | "minimax-global" => "anthropic",
-                "deepseek" if input.base_url.trim_end_matches('/').ends_with("/anthropic") => {
-                    "anthropic"
-                }
-                "google-ai" => "gemini",
-                _ => "openai",
-            };
-            let mut payload = serde_json::Map::new();
-            payload.insert("name".into(), json!(input.name.trim()));
-            payload.insert("channelId".into(), json!(input.channel_id.trim()));
-            if !input.service_template_id.trim().is_empty() {
-                payload.insert(
-                    "serviceTemplateId".into(),
-                    json!(input.service_template_id.trim()),
-                );
-            }
-            payload.insert("provider".into(), json!(legacy_provider));
-            payload.insert("authMethod".into(), json!("api_key"));
-            if !input.base_url.trim().is_empty() {
-                payload.insert("baseUrl".into(), json!(input.base_url.trim()));
-            }
-            if !input.model.trim().is_empty() {
-                payload.insert("model".into(), json!(input.model.trim()));
-            }
-            if !input.api_key.trim().is_empty() {
-                payload.insert("apiKey".into(), json!(input.api_key.trim()));
-            }
-            match rpc.llm_provider_add(Value::Object(payload)).await {
-                Ok(saved) => {
-                    let group_id = saved
-                        .group_id
-                        .as_deref()
-                        .unwrap_or(saved.id.as_str())
-                        .to_owned();
-                    match rpc.llm_provider_test(&saved.id).await {
-                        Ok(tested) if tested.success => {
-                            refresh_providers_and_catalog(rpc, bridge).await;
-                            bridge.update_snapshot(|s| {
-                                s.quick_provider_feedback =
-                                    Some(crate::state::QuickProviderFeedback {
-                                        pending: false,
-                                        ok: true,
-                                        message: if zh {
-                                            format!("{} 已连通并启用。", input.name.trim())
-                                        } else {
-                                            format!("{} connected and ready.", input.name.trim())
-                                        },
-                                    });
-                            });
-                        }
-                        Ok(tested) => {
-                            let _ = rpc.llm_provider_remove_group(&group_id).await;
-                            refresh_providers_and_catalog(rpc, bridge).await;
-                            let detail = tested
-                                .error
-                                .filter(|e| !e.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    if zh {
-                                        "连接验证失败，请核对密钥或模型名称。".into()
-                                    } else {
-                                        "Verification failed. Check your key or model.".into()
-                                    }
-                                });
-                            bridge.update_snapshot(|s| {
-                                s.quick_provider_feedback =
-                                    Some(crate::state::QuickProviderFeedback {
-                                        pending: false,
-                                        ok: false,
-                                        message: detail,
-                                    });
-                            });
-                        }
-                        Err(err) => {
-                            let _ = rpc.llm_provider_remove_group(&group_id).await;
-                            refresh_providers_and_catalog(rpc, bridge).await;
-                            let msg = crate::state::delivery::error(&err, zh);
-                            bridge.update_snapshot(|s| {
-                                s.quick_provider_feedback =
-                                    Some(crate::state::QuickProviderFeedback {
-                                        pending: false,
-                                        ok: false,
-                                        message: msg,
-                                    });
-                            });
-                        }
-                    }
-                }
-                Err(err) => {
-                    let msg = crate::state::delivery::error(&err, zh);
-                    bridge.update_snapshot(|s| {
-                        s.quick_provider_feedback = Some(crate::state::QuickProviderFeedback {
-                            pending: false,
-                            ok: false,
-                            message: msg,
-                        });
-                    });
-                }
-            }
-        }
         AppCommand::DiscoverLocalProjects => {
             let zh = bridge.snapshot().locale.starts_with("zh");
             bridge.update_snapshot(|s| {
@@ -2031,7 +1795,22 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             }
         }
         AppCommand::SetSyncRuntimeQuotas(enabled) => {
+            let result = rpc
+                .update_settings_patch(json!({"syncRuntimeQuotas":enabled}))
+                .await;
+            if !source.valid(rpc, &bridge.snapshot()) {
+                return;
+            }
+            if !result.is_ok_and(|v| v.sync_runtime_quotas == Some(enabled)) {
+                fail(
+                    "配额同步设置未确认，请刷新核对。 / Quota preference not confirmed. Refresh to verify.",
+                );
+                return;
+            }
             bridge.update_snapshot(|s| {
+                if !source.valid(rpc, s) {
+                    return;
+                }
                 s.settings_state.sync_runtime_quotas = enabled;
                 if !enabled {
                     s.usage_state
@@ -2039,9 +1818,6 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                         .retain(|ch| ch.runtime_kind == "peer");
                 }
             });
-            let _ = rpc
-                .update_settings_patch(json!({ "syncRuntimeQuotas": enabled }))
-                .await;
             if enabled {
                 crate::state::usage_refresh::start(rpc.clone(), bridge.clone(), false);
             }
@@ -2318,7 +2094,11 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
     }
     if saving {
         bridge.update_snapshot(|s| {
-            s.settings_saved = s.command_error.is_none().then(std::time::Instant::now)
+            if source != edits::Source::of(rpc, s) || !bridge.current_reader(rpc) {
+                return;
+            }
+            s.settings_saved = (s.edits.failed.is_empty() && s.command_error.is_none())
+                .then(std::time::Instant::now)
         });
     }
     if refresh {
@@ -2332,6 +2112,7 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     apply_wave3_verification_fixture(snapshot);
 
     snapshot.settings_state = FullSettingsState {
+        modified: Default::default(),
         locale: "zh-CN".to_owned(),
         reply_language: "auto".to_owned(),
         appearance_mode: SettingsAppearanceMode::Light,
@@ -3618,7 +3399,7 @@ fn budget_changes_only_the_explicit_limit() {
     expected["enabled"] = json!(true);
     assert_eq!(edit_budget(&prior, "rev1", "20".into()), Some(expected));
 }
-fn usd_limit(input: &str, currency: &str) -> Option<String> {
+pub(crate) fn usd_limit(input: &str, currency: &str) -> Option<String> {
     let amount = input.trim();
     let (whole, cents) = amount.split_once('.').unwrap_or((amount, ""));
     if currency != "USD"

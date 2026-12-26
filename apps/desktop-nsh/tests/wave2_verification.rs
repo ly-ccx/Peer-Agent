@@ -111,7 +111,7 @@ fn noop_conversation_callbacks() -> BotConversationCallbacks {
         on_check_status: Rc::new(|| {}),
         on_retry_input: Rc::new(|_| {}),
         on_retry_turn: Rc::new(|_| {}),
-        on_switch_runtime: Rc::new(|_| {}),
+        on_switch_runtime: Rc::new(|_, _| {}),
         on_set_access: Rc::new(|_| {}),
         on_set_git_base: Rc::new(|_, _| {}),
         on_request_prediction: Rc::new(|_| {}),
@@ -957,7 +957,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     on_send: Rc::new(|_, _, _| {}),
                     on_stop: Rc::new(|| {}),
                     on_locate_quote: Rc::new(|id| *LOCATED.lock().unwrap() = Some(id)),
-                    on_switch_runtime: Rc::new(move |b| {
+                    on_switch_runtime: Rc::new(move |b, _| {
                         active_binding.set(Some(b));
                     }),
                     on_set_access: Rc::new(|_| {}),
@@ -1060,7 +1060,7 @@ fn composer_cjk_ime_composition_guard_blocks_enter_during_preedit_in_headless() 
                 }),
                 on_stop: Rc::new(|| {}),
                 on_locate_quote: Rc::new(|_| {}),
-                on_switch_runtime: Rc::new(|_| {}),
+                on_switch_runtime: Rc::new(|_, _| {}),
                 on_set_access: Rc::new(|_| {}),
                 on_set_git_base: Rc::new(|_, _| {}),
                 on_request_prediction: Rc::new(|_| {}),

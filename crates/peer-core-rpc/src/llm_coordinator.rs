@@ -43,6 +43,8 @@ struct ActiveOAuthSession {
 }
 
 pub struct LlmCoordinator {
+    #[cfg(test)]
+    attempts: std::sync::atomic::AtomicUsize,
     refresh_in_flight: Arc<AtomicBool>,
     backfill_in_flight: Arc<AtomicBool>,
     refresh_cooldowns: Arc<Mutex<HashMap<String, (Instant, String)>>>,
@@ -56,8 +58,14 @@ impl Default for LlmCoordinator {
 }
 
 impl LlmCoordinator {
+    #[cfg(test)]
+    pub(crate) fn maintenance_attempts(&self) -> usize {
+        self.attempts.load(Ordering::SeqCst)
+    }
     pub fn new() -> Self {
         Self {
+            #[cfg(test)]
+            attempts: Default::default(),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             backfill_in_flight: Arc::new(AtomicBool::new(false)),
             refresh_cooldowns: Arc::new(Mutex::new(HashMap::new())),
@@ -74,7 +82,7 @@ impl LlmCoordinator {
     }
 
     /// Non-blocking single-flight background OAuth silent refresh for expired channels.
-    /// Never blocks read paths (`providers.list` / `providers.groups`) and applies
+    /// Explicit maintenance only, never scheduled by compatibility reads. Applies
     /// per-channel cooldown backoff on failure to prevent lock/network storms.
     pub fn schedule_oauth_refresh(
         &self,
@@ -82,7 +90,9 @@ impl LlmCoordinator {
         hub: Arc<PeerHub>,
         shutdown: CancellationToken,
     ) {
-        if shutdown.is_cancelled() {
+        #[cfg(test)]
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if shutdown.is_cancelled() || peer_runtime::model_config::require_direct_writer().is_err() {
             return;
         }
         if self
@@ -114,7 +124,9 @@ impl LlmCoordinator {
 
             let mut refreshed_ids = Vec::new();
             for (group_id, auth_method, fingerprint) in candidates {
-                if shutdown.is_cancelled() {
+                if shutdown.is_cancelled()
+                    || peer_runtime::model_config::require_direct_writer().is_err()
+                {
                     break;
                 }
                 match model_auth::refresh_channel_oauth(&home, &group_id, &auth_method, &shutdown)
@@ -175,7 +187,9 @@ impl LlmCoordinator {
         hub: Arc<PeerHub>,
         shutdown: CancellationToken,
     ) {
-        if shutdown.is_cancelled() {
+        #[cfg(test)]
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if shutdown.is_cancelled() || peer_runtime::model_config::require_direct_writer().is_err() {
             return;
         }
         if self
@@ -239,6 +253,8 @@ impl LlmCoordinator {
         shutdown: CancellationToken,
         params: Value,
     ) -> Result<Value, RpcError> {
+        peer_runtime::model_config::require_direct_writer()
+            .map_err(|e| RpcError::invalid_request(e.code))?;
         let obj = params.as_object();
         let existing_id = obj
             .and_then(|o| o.get("id"))
