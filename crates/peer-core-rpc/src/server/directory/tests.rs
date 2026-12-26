@@ -1041,3 +1041,6 @@ fn directory_partial_snapshots_invalid_successor_and_wrong_origins() {
         assert_eq!(doc.to_string(), fs::read_to_string(file).unwrap());
     }
 }
+
+#[cfg(unix)]
+mod joint;
