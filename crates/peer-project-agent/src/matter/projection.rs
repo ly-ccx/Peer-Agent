@@ -129,7 +129,7 @@ fn project_worker_approval(home: &std::path::Path, scope: &str, run: &mut Value)
     }
 }
 
-fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) {
+fn project_run_host_status(read: &dyn ReviewSource, scope: &str, run: &mut Value) {
     let checkpoint = run_plan_snapshot(read, scope, run);
     apply_checkpoint(checkpoint.as_ref(), run)
 }
@@ -448,10 +448,7 @@ fn row_summary(
     });
     attach_presentation_with_records(
         home,
-        match entry.presentation_records.as_ref() {
-            Some(records) => PresentationSource::Preloaded(records),
-            None => PresentationSource::Read(None),
-        },
+        entry.presentation_records.as_ref(),
         id,
         doc,
         &mut summary,
@@ -461,69 +458,26 @@ fn row_summary(
     Ok(summary)
 }
 
-enum PresentationSource<'a> {
-    Read(Option<&'a MatterRead<'a>>),
-    Preloaded(&'a peer_store::matter::v10::MatterPresentationRecords),
-}
-
-fn attach_presentation(
-    home: &Path,
-    read: Option<&MatterRead<'_>>,
-    id: &str,
-    doc: &Value,
-    target: &mut Value,
-    awaiting_approval: bool,
-    failure_code: Option<&str>,
-) {
-    attach_presentation_with_records(
-        home,
-        PresentationSource::Read(read),
-        id,
-        doc,
-        target,
-        awaiting_approval,
-        failure_code,
-    );
-}
-
 fn attach_presentation_with_records(
     home: &Path,
-    source: PresentationSource<'_>,
+    source: Option<&peer_store::matter::v10::MatterPresentationRecords>,
     id: &str,
     doc: &Value,
     target: &mut Value,
     awaiting_approval: bool,
     failure_code: Option<&str>,
 ) {
-    match source {
-        PresentationSource::Preloaded(records) => {
-            if let Ok(bundle) =
-                crate::vnext::projection::build_matter_presentation_from_records_with_home(
-                    records,
-                    Some(home),
-                    awaiting_approval,
-                    failure_code,
-                )
-            {
-                apply_presentation_bundle(target, bundle);
-                return;
-            }
-        }
-        PresentationSource::Read(read) => {
-            if let Some(read) = read.filter(|_| !id.is_empty())
-                && let Ok(Some(records)) = read.presentation_records(id)
-                && let Ok(bundle) =
-                    crate::vnext::projection::build_matter_presentation_from_records_with_home(
-                        &records,
-                        Some(home),
-                        awaiting_approval,
-                        failure_code,
-                    )
-            {
-                apply_presentation_bundle(target, bundle);
-                return;
-            }
-        }
+    if let Some(records) = source
+        && let Ok(bundle) =
+            crate::vnext::projection::build_matter_presentation_from_records_with_home(
+                records,
+                Some(home),
+                awaiting_approval,
+                failure_code,
+            )
+    {
+        apply_presentation_bundle(target, bundle);
+        return;
     }
     // Fallback for pre-v10 read paths / fixtures: still go through the single builder.
     let presentation = crate::vnext::projection::build_matter_presentation(
@@ -598,57 +552,6 @@ fn attach_collaboration_from_batch(
     if let Some(diff) = pointer("diff") {
         target["latestDiffArtifact"] = diff;
     }
-}
-
-fn attach_collaboration(
-    read: Option<&MatterRead<'_>>,
-    id: &str,
-    doc: &Value,
-    target: &mut Value,
-) -> Result<()> {
-    if let Some(summary) = doc.get("diffSummary") {
-        target["diffSummary"] = summary.clone();
-    }
-    let Some(read) = read.filter(|_| !id.is_empty()) else {
-        if let Some(seq) = doc.get("latestSeq") {
-            target["latestSeq"] = seq.clone();
-        }
-        return Ok(());
-    };
-    match read.latest_matter_event_seq(id) {
-        Ok(seq) if seq > 0 => target["latestSeq"] = json!(seq),
-        _ => {
-            if let Some(seq) = doc.get("latestSeq") {
-                target["latestSeq"] = seq.clone();
-            }
-        }
-    }
-    let artifacts = read.latest_matter_artifacts(id)?;
-    let pointer = |kind: &str| {
-        artifacts
-            .iter()
-            .filter(|row| row.kind == kind)
-            .max_by_key(|row| (row.version, row.created_at.clone()))
-            .map(|row| {
-                json!({
-                    "kind": row.kind,
-                    "runId": row.run_id,
-                    "relativePath": row.relative_path,
-                    "sha256": row.sha256,
-                    "bytes": row.bytes,
-                })
-            })
-    };
-    if let Some(spec) = pointer("spec") {
-        target["specArtifact"] = spec;
-    }
-    if let Some(report) = pointer("report") {
-        target["latestReportArtifact"] = report;
-    }
-    if let Some(diff) = pointer("diff") {
-        target["latestDiffArtifact"] = diff;
-    }
-    Ok(())
 }
 
 fn superseded_worker_wait(doc: &Value, latest: Option<&Value>) -> bool {
@@ -761,12 +664,28 @@ impl MatterService {
         let activity_limit = page.activity_limit.unwrap_or(30).clamp(1, 100);
         let run_limit = page.run_limit.unwrap_or(20).clamp(1, 100);
         let offset = page.run_offset.unwrap_or(0);
-        let mut detail=self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let mut doc = match number {
-                Some(number) => read.get_by_number(number)?,
-                None => read.get(id)?,
-            };
+        let _deadline = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
+            std::time::Duration::from_secs(5),
+        ));
+        let cursor = page
+            .activity_cursor
+            .as_ref()
+            .filter(|s| s.len() <= 768)
+            .and_then(|s| serde_json::from_str::<ActivityCursor>(s).ok())
+            .map(|c| (c.snapshot_seq, c.before_seq));
+        let ((mut doc, mut activities, page_rows, mut runs, facts), receipt) = self
+            .projection_input(
+                scope,
+                peer_store::matter::MatterQuery::detail(
+                    id,
+                    number,
+                    (offset, run_limit),
+                    (page.after_seq, activity_limit),
+                    cursor,
+                ),
+            )?;
+        let read = &facts;
+        let mut detail = {
             let id = doc["matterId"].as_str().ok_or_else(invalid)?.to_owned();
             doc.as_object_mut()
                 .ok_or_else(invalid)?
@@ -774,15 +693,13 @@ impl MatterService {
             if !unresolved_decision(&doc) {
                 doc["needsYouDecision"] = Value::Null;
             }
-            let mut activities =
-                read.activities(&id, page.after_seq.unwrap_or(0), activity_limit + 1)?;
             let next_activity = if activities.len() > activity_limit as usize {
                 activities.pop();
                 activities.last().map(|activity| activity.seq)
             } else {
                 None
             };
-            let mut runs = read.runs(&id, offset, run_limit + 1, false)?;
+
             let mut next_run = if runs.len() > run_limit as usize {
                 runs.pop();
                 Some(offset.saturating_add(run_limit))
@@ -791,7 +708,7 @@ impl MatterService {
             };
             for run in &mut runs {
                 execution::retain_human_timeline_evidence(run);
-                project_run_host_status(read, scope, run);
+                project_run_host_status(read.review(), scope, run);
                 project_worker_approval(&self.home, scope, run);
             }
             if offset == 0
@@ -814,24 +731,25 @@ impl MatterService {
                     }
                 }
             }
-            let last = read.last_activity_seq(&id)?;
-            let activity_page = self.read_activity_page(read, &doc, page, activity_limit, last)?;
-            self.project_effective_review(read, &mut doc);
-            let open_events = read.open_collaboration_events(&id)?;
+            let last = read.last();
+            let activity_page =
+                self.read_activity_page(read, &doc, page, activity_limit, page_rows)?;
+            self.project_effective_review(read.review(), &mut doc);
+            let open_events = read.open_events();
             if superseded_worker_wait(&doc, runs.first()) && offset == 0 {
                 set_state(&mut doc, Status::InProgress, None)?;
             }
             let latest = if offset == 0 {
                 runs.first().cloned()
             } else {
-                read.runs(&id, 0, 1, false)?.into_iter().next()
+                read.first_page().0.first().cloned()
             };
             doc["candidateReview"] = super::candidate_review::review_projection(
                 &candidate_document(&doc),
                 latest.as_ref().unwrap_or(&Value::Null),
             )?;
-            self.project_document(read, &mut doc, &runs, &open_events)?;
-            attach_collaboration(Some(read), &id, &doc.clone(), &mut doc)?;
+            self.project_document(read, &mut doc, &runs, open_events)?;
+            attach_collaboration_from_batch(read.summary(), &doc.clone(), &mut doc);
             let active_run = if let Some(active_id) = doc["activeRunId"].as_str() {
                 let active = if matches!(doc["status"].as_str(), Some("cancelled" | "delivered")) {
                     None
@@ -853,9 +771,9 @@ impl MatterService {
             let failure = latest.as_ref().and_then(|run| current_failure(&doc, run));
             let failure_code = failure.as_ref().and_then(|f| f["code"].as_str());
             let doc_snapshot = doc.clone();
-            attach_presentation(
+            attach_presentation_with_records(
                 &self.home,
-                Some(read),
+                read.summary().presentation_records.as_ref(),
                 &id,
                 &doc_snapshot,
                 &mut doc,
@@ -863,11 +781,7 @@ impl MatterService {
                 failure_code,
             );
             if next_run.is_none() {
-                runs.extend(read.historical_session_page(
-                    &id,
-                    offset,
-                    run_limit + 1 - runs.len() as u32,
-                )?);
+                runs.extend_from_slice(read.history());
                 if runs.len() > run_limit as usize {
                     runs.pop();
                     next_run = Some(offset.saturating_add(run_limit));
@@ -876,19 +790,13 @@ impl MatterService {
             let all_runs_for_summary = if offset == 0 && next_run.is_none() {
                 runs.clone()
             } else {
-                let mut fetched = read.runs(&id, 0, 100, false)?;
+                let mut fetched = read.first_page().0.clone();
                 for run in &mut fetched {
                     execution::retain_human_timeline_evidence(run);
-                    project_run_host_status(read, scope, run);
+                    project_run_host_status(read.review(), scope, run);
                     project_worker_approval(&self.home, scope, run);
                 }
-                if fetched.len() < 100 {
-                    fetched.extend(read.historical_session_page(
-                        &id,
-                        0,
-                        100 - fetched.len() as u32,
-                    )?);
-                }
+                fetched.extend_from_slice(&read.first_page().1);
                 fetched
             };
             let worker_runs = build_worker_thread_summaries(&doc, &all_runs_for_summary);
@@ -904,8 +812,8 @@ impl MatterService {
             if include_active_run {
                 detail["activeRun"] = json!(active_run);
             }
-            Ok(detail)
-        })?;
+            detail
+        };
         // Run Git only on an open detail, outside the SQLite reader and
         // only after revalidating the registered checkout against this Bot.
         if detail["matter"]["presentation"]["phase"] == "effect_unknown"
@@ -921,12 +829,12 @@ impl MatterService {
         {
             detail["matter"]["worktreeFacts"] = json!({"aheadCommits":wf.ahead_commits,"dirtyCount":wf.dirty_count,"untrackedCount":wf.untracked_count});
         }
-        Ok(detail)
+        Ok(receipt.adopt(detail)?)
     }
 
     fn active_run_for_tool(
         &self,
-        read: &MatterRead<'_>,
+        read: &peer_store::matter::DetailSnapshot,
         scope: &str,
         id: &str,
         active_id: &str,
@@ -943,7 +851,7 @@ impl MatterService {
         let legacy_session = (meta["runId"].as_str() == Some(active_id))
             .then(|| meta["sessionId"].as_str())
             .flatten();
-        let Some(mut run) = read.run_by_identity(id, active_id, legacy_session)? else {
+        let Some(mut run) = read.active(legacy_session) else {
             return Ok(None);
         };
         if run["runId"].is_null()
@@ -957,7 +865,7 @@ impl MatterService {
                 latest["runId"] = json!(active_id);
             }
         }
-        project_run_host_status(read, scope, &mut run);
+        project_run_host_status(read.review(), scope, &mut run);
         Ok(Some(summarize_run(&run)))
     }
 }
@@ -1106,12 +1014,13 @@ pub(super) fn build_worker_thread_summaries(doc: &Value, runs: &[Value]) -> Vec<
 impl MatterService {
     fn read_activity_page(
         &self,
-        read: &MatterRead<'_>,
+        read: &peer_store::matter::DetailSnapshot,
         doc: &Value,
         args: &DetailPage,
         limit: u32,
-        last: u64,
+        mut rows: Vec<Activity>,
     ) -> Result<Value> {
+        let last = read.last();
         let id = matter_id(doc)?;
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
         let generation = || {
@@ -1160,18 +1069,9 @@ impl MatterService {
             })
             .transpose()?;
         let snapshot_seq = cursor.as_ref().map_or(last, |cursor| cursor.snapshot_seq);
-        let mut rows = if let Some(after) = args.after_seq {
-            if after > last {
-                return Err(invalid_cursor());
-            }
-            read.activities(id, after, limit + 1)?
-        } else {
-            read.activities_before(
-                id,
-                cursor.map_or(last, |cursor| cursor.before_seq - 1),
-                limit + 1,
-            )?
-        };
+        if args.after_seq.is_some_and(|after| after > last) {
+            return Err(invalid_cursor());
+        }
         let more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         let mut next_cursor = None;
@@ -1200,15 +1100,15 @@ impl MatterService {
         Ok(json!({
             "snapshotSeq":snapshot_seq,"throughSeq":through,"nextCursor":next_cursor,"hasMore":more,
             "items":rows,"watermarks":{
-                "thread":read.activity_watermark_at(id, "thread", snapshot_seq)?,
-                "coordination":read.activity_watermark_at(id, "coordination", snapshot_seq)?,
+                "thread":read.watermarks().0,
+                "coordination":read.watermarks().1,
             },
         }))
     }
 
     fn project_document(
         &self,
-        read: &MatterRead<'_>,
+        read: &peer_store::matter::DetailSnapshot,
         doc: &mut Value,
         runs: &[Value],
         open_events: &[Value],
@@ -1220,14 +1120,10 @@ impl MatterService {
                 .then(|| doc["origin"]["ref"].as_str())
                 .flatten()
         });
-        let parent = source
-            .map(|id| read.logical_input_origin(id))
-            .transpose()?
-            .flatten();
-        let chat = doc["originChatId"].as_str().or(parent.as_deref());
+        let chat = doc["originChatId"].as_str().or(read.origin());
         let origin = chat
             .zip(source)
-            .filter(|(chat, _)| parent.as_deref() == Some(*chat));
+            .filter(|(chat, _)| read.origin() == Some(*chat));
         let origin_projection = if doc["originKind"] == "group_chat" {
             match doc["originGroupChatId"].as_str().zip(source) {
                 Some((group, message))
@@ -1262,8 +1158,8 @@ impl MatterService {
             "cancel":active,"reopen":doc["status"] == "delivered",
         });
         let catalog = if activity::protected_history(doc) {
-            let mut resources = self.project_deliverables(read, scope, id, last, runs);
-            resources.extend(self.pull_request_deliverables(read, doc, runs));
+            let mut resources = self.project_deliverables(read.review(), scope, id, last, runs);
+            resources.extend(self.pull_request_deliverables(read.review(), doc, runs));
             resources
         } else {
             Vec::new()

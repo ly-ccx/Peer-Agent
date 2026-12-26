@@ -52,6 +52,24 @@ fn ordinal(value: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+pub(crate) fn matter_items(
+    home: &Path,
+    workspace: &str,
+    id: &str,
+    source: Option<&(String, Vec<Value>)>,
+) -> Result<Vec<CoordinationExchangeItem>, ProjectError> {
+    let Some((bot, rows)) = source else {
+        return Ok(Vec::new());
+    };
+    let profile = authorized_profile(home, workspace)?;
+    if profile.agent_conversation_id.is_none() || profile.registration_id.as_ref() != Some(bot) {
+        return Err(ProjectError::code(OUT_OF_SCOPE));
+    }
+    rows.iter()
+        .rev()
+        .map(|row| mail::item(row, id, true))
+        .collect()
+}
 fn authorized_profile(home: &Path, workspace: &str) -> Result<BotProfile, ProjectError> {
     if !is_valid_workspace_id(workspace) {
         return Err(ProjectError::code(OUT_OF_SCOPE));

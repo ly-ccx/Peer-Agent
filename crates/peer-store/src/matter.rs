@@ -23,7 +23,7 @@ pub use collaboration::{
     LeaseBeatStatus, MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease,
 };
 use query::ReadRequest;
-pub use query::{MatterQuery, ReadReceipt, ReviewSnapshot};
+pub use query::{DetailSnapshot, MatterQuery, ReadReceipt, ReviewSnapshot};
 
 #[derive(Default)]
 pub struct MatterListBatchEntry {

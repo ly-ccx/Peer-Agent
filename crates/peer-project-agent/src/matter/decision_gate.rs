@@ -230,33 +230,19 @@ pub(crate) fn after_revision(tx: &MatterWrite<'_>, id: &str, doc: &Value) -> Mat
     orphan::on_revision(tx, id, doc)
 }
 
-pub(crate) fn project(
-    read: &MatterRead<'_>,
-    id: &str,
-    doc: &mut Value,
-    detail: bool,
-) -> MatterStoreResult<()> {
-    if let Some(g) = read.open_gate(id)? {
+pub(crate) fn project(read: &peer_store::matter::DetailSnapshot, doc: &mut Value) {
+    if let Some(g) = read.summary().open_gate.clone() {
         doc["openGate"] = g;
         doc["needsYou"] = true.into();
-        if detail
-            && !matches!(doc["status"].as_str(), Some("delivered" | "cancelled"))
+        if !matches!(doc["status"].as_str(), Some("delivered" | "cancelled"))
             && doc["cancelSettling"] != true
             && doc["actions"].is_object()
         {
             doc["actions"]["answer"] = true.into();
         }
-    } else if detail && let Some(last) = read.latest_gate_id(id)? {
-        doc["lastGate"] = json!(read.gate(id, Some(&last))?);
-        if doc["lastGate"]["status"] == "answered" {
-            let activity =
-                crate::sha256_json(&json!([doc["workspaceId"], id, "decision_answered", last]));
-            if let Some(body) = read.cited_gate_reply(id, &last, &activity)? {
-                doc["lastGate"]["ownerReplySummary"] = body.into();
-            }
-        }
+    } else if let Some(last) = read.last_gate() {
+        doc["lastGate"] = last.clone();
     }
-    Ok(())
 }
 
 #[derive(Debug)]

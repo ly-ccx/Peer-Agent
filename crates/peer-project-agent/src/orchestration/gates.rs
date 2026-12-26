@@ -3,11 +3,11 @@ use crate::matter::{MatterService, decision_gate, orphan};
 pub(super) use decision_gate::{after_revision, before_terminal};
 use serde_json::json;
 pub(super) fn project_detail(
-    tx: &MatterRead<'_>,
+    tx: &peer_store::matter::DetailSnapshot,
     id: &str,
     doc: &mut Value,
 ) -> MatterStoreResult<()> {
-    decision_gate::project(tx, id, doc, true)?;
+    decision_gate::project(tx, doc);
     orphan::project(tx, id, doc)
 }
 

@@ -39,7 +39,7 @@ pub(super) fn projected(doc: &Value, run: &Value) -> Result<Option<Value>> {
 impl MatterService {
     pub(super) fn project_finalization(
         &self,
-        read: &MatterRead<'_>,
+        read: &peer_store::matter::DetailSnapshot,
         doc: &Value,
         run: &mut Value,
     ) -> Result<()> {
@@ -53,8 +53,9 @@ impl MatterService {
             run["finalizationState"] = state;
         }
         if let Some(row) = read
-            .latest_matter_artifacts(matter_id(doc)?)?
-            .into_iter()
+            .summary()
+            .latest_artifacts
+            .iter()
             .filter(|r| r.kind == "report" && run["sessionId"] == r.run_id && r.bytes > 0)
             .max_by_key(|r| r.version)
         {

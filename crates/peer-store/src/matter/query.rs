@@ -1,6 +1,8 @@
 //! Owned, closed read operations. A page pins the source, never a transaction
 //! or a writer. A new operation gets a fresh snapshot even on the same page.
+mod detail;
 mod list;
+pub use detail::DetailSnapshot;
 mod messages;
 mod pending;
 mod plans;

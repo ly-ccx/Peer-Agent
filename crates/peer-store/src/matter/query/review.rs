@@ -130,7 +130,11 @@ impl ReviewSnapshot {
         self.exact.insert((session.to_owned(), epoch), row);
         Ok(())
     }
-    fn capture_checkpoint(&mut self, r: &MatterRead<'_>, run: &Value) -> MatterStoreResult<()> {
+    pub(super) fn capture_checkpoint(
+        &mut self,
+        r: &MatterRead<'_>,
+        run: &Value,
+    ) -> MatterStoreResult<()> {
         if let (Some(plan), Some(worker)) = (run["planId"].as_str(), run["runId"].as_str()) {
             self.checkpoints.insert(
                 (plan.to_owned(), worker.to_owned()),

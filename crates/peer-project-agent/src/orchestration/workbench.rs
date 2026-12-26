@@ -26,13 +26,12 @@ pub(super) fn after_revision(
     Ok(())
 }
 pub(super) fn project_detail(
-    tx: &MatterRead<'_>,
-    id: &str,
+    tx: &peer_store::matter::DetailSnapshot,
     doc: &mut Value,
 ) -> MatterStoreResult<()> {
-    if tx.has_unreconciled_fence(id)? {
+    if tx.fenced() {
         doc["worktreeFenced"] = true.into();
-        doc["fencedSessions"] = json!(tx.pending_worker_sessions(Some(id), false)?);
+        doc["fencedSessions"] = json!(tx.pending());
     }
     Ok(())
 }

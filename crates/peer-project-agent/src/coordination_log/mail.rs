@@ -84,7 +84,7 @@ pub(super) fn read(
             })
         })
 }
-fn item(
+pub(super) fn item(
     row: &Value,
     matter: &str,
     visible: bool,

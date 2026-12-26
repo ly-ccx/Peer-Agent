@@ -20,12 +20,11 @@ pub(super) fn after_revision(_: &MatterWrite<'_>, _: &str, _: &Value) -> MatterS
     Ok(())
 }
 pub(super) fn project_detail(
-    tx: &MatterRead<'_>,
-    id: &str,
+    tx: &peer_store::matter::DetailSnapshot,
     doc: &mut Value,
 ) -> MatterStoreResult<()> {
     let mut links = Vec::new();
-    for w in tx.waits(Some(id), None, None, 0, -1)? {
+    for w in tx.waits() {
         let label = match w.kind.as_str() {
             "pr" => format!("等待 PR #{} 更新", w.filter_json["number"]),
             "workflow_run" => format!("等待工作流 #{} 完成", w.filter_json["runId"]),
@@ -34,7 +33,7 @@ pub(super) fn project_detail(
             _ => "等待 Webhook 事件".into(),
         };
         let mut link = json!({"waitId":w.wait_id,"kind":w.kind,"label":label,"state":w.status,"version":w.version});
-        if let Some(time) = w.deadline_at {
+        if let Some(time) = w.deadline_at.as_deref() {
             link["deadlineAt"] = time.into();
         }
         if matches!(w.kind.as_str(), "pr" | "workflow_run")

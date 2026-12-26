@@ -1,42 +1,11 @@
 //! Admission of source records into the Matter's transactional activity sequence.
 use super::*;
-use peer_protocol::{CoordinationExchangeItem, CoordinationLogQuery};
-
 impl MatterService {
-    fn coordination_activity(
-        &self,
-        scope: &str,
-        id: &str,
-    ) -> Result<Vec<CoordinationExchangeItem>> {
-        let mut query = CoordinationLogQuery {
-            workspace_id: scope.to_owned(),
-            session_id: None,
-            follow_up_epoch: None,
-            matter_id: Some(id.to_owned()),
-            before_cursor: None,
-            limit: Some(50),
-        };
-        let mut pages = Vec::new();
-        loop {
-            let page = match crate::coordination_log::coordination_log(&self.home, &query) {
-                Ok(page) => page,
-                // A missing, revoked or replaced source cannot supply further admission.
-                Err(_) => return Ok(Vec::new()),
-            };
-            pages.push(page.items);
-            if page.next_cursor.is_none() {
-                break;
-            }
-            query.before_cursor = page.next_cursor;
-        }
-        Ok(pages.into_iter().rev().flatten().collect())
-    }
-
     pub(super) fn project_activity(
         &self,
         doc: &Value,
         activities: Vec<Activity>,
-        read: &MatterRead<'_>,
+        read: &peer_store::matter::DetailSnapshot,
     ) -> Result<Vec<Value>> {
         let id = matter_id(doc)?;
         let scope = doc["workspaceId"].as_str().ok_or_else(invalid)?;
@@ -48,7 +17,8 @@ impl MatterService {
                         || row.payload["receiptId"].is_string())
         });
         let coordination = if permitted && needs_coordination {
-            self.coordination_activity(scope, id)?
+            crate::coordination_log::matter_items(&self.home, scope, id, read.coordination())
+                .map_err(|_| MatterStoreError::Unavailable)?
         } else {
             Vec::new()
         };
@@ -89,7 +59,10 @@ impl MatterService {
                     {
                         let receipt = activity.payload.clone();
                         let mut payload = read
-                            .decision_question(id, &request)?
+                            .questions()
+                            .get(&request)
+                            .ok_or(MatterStoreError::Unavailable)?
+                            .clone()
                             .unwrap_or_else(|| json!({"requestId":request}));
                         payload["userDecisionReceipt"] = receipt.clone();
                         payload["answerReceiptId"] = receipt["receiptId"].clone();

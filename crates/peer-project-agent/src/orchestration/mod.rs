@@ -25,12 +25,15 @@ pub(crate) fn revision(
     }
 }
 pub(crate) fn project_detail(
-    tx: &MatterRead<'_>,
+    tx: &peer_store::matter::DetailSnapshot,
     id: &str,
     doc: &mut Value,
 ) -> MatterStoreResult<()> {
-    waits::project_detail(tx, id, doc)?;
-    workbench::project_detail(tx, id, doc)?;
+    if tx.matter_id() != id {
+        return Err(peer_store::matter::MatterStoreError::Unavailable);
+    }
+    waits::project_detail(tx, doc)?;
+    workbench::project_detail(tx, doc)?;
     gates::project_detail(tx, id, doc)
 }
 pub(crate) use workbench::admit_execution;
