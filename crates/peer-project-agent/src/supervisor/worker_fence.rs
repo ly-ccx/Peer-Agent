@@ -168,13 +168,13 @@ impl SessionSupervisor {
         let store = MatterStore::new(&self.data_home);
         if plan["worktreeCleanup"]["status"] == "cleaned" {
             return store
-                .read(ws, |read| {
-                    read.map_or(Ok(None), |r| r.historical_binding(id))
-                })
+                .query(ws, peer_store::matter::MatterQuery::historical_binding(id))
+                .map(Option::flatten)
                 .map_err(store_error);
         }
         if let Some(binding) = store
-            .read(ws, |read| read.map_or(Ok(None), |r| r.binding(&key)))
+            .query(ws, peer_store::matter::MatterQuery::binding(&key))
+            .map(Option::flatten)
             .map_err(store_error)?
         {
             return Ok(Some(binding));
@@ -247,7 +247,8 @@ impl SessionSupervisor {
         view["matterId"] = plan["delegationOrigin"]["matterId"].clone();
         view["executionState"] = json!(derive_session_status(plan));
         let fence = MatterStore::new(&self.data_home)
-            .read(ws, |r| r.map_or(Ok(None), |tx| tx.worker_fence(&k)))
+            .query(ws, peer_store::matter::MatterQuery::worker_fence(&k))
+            .map(Option::flatten)
             .map_err(store_error)?;
         view["version"] = json!(fence.as_ref().map_or(1, |f| f.version));
         view["fenced"] = json!(fence.as_ref().is_some_and(|f| f.fenced));
@@ -384,9 +385,12 @@ impl SessionSupervisor {
         self.worker_view(&plan).map_err(|_| unknown())
     }
     pub(crate) fn recover_worker_fences(&self, ws: &str) {
-        let sessions = MatterStore::new(&self.data_home).read(ws, |r| {
-            r.map_or(Ok(vec![]), |tx| tx.pending_worker_sessions(None, true))
-        });
+        let sessions = MatterStore::new(&self.data_home)
+            .query(
+                ws,
+                peer_store::matter::MatterQuery::proved_worker_sessions(),
+            )
+            .map(Option::unwrap_or_default);
         if let Ok(sessions) = sessions {
             for session in sessions {
                 // Missing plans, stale identities and unsafe resources stay isolated.
@@ -415,9 +419,11 @@ impl SessionSupervisor {
         };
         let store = MatterStore::new(&self.data_home);
         if !store
-            .read(ws, |r| {
-                r.map_or(Ok(false), |r| r.has_unreconciled_fence(session))
-            })
+            .query(
+                ws,
+                peer_store::matter::MatterQuery::has_unreconciled_fence(session),
+            )
+            .map(Option::unwrap_or_default)
             .map_err(store_error)?
         {
             // Recovery can win the race with an explicit review. Return the same

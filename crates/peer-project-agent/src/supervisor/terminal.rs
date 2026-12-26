@@ -36,10 +36,12 @@ impl SessionSupervisor {
             .and_then(|p| p.registration_id)
             .ok_or(WorkerCheckoutFailure::MatterBindingMismatch)?;
         let proof = MatterStore::new(&self.data_home)
-            .read(workspace, |r| {
-                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
-                    .preflight_worker(&bot, matter, plan_id, session, epoch, attempt)
-            })
+            .require(
+                workspace,
+                peer_store::matter::MatterQuery::preflight_worker(
+                    &bot, matter, plan_id, session, epoch, attempt,
+                ),
+            )
             .map_err(|_| WorkerCheckoutFailure::LeaseChanged)?;
         if o["parentConversationId"] != proof.logical {
             return Err(WorkerCheckoutFailure::ParentConversationOwnerMismatch.into());
@@ -96,10 +98,12 @@ impl SessionSupervisor {
         let epoch = o["followUpEpoch"].as_u64().ok_or_else(unconfirmed)?;
         let attempt = o["attemptNo"].as_u64().ok_or_else(unconfirmed)?;
         let proof = MatterStore::new(&self.data_home)
-            .read(w, |r| {
-                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
-                    .preflight_worker(&bot, matter, plan_id, session, epoch, attempt)
-            })
+            .require(
+                w,
+                peer_store::matter::MatterQuery::preflight_worker(
+                    &bot, matter, plan_id, session, epoch, attempt,
+                ),
+            )
             .map_err(|_| unconfirmed())?;
         if !proof.is_reserved()
             || plan["checkpointRun"] != proof.run

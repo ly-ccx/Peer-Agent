@@ -55,7 +55,7 @@ impl SessionSupervisor {
         target: &str,
         _invoking: &str,
     ) -> Result<String, ProjectError> {
-        use peer_store::matter::{MatterStore, MatterStoreError};
+        use peer_store::matter::MatterStore;
         let invalid = || ProjectError::code("coordination_binding_invalid");
         let bot = self
             .profiles
@@ -64,10 +64,10 @@ impl SessionSupervisor {
             .and_then(|p| p.registration_id)
             .ok_or_else(invalid)?;
         MatterStore::new(&self.data_home)
-            .read(scope, |read| {
-                read.ok_or(MatterStoreError::NotFound)?
-                    .matter_logical_parent(&bot, target)
-            })
+            .require(
+                scope,
+                peer_store::matter::MatterQuery::matter_logical_parent(&bot, target),
+            )
             .map_err(|_| invalid())
     }
 

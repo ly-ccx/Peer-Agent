@@ -268,10 +268,10 @@ pub(crate) fn project_external_delivery(
         .as_u64()
         .unwrap_or_default();
     let receipt = MatterStore::new(home)
-        .read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .worker_submission(matter, run, epoch)
-        })
+        .require(
+            scope,
+            peer_store::matter::MatterQuery::worker_submission(matter, run, epoch),
+        )
         .map_err(|_| "matter_delivery_lookup_failed")?;
     let Some(receipt) = receipt else {
         return Ok(false);

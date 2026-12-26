@@ -216,7 +216,7 @@ impl MatterService {
         let id = required_text(args, "matterId")?;
         let brief_revision = self
             .store
-            .read(turn.scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(id))?["briefRevision"]
+            .require(turn.scope, peer_store::matter::MatterQuery::get(id))?["briefRevision"]
             .clone();
         let selection = supervisor
             .resolve_worker_selection(turn.scope, runtime.as_ref(), false)
@@ -323,10 +323,9 @@ impl MatterService {
         supervisor: &crate::SessionSupervisor,
         scope: &str,
     ) -> Result<Vec<Value>> {
-        let pending = self.read(scope, |r| match r {
-            Some(r) => Ok(r.pending_handoffs()?),
-            None => Ok(vec![]),
-        })?;
+        let pending = self
+            .observe(scope, peer_store::matter::MatterQuery::pending_handoffs())
+            .map(Option::unwrap_or_default)?;
         if pending.is_empty() {
             return Ok(vec![]);
         }
@@ -447,9 +446,9 @@ impl MatterService {
                 limit: 3_500,
             });
         }
-        let doc = self.store.read(turn.scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(id)
-        })?;
+        let doc = self
+            .store
+            .require(turn.scope, peer_store::matter::MatterQuery::get(id))?;
         if doc["pendingHandoff"]["phase"] == "activated" {
             return self.finish_activated(
                 turn.scope,
@@ -535,10 +534,10 @@ impl MatterService {
         if meta["unknownOutcome"] == true || previous_unknown || plan_unknown {
             return Err(MatterError::Rejected("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
         }
-        let raw_contract = self.store.read(turn.scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .execution_contract(&previous_id)
-        })?;
+        let raw_contract = self.store.require(
+            turn.scope,
+            peer_store::matter::MatterQuery::execution_contract(&previous_id),
+        )?;
         let legacy_contract_missing = match &raw_contract {
             None => true,
             Some(Value::Object(map)) if map.is_empty() => true,
@@ -847,10 +846,10 @@ impl MatterService {
                 payload[field] = value.clone();
             }
         }
-        let lease = self.store.read(turn.scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .handoff_lease_fence(id, &previous_id)
-        })?;
+        let lease = self.store.require(
+            turn.scope,
+            peer_store::matter::MatterQuery::handoff_lease_fence(id, &previous_id),
+        )?;
         let previous_epoch = plan
             .as_ref()
             .and_then(|p| p["delegationOrigin"]["followUpEpoch"].as_u64())
@@ -1015,12 +1014,13 @@ impl MatterService {
                 return;
             }
             let has_unknown_run = self
-                .read(turn.scope, |read| {
-                    Ok(read
-                        .ok_or(MatterStoreError::NotFound)?
-                        .runs(id, 0, 100, true)?
-                        .into_iter()
-                        .any(|r| r["state"] == "unknown" || r["hostStatus"] == "awaiting_outcome"))
+                .require_query(
+                    turn.scope,
+                    peer_store::matter::MatterQuery::runs(id, 0, 100, true),
+                )
+                .map(|rows| {
+                    rows.into_iter()
+                        .any(|r| r["state"] == "unknown" || r["hostStatus"] == "awaiting_outcome")
                 })
                 .unwrap_or(true);
             let successor_spawned = store
@@ -1121,11 +1121,10 @@ impl MatterService {
                 }
             }
         } else {
-            let current_live = self.read(turn.scope, |read| {
-                Ok(read
-                    .ok_or(MatterStoreError::NotFound)?
-                    .runs(id, 0, 100, true)?)
-            })?;
+            let current_live = self.require_query(
+                turn.scope,
+                peer_store::matter::MatterQuery::runs(id, 0, 100, true),
+            )?;
             if current_live
                 .iter()
                 .any(|run| run["state"] == "unknown" || run["hostStatus"] == "awaiting_outcome")
@@ -1260,7 +1259,7 @@ impl MatterService {
         checkpoint("activated")?;
         let activated = self
             .store
-            .read(turn.scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(id))?;
+            .require(turn.scope, peer_store::matter::MatterQuery::get(id))?;
         self.finish_activated(
             turn.scope,
             id,

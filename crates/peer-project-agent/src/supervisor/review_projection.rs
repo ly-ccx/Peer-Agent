@@ -48,10 +48,10 @@ impl SessionSupervisor {
             return Err(ProjectError::code("BOT_NOT_BOUND"));
         }
         let logical = peer_store::matter::MatterStore::new(&self.data_home)
-            .read(workspace, |r| {
-                r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
-                    .registered_logical(bot)
-            })
+            .require(
+                workspace,
+                peer_store::matter::MatterQuery::registered_logical(bot),
+            )
             .map_err(|_| ProjectError::code("BOT_NOT_BOUND"))?;
         Ok(Some((bot.to_owned(), logical)))
     }

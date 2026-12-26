@@ -1377,13 +1377,14 @@ impl MatterService {
     }
 
     pub fn accepts_thread_input(&self, scope: &str, id: &str) -> Result<()> {
-        self.read(scope, |read| {
-            let doc = read.ok_or(MatterStoreError::NotFound)?.get(id)?;
-            if !activity::protected_history(&doc) {
-                return Err(MatterError::Rejected("MATTER_HISTORY_WITHHELD"));
-            }
-            Ok(())
-        })
+        self.require_query(scope, peer_store::matter::MatterQuery::get(id))
+            .and_then(|doc| {
+                if activity::protected_history(&doc) {
+                    Ok(())
+                } else {
+                    Err(MatterError::Rejected("MATTER_HISTORY_WITHHELD"))
+                }
+            })
     }
 
     pub fn admits_run_context(
@@ -1394,11 +1395,11 @@ impl MatterService {
         epoch: u64,
     ) -> Result<()> {
         self.accepts_thread_input(scope, id)?;
-        self.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .run(id, session, epoch)?;
-            Ok(())
-        })
+        self.require_query(
+            scope,
+            peer_store::matter::MatterQuery::run(id, session, epoch),
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn presentation_bundle(
@@ -1479,10 +1480,8 @@ impl MatterService {
     }
 
     pub(crate) fn safe_item(&self, scope: &str, id: &str) -> Result<Value> {
-        self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            Ok(safe_row(&read.get(id)?))
-        })
+        self.require_query(scope, peer_store::matter::MatterQuery::get(id))
+            .map(|doc| safe_row(&doc))
     }
 
     pub(crate) fn turn_context(&self, scope: &str, id: &str) -> Result<Value> {

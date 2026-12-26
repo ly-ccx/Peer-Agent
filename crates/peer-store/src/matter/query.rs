@@ -1,5 +1,6 @@
 //! Owned, closed read operations. A page pins the source, never a transaction
 //! or a writer. A new operation gets a fresh snapshot even on the same page.
+mod plans;
 use super::*;
 use crate::ReadDeadline;
 use MatterStoreError as E;

@@ -263,10 +263,10 @@ pub(crate) fn auto_submit_external_bound(
         return Ok(delivery);
     }
     let token = authority.map_or(0, |(_, token)| token);
-    let staged = service.store.read(scope, |read| {
-        read.ok_or(MatterStoreError::NotFound)?
-            .staged_delivery(run_id, epoch, token)
-    })?;
+    let staged = service.store.require(
+        scope,
+        peer_store::matter::MatterQuery::staged_delivery(run_id, epoch, token),
+    )?;
     let candidate: Option<Value> = staged
         .map(|s| serde_json::from_str(&s).map_err(|_| invalid()))
         .transpose()?;

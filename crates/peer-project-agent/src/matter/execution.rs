@@ -62,13 +62,13 @@ pub struct ClaimSession {
 
 impl MatterService {
     pub(crate) fn historical_session(&self, scope: &str, session: &str) -> Result<bool> {
-        self.store.read(scope, |r| {
-            let Some(r) = r else { return Ok(false) };
-            let Some(owner) = r.session_owner(session)? else {
-                return Ok(false);
-            };
-            Ok(r.is_historical_claim(&owner, session)?)
-        })
+        self.store
+            .query(
+                scope,
+                peer_store::matter::MatterQuery::historical_session(session),
+            )
+            .map(Option::unwrap_or_default)
+            .map_err(Into::into)
     }
 
     pub fn claim_legacy_session(
@@ -612,10 +612,10 @@ impl MatterService {
         if let (Some(session), Some(delivery)) = (&request.session_id, request.delivery_contract) {
             let value = self
                 .store
-                .read(op.scope, |r| {
-                    r.ok_or(MatterStoreError::NotFound)?
-                        .execution_contract(session)
-                })?
+                .require(
+                    op.scope,
+                    peer_store::matter::MatterQuery::execution_contract(session),
+                )?
                 .ok_or(MatterError::Rejected("contract_missing"))?;
             let frozen: super::contract::ExecutionContract = parse(value)?;
             if delivery != frozen.delivery() {
@@ -662,9 +662,7 @@ impl MatterService {
         if anchors.is_empty() {
             return Err(MatterError::Rejected("CURRENT_USER_REQUIRED"));
         }
-        let current = self.read(op.scope, |read| {
-            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
-        })?;
+        let current = self.require_query(op.scope, peer_store::matter::MatterQuery::get(id))?;
         // Preserve the admitted root in the reservation so foreground and
         // restart reconciliation freeze exactly the same successor ceiling.
         let contract = if request.session_id.is_none() {

@@ -29,9 +29,9 @@ impl MatterService {
         if !matches!(outcome, "done" | "cancelled") {
             return Err(invalid());
         }
-        let doc = self.store.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(id)
-        })?;
+        let doc = self
+            .store
+            .require(scope, peer_store::matter::MatterQuery::get(id))?;
         if doc["revision"].as_u64() != Some(expected) {
             return Err(MatterError::Store(MatterStoreError::RevisionConflict {
                 revision: doc["revision"].as_u64().unwrap_or_default(),
@@ -103,12 +103,9 @@ impl MatterService {
             )?;
         }
         let cleanup_receipt = if cleanup {
-            let unsettled = self.store.read(scope, |read| {
-                let read = read.ok_or(MatterStoreError::NotFound)?;
-                Ok::<_, MatterStoreError>(
-                    read.get(id)?["cancelSettling"] == true || read.has_unsettled_execution(id)?,
-                )
-            })?;
+            let unsettled = self
+                .store
+                .require(scope, peer_store::matter::MatterQuery::unsettled(id))?;
             let (target, received) = if unsettled {
                 (
                     run_id,

@@ -830,9 +830,7 @@ impl MatterService {
         let Some(id) = commit.receipt["matterId"].as_str() else {
             return Ok(());
         };
-        let doc = self.read(scope, |read| {
-            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
-        })?;
+        let doc = self.require_query(scope, peer_store::matter::MatterQuery::get(id))?;
         spec_files::publish_spec(&self.home, scope, &doc, "")?;
         Ok(())
     }

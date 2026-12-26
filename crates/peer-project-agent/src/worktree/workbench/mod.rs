@@ -67,7 +67,8 @@ pub(crate) fn guard_path(
 ) -> Result<(), ProjectError> {
     let key = physical(path, common, branch).to_string();
     if MatterStore::new(home)
-        .read("", |r| r.map_or(Ok(false), |tx| tx.binding_fenced(&key)))
+        .query("", peer_store::matter::MatterQuery::binding_fenced(&key))
+        .map(Option::unwrap_or_default)
         .map_err(store_error)?
     {
         return Err(ProjectError::code("WORKTREE_FENCED"));
@@ -91,10 +92,11 @@ impl Tree {
             .as_str()
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         let refs = MatterStore::new(home)
-            .read(ws, |r| {
-                r.ok_or(MatterStoreError::Unavailable)?
-                    .worktree_refs(&self.binding.id)
-            })
+            .query(
+                ws,
+                peer_store::matter::MatterQuery::worktree_refs(&self.binding.id),
+            )
+            .and_then(|v| v.ok_or(MatterStoreError::Unavailable))
             .map_err(store_error)?;
         let dirty = supervisor
             .worktree_handle_from_plan(&self.plan, true)

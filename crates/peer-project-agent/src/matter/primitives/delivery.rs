@@ -50,9 +50,9 @@ impl MatterService {
         if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
             return Ok(receipt);
         }
-        let doc = self.store.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(id)
-        })?;
+        let doc = self
+            .store
+            .require(scope, peer_store::matter::MatterQuery::get(id))?;
         self.read(scope, |read| {
             crate::orchestration::workbench::guard_matter(
                 read.ok_or(MatterStoreError::NotFound)?,
@@ -196,9 +196,10 @@ impl MatterService {
         validate_key(required_text(args, "operationId")?)?;
         validate_text(required_text(args, "shortSummary")?, 1000)?;
         validate_artifact_text(required_text(args, "reportBody")?, "reportBody")?;
-        if let Ok(doc) = self.store.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(id)
-        }) {
+        if let Ok(doc) = self
+            .store
+            .require(scope, peer_store::matter::MatterQuery::get(id))
+        {
             self.check_code_patch_worktree_clean(id, run, &doc, args)?;
         }
         self.store.write(scope,|tx|{

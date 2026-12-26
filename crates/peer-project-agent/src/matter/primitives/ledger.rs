@@ -53,9 +53,9 @@ impl MatterService {
     }
 
     pub(super) fn active_run_id(&self, scope: &str, id: &str) -> Result<Option<String>> {
-        let doc = self.store.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(id)
-        })?;
+        let doc = self
+            .store
+            .require(scope, peer_store::matter::MatterQuery::get(id))?;
         Ok(doc["activeRunId"].as_str().map(str::to_owned))
     }
 
@@ -142,11 +142,10 @@ impl MatterService {
         matter_id: &str,
         event_id: &str,
     ) -> Result<Option<MatterEventRow>> {
-        self.read(scope, |read| {
-            Ok(read
-                .ok_or(MatterStoreError::NotFound)?
-                .matter_event(matter_id, event_id)?)
-        })
+        self.require_query(
+            scope,
+            peer_store::matter::MatterQuery::matter_event(matter_id, event_id),
+        )
     }
 
     pub(super) fn target_run_is_stale(
@@ -194,10 +193,13 @@ impl MatterService {
         operation: &str,
         request: &Value,
     ) -> Result<Option<Value>> {
-        let found = self.store.read(scope, |read| match read {
-            Some(read) => read.replay(operation, request),
-            None => Ok(None),
-        })?;
+        let found = self
+            .store
+            .query(
+                scope,
+                peer_store::matter::MatterQuery::replay(operation, request),
+            )
+            .map(Option::flatten)?;
         Ok(found.map(|commit| {
             let mut receipt = commit.receipt;
             receipt["deduped"] = json!(true);

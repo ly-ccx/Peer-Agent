@@ -264,16 +264,16 @@ impl MatterService {
         // Replay before inspecting live state, publishing a spec or taking a
         // new preview. The preview is ephemeral and not part of the CLI key.
         let checked_preview = if let Some(revision) = revision {
-            if let Some(commit) = self.read(scope, |tx| {
-                Ok(tx
-                    .ok_or(MatterStoreError::NotFound)?
-                    .replay(&operation, &json!([op.actor.name(), fingerprint]))?)
-            })? {
+            if let Some(commit) = self.require_query(
+                scope,
+                peer_store::matter::MatterQuery::replay(
+                    &operation,
+                    &json!([op.actor.name(), fingerprint]),
+                ),
+            )? {
                 return Ok(commit);
             }
-            let current = self.read(scope, |tx| {
-                Ok(tx.ok_or(MatterStoreError::NotFound)?.get(id)?)
-            })?;
+            let current = self.require_query(scope, peer_store::matter::MatterQuery::get(id))?;
             MatterWrite::verify(
                 &current,
                 MatterVersions {
@@ -292,9 +292,7 @@ impl MatterService {
             None
         };
         let preview_token = checked_preview.as_deref().or(preview_token);
-        let current = self.read(scope, |read| {
-            Ok(read.ok_or(MatterStoreError::NotFound)?.get(id)?)
-        })?;
+        let current = self.require_query(scope, peer_store::matter::MatterQuery::get(id))?;
         let spec_path =
             spec_files::publish_spec(&self.home, scope, &current, instruction)?.relative_path;
         let registry = host

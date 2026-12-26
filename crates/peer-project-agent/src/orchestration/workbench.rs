@@ -380,7 +380,7 @@ impl Request<'_> {
                     let mut reply = json!({"worker":worker});
                     if let Some(id) = worker["matterId"].as_str() {
                         let doc = MatterStore::new(self.home)
-                            .read(&ws, |r| r.ok_or(MatterStoreError::NotFound)?.get(id))
+                            .require(&ws, peer_store::matter::MatterQuery::get(id))
                             .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?;
                         reply["matterId"] = id.into();
                         reply["revision"] = doc["revision"].clone();
@@ -506,10 +506,13 @@ impl Request<'_> {
                 if let Some(ticket) = ticket {
                     let reserved = self.method == "project.worker.start"
                         && store
-                            .read(&ws, |r| {
-                                r.ok_or(MatterStoreError::Unavailable)?
-                                    .worker_dispatch_reserved(&internal)
-                            })
+                            .query(
+                                &ws,
+                                peer_store::matter::MatterQuery::worker_dispatch_reserved(
+                                    &internal,
+                                ),
+                            )
+                            .and_then(|v| v.ok_or(MatterStoreError::Unavailable))
                             .unwrap_or(true);
                     if reserved
                         || (self.method != "project.worker.start" && e.code == "OUTCOME_UNKNOWN")

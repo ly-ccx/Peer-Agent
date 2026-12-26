@@ -52,16 +52,16 @@ impl MatterService {
         let prior = plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or_default();
-        let prior_unknown = self.read(scope, |read| {
-            let Some(read) = read else {
-                return Ok(false);
-            };
-            match read.run(matter_id, &run_id, prior) {
-                Ok(row) => Ok(row["state"] == "unknown"),
-                Err(MatterStoreError::NotFound) => Ok(false),
-                Err(error) => Err(error.into()),
-            }
-        })?;
+        let prior_unknown = self
+            .require_query(
+                scope,
+                peer_store::matter::MatterQuery::run(matter_id, &run_id, prior),
+            )
+            .map(|d| d["state"] == "unknown")
+            .or_else(|e| match e {
+                MatterError::Store(MatterStoreError::NotFound) => Ok(false),
+                other => Err(other),
+            })?;
         if prior_unknown || self.meta(matter_id, &run_id)["unknownOutcome"] == true {
             return Err(MatterError::Rejected("RUN_CLOSED"));
         }
@@ -151,10 +151,10 @@ impl MatterService {
         if !host.holds_lease(scope) || host.data_home() != self.home {
             return Err(MatterError::Rejected("owner_lease_required"));
         }
-        let body = self.store.read(scope, |r| {
-            r.ok_or(MatterStoreError::NotFound)?
-                .isolated_output(id, run, epoch)
-        })?;
+        let body = self.store.require(
+            scope,
+            peer_store::matter::MatterQuery::isolated_output(id, run, epoch),
+        )?;
         Ok(json!({"ok":true,"matterId":id,"runId":run,"epoch":epoch,"body":body}))
     }
 
@@ -207,21 +207,21 @@ impl MatterService {
             .unwrap_or(trimmed)
             .parse::<u64>()
             .ok();
-        Ok(self.store.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            if let Some(number) = numeric {
-                let doc = read.get_by_number(number)?;
-                return doc["matterId"]
+        Ok(self
+            .store
+            .require(
+                scope,
+                match numeric {
+                    Some(number) => peer_store::matter::MatterQuery::get_by_number(number),
+                    None => peer_store::matter::MatterQuery::get(trimmed),
+                },
+            )
+            .and_then(|doc| {
+                doc["matterId"]
                     .as_str()
                     .map(str::to_owned)
-                    .ok_or(MatterStoreError::NotFound);
-            }
-            let doc = read.get(trimmed)?;
-            doc["matterId"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or(MatterStoreError::NotFound)
-        })?)
+                    .ok_or(MatterStoreError::NotFound)
+            })?)
     }
 }
 impl MatterService {

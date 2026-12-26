@@ -249,7 +249,7 @@ pub(crate) fn delivered_head(home: &Path, plan: &Value) -> Option<String> {
     let session = origin["sessionId"].as_str()?;
     let epoch = origin["followUpEpoch"].as_u64().unwrap_or_default();
     let doc = MatterStore::new(home)
-        .read(ws, |r| r.ok_or(MatterStoreError::NotFound)?.get(id))
+        .require(ws, peer_store::matter::MatterQuery::get(id))
         .ok()?;
     let receipt = &doc["delivery"];
     if doc["status"] != "delivered"

@@ -37,14 +37,13 @@ impl MatterService {
         args: &Value,
     ) -> Result<Value> {
         if args["outcome"] == "done" {
-            let bound = self.read(scope, |read| match read {
-                Some(read) => match read.get(conversation) {
-                    Ok(_) => Ok(true),
-                    Err(MatterStoreError::NotFound) => Ok(false),
-                    Err(error) => Err(error.into()),
-                },
-                None => Ok(false),
-            })?;
+            let bound = self
+                .require_query(scope, peer_store::matter::MatterQuery::get(conversation))
+                .map(|_| true)
+                .or_else(|e| match e {
+                    MatterError::Store(MatterStoreError::NotFound) => Ok(false),
+                    other => Err(other),
+                })?;
             if bound {
                 let requested = self.resolve_matter_id(scope, required_text(args, "matterId")?);
                 match requested {
@@ -88,9 +87,9 @@ impl MatterService {
             if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
                 return Ok(receipt);
             }
-            let doc = self.store.read(scope, |read| {
-                read.ok_or(MatterStoreError::NotFound)?.get(&id)
-            })?;
+            let doc = self
+                .store
+                .require(scope, peer_store::matter::MatterQuery::get(&id))?;
             if doc["revision"].as_u64() != Some(expected) {
                 return Err(MatterError::Store(MatterStoreError::RevisionConflict {
                     revision: doc["revision"].as_u64().unwrap_or_default(),
@@ -99,18 +98,10 @@ impl MatterService {
             }
             if doc["status"] != "delivered"
                 && doc["lifecycleState"] != "done"
-                && self.store.read(scope, |r| {
-                    let tx = r.ok_or(MatterStoreError::NotFound)?;
-                    Ok::<_, MatterStoreError>(
-                        tx.has_unreconciled_fence(&id)?
-                            || tx.runs(&id, 0, 100, true)?.iter().any(|r| {
-                                matches!(
-                                    r["state"].as_str(),
-                                    Some("running" | "waiting" | "unknown" | "stopping")
-                                )
-                            }),
-                    )
-                })?
+                && self.store.require(
+                    scope,
+                    peer_store::matter::MatterQuery::cancellation_pending(&id),
+                )?
             {
                 let op = Operation {
                     scope,
@@ -177,10 +168,14 @@ impl MatterService {
                     summary,
                     holds_lease,
                 )
-                && self.store.read(scope, |read| {
-                    read.ok_or(MatterStoreError::NotFound)?
-                        .reservation_cancelled_at(&id, &run_id, expected + 1)
-                })?
+                && self.store.require(
+                    scope,
+                    peer_store::matter::MatterQuery::reservation_cancelled_at(
+                        &id,
+                        &run_id,
+                        expected + 1,
+                    ),
+                )?
             {
                 resolved["expectedRevision"] = json!(expected + 1);
             }
@@ -228,9 +223,9 @@ impl MatterService {
             if let Some(receipt) = self.replay(scope, operation, &fingerprint)? {
                 return Ok(receipt);
             }
-            let doc = self.store.read(scope, |read| {
-                read.ok_or(MatterStoreError::NotFound)?.get(&id)
-            })?;
+            let doc = self
+                .store
+                .require(scope, peer_store::matter::MatterQuery::get(&id))?;
             if let Some(expected) = expected_opt
                 && doc["revision"].as_u64() != Some(expected)
             {
@@ -243,9 +238,10 @@ impl MatterService {
             if !holds_lease {
                 return Err(MatterError::Rejected("LEASE_REQUIRED"));
             }
-            let runs = self.store.read(scope, |r| {
-                r.ok_or(MatterStoreError::NotFound)?.runs(&id, 0, 2, true)
-            })?;
+            let runs = self.store.require(
+                scope,
+                peer_store::matter::MatterQuery::runs(&id, 0, 2, true),
+            )?;
             if active.is_none() {
                 if runs.len() > 1 {
                     return Err(MatterError::Rejected("VERSION_CONFLICT"));
@@ -284,7 +280,7 @@ impl MatterService {
                         .map_err(MatterError::RuntimeRejected)?;
                     let current = self
                         .store
-                        .read(scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(&id))?;
+                        .require(scope, peer_store::matter::MatterQuery::get(&id))?;
                     return self.remember(scope,operation,&fingerprint,json!({"ok":true,"deduped":false,"scope":"run_only","matterId":id,"worker":worker,"stoppedLive":false,"cancelledRunId":run_id,"revision":current["revision"],"status":current["status"]}));
                 }
                 let worker = supervisor
@@ -299,7 +295,7 @@ impl MatterService {
                 let stopped_live = worker["disposition"] == "stopped";
                 let current = self
                     .store
-                    .read(scope, |r| r.ok_or(MatterStoreError::NotFound)?.get(&id))?;
+                    .require(scope, peer_store::matter::MatterQuery::get(&id))?;
                 return self.remember(scope,operation,&fingerprint,json!({"ok":true,"deduped":false,"scope":"run_only","matterId":id,"worker":worker,"stoppedLive":stopped_live,"cancelledRunId":stopped_live.then_some(run_id),"revision":current["revision"],"status":current["status"],"lifecycleState":current["lifecycleState"]}));
             }
             let detail = self.get(scope, &id, &DetailPage::default())?;
@@ -332,9 +328,9 @@ impl MatterService {
         let revision = match expected_opt {
             Some(rev) => rev,
             None => {
-                let doc = self.store.read(scope, |read| {
-                    read.ok_or(MatterStoreError::NotFound)?.get(&id)
-                })?;
+                let doc = self
+                    .store
+                    .require(scope, peer_store::matter::MatterQuery::get(&id))?;
                 doc["revision"].as_u64().ok_or_else(invalid)?
             }
         };

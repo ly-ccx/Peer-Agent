@@ -1136,7 +1136,7 @@ pub fn project_workspace_cards(
             if let Some(mut handoff_draft) = build_handoff_fact(p, sid) {
                 if let Some(id) = handoff_draft.handoff["matterId"].as_str() {
                     let doc = peer_store::matter::MatterStore::new(data_home)
-                        .read(workspace_id, |tx| tx.map(|tx| tx.get(id)).transpose());
+                        .query(workspace_id, peer_store::matter::MatterQuery::get(id));
                     if let Ok(Some(doc)) = &doc {
                         handoff_draft.handoff["matterNumber"] = doc["number"].clone();
                     }

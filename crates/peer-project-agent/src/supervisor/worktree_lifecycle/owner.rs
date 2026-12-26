@@ -149,7 +149,8 @@ impl SessionSupervisor {
 
     fn protected_rows(&self, ws: &str) -> Result<Vec<Row>, ProjectError> {
         let mut rows = MatterStore::new(&self.data_home)
-            .read(ws, |r| r.map_or(Ok(vec![]), |r| r.protected_checkouts()))
+            .query(ws, peer_store::matter::MatterQuery::protected_checkouts())
+            .map(Option::unwrap_or_default)
             .map_err(store_error)?;
         // A read never repairs an index. Recover from the exact session and
         // its existing Plan only, never from a client path or a directory scan.
@@ -627,10 +628,11 @@ impl SessionSupervisor {
         if let Some((mut plan, h, intent, residue)) = deletion {
             let result = (|| -> Result<(), ProjectError> {
                 if MatterStore::new(&self.data_home)
-                    .read(ws, |tx| {
-                        tx.ok_or(MatterStoreError::Unavailable)?
-                            .binding_fenced(&r.binding.to_string())
-                    })
+                    .query(
+                        ws,
+                        peer_store::matter::MatterQuery::binding_fenced(&r.binding.to_string()),
+                    )
+                    .and_then(|v| v.ok_or(MatterStoreError::Unavailable))
                     .map_err(store_error)?
                 {
                     return Err(ProjectError::code("WORKTREE_FENCED"));

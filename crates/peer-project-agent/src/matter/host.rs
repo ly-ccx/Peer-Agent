@@ -45,17 +45,9 @@ impl MatterError {
 
 impl MatterService {
     pub(crate) fn is_matter_active(&self, scope: &str, matter_id: &str) -> bool {
-        self.read(scope, |read| {
-            let Some(read) = read else {
-                return Ok(false);
-            };
-            match read.get(matter_id) {
-                Ok(doc) => Ok(require_active(&doc).is_ok()),
-                Err(MatterStoreError::NotFound) => Ok(false),
-                Err(error) => Err(error.into()),
-            }
-        })
-        .unwrap_or(false)
+        self.require_query(scope, peer_store::matter::MatterQuery::get(matter_id))
+            .map(|doc| require_active(&doc).is_ok())
+            .unwrap_or(false)
     }
 
     pub(crate) fn require_active_for_handoff_repair(
@@ -63,23 +55,17 @@ impl MatterService {
         scope: &str,
         matter_id: &str,
     ) -> std::result::Result<(), ProjectError> {
-        self.read(scope, |read| {
-            let Some(read) = read else {
-                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
-            };
-            let doc = match read.get(matter_id) {
-                Ok(doc) => doc,
-                Err(MatterStoreError::NotFound) => {
-                    return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
+        self.require_query(scope, peer_store::matter::MatterQuery::get(matter_id))
+            .or_else(|e| match e {
+                MatterError::Store(MatterStoreError::NotFound) => {
+                    Err(MatterError::Rejected("MATTER_NOT_ACTIVE"))
                 }
-                Err(error) => return Err(error.into()),
-            };
-            if require_active(&doc).is_err() {
-                return Err(MatterError::Rejected("MATTER_NOT_ACTIVE"));
-            }
-            Ok(())
-        })
-        .map_err(MatterError::project_error)
+                other => Err(other),
+            })
+            .and_then(|doc| {
+                require_active(&doc).map_err(|_| MatterError::Rejected("MATTER_NOT_ACTIVE"))
+            })
+            .map_err(MatterError::project_error)
     }
 
     pub(crate) fn execution_admitted(&self, scope: &str, plan: &Value) -> bool {
@@ -105,10 +91,8 @@ impl MatterService {
     }
 
     pub(super) fn outbox(&self, scope: &str) -> Result<Vec<OutboxIntent>> {
-        self.read(scope, |read| match read {
-            Some(read) => Ok(read.outbox(100)?),
-            None => Ok(vec![]),
-        })
+        self.observe(scope, peer_store::matter::MatterQuery::outbox(100))
+            .map(Option::unwrap_or_default)
     }
 
     pub(crate) fn has_work(&self, scope: &str) -> bool {
@@ -119,12 +103,8 @@ impl MatterService {
     pub(crate) fn has_work_at(&self, scope: &str, now_ms: i64) -> bool {
         let at = now_ms.to_string();
         if self
-            .read(scope, |read| match read {
-                Some(read) => Ok(!read.pending_worker_sessions(None, true)?.is_empty()
-                    || !read.pending_handoffs()?.is_empty()
-                    || !read.waiting_for("timer", &at)?.is_empty()),
-                None => Ok(false),
-            })
+            .observe(scope, peer_store::matter::MatterQuery::pending_work(&at))
+            .map(Option::unwrap_or_default)
             .unwrap_or(false)
         {
             return true;
@@ -193,12 +173,11 @@ impl MatterService {
     }
 
     fn rejected_initial_dispatch(&self, scope: &str, intent: &OutboxIntent) -> Result<bool> {
-        self.read(scope, |read| {
-            let doc = read
-                .ok_or(MatterStoreError::NotFound)?
-                .get(&intent.matter_id)?;
-            Ok(execution::rejected_initial_dispatch(&doc, &intent.payload))
-        })
+        self.require_query(
+            scope,
+            peer_store::matter::MatterQuery::get(&intent.matter_id),
+        )
+        .map(|doc| execution::rejected_initial_dispatch(&doc, &intent.payload))
     }
 
     fn reconcile_dispatch(
@@ -307,13 +286,12 @@ impl MatterService {
         scope: &str,
         intent: &OutboxIntent,
     ) -> Result<bool> {
-        let (runs, has_unresolved_dispatch) = self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            Ok((
-                read.runs(&intent.matter_id, 0, 100, true)?,
-                read.has_dispatch_intent(&intent.matter_id)?,
-            ))
-        })?;
+        let (runs, has_unresolved_dispatch) = self.require_query(
+            scope,
+            peer_store::matter::MatterQuery::runs(&intent.matter_id, 0, 100, true).and(
+                peer_store::matter::MatterQuery::has_dispatch_intent(&intent.matter_id),
+            ),
+        )?;
         if runs.is_empty() && !has_unresolved_dispatch {
             // Clearing the stop intent releases the final cancellation fence.
             self.settle(scope, intent)?;
@@ -474,10 +452,12 @@ impl MatterService {
         reference: &str,
         event: Option<&Value>,
     ) -> Result<Vec<Value>> {
-        let docs = self.read(scope, |read| match read {
-            Some(read) => Ok(read.waiting_for(kind, reference)?),
-            None => Ok(Vec::new()),
-        })?;
+        let docs = self
+            .observe(
+                scope,
+                peer_store::matter::MatterQuery::waiting_for(kind, reference),
+            )
+            .map(Option::unwrap_or_default)?;
         let mut receipts = Vec::new();
         for expected in &docs {
             let id = matter_id(expected)?;

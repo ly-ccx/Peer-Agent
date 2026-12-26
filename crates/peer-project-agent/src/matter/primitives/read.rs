@@ -229,10 +229,9 @@ impl MatterService {
     pub(crate) fn matter_read_worker_reference(&self, scope: &str, args: &Value) -> Result<Value> {
         let raw = required_text(args, "matterId")?;
         let matter_id = self.resolve_matter_id(scope, raw)?;
-        let history_allowed = self.read(scope, |read| {
-            let doc = read.ok_or(MatterStoreError::NotFound)?.get(&matter_id)?;
-            Ok(activity::protected_history(&doc))
-        })?;
+        let history_allowed = self
+            .require_query(scope, peer_store::matter::MatterQuery::get(&matter_id))
+            .map(|doc| activity::protected_history(&doc))?;
         let mut resolved_args = args.clone();
         resolved_args["matterId"] = json!(matter_id);
         if !history_allowed {

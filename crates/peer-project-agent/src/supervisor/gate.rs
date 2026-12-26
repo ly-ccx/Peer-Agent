@@ -461,11 +461,12 @@ impl SessionSupervisor {
                 };
             }
         }
-        let frozen =
-            peer_store::matter::MatterStore::new(&self.data_home).read(scope, |read| match read {
-                Some(r) => r.execution_contract(run),
-                None => Ok(None),
-            });
+        let frozen = peer_store::matter::MatterStore::new(&self.data_home)
+            .query(
+                scope,
+                peer_store::matter::MatterQuery::execution_contract(run),
+            )
+            .map(Option::flatten);
         let frozen = match frozen {
             Ok(value) => value.unwrap_or_default(),
             Err(_) => {

@@ -66,10 +66,10 @@ impl SessionSupervisor {
         if crate::matter::bound_matter_ref(&plan).is_some() {
             let store = super::super::checkpoint::worker_store(&self.data_home);
             if let Some(mut result) = store
-                .read(ws, |read| {
-                    read.ok_or(peer_store::matter::MatterStoreError::NotFound)?
-                        .repair_receipt(sid, op, &digest)
-                })
+                .require(
+                    ws,
+                    peer_store::matter::MatterQuery::repair_receipt(sid, op, &digest),
+                )
                 .map_err(|_| ProjectError::code("OPERATION_MISMATCH"))?
             {
                 result["replayed"] = json!(true);

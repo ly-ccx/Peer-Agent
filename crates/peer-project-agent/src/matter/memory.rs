@@ -7,6 +7,33 @@ impl MatterService {
         Ok(self.store.begin_read_request()?)
     }
 
+    pub(super) fn observe<T: Send + 'static>(
+        &self,
+        scope: &str,
+        query: peer_store::matter::MatterQuery<T>,
+    ) -> Result<Option<T>> {
+        let _deadline = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
+            std::time::Duration::from_secs(5),
+        ));
+        let source = self.store.memory_observation(scope)?;
+        let refs = source.references().to_vec();
+        self.admits_memory(&refs)?;
+        let result = source.query(query)?;
+        self.admits_memory(&refs)?;
+        if peer_store::ReadDeadline::expired() {
+            return Err(MatterStoreError::Busy.into());
+        }
+        Ok(result)
+    }
+    pub(super) fn require_query<T: Send + 'static>(
+        &self,
+        scope: &str,
+        query: peer_store::matter::MatterQuery<T>,
+    ) -> Result<T> {
+        self.observe(scope, query)?
+            .ok_or(MatterStoreError::NotFound.into())
+    }
+
     pub(super) fn read<T>(
         &self,
         scope: &str,

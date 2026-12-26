@@ -315,9 +315,9 @@ impl MatterService {
             )
             .map_err(file_error)?;
         self.register(turn.scope, &matter_id, "spec", "", 1, &written)?;
-        let doc = self.store.read(turn.scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?.get(&matter_id)
-        })?;
+        let doc = self
+            .store
+            .require(turn.scope, peer_store::matter::MatterQuery::get(&matter_id))?;
         let criteria = super::super::execution::criteria_from_brief(&doc)?;
         let execution_mode: &'static str = if read_only {
             "read_only_research"
@@ -504,10 +504,10 @@ impl MatterService {
         let parent_digest = if let Some(previous) = previous.as_deref().filter(|_| !new_root) {
             Some(
                 self.store
-                    .read(scope, |read| {
-                        read.ok_or(MatterStoreError::NotFound)?
-                            .execution_contract(previous)
-                    })?
+                    .require(
+                        scope,
+                        peer_store::matter::MatterQuery::execution_contract(previous),
+                    )?
                     .map(|v| crate::sha256_json(&v))
                     .ok_or(MatterError::Rejected("contract_missing"))?,
             )

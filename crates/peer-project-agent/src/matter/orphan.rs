@@ -105,14 +105,14 @@ pub enum Inspection {
 }
 impl MatterService {
     pub fn orphan_candidates(&self, scope: &str) -> Result<Vec<String>> {
-        self.read(scope, |read| {
-            let Some(read) = read else { return Ok(vec![]) };
-            read.open_matters()?
-                .into_iter()
-                .filter(|d| d["status"] == "in_progress")
-                .map(|d| matter_id(&d).map(str::to_owned))
-                .collect()
-        })
+        self.observe(scope, peer_store::matter::MatterQuery::open_matters())
+            .and_then(|docs| {
+                docs.unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| d["status"] == "in_progress")
+                    .map(|d| matter_id(&d).map(str::to_owned))
+                    .collect()
+            })
     }
 
     /// The host returns None on lease loss, Some(false) on a local pause.

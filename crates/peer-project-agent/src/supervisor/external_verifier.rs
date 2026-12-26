@@ -149,10 +149,10 @@ impl SessionSupervisor {
             || !(verification::is_verifying_run(&current, run_id)
                 || (plan["reviewLease"] == run_id
                     && peer_store::matter::MatterStore::new(&self.data_home)
-                        .read(workspace, |r| {
-                            r.ok_or(peer_store::matter::MatterStoreError::NotFound)?
-                                .active_review(plan_id, run_id)
-                        })
+                        .require(
+                            workspace,
+                            peer_store::matter::MatterQuery::active_review(plan_id, run_id),
+                        )
                         .unwrap_or(false)))
         {
             return Err(invalid());

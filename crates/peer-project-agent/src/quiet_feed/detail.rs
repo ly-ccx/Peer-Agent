@@ -84,15 +84,13 @@ fn lookup(home: &Path, host: &NativeProjectHost, ws: &str, target: &Target) -> O
             session_id,
         } => {
             let doc = MatterStore::new(home)
-                .read::<_, MatterStoreError>(ws, |db| {
-                    let db = db.ok_or(MatterStoreError::NotFound)?;
-                    if let Some(s) = session_id
-                        && db.session_owner(s)?.as_ref() != Some(matter_id)
-                    {
-                        return Err(MatterStoreError::NotFound);
-                    }
-                    db.get(matter_id)
-                })
+                .require(
+                    ws,
+                    peer_store::matter::MatterQuery::session_document(
+                        matter_id,
+                        session_id.as_deref(),
+                    ),
+                )
                 .ok()?;
             Detail::Matter {
                 matter_id: matter_id.clone(),
@@ -103,9 +101,7 @@ fn lookup(home: &Path, host: &NativeProjectHost, ws: &str, target: &Target) -> O
         }
         Target::EventWait { wait_id } => {
             let wait = MatterStore::new(home)
-                .read::<_, MatterStoreError>(ws, |db| {
-                    db.ok_or(MatterStoreError::NotFound)?.wait(wait_id)
-                })
+                .require(ws, peer_store::matter::MatterQuery::wait(wait_id))
                 .ok()?;
             let live = sources::live_wait(&wait);
             Detail::EventWait {

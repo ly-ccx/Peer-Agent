@@ -979,11 +979,13 @@ impl GlobalTools {
 }
 
 fn recent_runs(home: &Path, supervisor: &SessionSupervisor, workspace: &str) -> (Vec<Value>, bool) {
-    use peer_store::matter::{MatterStore, MatterStoreError};
+    use peer_store::matter::MatterStore;
     let mut runs = MatterStore::new(home)
-        .read(workspace, |view| -> Result<_, MatterStoreError> {
-            view.map_or(Ok(Vec::new()), |view| view.recent_project_runs(6))
-        })
+        .query(
+            workspace,
+            peer_store::matter::MatterQuery::recent_project_runs(6),
+        )
+        .map(Option::unwrap_or_default)
         .unwrap_or_default();
     let ids: std::collections::HashSet<_> = runs
         .iter()

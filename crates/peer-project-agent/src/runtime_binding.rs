@@ -302,10 +302,10 @@ pub(crate) fn authorized_main_conversation(
             .map_err(|_| ProjectError::code("coordination_read_recovering"))?
     {
         let valid = peer_store::matter::MatterStore::new(home)
-            .read::<_, peer_store::matter::MatterStoreError>(&profile.workspace_id, |read| {
-                read.ok_or(peer_store::matter::MatterStoreError::NotFound)?
-                    .is_registered_parent(bot, candidate)
-            })
+            .require(
+                &profile.workspace_id,
+                peer_store::matter::MatterQuery::is_registered_parent(bot, candidate),
+            )
             .map_err(|_| ProjectError::code("coordination_read_recovering"))?;
         if valid {
             return Ok(true);
