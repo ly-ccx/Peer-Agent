@@ -508,18 +508,34 @@ async fn tray_clock_and_pending_unload_before_idle() {
 #[cfg(target_os = "macos")]
 fn sample_pid_cpu_seconds(pid: u32) -> Result<f64, String> {
     use libproc::libproc::pid_rusage::{RUsageInfoV0, pidrusage};
+    // proc_pid_rusage reports Mach absolute ticks, not nanoseconds. Resolve
+    // their frequency once before calibration, outside the idle window.
+    static HZ: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let hz = *HZ.get_or_init(|| {
+        let out = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.tbfrequency"])
+            .output()
+            .expect("read Mach timebase frequency");
+        assert!(out.status.success(), "timebase unavailable: {out:?}");
+        let frequency = std::str::from_utf8(&out.stdout)
+            .expect("timebase encoding")
+            .trim()
+            .parse::<u64>()
+            .expect("timebase frequency");
+        assert!(frequency > 0, "invalid Mach timebase");
+        frequency
+    });
     let r = pidrusage::<RUsageInfoV0>(pid.try_into().expect("child pid"))
         .map_err(|reason| format!("proc_pid_rusage failed for idle child: {reason}"))?;
     eprintln!(
-        "child cpu ns user={} system={}",
+        "child cpu ticks hz={hz} user={} system={}",
         r.ri_user_time, r.ri_system_time
     );
-    Ok(Duration::from_nanos(
-        r.ri_user_time
-            .checked_add(r.ri_system_time)
-            .ok_or("CPU counter overflow")?,
-    )
-    .as_secs_f64())
+    let ticks = r
+        .ri_user_time
+        .checked_add(r.ri_system_time)
+        .ok_or("CPU counter overflow")?;
+    Ok(ticks as f64 / hz as f64)
 }
 
 #[cfg(target_os = "linux")]
