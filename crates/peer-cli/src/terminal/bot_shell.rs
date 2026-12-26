@@ -92,7 +92,6 @@ enum BotCardAction {
     AnswerQuestion { card_id: String, text: String },
     ConfirmResult { session_id: String },
     HandoffWorktree { session_id: String, merge: bool },
-    RetryTurn { stopped_anchor: Option<String> },
     DecideObjectiveProposal { action_id: String, approve: bool },
     DecideObligationGrant { grant_id: String, confirm: bool },
     Command(String),
@@ -713,7 +712,7 @@ impl<'a> BotShellState<'a> {
             })
             .collect();
 
-        // Pending cards (plan approvals, open reply questions, un-superseded unavailable retry, familiarize offer)
+        // Pending cards (plan approvals, open reply questions, familiarize offer)
         let zh = self.prefs.locale.is_zh();
         let mut cards = Vec::new();
         let mut card_actions = Vec::new();
@@ -891,69 +890,8 @@ impl<'a> BotShellState<'a> {
                 card_actions.push(acts);
             }
         }
-        if let Some(retry_idx) = raw_messages.iter().rposition(|m| {
-            m["kind"] == "system_card"
-                && matches!(
-                    m["card"].as_str(),
-                    Some("agent_unavailable" | "agent_stopped")
-                )
-        }) {
-            let superseded = raw_messages[retry_idx + 1..]
-                .iter()
-                .any(|m| matches!(m["kind"].as_str(), Some("agent_reply" | "user_input")));
-            if !superseded {
-                let m = &raw_messages[retry_idx];
-                let card_kind = m["card"].as_str().unwrap_or("agent_unavailable");
-                let turn_id = m["turnId"]
-                    .as_str()
-                    .or_else(|| m["id"].as_str())
-                    .unwrap_or("retry");
-                let card_id = format!("card:{card_kind}:{turn_id}");
-                let num = self.card_numbers.assign(&ws_id, &card_id);
-                let stopped = card_kind == "agent_stopped";
-                let title: String = m["content"]
-                    .as_str()
-                    .unwrap_or(if stopped {
-                        if zh {
-                            "回复已停止"
-                        } else {
-                            "Reply stopped"
-                        }
-                    } else if zh {
-                        "代理暂时不可用"
-                    } else {
-                        "Agent unavailable"
-                    })
-                    .chars()
-                    .take(120)
-                    .collect();
-                let stopped_anchor = if stopped {
-                    m["replyTo"]
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                } else {
-                    None
-                };
-                cards.push(BotCardRow {
-                    number: num,
-                    card_id,
-                    kind: if stopped {
-                        if zh { "已停止" } else { "Stopped" }
-                    } else if zh {
-                        "代理异常"
-                    } else {
-                        "Unavailable"
-                    }
-                    .to_owned(),
-                    title,
-                    summary: String::new(),
-                    actions: vec![if zh { "重试" } else { "Retry" }.to_owned()],
-                });
-                card_actions.push(vec![BotCardAction::RetryTurn { stopped_anchor }]);
-            }
-        }
+        // Failure and stop rows are history, not capabilities. No positional
+        // retry card can prove which input is safe to send again.
         for prop in self.host.objective_actions().pending(&ws_id) {
             let card_id = peer_project_agent::objective_action_card_id(&prop.action_id);
             let num = self.card_numbers.assign(&ws_id, &card_id);
@@ -1354,20 +1292,6 @@ impl<'a> BotShellState<'a> {
                     }
                 }
                 self.refresh_snapshot(false);
-                None
-            }
-            BotCardAction::RetryTurn { stopped_anchor } => {
-                let ws_id = self.active_workspace_id.clone()?;
-                self.host.runner().reset_circuit_breaker_for(&ws_id);
-                if let Some(anchor) = stopped_anchor
-                    && let Err(err) = self.host.retry_stopped_input(&ws_id, &anchor)
-                {
-                    self.notice = Some(format!("重新排队失败（{}）。", err.code));
-                    return None;
-                }
-                self.notice = Some("已触发重试…".to_owned());
-                self.refresh_snapshot(false);
-                self.trigger_background_tick();
                 None
             }
             BotCardAction::DecideObjectiveProposal { action_id, approve } => {
@@ -3268,14 +3192,7 @@ impl<'a> BotShellState<'a> {
                                     self.user_pinned_model = true;
                                     self.model_picker.close();
                                     self.notice = Some(format!("本终端会话模型已设为 {label}。"));
-                                    if let Some(ws) = self.active_workspace_id.as_deref() {
-                                        self.host.clear_workspace_failure_holds(ws);
-                                        if self.host.holds_lease(ws) {
-                                            self.host.runner().reset_circuit_breaker_for(ws);
-                                        }
-                                        self.delivery_notices.remove(ws);
-                                    }
-                                    self.trigger_if_pending();
+                                    // Updating a preference cannot resume a failed queue.
                                 }
                             }
                             dirty = true;

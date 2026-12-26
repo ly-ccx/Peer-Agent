@@ -631,7 +631,7 @@ pub fn decode_read_conversation(page: ConversationPage) -> ReadConversationRespo
 pub(crate) fn message(
     idx: usize,
     item: Interaction,
-    prior: &[ConversationMessage],
+    _prior: &[ConversationMessage],
 ) -> Option<ConversationMessage> {
     let kind = item.kind.as_deref().unwrap_or_default();
     let failure_card = item
@@ -646,6 +646,9 @@ pub(crate) fn message(
         .clone()
         .or_else(|| item.text.clone())
         .unwrap_or_default();
+    if kind == "context_boundary" && content.trim().is_empty() {
+        return None;
+    }
     if !unavailable && kind == "agent_turn" && content.trim().is_empty() {
         content = item
             .public_updates
@@ -773,27 +776,19 @@ pub(crate) fn message(
             .and_then(|d| d.cause_code.as_deref())
             .or_else(|| meta.and_then(|m| m.error_code.as_deref()))
             .unwrap_or("UNKNOWN");
-        let image = prior.iter().any(|m| {
-            reply_to.contains(&m.id)
-                && m.attachments
-                    .iter()
-                    .any(|a| a.kind == AttachmentKind::Image)
-        });
         let friendly = match code {
             "MODEL_MISMATCH" => "当前引擎绑定或凭据可能已变化，请核对引擎与模型后重新发送。",
             "config_lock_busy" => "模型配置暂被占用，消息已保存。",
             "model_auth_rejected" | "OAUTH_FAILED" => "模型服务拒绝了身份验证，请检查账号或密钥。",
-            "model_http_rejected" if image => {
-                "模型拒绝了请求，请检查图片格式或切换到支持图片的模型。"
-            }
             "model_http_rejected" => "模型服务拒绝了请求，请检查模型与输入。",
-            "runtime_protocol_timeout" | "model_timeout" => "等待回复超时，请检查网络后重试。",
-            "UNKNOWN" if image => "未能生成回复，请确认模型支持图片，或移除图片后再试。",
-            "UNKNOWN" => "未能生成回复，请检查模型连接和账号后重试。",
+            "runtime_protocol_timeout" | "model_timeout" | "UNKNOWN" => {
+                "还不能确认是否已发送，请先核对记录。"
+            }
+            "timeline_failed" | "TIMELINE_FAILED" => "暂时读不到会话记录，消息已保留。",
             _ => diag
                 .and_then(|d| d.user_safe_message.as_deref())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("暂时无法回复，请检查当前引擎。"),
+                .unwrap_or("这次没能完成回复，请核对记录。"),
         };
         let retryable = code != "MODEL_MISMATCH"
             && diag.and_then(|d| d.retryable) != Some(false)
@@ -902,4 +897,19 @@ pub fn prune_dangling_reply_refs(messages: &mut [ConversationMessage]) {
     for msg in messages.iter_mut() {
         msg.reply_to.retain(|id| valid_owned.contains(id));
     }
+}
+
+#[test]
+fn r46_internal_boundary_never_allocates_a_visible_row() {
+    for i in 0..50 {
+        for generation in [i, i, i + 1, i] {
+            let item=serde_json::from_value(serde_json::json!({"id":format!("m-{i}"),"kind":"context_boundary","content":"","nativeSessionGeneration":generation})).unwrap();
+            assert!(message(i, item, &[]).is_none());
+        }
+    }
+    let reset = serde_json::from_value(
+        serde_json::json!({"id":"reset","kind":"context_boundary","content":"新对话"}),
+    )
+    .unwrap();
+    assert_eq!(message(0, reset, &[]).unwrap().content, "新对话");
 }

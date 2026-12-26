@@ -1508,6 +1508,12 @@ impl RuntimeBridge {
         self.update_snapshot(|s| {
             if let Some(conv) = s.conversations.get_mut(workspace_id) {
                 let mut targets = std::collections::HashSet::new();
+                if !conv.messages.iter().any(|m| {
+                    safely_dismissible(m)
+                        && (m.id == input_id || m.input_id.as_deref() == Some(input_id))
+                }) {
+                    return;
+                }
                 targets.insert(input_id.to_owned());
                 for m in &conv.messages {
                     if m.id == input_id || m.input_id.as_deref() == Some(input_id) {
@@ -1554,32 +1560,17 @@ impl RuntimeBridge {
         }
     }
 
-    /// Frame-0 clears every failed (`NeedsRecovery` / failure card) message in a conversation
-    /// and persists all dismissals.
+    /// Hide only locally rejected sends. Unknown and server-side attempts remain visible.
     pub fn clear_all_failed_inputs(&self, workspace_id: &str) {
         let mut newly_dismissed = Vec::new();
         self.update_snapshot(|s| {
             if let Some(conv) = s.conversations.get_mut(workspace_id) {
                 let mut targets = std::collections::HashSet::new();
                 for m in &conv.messages {
-                    let user_failed = m.role == ConversationRole::User
-                        && (m.delivery_state == DeliveryReceiptState::NeedsRecovery
-                            || m.cards
-                                .iter()
-                                .any(|c| matches!(c, ConversationCard::Failure(_))));
-                    let assistant_failure = m.role == ConversationRole::Assistant
-                        && m.cards
-                            .iter()
-                            .any(|c| matches!(c, ConversationCard::Failure(_)));
-                    if user_failed {
+                    if safely_dismissible(m) {
                         targets.insert(m.id.clone());
                         if let Some(id) = &m.input_id {
                             targets.insert(id.clone());
-                        }
-                    } else if assistant_failure {
-                        targets.insert(m.id.clone());
-                        for r in &m.reply_to {
-                            targets.insert(r.clone());
                         }
                     }
                 }
@@ -1656,7 +1647,7 @@ impl RuntimeBridge {
                     m.role == ConversationRole::User
                         && (m.id == *id || m.input_id.as_deref() == Some(id.as_str()))
                 })?;
-                if is_local_submit_failure(msg) {
+                if safely_dismissible(msg) {
                     Some((
                         msg.input_id.clone().unwrap_or_else(|| msg.id.clone()),
                         msg.content.clone(),
@@ -1676,8 +1667,8 @@ impl RuntimeBridge {
                     attachments,
                     runtime_override: None,
                 });
-                return;
             }
+            return;
         }
         let pick = runtime_picks::previews(&cmd);
         if let Ok(guard) = self.worker_tx.lock()
@@ -2213,11 +2204,7 @@ impl RuntimeBridge {
                                                                 ) {
                                                                     return;
                                                                 }
-                                                                let retryable = code.starts_with("SUBMIT_")
-                                                                    || matches!(
-                                                                        code.as_str(),
-                                                                        "INPUT_QUEUE_UNAVAILABLE" | "PROJECT_IO_BUSY"
-                                                                    );
+                                                                let retryable = code=="SUBMIT_BACKPRESSURE";
                                                                 msg.delivery_state = DeliveryReceiptState::NeedsRecovery;
                                                                 msg.cards = vec![ConversationCard::Failure(
                                                                     crate::rpc::FailureCardModel {
@@ -3449,6 +3436,13 @@ fn conversation_request(workspace_id: &str, before: Option<String>) -> ReadConve
         delta_cursor: None,
         process_for: None,
     }
+}
+
+/// Local writer admission failed before enqueuing. A missing receipt is never this proof.
+pub(crate) fn safely_dismissible(msg: &ConversationMessage) -> bool {
+    is_local_submit_failure(msg)
+        && !msg.id.is_empty()
+        && matches!(msg.cards.as_slice(), [ConversationCard::Failure(f)] if f.cause_code=="SUBMIT_BACKPRESSURE" && f.retryable)
 }
 
 pub(crate) fn is_local_submit_failure(msg: &ConversationMessage) -> bool {

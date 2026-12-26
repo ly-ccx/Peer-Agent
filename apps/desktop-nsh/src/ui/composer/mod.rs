@@ -199,8 +199,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let active_runtime =
         crate::ui::runtime_fields::RuntimeFields::binding(workspace_id.clone(), active_runtime);
     let runtime_anchor = signal(nsh_core::element::element_ref());
-    let composer_card_ref = nsh_core::element::element_ref();
-    provide_context(runtime_capsule::ComposerCardAnchor(composer_card_ref));
     let usage = telemetry::indicator(
         theme,
         strings.locale.is_zh(),
@@ -209,6 +207,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     );
 
     let ime_guard = signal(ImeCompositionGuard::new());
+    let composing = signal(false);
+    provide_context(runtime_capsule::EditorComposition(composing));
     let pred_state = signal(GhostPredictionState::default());
     let attachment_notice: Signal<Option<&'static str>> = signal(None);
     let dragging_files = signal(false);
@@ -368,7 +368,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     let card = dock_card(theme, dragging_files)
         .test_id("composer-card")
-        .element_ref(&composer_card_ref)
         .on_file_drag_enter(move |_: &FileDragEvent| dragging_files.set(true))
         .on_file_drag_leave(move || dragging_files.set(false))
         .on_file_drop(move |ev: &FileDropEvent| {
@@ -439,7 +438,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         // NSTextView's I-beam cursorRect never bleeds through onto popover controls
         // such as `思考力度` (r45f Fix 14).
         .child({
-            let composing = signal(false);
             let editor_occluded = computed(move || airspace.is_active() && !composing.get());
             let editor_height = signal(36.0_f32);
             let placeholder_overlay = placeholder.clone();
@@ -561,6 +559,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         }
                     })
                     .on_key_down(move |ev: &KeyEvent| {
+                        if composing.get_untracked() {
+                            return;
+                        }
                         if ev.key == "Tab" {
                             let mut accepted = None;
                             let cur = draft.get_untracked();
@@ -580,7 +581,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .on_submit(move |_text: &str| {
                         let allow = ime_guard
                             .with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()));
-                        if allow {
+                        if allow && !airspace.is_active() && !composing.get_untracked() {
                             send_on_submit();
                         }
                     })
@@ -595,10 +596,11 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                             .top(px(0.0))
                             .left(px(6.0))
                             .right(px(0.0))
+                            .bottom(px(0.))
+                            .overflow_hidden()
                             .pointer_events(nsh_core::PointerEvents::None)
                             .child(
                                 text(move || draft.get())
-                                    .truncate()
                                     .text_size(px(FONT_SIZE_BODY))
                                     .text_color(move || theme.get().palette().graphite_base),
                             )
@@ -950,7 +952,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         )
     };
 
-    let on_send_steered = Rc::clone(&callbacks.on_send);
     let tray_callbacks = queue_strip::QueueStripCallbacks {
         on_restore_to_draft: Rc::new(move |restored_text, restored_atts| {
             queue_strip::restore_text_into_draft(draft, &restored_text);
@@ -965,14 +966,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             }
             editor.focus();
         }),
-        on_steered_live: Some(Rc::new(move |item| {
-            let payloads: Vec<_> = item
-                .attachments
-                .iter()
-                .map(crate::state::worker_queue::queued_meta_to_payload)
-                .collect();
-            on_send_steered(item.full_text, None, payloads);
-        })),
     };
     let queue_tray = dynamic(move || {
         let key = queue_target_key.get();

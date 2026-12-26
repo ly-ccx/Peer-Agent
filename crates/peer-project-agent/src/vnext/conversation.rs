@@ -94,7 +94,7 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
             })
         }
         ("boundary", "admission" | "reset" | "handoff") => {
-            json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"role":"assistant","content":"","nativeSessionGeneration":p["generation"]})
+            json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND,"role":"assistant","boundaryReason":purpose,"content":if purpose == "reset" {"新对话"} else {p["summary"].as_str().filter(|_| purpose=="handoff").unwrap_or_default()},"nativeSessionGeneration":p["generation"]})
         }
         ("result", name) if name == "reply" || name.starts_with("amendment/v") => {
             let mut reply = json!({"kind":"agent_reply","role":"assistant","content":p["summary"],"resultId":row["entityId"]});

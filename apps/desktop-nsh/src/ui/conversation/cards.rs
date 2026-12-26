@@ -1071,112 +1071,59 @@ pub fn handoff_card(
 pub fn failure_card(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
-    mut fail: FailureCardModel,
+    fail: FailureCardModel,
     on_retry: Rc<dyn Fn(String)>,
     anchor: Option<String>,
 ) -> View {
     let zh = strings.locale.is_zh();
     let explanation =
         crate::state::failure::present(&fail.cause_code, &fail.diagnostic_id, false, zh);
-    let is_local_submit =
-        fail.stage_label == "submit" || fail.cause_code.to_ascii_uppercase().starts_with("SUBMIT_");
-    let unsupported = fail
-        .cause_code
-        .to_ascii_uppercase()
-        .contains("ATTACHMENT_UNSUPPORTED");
-    fail.retryable &= !unsupported
-        && !explanation.unknown
-        && (!fail.turn_id.trim().is_empty() || anchor.is_some());
-    fail.friendly_message = explanation.title.into();
+    let local =
+        fail.cause_code == "SUBMIT_BACKPRESSURE" && fail.retryable && fail.stage_label == "submit";
+    let frozen = fail.cause_code == "MODEL_MISMATCH" && fail.stage_label == "frozen";
+    let recover = anchor
+        .filter(|id| !id.is_empty() && (local || frozen))
+        .zip(use_context::<super::recovery::Restore>());
+    let settings = matches!(
+        fail.cause_code.as_str(),
+        "MODEL_MISMATCH" | "model_auth_rejected" | "OAUTH_FAILED"
+    )
+    .then(use_context::<super::recovery::EngineSettings>)
+    .flatten();
     let diag_open = signal(crate::ui::matter::fixture::suite(
         "r38-failure-card-human-clean",
     ));
-    let tid = fail.turn_id.clone();
-    let recover = anchor
-        .clone()
-        .filter(|_| !explanation.unknown)
-        .zip(use_context::<super::recovery::Restore>());
-    let failed_actions = anchor
-        .clone()
-        .filter(|_| !explanation.unknown)
-        .zip(use_context::<super::recovery::FailedInputActions>());
-    let settings = (!is_local_submit)
-        .then(use_context::<super::recovery::EngineSettings>)
-        .flatten();
-
-    crate::ui::surface_effects::sheet(theme)
+    view()
         .w_full()
-        .p(px(14.0))
         .flex_col()
-        .gap(px(10.0))
+        .items_end()
         .child(dynamic(move || {
             let p = theme.get().palette();
             let open = diag_open.get();
-            let retry_cb = Rc::clone(&on_retry);
-            let turn_id = tid.clone();
-
-            let expl = explanation.clone();
-            let mut action_row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
-            if fail.retryable {
-                let retry_label = if is_local_submit {
-                    if zh { "原地重试" } else { "Retry in place" }
-                } else {
-                    strings.action_retry
-                };
-                action_row = action_row.child(
-                    primary_button(theme, retry_label, Some(PeerIconName::Refresh), move || {
-                        retry_cb(turn_id.clone())
-                    })
-                    .test_id("retry-failed-input"),
+            let label = match (open, explanation.unknown, zh) {
+                (true, _, true) => "收起详情",
+                (true, _, false) => "Hide details",
+                (false, true, true) => "核对记录",
+                (false, true, false) => "Check record",
+                (_, _, true) => "查看详情",
+                (_, _, false) => "Details",
+            };
+            let mut row = view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(7.))
+                .child(
+                    text(explanation.title)
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.state_danger),
+                )
+                .child(
+                    secondary_button(theme, label, None, move || diag_open.update(|v| *v = !*v))
+                        .test_id("failure-details"),
                 );
-            }
-            let restore_notice = recover.as_ref().map(|(_, r)| r.1);
-            if let Some((id, restore)) = recover.clone() {
-                let restore_label = if zh && unsupported {
-                    "移除不支持附件并填回草稿"
-                } else if zh {
-                    "填回输入框"
-                } else {
-                    "Restore to input"
-                };
-                let restore_btn = if fail.retryable {
-                    secondary_button(theme, restore_label, None, move || (restore.0)(id.clone()))
-                } else {
-                    primary_button(theme, restore_label, None, move || (restore.0)(id.clone()))
-                };
-                action_row = action_row.child(restore_btn.test_id("restore-failed-input"));
-            }
-            if let Some((id, actions)) = failed_actions.clone() {
-                let rm_cb = Rc::clone(&actions.remove);
-                let rm_id = id.clone();
-                action_row = action_row.child(
-                    secondary_button(
-                        theme,
-                        if zh { "移除" } else { "Remove" },
-                        Some(PeerIconName::Trash),
-                        move || rm_cb(rm_id.clone()),
-                    )
-                    .test_id("remove-failed-input"),
-                );
-                if actions.failed_count.get() >= 2 {
-                    let clear_cb = Rc::clone(&actions.clear_all);
-                    action_row = action_row.child(
-                        secondary_button(
-                            theme,
-                            if zh {
-                                "清理全部失败项"
-                            } else {
-                                "Clear all failed"
-                            },
-                            None,
-                            move || clear_cb(),
-                        )
-                        .test_id("clear-all-failed-inputs"),
-                    );
-                }
-            }
-            if let Some(open_settings) = settings.clone() {
-                action_row = action_row.child(
+            if let Some(settings) = settings.clone() {
+                row = row.child(
                     secondary_button(
                         theme,
                         if zh {
@@ -1185,68 +1132,53 @@ pub fn failure_card(
                             "Check engine settings"
                         },
                         None,
-                        move || (open_settings.0)(),
+                        move || (settings.0)(),
                     )
                     .test_id("check-engine-settings"),
                 );
             }
-            action_row = action_row.child(secondary_button(
-                theme,
-                if open {
-                    strings.failure_hide_reason
-                } else {
-                    strings.failure_view_reason
-                },
-                Some(if open {
-                    PeerIconName::ChevronDown
-                } else {
-                    PeerIconName::ChevronRight
-                }),
-                move || diag_open.update(|v| *v = !*v),
-            ));
-
-            let col = view()
+            let mut col = view()
                 .w_full()
+                .items_end()
                 .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(7.0))
-                                .flex_1()
-                                .min_w_0()
-                                .child(status_dot(StatusTone::Error, 7., None, p))
-                                .child(
-                                    text(sanitize_visible_prose(&fail.friendly_message))
-                                        .text_size(px(FONT_SIZE_BODY))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.graphite_base),
-                                ),
+                .gap(px(4.))
+                .child(row);
+            if let Some((id, restore)) = recover.clone() {
+                let notice = restore.1;
+                let mut actions = view().flex_row().items_center().gap(px(7.)).child(
+                    secondary_button(
+                        theme,
+                        if zh {
+                            "填回输入框"
+                        } else {
+                            "Restore to input"
+                        },
+                        None,
+                        move || (restore.0)(id.clone()),
+                    )
+                    .test_id("restore-failed-input"),
+                );
+                if local && open {
+                    let retry = on_retry.clone();
+                    let tid = fail.turn_id.clone();
+                    actions = actions.child(
+                        secondary_button(
+                            theme,
+                            if zh { "原地重试" } else { "Retry in place" },
+                            Some(PeerIconName::Refresh),
+                            move || retry(tid.clone()),
                         )
-                        .when_some(fail.duration_label.clone(), |r, dur| {
-                            r.child(
-                                text(dur)
-                                    .text_size(px(FONT_SIZE_MICRO))
-                                    .text_color(p.graphite_mute),
-                            )
-                        }),
-                )
-                .child(action_row)
-                .when_some(restore_notice, |col, notice| {
-                    col.child(dynamic(move || {
-                        notice
-                            .get()
-                            .map(|msg| text(msg).text_color(p.graphite_soft))
-                    }))
-                });
-
+                        .test_id("retry-failed-input"),
+                    );
+                }
+                if open || local {
+                    col = col.child(actions);
+                }
+                col = col.child(dynamic(move || {
+                    notice.get().map(|s| text(s).text_color(p.graphite_soft))
+                }));
+            }
+            let expl = explanation.clone();
             col.child(peer_collapse(
                 move || diag_open.get(),
                 move || failure_details(theme, strings, &expl),

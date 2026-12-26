@@ -2905,13 +2905,13 @@ fn prepare_r46_runtime_picker_zero_composer_shrink(
                     "inputId": "r46-g-u1",
                     "kind": "user_input",
                     "createdAt": "2026-12-26T09:08:00Z",
-                    "content": "验证打开模型选择浮层时，输入框高度 0 塌缩且浮层位于输入卡顶边上方 8pt 净空处。"
+                    "content": "验证打开模型选择浮层时，输入框高度 0 塌缩且浮层与模型按钮右侧对齐。"
                 },
                 {
                     "id": "r46-g-a1",
                     "kind": "agent_reply",
                     "createdAt": "2026-12-26T09:08:12Z",
-                    "content": "已锁定几何不变量 G1–G4：顶栏左胶囊已合并机器人设置入口、右侧已去重，模型浮层与输入坞保持 8pt 净空零遮挡。"
+                    "content": "已锁定几何不变量 G1–G4：顶栏左胶囊已合并机器人设置入口、右侧已去重，模型浮层与按钮保持 6pt 间隔。"
                 }
             ]
         }))

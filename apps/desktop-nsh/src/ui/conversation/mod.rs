@@ -460,6 +460,7 @@ pub fn bot_conversation_view(
                     })
                 .flex_col()
                 .gap(px(8.0))
+                .child(recovery::batch_entry(theme,strings.locale.is_zh()))
                 .child(dynamic(move || {
                     let n = notice.get()?;
                     let check = check.clone();
@@ -525,40 +526,10 @@ pub fn bot_conversation_view(
                             let lock = PeerAsyncAction::with_spinner_delay(180)
                                 .with_lock_timeout(std::time::Duration::from_secs(10));
                             lock.sync_external_busy(n.busy, None);
-                            let button = |retry: bool, label: &str, variant| {
-                                let mut intent = confirm.clone();
-                                if let Recovery::ConfirmSkip { retry: flag, .. } = &mut intent {
-                                    *flag = retry;
-                                }
-                                let (id, send) = (ws.clone(), dispatch.clone());
-                                async_button(
-                                    theme,
-                                    variant,
-                                    lock.clone(),
-                                    label.to_owned(),
-                                    None,
-                                    move |_| {
-                                        (send.0)(crate::state::AppCommand::Recover(
-                                            id.clone(),
-                                            intent.clone(),
-                                        ))
-                                    },
-                                )
-                            };
-                            row = view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(button(
-                                    true,
-                                    if zh { "重试本句" } else { "Retry message" },
-                                    PeerButtonVariant::Secondary,
-                                ))
-                                .child(button(
-                                    false,
-                                    if zh { "继续对话" } else { "Continue" },
-                                    PeerButtonVariant::Primary,
-                                ));
+                            let (id,send)=(ws.clone(),dispatch.clone());
+                            row=row.child(async_button(theme,PeerButtonVariant::Primary,lock,
+                                if zh {"确认跳过本句"} else {"Confirm skip"}.to_owned(),None,
+                                move |_|(send.0)(crate::state::AppCommand::Recover(id.clone(),confirm.clone()))));
                         } else {
                             let button = move || {
                                 (dispatch.0)(crate::state::AppCommand::Recover(

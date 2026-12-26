@@ -313,7 +313,21 @@ pub(super) async fn dispatch(
         }
         WORKER_QUEUE_DELTA => {
             let delta = decode_notification::<WorkerQueueDelta>(method, params)?;
-            bridge.worker_queues.apply_delta(delta);
+            let key = super::worker_queue::QueueTargetKey {
+                workspace_id: delta.workspace_id.clone(),
+                target_kind: delta.target_kind,
+                target_id: delta.target_id.clone(),
+            };
+            let previous = bridge.worker_queues.get(&key).state_revision;
+            if previous > 0
+                && delta
+                    .state_revision
+                    .is_some_and(|rev| rev > previous.saturating_add(1))
+            {
+                bridge.hydrate_worker_queue(key);
+            } else {
+                bridge.worker_queues.apply_delta(delta);
+            }
         }
         _ => {}
     }

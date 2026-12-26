@@ -41,11 +41,8 @@ use crate::{
     },
 };
 
-/// Optional `composer-card` element reference provided by MainChat's composer so
-/// `runtime-picker-popover` opens strictly 8pt above the composer card top edge
-/// rather than covering the editor text row (ADR 176 G3).
 #[derive(Clone, Copy)]
-pub(crate) struct ComposerCardAnchor(pub nsh_core::element::ElementRef);
+pub(crate) struct EditorComposition(pub Signal<bool>);
 
 /// Deduplicates normalized effort tokens by both semantic bucket AND rendered localized label,
 /// returning `(wire_token, localized_label)` pairs with guaranteed zero duplicate labels.
@@ -77,7 +74,7 @@ pub fn resolve_capsule_summary(
         .map(|b| b.kind.clone())
         .filter(|k| !k.trim().is_empty())
         .or_else(|| engine.map(|e| e.kind.clone()))
-        .unwrap_or_else(|| "peer".to_owned());
+        .unwrap_or_default();
     let manifest = binding
         .and_then(|b| b.acp_product_id.clone())
         .or_else(|| engine.and_then(|e| e.acp_product_id.clone()));
@@ -208,6 +205,7 @@ pub fn unified_runtime_capsule_trigger(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let composing = use_context::<EditorComposition>();
     let button = if slot.is_some() {
         nsh_core::element::element_ref()
     } else {
@@ -262,6 +260,9 @@ pub fn unified_runtime_capsule_trigger(
     // so opening/closing the popover or streaming never remounts the capsule (r45f Fix 14 & 15).
     let trigger_btn =
         crate::ui::controls::peer_pressable(theme, strings.runtime_models_heading, move || {
+            if composing.is_some_and(|c| c.0.get_untracked()) {
+                return;
+            }
             if let Some((active, id)) = &slot_for_press {
                 anchor.set(button);
                 active.set(Some(id.clone()));
@@ -415,8 +416,8 @@ pub fn unified_runtime_popover_overlay(
             cat.engine_for_binding(binding).map(|e| e.id.clone())
         }
     };
-    let initial_engine_id = selected_engine(&initial_catalog, current_binding.as_ref())
-        .unwrap_or_else(|| if roster { String::new() } else { "peer".into() });
+    let initial_engine_id =
+        selected_engine(&initial_catalog, current_binding.as_ref()).unwrap_or_default();
     let browsing_engine_id = signal(initial_engine_id);
 
     let active_model_initial = current_binding
@@ -447,18 +448,30 @@ pub fn unified_runtime_popover_overlay(
     });
     // Anchored NSH overlays can create a separate AppKit panel outside the
     // window. Keep the picker in the root and measure in scrolled page space.
-    let card_anchor = use_context::<ComposerCardAnchor>();
     let trigger = signal(None);
-    let card_bounds = signal(None);
     let height = signal(336_f32);
+    let width = signal(480_f32);
+    let generation = Rc::new(std::cell::Cell::new(0_u64));
     effect(move || {
-        let _viewport = nsh_core::element::window();
+        let viewport = nsh_core::element::window();
         let button = anchor.get();
-        let card_ref = card_anchor.map(|a| a.0);
+        let generation = generation.clone();
+        let current = generation.get().wrapping_add(1);
+        generation.set(current);
         let _measure = spawn(async move {
-            let _ = trigger.try_set(button.measure().await);
-            if let Some(cref) = card_ref {
-                let _ = card_bounds.try_set(cref.measure().await);
+            let bounds = button.measure().await;
+            if generation.get() != current {
+                return;
+            }
+            if let Some(m) = bounds.filter(|m| {
+                m.page.y.0 < viewport.height.0
+                    && m.page.x.0 < viewport.width.0
+                    && m.page.y.0 + m.frame.size.height.0 > 0.
+                    && m.page.x.0 + m.frame.size.width.0 > 0.
+            }) {
+                let _ = trigger.try_set(Some(m));
+            } else if popover_open.try_get() == Some(true) {
+                dismiss();
             }
         });
     });
@@ -467,13 +480,7 @@ pub fn unified_runtime_popover_overlay(
     // containers (`picker_popover_mounts == 1` across streaming & engine switches, r45f Fix 14).
     let active_engine_memo: Memo<Option<RuntimeEngineOption>> = computed(move || {
         let active_eid = browsing_engine_id.get();
-        catalog_memo.with(|cat| {
-            cat.engines
-                .iter()
-                .find(|e| e.id == active_eid)
-                .or_else(|| if roster { None } else { cat.engines.first() })
-                .cloned()
-        })
+        catalog_memo.with(|cat| cat.engines.iter().find(|e| e.id == active_eid).cloned())
     });
     let selected_model = computed(move || {
         let current = active_model_sig.get();
@@ -489,8 +496,11 @@ pub fn unified_runtime_popover_overlay(
                 eng.models
                     .iter()
                     .find(|m| m.matches_key(&current))
-                    .or_else(|| eng.models.iter().find(|m| m.is_default))
-                    .or_else(|| eng.models.first())
+                    .or_else(|| {
+                        eng.models
+                            .iter()
+                            .find(|m| current.is_empty() && m.is_default)
+                    })
                     .map(|m| m.id.clone())
             })
         })
@@ -683,8 +693,14 @@ pub fn unified_runtime_popover_overlay(
                 }
                 for model in visible {
                     let mid = model.id.clone();
-                    let is_selected =
-                        computed(move || selected_model.with(|id| id.as_ref() == Some(&mid)));
+                    let engine_id = eng.id.clone();
+                    let is_selected = computed(move || {
+                        let current = choice.get();
+                        catalog_memo.with(|cat| {
+                            cat.engine_for_binding(current.as_ref())
+                                .is_some_and(|e| e.id == engine_id)
+                        }) && selected_model.with(|id| id.as_ref() == Some(&mid))
+                    });
                     let hover_bg = p.menu_item_hover;
                     let commit_cb = Rc::clone(&on_commit_models);
 
@@ -724,7 +740,11 @@ pub fn unified_runtime_popover_overlay(
                         )
                         .selected_when(move || is_selected.get())
                         .radius(RADIUS_ROW)
-                        .on_press(move || commit_cb(next_binding.clone()))
+                        .on_press(move || {
+                            if !is_selected.get_untracked() {
+                                commit_cb(next_binding.clone())
+                            }
+                        })
                         .build()
                         .cursor_pointer()
                         .when(subtitle_prov.is_none(), |r| r.h(px(27.)).flex_shrink_0())
@@ -888,7 +908,9 @@ pub fn unified_runtime_popover_overlay(
                             acp_product_id: eng_clone.acp_product_id.clone(),
                         }
                         .sanitized_for_rpc();
-                        commit_effort(binding);
+                        if choice.get_untracked().as_ref() != Some(&binding) {
+                            commit_effort(binding);
+                        }
                     }
                 }),
             )
@@ -958,6 +980,15 @@ pub fn unified_runtime_popover_overlay(
         }
     });
 
+    // Constrain column scroll viewports before choosing a side. Neither list
+    // is allowed to resize the native editor or its dock.
+    let list_height = computed(move || {
+        let h = nsh_core::element::window().height.0;
+        let space = trigger.get().map_or(h, |m| {
+            m.page.y.0.max(h - m.page.y.0 - m.frame.size.height.0)
+        });
+        (space - 116.).clamp(32., 237.)
+    });
     let static_popover = popover(theme, Panel::Composer)
         .test_id("runtime-picker-popover")
         .cursor(nsh_core::Cursor::Default)
@@ -966,16 +997,21 @@ pub fn unified_runtime_popover_overlay(
         .child(
             view()
                 .w_full()
-                .max_h(px(280.0))
+                .max_h(move || px(list_height.get() + 43.))
                 .flex_row()
                 .items_stretch()
                 .child(
                     view()
-                        .w(px(174.))
+                        .w(move || px((width.get() * 0.4).min(174.)))
                         .flex_shrink_0()
                         .flex_col()
                         .child(heading(strings.runtime_engines_heading))
-                        .child(scroll().w_full().max_h(px(237.)).child(left_col_view)),
+                        .child(
+                            scroll()
+                                .w_full()
+                                .max_h(move || px(list_height.get()))
+                                .child(left_col_view),
+                        ),
                 )
                 .child(view().w(px(0.5)).flex_shrink_0().bg(move || {
                     crate::ui::surface_effects::panel_palette(
@@ -993,7 +1029,12 @@ pub fn unified_runtime_popover_overlay(
                             heading(strings.runtime_models_heading)
                                 .test_id("runtime-picker-models"),
                         )
-                        .child(scroll().w_full().max_h(px(237.)).child(right_col_view)),
+                        .child(
+                            scroll()
+                                .w_full()
+                                .max_h(move || px(list_height.get()))
+                                .child(right_col_view),
+                        ),
                 ),
         )
         .child(effort_bar);
@@ -1012,30 +1053,28 @@ pub fn unified_runtime_popover_overlay(
         .child(
             presence
                 .bind(view().absolute())
-                .w(move || px(480_f32.min(nsh_core::element::window().width.0 - 20.)))
+                .w(move || px((nsh_core::element::window().width.0 - 20.).clamp(1., 480.)))
                 .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
-                    height.set(b.size.height.0)
+                    if height.get_untracked() != b.size.height.0 {
+                        height.set(b.size.height.0)
+                    }
+                    if width.get_untracked() != b.size.width.0 {
+                        width.set(b.size.width.0)
+                    }
                 })
                 .left(move || {
-                    let max = (nsh_core::element::window().width.0 - 490.).max(10.);
+                    let max = (nsh_core::element::window().width.0 - width.get() - 10.).max(10.);
                     px(trigger.get().map_or(max, |m| {
-                        (m.page.x.0 + m.frame.size.width.0 - 480.).clamp(10., max)
+                        (m.page.x.0 + m.frame.size.width.0 - width.get()).clamp(10., max)
                     }))
                 })
                 .top(move || {
                     let h = height.get();
                     let limit = (nsh_core::element::window().height.0 - h - 10.).max(10.);
-                    if let Some(card) = card_bounds.get() {
-                        // ADR 176 G3: MainChat Composer mode opens strictly 8pt above
-                        // `composer-card`'s top edge (clamped to viewport >= 10pt) so it
-                        // never overlaps the input text area.
-                        let above_card = card.page.y.0 - h - 8.0;
-                        return px(above_card.clamp(10., limit));
-                    }
                     px(trigger.get().map_or(limit, |m| {
                         let below = m.page.y.0 + m.frame.size.height.0 + 6.;
                         let above = m.page.y.0 - h - 6.;
-                        if below <= limit {
+                        if above < 10. && below <= limit {
                             below.max(10.)
                         } else {
                             above.clamp(10., limit)

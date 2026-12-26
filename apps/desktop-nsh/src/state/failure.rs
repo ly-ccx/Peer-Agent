@@ -12,29 +12,34 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
     let key = code.trim().to_ascii_lowercase();
     let unknown = matches!(
         key.as_str(),
-        "execution_outcome_unknown" | "outcome_unknown" | "awaiting_outcome" | "effect_unknown"
+        "execution_outcome_unknown"
+            | "outcome_unknown"
+            | "awaiting_outcome"
+            | "effect_unknown"
+            | "submit_timeout"
+            | "submit_protocol_error"
+            | "submit_disconnected"
+            | "model_timeout"
+            | "runtime_protocol_timeout"
+            | "upstream_timeout"
+            | "unknown"
     );
     let mut known = true;
     let (cn, en) = match key.as_str() {
-        "lease_expired" => (
-            "本机服务未能继续跟踪这次回复，可以重试。",
-            "The local service lost track of this reply. Retry the message.",
+        "timeline_failed" | "historical_source_unavailable" => (
+            "暂时读不到会话记录，消息已保留。",
+            "Conversation history is unavailable. Your message is saved.",
         ),
-        "execution_interrupted" => (
-            "生成回复时连接中断，可以重试。",
-            "The reply was interrupted. Retry the message.",
+        "lease_expired" | "execution_interrupted" => (
+            "回复已中断，请先核对记录。",
+            "The reply was interrupted. Check the record first.",
         ),
-        "submit_timeout" => (
-            "发送请求暂时未收到本机服务回执，可原地重试或移除。",
-            "No local delivery receipt arrived in time. Retry in place or remove.",
-        ),
-        "submit_protocol_error" => (
-            "本机服务的发送回执格式异常，可原地重试或移除。",
-            "The local delivery receipt could not be decoded.",
-        ),
-        "submit_disconnected" => (
-            "与本机服务的连接断开，消息尚未发出。",
-            "Disconnected from the local service. The message was not sent.",
+        "submit_timeout" | "submit_protocol_error" | "submit_disconnected" => {
+            ("还不能确认是否已发送。", "Delivery is unconfirmed.")
+        }
+        "attachment_unsupported" | "attachment_missing" => (
+            "附件不可用，原消息已保留。",
+            "An attachment is unavailable. Your original message is saved.",
         ),
         "submit_backpressure" => (
             "本机服务正忙，可原地重试。",
@@ -118,8 +123,8 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "Check the changed read location.",
         ),
         "model_timeout" | "upstream_timeout" | "runtime_protocol_timeout" => (
-            "等待回复超时，请稍后重试。",
-            "The reply timed out. Try again later.",
+            "等待回复超时，请先核对记录。",
+            "The reply timed out. Check the record first.",
         ),
         "model_transport_failed" | "model_stream_interrupted" => (
             "连接中断，请检查网络。",
@@ -249,20 +254,11 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
         } else {
             "Execution ended without a delivery report. Check the trace before retrying."
         }
-    } else if matches!(key.as_str(), "submit_timeout" | "submit_backpressure") {
+    } else if key == "submit_backpressure" {
         if zh {
-            "发送阶段：本机服务短暂繁忙，尚未返回入队确认。若服务稍后已接单，界面会自动收敛；否则可点击「原地重试」复用原消息发送。"
+            "发送前本机服务繁忙，这条消息没有入队。"
         } else {
-            "Send stage: the local service was briefly busy and did not return an enqueue receipt. If it already accepted the message, the thread will reconcile automatically; otherwise retry in place."
-        }
-    } else if matches!(
-        key.as_str(),
-        "submit_disconnected" | "submit_protocol_error"
-    ) {
-        if zh {
-            "连接阶段：桌面端与本机服务的通道已中断，消息未能入队。重连后可点击「原地重试」或「填回输入框」。"
-        } else {
-            "Connection stage: the link to the local service was interrupted before the message was queued. Retry in place or restore to the input box once reconnected."
+            "The local service was busy. This message was not queued."
         }
     } else if key.starts_with("submit_rpc_") || key == "submit_failed" {
         if zh {

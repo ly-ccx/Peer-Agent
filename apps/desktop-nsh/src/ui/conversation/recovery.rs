@@ -2,7 +2,7 @@
 use crate::{
     rpc::{
         AttachmentKind, ComposerAttachmentPayload, ConversationCard, ConversationMessage,
-        ConversationRole, DeliveryReceiptState,
+        ConversationRole,
     },
     state::RuntimeBridge,
     ui::composer::attachments::{attachment_id, inline_key},
@@ -24,36 +24,9 @@ pub(super) struct FailedInputActions {
 }
 
 fn count_failed_messages(rows: &crate::state::History<ConversationMessage>) -> usize {
-    let mut user_failed_ids = std::collections::HashSet::new();
-    let mut count = 0usize;
-    for m in rows.iter() {
-        let user_failed = m.role == ConversationRole::User
-            && (m.delivery_state == DeliveryReceiptState::NeedsRecovery
-                || m.cards
-                    .iter()
-                    .any(|c| matches!(c, ConversationCard::Failure(_))));
-        if user_failed {
-            count += 1;
-            user_failed_ids.insert(m.id.as_str());
-            if let Some(id) = m.input_id.as_deref() {
-                user_failed_ids.insert(id);
-            }
-        }
-    }
-    for m in rows.iter() {
-        if m.role == ConversationRole::Assistant
-            && m.cards
-                .iter()
-                .any(|c| matches!(c, ConversationCard::Failure(_)))
-            && !m
-                .reply_to
-                .iter()
-                .any(|id| user_failed_ids.contains(id.as_str()))
-        {
-            count += 1;
-        }
-    }
-    count
+    rows.iter()
+        .filter(|m| crate::state::safely_dismissible(m))
+        .count()
 }
 
 fn remove_from_local_signal(
@@ -61,6 +34,12 @@ fn remove_from_local_signal(
     target_id: &str,
 ) {
     messages.update(|rows| {
+        if !rows.iter().any(|m| {
+            crate::state::safely_dismissible(m)
+                && (m.id == target_id || m.input_id.as_deref() == Some(target_id))
+        }) {
+            return;
+        }
         let mut targets = std::collections::HashSet::new();
         targets.insert(target_id.to_owned());
         for m in rows.iter() {
@@ -119,33 +98,7 @@ pub(super) fn install(
             b.clear_all_failed_inputs(&ws_clear);
         }
         messages.update(|rows| {
-            let mut targets = std::collections::HashSet::new();
-            for m in rows.iter() {
-                if m.role == ConversationRole::User
-                    && (m.delivery_state == DeliveryReceiptState::NeedsRecovery
-                        || m.cards
-                            .iter()
-                            .any(|c| matches!(c, ConversationCard::Failure(_))))
-                {
-                    targets.insert(m.id.clone());
-                    if let Some(id) = &m.input_id {
-                        targets.insert(id.clone());
-                    }
-                } else if m.role == ConversationRole::Assistant
-                    && m.cards
-                        .iter()
-                        .any(|c| matches!(c, ConversationCard::Failure(_)))
-                {
-                    targets.insert(m.id.clone());
-                    for r in &m.reply_to {
-                        targets.insert(r.clone());
-                    }
-                }
-            }
-            rows.retain(|m| {
-                !targets.contains(&m.id)
-                    && m.input_id.as_ref().is_none_or(|id| !targets.contains(id))
-            });
+            rows.retain(|m| !crate::state::safely_dismissible(m));
         });
     });
 
@@ -156,7 +109,6 @@ pub(super) fn install(
         failed_count,
     });
 
-    let remove_after_restore = Rc::clone(&remove_one);
     provide_context(Restore(
         Rc::new(move |id| {
             if pending.get_untracked() {
@@ -182,8 +134,6 @@ pub(super) fn install(
             };
             let ws = ws.clone();
             let bridge = bridge.clone();
-            let remove_cb = Rc::clone(&remove_after_restore);
-            let target_id = id.clone();
             pending.set(true);
             notice.set(None);
             let _task = spawn(async move {
@@ -215,11 +165,8 @@ pub(super) fn install(
                         a.blob_digest = None;
                         a.text = None;
                     } else if a.kind == AttachmentKind::File {
-                        if a.blob_digest.is_none() {
-                            continue;
-                        }
-                        a.data_url = None;
-                        a.text = None;
+                        // A digest alone is not proof that this file is still available.
+                        continue;
                     } else if a.kind != AttachmentKind::Text || a.text.is_none() {
                         continue;
                     }
@@ -243,23 +190,45 @@ pub(super) fn install(
                 if ready.len() != count {
                     notice.set(Some(
                         if zh {
-                            "部分附件不可用，请重新添加。"
+                            "附件不完整，原消息已保留。"
                         } else {
-                            "Reattach any missing files."
+                            "Some attachments are missing. The original message is saved."
                         }
                         .into(),
                     ));
+                    return;
                 }
                 batch(|| {
                     draft.set(input.content);
                     attachments.set(ready);
                 });
-                // Remove the old failed message & failure card immediately so editing and
-                // pressing Enter produces one clean message with zero duplicate stacking.
-                remove_cb(target_id);
                 editor.focus();
             });
         }),
         notice,
     ));
+}
+
+pub(super) fn batch_entry(
+    theme: Signal<crate::ui::theme::FrostTheme>,
+    zh: bool,
+) -> impl IntoElement {
+    let actions = use_context::<FailedInputActions>();
+    dynamic(move || {
+        let actions = actions.as_ref()?;
+        let clear = actions.clear_all.clone();
+        (actions.failed_count.get() >= 2).then(|| {
+            crate::ui::controls::secondary_button(
+                theme,
+                if zh {
+                    "隐藏未发送项"
+                } else {
+                    "Hide unsent messages"
+                },
+                None,
+                move || clear(),
+            )
+            .test_id("clear-all-failed-inputs")
+        })
+    })
 }

@@ -453,7 +453,7 @@ fn interruption(
         }
     };
     lead + if zh {
-        "继续对话会跳过这句，重试可能重复执行。"
+        "请先核对已有结果。确认跳过不会重发这句。"
     } else {
         "Later messages are paused to avoid repeating work."
     }
@@ -524,7 +524,8 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
                 })
             };
             let action = projected("reconcile");
-            let confirmation = projected("confirm_skip_unknown");
+            let confirmation =
+                projected("confirm_skip_unknown").filter(|c| s.checked_turns.get(ws) == Some(c));
             let when = a
                 .created_at_ms
                 .map(|t| crate::local_time::display(&t.to_string()))
@@ -626,11 +627,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
 }
 // Only the currently projected attempt may be acknowledged or explicitly retried.
 fn offered(n: &Notice, action: &Recovery) -> bool {
-    let mut canonical = action.clone();
-    if let Recovery::ConfirmSkip { retry, .. } = &mut canonical {
-        *retry = false;
-    }
-    n.confirmation.as_ref() == Some(&canonical) || n.action.as_ref() == Some(&canonical)
+    n.confirmation.as_ref() == Some(action) || n.action.as_ref() == Some(action)
 }
 pub(super) fn begin_recovery(s: &mut RuntimeSnapshot, ws: &str, action: &Recovery) -> bool {
     if matches!(
@@ -699,7 +696,13 @@ pub(super) fn auto_check(b: &RuntimeBridge, ws: &str) {
     else {
         return;
     };
-    if s.checked_turns.get(ws) == Some(&action) || s.recovering.contains(ws) {
+    if s.checked_turns.get(ws) == Some(&action)
+        || s.recovering.contains(ws)
+        || s.conversations
+            .get(ws)
+            .and_then(|c| c.delivery.as_ref())
+            .is_some_and(|n| n.confirmation.is_some())
+    {
         return;
     }
     b.update_snapshot(|s| {
@@ -765,8 +768,7 @@ pub(super) async fn recover(
                 expected_version: version,
                 attempt_id: matches!(requested, Recovery::ConfirmSkip { .. }).then_some(attempt),
                 confirmed: matches!(requested, Recovery::ConfirmSkip { .. }).then_some(true),
-                retry_input: matches!(requested, Recovery::ConfirmSkip { retry: true, .. })
-                    .then_some(true),
+                retry_input: None,
                 answers: None,
             };
             let res = if matches!(requested, Recovery::ConfirmSkip { .. }) {
@@ -803,7 +805,12 @@ pub(super) async fn recover(
                         Some("execution_not_proven" | "segment_integrity_unverified")
                     ) =>
             {
-                // Manual recovery is already available.
+                if v["reason"]=="execution_not_proven" && let Recovery::Reconcile{logical,generation,attempt,version,..}=&requested
+                    && let Some(p)=s.projections.get(ws) && p.generation==*generation && p.logical_conversation_id==*logical
+                    && let Some(confirm)=p.actions.iter().find(|a| a.enabled && a.kind=="confirm_skip_unknown" && a.version==*version
+                        && matches!(&a.subject,peer_contract::projection::ActionSubject::Attempt{attempt_id} if attempt_id==attempt)) {
+                    s.checked_turns.insert(ws.to_owned(),Recovery::ConfirmSkip{logical:logical.clone(),generation:*generation,attempt:attempt.clone(),action:confirm.action_id.clone(),version:*version,retry:false});
+                }
                 None
             }
             Ok(v) if v["status"] == "pending_reconciliation" => Some(

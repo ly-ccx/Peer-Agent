@@ -183,10 +183,7 @@ impl WorkerQueueStore {
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key).or_default();
             let incoming_state_rev = delta.state_revision.unwrap_or(0);
-            if incoming_state_rev > 0
-                && entry.state_revision > 0
-                && incoming_state_rev < entry.state_revision
-            {
+            if entry.state_revision > 0 && incoming_state_rev <= entry.state_revision {
                 return;
             }
             if incoming_state_rev == 0
@@ -244,10 +241,7 @@ impl WorkerQueueStore {
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key).or_default();
             let incoming_state_rev = resp.state_revision.unwrap_or(0);
-            if incoming_state_rev > 0
-                && entry.state_revision > 0
-                && incoming_state_rev < entry.state_revision
-            {
+            if entry.state_revision > 0 && incoming_state_rev <= entry.state_revision {
                 return;
             }
             entry.engine_kind = resp.engine_kind;
@@ -289,10 +283,7 @@ impl WorkerQueueStore {
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key.clone()).or_default();
             let incoming_state_rev = resp.state_revision.unwrap_or(0);
-            if incoming_state_rev > 0
-                && entry.state_revision > 0
-                && incoming_state_rev < entry.state_revision
-            {
+            if entry.state_revision > 0 && incoming_state_rev <= entry.state_revision {
                 return;
             }
             if !resp.items.is_empty() || resp.remaining_count == 0 {
@@ -310,22 +301,6 @@ impl WorkerQueueStore {
             applied = true;
         }
         if applied {
-            self.bump();
-        }
-    }
-
-    /// Frame-0 optimistic resume when the user clicks `继续发送` on a paused queue.
-    pub fn optimistic_resume(&self, key: &QueueTargetKey) {
-        let mut changed = false;
-        if let Ok(mut map) = self.targets.write()
-            && let Some(entry) = map.get_mut(key)
-            && entry.is_paused()
-        {
-            entry.drain_policy = QueueDrainPolicyWire::Auto;
-            entry.drain_pause_reason = None;
-            changed = true;
-        }
-        if changed {
             self.bump();
         }
     }
@@ -359,7 +334,7 @@ impl WorkerQueueStore {
             supports_mid_turn_steer,
             engine_kind,
             status: "queued".into(),
-            version: 1,
+            version: 0,
         };
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key.clone()).or_default();
@@ -380,7 +355,7 @@ impl WorkerQueueStore {
         self.bump();
     }
 
-    /// Frame-0 optimistic removal (delete / withdraw-to-edit / live steer).
+    /// Only entries created offline can be removed locally.
     /// Auto-resets a paused queue back to `Auto` once its last item is removed (ADR 176 E7).
     pub fn optimistic_remove(
         &self,
@@ -390,10 +365,14 @@ impl WorkerQueueStore {
         let mut removed = None;
         if let Ok(mut map) = self.targets.write()
             && let Some(entry) = map.get_mut(key)
-            && let Some(idx) = entry.items.iter().position(|it| it.queue_id == queue_id)
+            && let Some(idx) = entry
+                .items
+                .iter()
+                .position(|it| it.queue_id == queue_id && it.version == 0)
         {
             removed = Some(entry.items.remove(idx));
-            if entry.items.is_empty() && entry.is_paused() {
+            if entry.items.is_empty() && !entry.has_authoritative_projection() && entry.is_paused()
+            {
                 entry.drain_policy = QueueDrainPolicyWire::Auto;
                 entry.drain_pause_reason = None;
             }
@@ -617,9 +596,12 @@ impl crate::state::RuntimeBridge {
         let bridge = self.clone_handle();
         let _job = nsh_core::prelude::spawn(async move {
             let resp = bridge.worker_queue_action_rpc(req).await;
-            if let Some(ref r) = resp {
+            if let Some(ref r) = resp
+                && r.state_revision.unwrap_or_default() == 0
+            {
                 store.apply_action_response(&key, r);
             }
+            bridge.hydrate_worker_queue(key);
             on_done(resp);
         });
     }

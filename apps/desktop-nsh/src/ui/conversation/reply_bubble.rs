@@ -438,7 +438,7 @@ fn user_footer(
         },
     };
 
-    let failed_remove = (msg.delivery_state == DeliveryReceiptState::NeedsRecovery)
+    let failed_remove = crate::state::safely_dismissible(msg)
         .then(use_context::<super::recovery::FailedInputActions>)
         .flatten()
         .map(|actions| {

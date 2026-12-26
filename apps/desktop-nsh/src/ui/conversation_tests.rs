@@ -490,7 +490,7 @@ fn send_message_never_flashes_above_composer() {
 }
 
 #[test]
-fn unknown_has_immediate_versioned_continue_and_retry() {
+fn unknown_checks_before_versioned_skip_and_never_retries() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let b = RuntimeBridge::new_isolated();
     let mut worker = b.test_worker();
@@ -507,8 +507,23 @@ fn unknown_has_immediate_versioned_continue_and_retry() {
         p.wire.attempts=vec![serde_json::from_value(json!({"inputId":"input","state":"effect_unknown","attemptId":"turn","version":4,"retryable":false,"actionIds":["reconcile","confirm_skip_unknown"]})).unwrap()];
         p.wire.actions=["reconcile","confirm_skip_unknown"].map(|kind|serde_json::from_value(json!({"actionId":kind,"kind":kind,"subject":{"attemptId":"turn"},"enabled":true,"version":4,"display":{"zh":"","en":""},"target":"","priority":0})).unwrap()).to_vec();
     });
-    app.wait_for("继续对话").unwrap();
-    app.wait_for("重试本句").unwrap();
+    app.wait_for("核对前序回合").unwrap();
+    assert!(!app.shows("重试本句") && !app.shows("确认跳过本句"));
+    b.update_snapshot(|s| {
+        let p = &s.projections[&ws].wire;
+        s.checked_turns.insert(
+            ws.clone(),
+            crate::state::delivery::Recovery::ConfirmSkip {
+                retry: false,
+                logical: p.logical_conversation_id.clone(),
+                generation: p.generation,
+                attempt: "turn".into(),
+                action: "confirm_skip_unknown".into(),
+                version: 4,
+            },
+        );
+    });
+    app.wait_for("确认跳过本句").unwrap();
     assert!(!app.shows("检查状态"));
     assert!(
         app.screen()
@@ -559,7 +574,7 @@ fn unknown_has_immediate_versioned_continue_and_retry() {
         Ok(crate::state::AppCommand::RequestCheckouts(id)) if id == ws
     ));
     assert!(worker.try_recv().is_err());
-    app.press("继续对话").unwrap();
+    app.press("确认跳过本句").unwrap();
     let first = worker.try_recv().unwrap();
     assert!(matches!(
         &first,
@@ -574,20 +589,13 @@ fn unknown_has_immediate_versioned_continue_and_retry() {
         s.recovering.clear();
     });
     app.wait(Duration::from_millis(100)).unwrap();
-    app.press("重试本句").unwrap();
-    assert!(matches!(
-        worker.try_recv(),
-        Ok(crate::state::AppCommand::Recover(
-            _,
-            crate::state::delivery::Recovery::ConfirmSkip { retry: true, .. }
-        ))
-    ));
+    assert!(!app.shows("重试本句"));
     b.update_snapshot(|s| {
         s.recovering.clear();
         s.projections.get_mut(&ws).unwrap().wire.attempts.clear();
     });
     app.wait(Duration::from_millis(100)).unwrap();
-    assert!(!app.shows("继续对话"));
+    assert!(!app.shows("确认跳过本句"));
 }
 
 #[test]
@@ -2139,6 +2147,8 @@ fn r20_restores_failure_without_sending_or_overwriting() {
     app.press("关闭抽屉").unwrap();
     app.wait_for_gone("id:bot-drawer", Duration::from_secs(1))
         .unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for("填回输入框").unwrap();
     let mut worker = b.test_worker();
     // 1. Non-empty draft is protected: restore refuses to overwrite and keeps the failed card.
     app.type_text("id:message-editor", "已有草稿").unwrap();
@@ -2149,7 +2159,7 @@ fn r20_restores_failure_without_sending_or_overwriting() {
         app.screen().input_text("id:message-editor").unwrap(),
         Some("已有草稿")
     );
-    // 2. Clear draft -> restore fills original text AND auto-removes the failed bubble (zero stacking).
+    // 2. Clear draft -> restore fills original text and keeps the original and diagnostics.
     for _ in 0..8 {
         app.press_key("Backspace").unwrap();
     }
@@ -2161,8 +2171,8 @@ fn r20_restores_failure_without_sending_or_overwriting() {
         Some("原始输入")
     );
     assert!(
-        !app.shows("填回输入框"),
-        "restoring to empty draft must immediately remove the failed message and card"
+        app.shows("填回输入框"),
+        "restoring must keep the original message and card"
     );
     while let Ok(cmd) = worker.try_recv() {
         assert!(!matches!(
@@ -3056,7 +3066,12 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
                 let row = conv.messages.find_mut(|m| m.id == id).unwrap();
                 row.delivery_state = DeliveryReceiptState::NeedsRecovery;
                 row.cards = vec![ConversationCard::Failure(FailureCardModel {
-                    cause_code: "SUBMIT_TIMEOUT".into(),
+                    cause_code: if id == "unknown" {
+                        "SUBMIT_TIMEOUT"
+                    } else {
+                        "SUBMIT_BACKPRESSURE"
+                    }
+                    .into(),
                     stage_label: "submit".into(),
                     retryable: true,
                     ..Default::default()
@@ -3064,13 +3079,26 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
             });
         };
 
-    // Seed 2 local failed messages -> single [移除], [原地重试], [填回输入框], AND batch [清理全部失败项] must all appear.
+    push_local_failed(&b, "unknown", "收件情况尚未确认");
+    app.wait_for("核对记录").unwrap();
+    assert!(!app.shows("原地重试") && !app.shows("填回输入框"));
+    b.send_worker_command(AppCommand::RetryInput(ws.clone(), "unknown".into()));
+    assert!(worker.try_recv().is_err());
+    b.clear_all_failed_inputs(&ws);
+    assert!(
+        b.snapshot().conversations[&ws]
+            .messages
+            .iter()
+            .any(|m| m.id == "unknown")
+    );
     push_local_failed(&b, "fail-1", "第一条失败消息");
     push_local_failed(&b, "fail-2", "第二条失败消息");
-    app.wait_for("清理全部失败项").unwrap();
-    assert!(app.shows("原地重试"));
+    app.wait_for("隐藏未发送项").unwrap();
+    assert!(!app.shows("原地重试"));
+    app.press("id:bubble-fail-1 >> id:failure-details").unwrap();
+    app.wait_for("原地重试").unwrap();
     assert!(app.shows("填回输入框"));
-    assert!(app.shows("移除"));
+    assert!(!app.shows("id:bubble-fail-1 >> 隐藏未发送项"));
 
     // 1. In-place retry on fail-1 reuses the EXACT same input_id & row slot (ZERO duplicate bubble!).
     b.send_worker_command(AppCommand::RetryInput(ws.clone(), "fail-1".into()));
@@ -3097,10 +3125,10 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
         );
     }
 
-    // Put fail-1 back into failed state to test [填回输入框] auto-removal (zero stacking).
+    // Put fail-1 back into failed state to test [填回输入框] retention.
     // Press the bottom-most visible failed card (`bubble-fail-2`) inside the viewport.
     push_local_failed(&b, "fail-1", "第一条失败消息");
-    app.wait_for("清理全部失败项").unwrap();
+    app.wait_for("隐藏未发送项").unwrap();
     app.press("id:bubble-fail-2 >> 填回输入框").unwrap();
     app.wait(Duration::from_millis(120)).unwrap();
     assert_eq!(
@@ -3108,18 +3136,16 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
         Some("第二条失败消息")
     );
     assert!(
-        !b.snapshot().conversations[&ws]
+        b.snapshot().conversations[&ws]
             .messages
             .iter()
             .any(|m| m.id == "fail-2"),
-        "restore to input must immediately remove the failed message to prevent stacking"
+        "restore to input must keep the original"
     );
-    // Only 1 failed item remains (`fail-1`) -> [清理全部失败项] disappears.
-    app.wait_for_gone("清理全部失败项", Duration::from_secs(1))
+    app.press("id:bubble-fail-1 >> id:bubble-remove-failed")
         .unwrap();
-
-    // 2. Single [移除] on fail-1 removes it at Frame-0 AND survives subsequent conversation refresh!
-    app.press("移除").unwrap();
+    app.wait_for_gone("隐藏未发送项", Duration::from_secs(1))
+        .unwrap();
     app.wait_for_gone("第一条失败消息", Duration::from_secs(1))
         .unwrap();
     assert!(
@@ -3161,11 +3187,11 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
         "removed failed message must NEVER resurrect after refresh"
     );
 
-    // 3. Batch [清理全部失败项] clears >= 2 failed messages in one click at Frame-0!
+    // 3. Batch [隐藏未发送项] clears >= 2 failed messages in one click at Frame-0!
     push_local_failed(&b, "fail-3", "第三条失败消息");
     push_local_failed(&b, "fail-4", "第四条失败消息");
-    app.wait_for("清理全部失败项").unwrap();
-    app.press("id:bubble-fail-4 >> 清理全部失败项").unwrap();
+    app.wait_for("隐藏未发送项").unwrap();
+    app.press("id:clear-all-failed-inputs").unwrap();
     app.wait_for_gone("第三条失败消息", Duration::from_secs(1))
         .unwrap();
     app.wait_for_gone("第四条失败消息", Duration::from_secs(1))
@@ -3176,8 +3202,8 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
             .iter()
             .filter(|m| m.role == ConversationRole::User)
             .count(),
-        1,
-        "only the normal historical message u0 remains"
+        2,
+        "normal history and unconfirmed delivery remain"
     );
 }
 

@@ -50,8 +50,6 @@ use crate::{
 pub struct QueueStripCallbacks {
     /// Restore withdrawn text and attachments back into the composer draft and focus it.
     pub on_restore_to_draft: Rc<dyn Fn(String, Vec<crate::rpc::ComposerAttachmentPayload>)>,
-    /// Optional local hook invoked when a live-steer `SendNow` moves an item into the stream.
-    pub on_steered_live: Option<Rc<dyn Fn(QueuedMessageItem)>>,
 }
 
 /// Renders the fine-grained reactive `排队消息` tray slot directly above the composer
@@ -110,7 +108,7 @@ pub fn queue_strip_slot(
                 }
                 QueueDrainPolicyWire::PausedAfterFailure => {
                     if zh {
-                        "上次回复异常 · 排队消息已暂停"
+                        "已暂停，消息已保留"
                     } else {
                         "Previous turn failed · queue paused"
                     }
@@ -202,14 +200,21 @@ pub fn queue_strip_slot(
                 .gap(px(4.0))
                 .child(toggle_btn);
 
-            if is_paused {
+            if st.slot_phase
+                == peer_contract::worker_delivery::ExecutionSlotPhaseWire::RecoveryBlocked
+            {
+                header = header.child(
+                    text(if zh { "待核对" } else { "Check delivery" })
+                        .text_size(px(12.))
+                        .text_color(p.graphite_mute),
+                );
+            } else if is_paused {
                 let key_resume = target_key.clone();
                 let b_resume = Arc::clone(&bridge);
                 let bus_resume = notice_bus;
                 let resume_label = if zh { "继续发送" } else { "Resume" };
                 header = header.child(
                     peer_pressable(theme, resume_label, move || {
-                        b_resume.worker_queues.optimistic_resume(&key_resume);
                         b_resume.dispatch_queue_action(
                             key_resume.clone(),
                             WorkerQueueActionKind::ResumeQueue,
@@ -218,8 +223,7 @@ pub fn queue_strip_slot(
                             None,
                             move |resp| {
                                 if let Some(bus) = bus_resume
-                                    && let Some(r) = resp
-                                    && !r.ok
+                                    && !resp.is_some_and(|r| r.ok)
                                 {
                                     bus.warning(
                                         if zh {
@@ -336,6 +340,13 @@ fn queued_message_row(
             .flex_1(),
     );
 
+    if item.status == "claimed" || (item.version == 0 && bridge.has_rpc_client()) {
+        return view().w_full().flex_row().items_center().child(left).child(
+            text(if zh { "准备中" } else { "Preparing" })
+                .text_size(px(12.))
+                .text_color(p.graphite_mute),
+        );
+    }
     let can_live = item.can_steer_live
         && matches!(
             item.engine_kind,
@@ -349,8 +360,6 @@ fn queued_message_row(
         let b = Arc::clone(&bridge);
         let qid = item.queue_id.clone();
         let ver = item.version;
-        let item_for_live = item.clone();
-        let on_live = callbacks.on_steered_live.clone();
         let label = if zh {
             if can_live {
                 "立即发送"
@@ -363,17 +372,10 @@ fn queued_message_row(
             "Prioritize next"
         };
         peer_pressable(theme, label, move || {
-            if can_live {
-                if let Some(removed) = b.worker_queues.optimistic_remove(&key, &qid)
-                    && let Some(cb) = &on_live
-                {
-                    cb(removed);
-                } else if let Some(cb) = &on_live {
-                    cb(item_for_live.clone());
-                }
-            } else {
+            // Only Core can steer. Calling the ordinary send callback here
+            // would dispatch the same user intent a second time.
+            if !can_live {
                 interrupt_confirm_id.set(Some(qid.clone()));
-                b.worker_queues.promote_to_front(&key, &qid);
             }
             let bus = notice_bus;
             b.dispatch_queue_action(
@@ -392,7 +394,7 @@ fn queued_message_row(
                             } else {
                                 "This message just started running"
                             });
-                        } else if !can_live {
+                        } else if r.ok && !can_live {
                             bus.warning(
                                 if zh {
                                     "当前引擎不支持打断在途工具，已置顶本轮结束后优先发送"
@@ -486,21 +488,14 @@ fn queued_message_row(
         let restore_cb = Rc::clone(&callbacks.on_restore_to_draft);
         let label = if zh { "编辑" } else { "Edit" };
         peer_pressable(theme, label, move || {
-            let local_removed = b.worker_queues.optimistic_remove(&key, &qid);
-            let local_text = local_removed
-                .as_ref()
-                .map(|r| r.full_text.clone())
-                .unwrap_or_else(|| fallback_text.clone());
-            let local_atts = local_removed
-                .as_ref()
-                .map(|r| r.attachments.iter().map(queued_meta_to_payload).collect())
-                .unwrap_or_else(|| fallback_atts.clone());
-            // Frame-0 lossless restore to draft if offline/local harness; sync with Core CAS.
-            let has_rpc = b.has_rpc_client();
-            if !has_rpc {
-                restore_cb(local_text, local_atts);
+            if !b.has_rpc_client() {
+                // A local, never-submitted draft can be edited without a Core receipt.
+                if ver == 0 && b.worker_queues.optimistic_remove(&key, &qid).is_some() {
+                    restore_cb(fallback_text.clone(), fallback_atts.clone());
+                }
                 return;
             }
+            let expected = fallback_atts.len();
             let restore = Rc::clone(&restore_cb);
             let bus = notice_bus;
             b.dispatch_queue_action(
@@ -510,17 +505,19 @@ fn queued_message_row(
                 Some(ver),
                 None,
                 move |resp| match resp {
-                    Some(r) if r.ok => {
-                        let text = r.restored_text.unwrap_or(local_text);
-                        let atts = if r.restored_attachments.is_empty() {
-                            local_atts
-                        } else {
+                    Some(r)
+                        if r.ok
+                            && r.status == "applied"
+                            && r.restored_text.is_some()
+                            && r.restored_attachments.len() == expected =>
+                    {
+                        restore(
+                            r.restored_text.unwrap_or_default(),
                             r.restored_attachments
                                 .iter()
                                 .map(queued_meta_to_payload)
-                                .collect()
-                        };
-                        restore(text, atts);
+                                .collect(),
+                        );
                     }
                     Some(r) if r.status == "already_dispatched" => {
                         if let Some(bus) = bus {
@@ -532,7 +529,16 @@ fn queued_message_row(
                         }
                     }
                     _ => {
-                        restore(local_text, local_atts);
+                        if let Some(bus) = bus {
+                            bus.warning(
+                                if zh {
+                                    "暂时无法确认撤回，请核对排队消息。"
+                                } else {
+                                    "Check the queue before editing."
+                                },
+                                None,
+                            );
+                        }
                     }
                 },
             );
@@ -557,7 +563,10 @@ fn queued_message_row(
         let ver = item.version;
         let label = if zh { "删除" } else { "Delete" };
         peer_pressable(theme, label, move || {
-            b.worker_queues.optimistic_remove(&key, &qid);
+            if !b.has_rpc_client() && ver == 0 {
+                b.worker_queues.optimistic_remove(&key, &qid);
+                return;
+            }
             let bus = notice_bus;
             b.dispatch_queue_action(
                 key.clone(),

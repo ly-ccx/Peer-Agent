@@ -179,7 +179,7 @@ pub(super) fn composer(
             cleared.pending = false;
             cleared.edit(String::new());
             cleared.status = if should_enqueue {
-                "已加入排队 · 本轮完成后发送".into()
+                "正在确认排队消息…".into()
             } else {
                 "正在原地续聊…".into()
             };
@@ -724,7 +724,6 @@ pub(super) fn composer(
                     v.edit(merged);
                     restore_draft_cb(v);
                 }),
-                on_steered_live: None,
             },
         )
     });
@@ -811,9 +810,9 @@ pub(super) fn standalone_worker_composer(
             status.set(
                 if should_enqueue {
                     if zh {
-                        "已加入排队 · 本轮完成后发送"
+                        "正在确认排队消息…"
                     } else {
-                        "Queued for next turn"
+                        "Checking queue…"
                     }
                 } else if zh {
                     "正在原地续聊…"
@@ -854,7 +853,6 @@ pub(super) fn standalone_worker_composer(
             on_restore_to_draft: Rc::new(move |restored_text, _atts| {
                 crate::ui::composer::queue_strip::restore_text_into_draft(draft, &restored_text);
             }),
-            on_steered_live: None,
         },
     );
 

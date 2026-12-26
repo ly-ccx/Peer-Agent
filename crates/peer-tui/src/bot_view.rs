@@ -1527,7 +1527,15 @@ fn render_conversation_body(
     let mut process_focus_row = None;
     for (msg_idx, msg) in messages.iter().enumerate() {
         if msg.kind == peer_protocol::CONTEXT_BOUNDARY_KIND {
-            let label = if zh { "新对话" } else { "New conversation" };
+            let label = msg.content.trim();
+            if label.is_empty() {
+                continue;
+            }
+            let label = if !zh && label == "新对话" {
+                "New conversation"
+            } else {
+                label
+            };
             let glyph = if ascii { "-" } else { SEPARATOR };
             let rule = width.saturating_sub(label.width() + 2).min(24) / 2;
             let text = if rule > 0 {

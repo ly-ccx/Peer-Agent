@@ -257,37 +257,22 @@ impl RuntimeCatalogState {
         &self,
         binding: Option<&RuntimeBinding>,
     ) -> Option<&RuntimeEngineOption> {
-        let Some(b) = binding else {
-            return self
-                .engines
-                .iter()
-                .find(|e| e.kind.eq_ignore_ascii_case("peer"))
-                .or_else(|| self.engines.first());
-        };
-        if let Some(inst) = b.instance_id.as_deref()
-            && let Some(found) = self
-                .engines
-                .iter()
-                .find(|e| e.instance_id.as_deref() == Some(inst) || e.id == inst)
-        {
-            return Some(found);
-        }
-        if b.kind.eq_ignore_ascii_case("acp")
-            && let Some(prod) = b.acp_product_id.as_deref()
-        {
-            let norm = normalize_engine_product_token(prod);
-            if let Some(found) = self.engines.iter().find(|e| {
-                e.acp_product_id
+        let mut candidates = self.engines.iter().filter(|e| {
+            let Some(b) = binding else {
+                return e.kind.eq_ignore_ascii_case("peer");
+            };
+            e.kind.eq_ignore_ascii_case(&b.kind)
+                && b.instance_id
                     .as_deref()
-                    .is_some_and(|p| normalize_engine_product_token(p) == norm)
-            }) {
-                return Some(found);
-            }
-        }
-        self.engines
-            .iter()
-            .find(|e| e.kind.eq_ignore_ascii_case(&b.kind))
-            .or_else(|| self.engines.first())
+                    .is_none_or(|id| e.instance_id.as_deref() == Some(id) || e.id == id)
+                && b.acp_product_id.as_deref().is_none_or(|product| {
+                    e.acp_product_id.as_deref().is_some_and(|p| {
+                        normalize_engine_product_token(p) == normalize_engine_product_token(product)
+                    })
+                })
+        });
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(candidate)
     }
 }
 

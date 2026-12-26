@@ -5319,10 +5319,20 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
     assert!(!has_id(&app, "id:queued-row-1"));
     assert!(has_id(&app, "id:queued-row-0"));
 
-    // Action `→` Send Now on Peer Core row 0 -> leaves tray immediately!
+    // Send Now must not synthesize an ordinary send or acceptance before a receipt.
     app.press("id:queued-row-0-send-now").unwrap();
     app.wait(std::time::Duration::from_millis(80)).unwrap();
-    assert!(!has_id(&app, "id:queued-messages-tray"));
+    assert!(has_id(&app, "id:queued-messages-tray"));
+    bridge
+        .worker_queues
+        .apply_delta(peer_contract::worker_delivery::QueueDeltaNotification {
+            workspace_id: ws.clone(),
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: conv.clone(),
+            revision: 80,
+            items: vec![],
+            ..Default::default()
+        });
 
     // Verify ClaudeCode row `→` never kills turn silently and reveals explicit interrupt confirmation chip!
     bridge.worker_queues.optimistic_enqueue(
@@ -6007,37 +6017,44 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     assert!(has_id(&app, "id:composer-send"));
     assert!(!has_id(&app, "id:composer-stop"));
 
+    let project = |rev, policy, items| {
+        bridge.worker_queues.apply_delta(QueueDeltaNotification {
+            workspace_id: ws.clone(),
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: conv.clone(),
+            engine_kind: WorkerDeliveryEngineKind::Acp,
+            head_state: "idle".into(),
+            current_epoch: 1,
+            revision: rev,
+            items,
+            slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+            drain_policy: Some(policy),
+            state_revision: Some(rev),
+            ..Default::default()
+        })
+    };
     app.press("id:queued-messages-resume").unwrap();
+    app.wait(std::time::Duration::from_millis(40)).unwrap();
+    let items = bridge.worker_queues.get(&qkey).items;
+    // A click, lost response, legacy snapshot or conflicting same revision cannot grant resume.
+    for rev in [0, 9, 10] {
+        project(rev, QueueDrainPolicyWire::Auto, vec![]);
+        assert_eq!(
+            bridge.worker_queues.get(&qkey).drain_policy,
+            QueueDrainPolicyWire::PausedAfterStop
+        );
+        assert_eq!(bridge.worker_queues.get(&qkey).items, items);
+    }
+    project(11, QueueDrainPolicyWire::Auto, items.clone());
     app.wait_for("智能体完成工作后发送").unwrap();
     assert!(!has_id(&app, "id:queued-messages-resume"));
-    assert_eq!(
-        bridge.worker_queues.get(&qkey).drain_policy,
-        QueueDrainPolicyWire::Auto
-    );
-
-    bridge.worker_queues.apply_delta(QueueDeltaNotification {
-        workspace_id: ws.clone(),
-        target_kind: WorkerDeliveryTargetKind::MainChat,
-        target_id: conv.clone(),
-        engine_kind: WorkerDeliveryEngineKind::Acp,
-        supports_mid_turn_steer: false,
-        can_steer_live: false,
-        head_state: "idle".into(),
-        current_epoch: 1,
-        revision: 2,
-        items: bridge.worker_queues.get(&qkey).items,
-        slot_phase: Some(ExecutionSlotPhaseWire::Idle),
-        active_turn_id: None,
-        has_visible_text: Some(false),
-        drain_policy: Some(QueueDrainPolicyWire::PausedAfterFailure),
-        drain_pause_reason: Some("provider_error".into()),
-        state_revision: Some(11),
-        background: None,
-    });
-    app.wait_for("上次回复异常 · 排队消息已暂停").unwrap();
+    project(12, QueueDrainPolicyWire::PausedAfterFailure, items.clone());
+    app.wait_for("已暂停，消息已保留").unwrap();
     assert!(has_id(&app, "id:queued-messages-resume"));
     app.press("id:queued-row-0-delete").unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
+    assert_eq!(bridge.worker_queues.get(&qkey).items, items);
+    project(13, QueueDrainPolicyWire::Auto, vec![]);
     let after_del = bridge.worker_queues.get(&qkey);
     assert!(after_del.items.is_empty());
     assert_eq!(after_del.drain_policy, QueueDrainPolicyWire::Auto);
@@ -6301,7 +6318,7 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
 }
 
 #[test]
-fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_8pt_above_card() {
+fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_6pt_above_trigger() {
     let bridge = RuntimeBridge::new_isolated();
     let ws = "ws-r46-g13".to_owned();
     let conv = "conv-r46-g13".to_owned();
@@ -6428,10 +6445,17 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_8pt_above_card() {
         (after.size.height.0 - before.size.height.0).abs() < 0.5,
         "G1 height invariant violated (composer collapsed on popover open): before={before:?} after={after:?}"
     );
-    let pop_bottom = pop.origin.y.0 + pop.size.height.0;
+    let button = app
+        .screen()
+        .layout("id:runtime-capsule")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let gap = button.origin.y.0 - pop.origin.y.0 - pop.size.height.0;
+    let right = button.origin.x.0 + button.size.width.0 - pop.origin.x.0 - pop.size.width.0;
     assert!(
-        pop_bottom <= after.origin.y.0 - 7.5,
-        "G3 popover must sit >=8pt above composer-card top edge: pop={pop:?} card={after:?}"
+        (gap - 6.).abs() <= 0.5 && right.abs() <= 0.5,
+        "G3 button={button:?}, pop={pop:?}, gap={gap}, right={right}"
     );
 }
 

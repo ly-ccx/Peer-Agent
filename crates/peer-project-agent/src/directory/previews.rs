@@ -117,6 +117,11 @@ pub fn is_visible_bot_message(message: &Value) -> bool {
         return false;
     }
     let kind = message_kind(message);
+    if kind == CONTEXT_BOUNDARY_KIND {
+        return message["content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+    }
     if kind == "agent_reply"
         && let Some(text) = message["content"]
             .as_str()
