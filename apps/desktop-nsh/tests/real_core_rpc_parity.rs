@@ -1084,23 +1084,30 @@ async fn real_peer_native_v010_legacy_dirty_data_full_rpc_and_ui_parity() {
         snap.settings_state.update_channel,
         UpdateChannelPreference::Beta
     );
+    // Hydration has its own probe. The current Core reports a limitation with
+    // a reason (ADR 156), which may change before the next live probe.
+    let hydrated = &snap.security_state;
+    assert_eq!(hydrated.sandbox_platform, std::env::consts::OS);
+    assert_eq!(hydrated.sandbox_backend, "platform_probe");
+    // Only these reason codes are emitted by current platform probes. A new
+    // status must be reviewed explicitly, never inferred from the OS.
+    let flag = match hydrated.sandbox_summary.as_str() {
+        "enforced" => true,
+        "degraded"
+        | "unavailable"
+        | "seatbelt_single_process_only"
+        | "bubblewrap_network_relay_and_seccomp_unverified"
+        | "windows_job_only"
+        | "launcher_unavailable"
+        | "kernel_probe_failed"
+        | "unsupported_platform" => false,
+        other => panic!("unexpected or missing hydrated probe summary {other:?}"),
+    };
+    assert_eq!(hydrated.sandbox_enforced, Some(flag));
     let status = rpc.sandbox_status().await.unwrap();
-    let expected_enforced = status.probe.as_ref().and_then(|p| match &p.availability {
-        peer_contract::responses::Availability::State(s) if s == "enforced" => Some(true),
-        peer_contract::responses::Availability::State(s)
-            if matches!(s.as_str(), "degraded" | "unavailable") =>
-        {
-            Some(false)
-        }
-        peer_contract::responses::Availability::Partial { .. } => Some(false),
-        _ => None,
-    });
-    assert_eq!(snap.security_state.sandbox_enforced, expected_enforced);
-    if expected_enforced.is_some() {
-        assert_eq!(snap.security_state.sandbox_backend, status.scope);
-    } else {
-        assert!(snap.security_state.sandbox_backend.is_empty());
-    }
+    assert_eq!(status.scope, "platform_probe");
+    let mut next = hydrated.clone();
+    check_sandbox_report(&status, &mut next);
     assert!(!snap.remote_access.enabled);
 
     // ── HARD ASSERTION 5: Headless UI render checks on the REAL hydrated RuntimeSnapshot ──
@@ -1893,3 +1900,77 @@ fn discovered_engine_round_trip() {
 }
 
 mod desktop_domains;
+
+// Derive expectations from the wire vocabulary independently of the UI decoder.
+// Never turn a platform name, unsupported shape or missing probe into permission.
+fn check_sandbox_report(
+    report: &peer_contract::responses::SandboxReport,
+    state: &mut peer_desktop_nsh::rpc::SecurityCenterState,
+) {
+    let wire = serde_json::to_value(report).unwrap();
+    let availability = &wire["probe"]["availability"];
+    let (flag, summary) = match availability.as_str() {
+        Some("enforced") => (Some(true), "enforced"),
+        Some(reason @ ("degraded" | "unavailable")) => (Some(false), reason),
+        _ => match availability["partial_or_unavailable"]["reason"]
+            .as_str()
+            .or_else(|| availability["unavailable"]["reason"].as_str())
+        {
+            Some(reason) => (Some(false), reason),
+            None => (None, ""),
+        },
+    };
+    peer_desktop_nsh::rpc::decode_sandbox_status(report, state);
+    assert_eq!(state.sandbox_platform, report.platform);
+    assert_eq!(state.sandbox_enforced, flag);
+    assert_eq!(
+        state.sandbox_backend,
+        if flag.is_some() {
+            report.scope.as_str()
+        } else {
+            ""
+        }
+    );
+    assert_eq!(state.sandbox_summary, summary);
+}
+
+#[test]
+fn sandbox_wire_vectors_clear_stale_permissions_scope_and_reason() {
+    let mut state = peer_desktop_nsh::rpc::SecurityCenterState::default();
+    for (i, (value, expected, summary)) in [
+        (json!("enforced"), Some(true), "enforced"),
+        (
+            json!({"unavailable":{"reason":"kernel_probe_failed"}}),
+            Some(false),
+            "kernel_probe_failed",
+        ),
+        (json!({"future":{"reason":"undecided"}}), None, ""),
+        (
+            json!({"partial_or_unavailable":{"reason":"limited"}}),
+            Some(false),
+            "limited",
+        ),
+        (json!("verified_full"), None, ""),
+        (json!("degraded"), Some(false), "degraded"),
+        (json!("unavailable"), Some(false), "unavailable"),
+        (json!("enforced"), Some(true), "enforced"),
+        (json!(null), None, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let scope = format!("probe-{i}");
+        let mut wire = json!({"scope":scope,"platform":"same-host"});
+        if !value.is_null() {
+            wire["probe"] = json!({"availability":value});
+        }
+        let report = serde_json::from_value(wire).unwrap();
+        check_sandbox_report(&report, &mut state);
+        assert_eq!(state.sandbox_enforced, expected);
+        assert_eq!(state.sandbox_summary, summary);
+        assert_eq!(
+            state.sandbox_backend,
+            if expected.is_some() { &scope } else { "" }
+        );
+    }
+}
