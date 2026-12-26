@@ -44,7 +44,7 @@ impl CandidateFacts {
 
     fn check_criterion(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         criterion: &Value,
         check: &MatterCriterionReview,
@@ -220,7 +220,7 @@ impl MatterService {
     fn candidate_facts(
         &self,
         supervisor: &SessionSupervisor,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         candidate: &MatterReviewCandidate,
         live_plan: Option<&Value>,
@@ -324,7 +324,7 @@ impl MatterService {
     fn frozen_review_evidence(
         &self,
         supervisor: &SessionSupervisor,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         candidate: &Value,
         git: &Value,
@@ -494,7 +494,7 @@ impl MatterService {
     pub(super) fn complete_review(
         &self,
         supervisor: &SessionSupervisor,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         live_plan: Option<&Value>,
     ) -> Result<(CandidateFacts, Vec<MatterCriterionReview>)> {
@@ -530,7 +530,7 @@ impl MatterService {
         Ok((facts, checks))
     }
 
-    pub(super) fn project_effective_review(&self, tx: &MatterRead<'_>, doc: &mut Value) {
+    pub(super) fn project_effective_review(&self, tx: &dyn ReviewSource, doc: &mut Value) {
         if require_active(doc).is_err() || doc["review"]["reviewId"].is_null() {
             return;
         }
@@ -587,14 +587,14 @@ impl MatterService {
             // A frozen review supports a different candidate and has its own Session gates.
             return true;
         }
-        self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            require_active(&doc)?;
-            self.complete_review(supervisor, read, &doc, Some(plan))
-                .map(|_| true)
-        })
-        .unwrap_or(false)
+        self.projection_input(scope, peer_store::matter::MatterQuery::review(id))
+            .is_ok_and(|((doc, facts), receipt)| {
+                require_active(&doc).is_ok()
+                    && self
+                        .complete_review(supervisor, &facts, &doc, Some(plan))
+                        .is_ok()
+                    && receipt.adopt(()).is_ok()
+            })
     }
 
     pub(super) fn review_delivery(

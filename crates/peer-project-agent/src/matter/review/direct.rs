@@ -12,7 +12,7 @@ pub(in crate::matter) struct Observation {
 impl MatterService {
     pub(in crate::matter) fn bound_observations(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         id: &str,
         refs: &[String],
     ) -> Result<Vec<Observation>> {
@@ -31,22 +31,22 @@ impl MatterService {
         id: Option<&str>,
         refs: &[String],
     ) -> Result<Vec<Value>> {
-        self.read(scope, |read| {
-            let tx = read.ok_or_else(unknown_evidence)?;
-            if let Some(id) = id {
-                tx.get(id)?;
-            }
-            Ok(self
-                .foreground_observations(tx, scope, id, refs)?
-                .into_iter()
-                .map(|o| o.row)
-                .collect())
-        })
+        let facts = self
+            .observe(
+                scope,
+                peer_store::matter::MatterQuery::foreground_evidence(id, refs),
+            )?
+            .ok_or_else(unknown_evidence)?;
+        Ok(self
+            .foreground_observations(&facts, scope, id, refs)?
+            .into_iter()
+            .map(|o| o.row)
+            .collect())
     }
 
     fn foreground_observations(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         scope: &str,
         id: Option<&str>,
         refs: &[String],
@@ -150,7 +150,7 @@ impl MatterService {
 
     pub(super) fn direct_candidate(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         refs: &[String],
     ) -> Result<CandidateFacts> {

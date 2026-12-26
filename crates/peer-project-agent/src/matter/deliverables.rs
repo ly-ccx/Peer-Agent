@@ -5,7 +5,7 @@ use peer_store::ToolProvenance;
 impl MatterService {
     pub(super) fn project_deliverables(
         &self,
-        read: &MatterRead<'_>,
+        read: &dyn ReviewSource,
         scope: &str,
         id: &str,
         delivery: &Value,
@@ -239,73 +239,91 @@ impl MatterService {
     ) -> Result<Value> {
         validate_key(id)?;
         validate_key(deliverable_id)?;
-        self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            if !activity::protected_history(&doc) {
-                return Err(MatterError::Rejected("MATTER_HISTORY_WITHHELD"));
-            }
-            let deliveries = std::iter::once(&doc["delivery"])
-                .chain(doc["deliveryHistory"].as_array().into_iter().flatten());
-            for delivery in deliveries {
-                let found = delivery["deliverables"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|item| item["deliverableId"] == deliverable_id);
-                if let Some(snapshot) = found {
-                    let run_ref = &snapshot["runRef"];
-                    let run = run_ref["sessionId"]
-                        .as_str()
-                        .zip(run_ref["followUpEpoch"].as_u64())
-                        .and_then(|(session, epoch)| read.run(id, session, epoch).ok());
-                    if snapshot["kind"] == "pr" {
-                        let current = self.revalidate_pull_request(
-                            read,
-                            snapshot,
-                            run.as_ref().map(|run| &run["deliveryBinding"]),
-                        );
-                        return self.open_deliverable(read, &current, run.as_ref());
-                    }
-                    let resources =
-                        self.project_deliverables(read, scope, id, delivery, run.as_slice());
-                    let current = resources
-                        .into_iter()
-                        .find(|item| item["deliverableId"] == deliverable_id)
-                        .ok_or(MatterError::Rejected("DELIVERABLE_SOURCE_UNAVAILABLE"))?;
+        let ((doc, facts), receipt) = self.projection_input(
+            scope,
+            peer_store::matter::MatterQuery::deliverable(id, deliverable_id),
+        )?;
+        let result = self.resolve_snapshot(&facts, doc, scope, id, deliverable_id)?;
+        Ok(receipt.adopt(result)?)
+    }
+
+    fn resolve_snapshot(
+        &self,
+        read: &dyn ReviewSource,
+        doc: Value,
+        scope: &str,
+        id: &str,
+        deliverable_id: &str,
+    ) -> Result<Value> {
+        if !activity::protected_history(&doc) {
+            return Err(MatterError::Rejected("MATTER_HISTORY_WITHHELD"));
+        }
+        let deliveries = std::iter::once(&doc["delivery"])
+            .chain(doc["deliveryHistory"].as_array().into_iter().flatten());
+        for delivery in deliveries {
+            let found = delivery["deliverables"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| item["deliverableId"] == deliverable_id);
+            if let Some(snapshot) = found {
+                let run_ref = &snapshot["runRef"];
+                let run = run_ref["sessionId"]
+                    .as_str()
+                    .zip(run_ref["followUpEpoch"].as_u64())
+                    .map(|(session, epoch)| match read.run(id, session, epoch) {
+                        Ok(row) => Ok(Some(row)),
+                        Err(MatterStoreError::NotFound) => Ok(None),
+                        Err(e) => Err(e),
+                    })
+                    .transpose()?
+                    .flatten();
+                if snapshot["kind"] == "pr" {
+                    let current = self.revalidate_pull_request(
+                        read,
+                        snapshot,
+                        run.as_ref().map(|run| &run["deliveryBinding"]),
+                    );
                     return self.open_deliverable(read, &current, run.as_ref());
                 }
-            }
-            let runs = read.runs(id, 0, 100, false)?;
-            if let Some(current) = self
-                .pull_request_deliverables(read, &doc, &runs)
-                .iter()
-                .find(|resource| resource["deliverableId"] == deliverable_id)
-            {
-                return self.open_deliverable(read, current, None);
-            }
-            for run in runs {
-                let resources = self.project_deliverables(
-                    read,
-                    scope,
-                    id,
-                    &Value::Null,
-                    std::slice::from_ref(&run),
-                );
-                if let Some(current) = resources
-                    .iter()
+                let resources =
+                    self.project_deliverables(read, scope, id, delivery, run.as_slice());
+                let current = resources
+                    .into_iter()
                     .find(|item| item["deliverableId"] == deliverable_id)
-                {
-                    return self.open_deliverable(read, current, Some(&run));
-                }
+                    .ok_or(MatterError::Rejected("DELIVERABLE_SOURCE_UNAVAILABLE"))?;
+                return self.open_deliverable(read, &current, run.as_ref());
             }
-            Err(MatterStoreError::NotFound.into())
-        })
+        }
+        let runs = read.runs(id, 0, 100, false)?;
+        if let Some(current) = self
+            .pull_request_deliverables(read, &doc, &runs)
+            .iter()
+            .find(|resource| resource["deliverableId"] == deliverable_id)
+        {
+            return self.open_deliverable(read, current, None);
+        }
+        for run in runs {
+            let resources = self.project_deliverables(
+                read,
+                scope,
+                id,
+                &Value::Null,
+                std::slice::from_ref(&run),
+            );
+            if let Some(current) = resources
+                .iter()
+                .find(|item| item["deliverableId"] == deliverable_id)
+            {
+                return self.open_deliverable(read, current, Some(&run));
+            }
+        }
+        Err(MatterStoreError::NotFound.into())
     }
 
     fn open_deliverable(
         &self,
-        read: &MatterRead<'_>,
+        read: &dyn ReviewSource,
         item: &Value,
         run: Option<&Value>,
     ) -> Result<Value> {

@@ -211,16 +211,15 @@ impl MatterService {
     }
 
     pub fn preview_close(&self, scope: &str, id: &str) -> Result<Value> {
-        self.read(scope, |tx| {
-            let tx = tx.ok_or(MatterStoreError::NotFound)?;
-            let doc = tx.get(id)?;
-            require_active(&doc)?;
-            let blockers = self.closing_blockers(tx, &doc, true)?;
-            Ok(json!({
-                "ok": true, "version": 1, "matterId": id, "revision": doc["revision"],
-                "briefRevision": doc["briefRevision"], "closingBlockers": blockers,
-            }))
-        })
+        let ((doc, facts), receipt) =
+            self.projection_input(scope, peer_store::matter::MatterQuery::close_preview(id))?;
+        let tx = &facts;
+        require_active(&doc)?;
+        let blockers = self.closing_blockers(tx, &doc, true)?;
+        Ok(receipt.adopt(json!({
+            "ok": true, "version": 1, "matterId": id, "revision": doc["revision"],
+            "briefRevision": doc["briefRevision"], "closingBlockers": blockers,
+        }))?)
     }
 
     pub fn close_user(
@@ -382,7 +381,7 @@ impl MatterService {
 
     pub(super) fn closing_blockers(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         criteria: bool,
     ) -> Result<Vec<MatterClosingBlocker>> {

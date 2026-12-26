@@ -57,11 +57,8 @@ fn property_criterion_evidence_and_waiver_scope() {
             "evidenceRefs":if !waived && supplied {vec!["e"]} else {vec![]},
             "waiverReceiptRef":(waived && supplied).then_some(receipt)
         })).unwrap();
-        let ok = service.store.read(if own { "a" } else { "b" }, |r| {
-            Ok::<_, MatterStoreError>(
-                facts.check_criterion(r.unwrap(), &doc, &criterion, &check).is_ok()
-            )
-        }).unwrap();
-        prop_assert_eq!(ok, supplied && own && (!waived || approved));
+        let proof=service.store.require(if own {"a"}else{"b"},peer_store::matter::MatterQuery::waiver(id,receipt)).unwrap();
+    let ok=facts.check_criterion(&proof,&doc,&criterion,&check).is_ok();
+    prop_assert_eq!(ok, supplied && own && (!waived || approved));
     });
 }

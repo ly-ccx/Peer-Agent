@@ -4,12 +4,14 @@ mod list;
 mod messages;
 mod pending;
 mod plans;
+mod review;
 mod runs;
 use super::*;
 use crate::ReadDeadline;
 use MatterStoreError as E;
 use peer_protocol::memory::MemoryRef;
 pub(super) use pending::Pending;
+pub use review::ReviewSnapshot;
 use std::{sync::Arc, time::Instant};
 use v10::actor::{ActorError, ActorErrorKind, RoPool};
 
@@ -113,6 +115,7 @@ impl MatterStore {
         query: MatterQuery<T>,
     ) -> MatterStoreResult<Option<T>> {
         self.execute::<T, E>(scope, query, None)
+            .map(|(value, _)| value)
     }
     pub fn require<T: Send + 'static>(
         &self,
@@ -130,6 +133,17 @@ impl MatterStore {
         query: MatterQuery<T>,
         admit: MemoryCheck<X>,
     ) -> Result<Option<T>, X> {
+        self.execute(scope, query, Some(admit))
+            .map(|(value, _)| value)
+    }
+    /// Preserve this same in-flight dependency across an external projection.
+    /// The receipt conveys neither a grant nor a fresh read of other media.
+    pub fn project_with_memory<T: Send + 'static, X: From<E> + Send + 'static>(
+        &self,
+        scope: &str,
+        query: MatterQuery<T>,
+        admit: MemoryCheck<X>,
+    ) -> Result<(Option<T>, ReadReceipt), X> {
         self.execute(scope, query, Some(admit))
     }
 
@@ -155,7 +169,7 @@ impl MatterStore {
         scope: &str,
         query: MatterQuery<T>,
         admit: Option<MemoryCheck<X>>,
-    ) -> Result<Option<T>, X> {
+    ) -> Result<(Option<T>, ReadReceipt), X> {
         let (pool, deadline) = self.route()?;
         let store = self.clone();
         let pinned = pool.clone();
@@ -284,11 +298,35 @@ impl MatterStore {
         if let Some(hook) = AT_RECEIPT.take() {
             hook();
         }
-        pool.registrations.accept(&pool, ticket, deadline)?;
+        pool.registrations.accept(&pool, &ticket, deadline)?;
         #[cfg(test)]
         if let Some(hook) = AFTER_ADOPTION.take() {
             hook();
         }
+        Ok((
+            value,
+            ReadReceipt {
+                pool,
+                ticket,
+                deadline,
+            },
+        ))
+    }
+}
+
+#[must_use]
+pub struct ReadReceipt {
+    pool: Arc<RoPool>,
+    ticket: pending::Ticket,
+    deadline: Instant,
+}
+impl ReadReceipt {
+    pub fn adopt<T>(self, value: T) -> MatterStoreResult<T> {
+        self.pool.registrations.accept(
+            &self.pool,
+            &self.ticket,
+            ReadDeadline::restrict(self.deadline),
+        )?;
         Ok(value)
     }
 }

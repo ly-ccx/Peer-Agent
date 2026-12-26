@@ -15,6 +15,16 @@ impl MatterService {
         self.store
             .query_with_memory(scope, query, Self::check_memory)
     }
+    pub(super) fn projection_input<T: Send + 'static>(
+        &self,
+        scope: &str,
+        query: peer_store::matter::MatterQuery<T>,
+    ) -> Result<(T, peer_store::matter::ReadReceipt)> {
+        let (rows, receipt) = self
+            .store
+            .project_with_memory(scope, query, Self::check_memory)?;
+        Ok((rows.ok_or(MatterStoreError::NotFound)?, receipt))
+    }
     pub(super) fn require_query<T: Send + 'static>(
         &self,
         scope: &str,

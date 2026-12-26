@@ -77,7 +77,11 @@ impl Cursor {
     }
 }
 
-pub(super) fn run_plan_snapshot(read: &MatterRead<'_>, scope: &str, run: &Value) -> Option<Value> {
+pub(super) fn run_plan_snapshot(
+    read: &dyn ReviewSource,
+    scope: &str,
+    run: &Value,
+) -> Option<Value> {
     checkpoint_plan(
         read.worker_snapshot(run["planId"].as_str()?, run["runId"].as_str()?)
             .ok()??,
@@ -1584,50 +1588,21 @@ impl MatterService {
         scope: &str,
         target: Option<&str>,
     ) -> Result<Vec<peer_protocol::pages::PageRecord>> {
-        self.read(scope, |read| {
-            let Some(read) = read else {
-                return Ok(Vec::new());
-            };
-            if let Some(id) = target {
-                validate_key(id)?;
-                return Ok(vec![self.page_dossier(read, scope, read.get(id)?)?]);
-            }
-            let mut records = Vec::new();
-            for group in [NeedsYou, Active, Delivered, Cancelled] {
-                let mut before: Option<Cursor> = None;
-                loop {
-                    let rows = read.list(
-                        group,
-                        before
-                            .as_ref()
-                            .map(|cursor| (cursor.at.as_str(), cursor.number)),
-                        100,
-                    )?;
-                    let group_name = if group == Delivered {
-                        "delivered"
-                    } else {
-                        "active"
-                    };
-                    before = rows
-                        .last()
-                        .and_then(|last| Cursor::from_row(scope, group_name, last))
-                        .and_then(|raw| serde_json::from_str(&raw).ok());
-                    let more = rows.len() == 100 && before.is_some();
-                    for doc in rows {
-                        records.push(self.page_dossier(read, scope, doc)?);
-                    }
-                    if !more {
-                        break;
-                    }
-                }
-            }
-            Ok(records)
-        })
+        if let Some(id) = target {
+            validate_key(id)?;
+        }
+        let records = self
+            .observe(scope, peer_store::matter::MatterQuery::dossiers(target))?
+            .unwrap_or_default();
+        records
+            .into_iter()
+            .map(|(doc, facts)| self.page_dossier(&facts, scope, doc))
+            .collect()
     }
 
     fn page_dossier(
         &self,
-        read: &MatterRead<'_>,
+        read: &dyn ReviewSource,
         scope: &str,
         mut doc: Value,
     ) -> Result<peer_protocol::pages::PageRecord> {

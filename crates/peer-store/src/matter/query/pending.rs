@@ -66,7 +66,7 @@ impl Pending {
     pub(super) fn accept(
         &self,
         pool: &RoPool,
-        ticket: Ticket,
+        ticket: &Ticket,
         deadline: Instant,
     ) -> MatterStoreResult<()> {
         let _delivery = self.0.lock().map_err(|_| E::Unavailable)?;

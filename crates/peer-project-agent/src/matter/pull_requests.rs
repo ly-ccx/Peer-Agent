@@ -68,7 +68,7 @@ impl MatterService {
 
     pub(super) fn pull_request_deliverables(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         doc: &Value,
         runs: &[Value],
     ) -> Vec<Value> {
@@ -93,7 +93,7 @@ impl MatterService {
 
     pub(super) fn revalidate_pull_request(
         &self,
-        tx: &MatterRead<'_>,
+        tx: &dyn ReviewSource,
         record: &Value,
         binding: Option<&Value>,
     ) -> Value {

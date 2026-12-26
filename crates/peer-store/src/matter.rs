@@ -22,8 +22,8 @@ pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifa
 pub use collaboration::{
     LeaseBeatStatus, MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease,
 };
-pub use query::MatterQuery;
 use query::ReadRequest;
+pub use query::{MatterQuery, ReadReceipt, ReviewSnapshot};
 
 #[derive(Default)]
 pub struct MatterListBatchEntry {
