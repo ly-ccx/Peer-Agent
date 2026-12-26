@@ -1520,10 +1520,8 @@ fn read_today_role_spend(data_home: &Path) -> HashMap<String, f64> {
 
 pub(crate) async fn handle_get(ctx: &ServerContext) -> Result<Value, RpcError> {
     let home = ctx.config.data_home.clone();
-    let providers = crate::classic_llm::handle_providers_list(ctx)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let providers = peer_runtime::model_config::crud::list_providers(&ctx.config.data_home)
+        .map_err(|_| RpcError::internal_error("MODEL_CONFIG_UNAVAILABLE"))?;
     let runtimes = read_routing_runtime_directory(ctx);
     let settings = tokio::task::spawn_blocking(move || read_settings(&home))
         .await
@@ -1918,10 +1916,8 @@ fn commit_routing(
 }
 
 pub(crate) async fn handle_preview(ctx: &ServerContext) -> Result<Value, RpcError> {
-    let providers = crate::classic_llm::handle_providers_list(ctx)
-        .ok()
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let providers = peer_runtime::model_config::crud::list_providers(&ctx.config.data_home)
+        .map_err(|_| RpcError::internal_error("MODEL_CONFIG_UNAVAILABLE"))?;
     let runtimes = read_routing_runtime_directory(ctx);
     let home = ctx.config.data_home.clone();
     let (settings, spent_by_role) = tokio::task::spawn_blocking(move || {
