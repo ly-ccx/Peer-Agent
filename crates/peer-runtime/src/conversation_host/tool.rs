@@ -13,6 +13,25 @@ use peer_protocol::{ConversationDispatchPhase, ConversationPendingTool, Executio
 use peer_store::HostToolEvidence;
 use sha2::{Digest, Sha256};
 
+pub(super) fn verifier_observation(
+    capability: &str,
+    args: &Value,
+    outcome: &EffectOutcome,
+) -> Result<Option<String>, HostError> {
+    if outcome.status != "success" || outcome.not_dispatched || !outcome.ended {
+        return Ok(None);
+    }
+    let facts = Value::Array(vec![
+        Value::from(capability),
+        args.clone(),
+        outcome.output.clone(),
+    ]);
+    peer_protocol::JsonIdentityDomain::VerifierObservation
+        .fingerprint(facts)
+        .map(Some)
+        .map_err(|_| HostError("readonly_evidence_invalid"))
+}
+
 struct UnpreparedRejection<'a> {
     code: &'static str,
     risk_error: Option<&'static str>,
@@ -639,13 +658,8 @@ impl Host<'_> {
             .worker
             .as_ref()
             .is_some_and(|worker| worker.lease.is_verifier())
-            && outcome.status == "success"
-            && !outcome.not_dispatched
-            && outcome.ended
         {
-            let facts = serde_json::to_vec(&(&capability, &args, &outcome.output))
-                .map_err(|_| HostError("readonly_evidence_invalid"))?;
-            Some(format!("{:x}", Sha256::digest(facts)))
+            verifier_observation(&capability, &args, &outcome)?
         } else {
             None
         };
