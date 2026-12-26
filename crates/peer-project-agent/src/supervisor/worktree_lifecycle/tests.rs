@@ -4,7 +4,7 @@ use crate::{
     test_model::*,
 };
 use peer_protocol::LocalAccessLevel;
-use peer_store::{ApprovalStore, ExecutionResourceStore, PolicyStore};
+use peer_store::{ApprovalStore, ExecutionResourceStore, PolicyStore, matter::MatterQuery};
 
 // A named baseline that still targets this checkout even after the local tip advances.
 fn frozen_remote(repo: &Path) -> String {
@@ -2090,7 +2090,7 @@ fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or
         let supervisor = f.host.supervisor();
         let store = peer_store::matter::MatterStore::new(&supervisor.data_home);
         let revision_before = store
-            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
+            .require(&f.scope, MatterQuery::get(&matter_id))
             .unwrap()["revision"]
             .as_u64()
             .unwrap();
@@ -2159,7 +2159,7 @@ fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or
         assert!(after_reject["handoffRepair"].is_null());
         assert!(after_reject["handoffOperations"]["reject-terminal-repair"].is_null());
         let revision_after = store
-            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
+            .require(&f.scope, MatterQuery::get(&matter_id))
             .unwrap()["revision"]
             .as_u64()
             .unwrap();
@@ -2232,35 +2232,22 @@ fn handoff_resolve_conflict_on_settled_matter_atomically_promotes_once() {
     let matter_service = crate::matter::MatterService::new(&supervisor.data_home);
     assert!(matter_service.execution_admitted(&f.scope, &updated));
     {
-        let ((prior, next), doc) = store
-            .require(
-                &f.scope,
-                peer_store::matter::MatterQuery::run(&matter_id, &summary.session_id, 0)
-                    .and(peer_store::matter::MatterQuery::run(
-                        &matter_id,
-                        &summary.session_id,
-                        1,
-                    ))
-                    .and(peer_store::matter::MatterQuery::get(&matter_id)),
-            )
-            .unwrap();
-
+        let run = |epoch| MatterQuery::run(&matter_id, &summary.session_id, epoch);
+        let query = run(0).and(run(1)).and(MatterQuery::get(&matter_id));
+        let ((prior, next), doc) = store.require(&f.scope, query).unwrap();
         assert_eq!(
             prior["state"], "settled",
             "prior epoch must be settled: {prior}"
         );
         assert!(prior["endedAt"].is_string());
-
         assert_eq!(next["state"], "queued", "{next}");
         assert_eq!(next["executionMode"], "write", "{next}");
         assert_eq!(next["briefRevision"], 1, "{next}");
         assert_eq!(next["git"]["isolation"], "worktree", "{next}");
-
         assert_ne!(next["runId"], summary.session_id);
         assert_eq!(doc["activeRunId"], next["runId"]);
         assert_eq!(doc["status"], "in_progress");
     }
-
     // Acquiring the worker run lease for epoch 1 succeeds because epoch 0's lease was released.
     store
         .acquire_worker_run_lease(

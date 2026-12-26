@@ -646,3 +646,9 @@ mod tests {
         locker.execute_batch("ROLLBACK").unwrap();
     }
 }
+
+#[test]
+fn live_queries_never_borrow_the_migrator() {
+    let old = concat!("fn ", "read_ro_pool");
+    assert!(!include_str!("compat.rs").contains(old));
+}

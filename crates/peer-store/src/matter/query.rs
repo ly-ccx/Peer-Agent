@@ -645,10 +645,6 @@ mod tests {
         for (src, old) in [
             (include_str!("../matter.rs"), "pub fn read<T,"),
             (include_str!("v10/actor.rs"), "fn read_compat_existing"),
-            (
-                include_str!("v10/legacy_migrator/compat.rs"),
-                "fn read_ro_pool",
-            ),
             (include_str!("v10/preparation.rs"), "self.kernel()?"),
         ] {
             assert!(!src.contains(old), "restored bypass: {old}");
