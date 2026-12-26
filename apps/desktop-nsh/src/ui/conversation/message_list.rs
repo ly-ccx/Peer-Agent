@@ -291,7 +291,7 @@ pub fn virtualized_message_list(
                                         for receipt in receipts.get() {
                                             cards = cards.child(
                                                 crate::ui::bot_settings::subagent_roster::receipt(
-                                                    theme, &name, &receipt,
+                                                    theme, strings, &name, &receipt,
                                                 )
                                                 .mt(px(8.)),
                                             );

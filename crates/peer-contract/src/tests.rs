@@ -668,9 +668,15 @@ fn example(name: &str) -> Value {
         "PendingConfirmationsResult" => json!({"pendingConfirmations":[]}),
         "GroupGetParams" => json!({"groupChatId":"g"}),
         "GroupGetResult" => json!({"ok":true,"latestSeq":1}),
-        "RosterViewResult" => json!({"ok":true,"workspaceId":"w","revision":1,"items":[]}),
-        "RosterPatchParams" => json!({"workspaceId":"w","expectedRevision":1,"items":[]}),
-        "RosterPatchResult" => json!({"ok":true,"changed":true,"replayed":false}),
+        "RosterViewResult" => {
+            json!({"ok":true,"workspaceId":"w","registrationId":"r","allowChatRosterEdit":true,"revision":1,"items":[]})
+        }
+        "RosterPatchParams" => {
+            json!({"workspaceId":"w","registrationId":"r","operationId":"o","expectedRevision":1,"edit":{"action":"remove","id":"a"}})
+        }
+        "RosterPatchResult" => {
+            json!({"ok":true,"workspaceId":"w","registrationId":"r","operationId":"o","rosterRevision":2,"action":"setEditAllowed","allowChatRosterEdit":false,"changed":true,"replayed":false})
+        }
         "ListApprovalsParams" => json!({"workspaceId":"w"}),
         "ListApprovalsResult" => json!({"ok":true,"approvals":[]}),
         "ListObligationGrantsParams" => json!({"workspaceId":"w"}),
@@ -1245,4 +1251,35 @@ fn r45_repro_gate_checkout_and_g1_to_g17_settings_matrix() {
     });
     let vr: responses::VaultRules = serde_json::from_value(vault_rules).unwrap();
     assert_eq!(vr.items.unwrap().len(), 1);
+}
+
+#[test]
+fn roster_get_keeps_the_committed_binding_and_availability() {
+    let row = json!({"id":"test","name":"Fixture","description":"local",
+        "runtimeInstanceId":"acp-b","modelId":"gemini-4-neon","reasoningEffort":"xhigh",
+        "state":"connected","available":true});
+    let wire = json!({"ok":true,"workspaceId":"w","registrationId":"r","revision":1,
+        "allowChatRosterEdit":true,"items":[row]});
+    let view: responses::RosterViewResult = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(json!(view), wire);
+}
+
+#[test]
+fn roster_patch_keeps_the_discriminated_edit_and_full_receipt() {
+    let item = json!({"id":"test","name":"Fixture","description":"local",
+        "runtimeInstanceId":"acp-b","modelId":"auto"});
+    for edit in [
+        json!({"action":"upsert","item":item}),
+        json!({"action":"remove","id":"test"}),
+        json!({"action":"setEditAllowed","allowed":false}),
+    ] {
+        let wire = json!({"workspaceId":"w","registrationId":"r","operationId":"o","expectedRevision":1,"edit":edit});
+        let patch: responses::RosterPatchParams = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(json!(patch), wire);
+    }
+    let receipt = json!({"ok":true,"workspaceId":"w","registrationId":"r","operationId":"o",
+        "rosterRevision":2,"action":"update","profileId":"test","item":item,
+        "changed":true,"replayed":false,"allowChatRosterEdit":true,"state":"connected"});
+    let result: responses::RosterPatchResult = serde_json::from_value(receipt.clone()).unwrap();
+    assert_eq!(json!(result), receipt);
 }

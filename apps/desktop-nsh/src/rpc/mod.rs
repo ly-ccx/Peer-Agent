@@ -262,6 +262,69 @@ impl PeerRpcClient {
         Ok(json!(appearance))
     }
 
+    /// Keep the owner RPC scoped to the requested registration and operation.
+    pub async fn bot_roster(
+        &self,
+        ws: &str,
+    ) -> Result<peer_contract::responses::RosterViewResult, LocalCoreError> {
+        use peer_contract::registry::{PROJECT_BOT_ROSTER_GET, ProjectBotRosterGet};
+        let view = self
+            .call::<ProjectBotRosterGet>(&peer_contract::wire::Workspace {
+                workspace_id: ws.to_owned(),
+            })
+            .await?;
+        if !view.ok
+            || view.workspace_id.as_deref() != Some(ws)
+            || view.registration_id.as_deref().is_none_or(str::is_empty)
+            || view.revision.is_none()
+            || view.items.is_none()
+            || view.allow_chat_roster_edit.is_none()
+        {
+            return Err(decode::invalid(
+                PROJECT_BOT_ROSTER_GET,
+                "invalid roster snapshot",
+            ));
+        }
+        Ok(view)
+    }
+
+    pub async fn patch_bot_roster(
+        &self,
+        req: &peer_contract::responses::RosterPatchParams,
+    ) -> Result<peer_contract::responses::RosterPatchResult, LocalCoreError> {
+        use peer_contract::registry::{PROJECT_BOT_ROSTER_PATCH, ProjectBotRosterPatch};
+        use peer_contract::responses::{RosterEdit, RosterPatchResult};
+        let result = self.call::<ProjectBotRosterPatch>(req).await?;
+        if let RosterPatchResult::Committed(r) = &result
+            && (!r.ok
+                || r.workspace_id != req.workspace_id
+                || r.registration_id != req.registration_id
+                || r.operation_id != req.operation_id
+                || !match &req.edit {
+                    RosterEdit::Upsert { item } => {
+                        matches!(r.action.as_str(), "add" | "update")
+                            && r.profile_id.as_ref() == Some(&item.id)
+                            && json!(r.item) == json!(item)
+                    }
+                    RosterEdit::Remove { id } => {
+                        r.action == "remove"
+                            && r.profile_id.as_ref() == Some(id)
+                            && r.item.as_ref().is_some_and(|row| row.id == *id)
+                    }
+                    RosterEdit::SetEditAllowed { allowed } => {
+                        r.action == "setEditAllowed" && r.allow_chat_roster_edit == *allowed
+                    }
+                }
+                || r.roster_revision != req.expected_revision.saturating_add(u64::from(r.changed)))
+        {
+            return Err(decode::invalid(
+                PROJECT_BOT_ROSTER_PATCH,
+                "unmatched roster receipt",
+            ));
+        }
+        Ok(result)
+    }
+
     /// Lists all configured Project Agent Bots (`project.bot.list`).
     pub async fn list_bots(&self) -> Result<BotListResponse, LocalCoreError> {
         self.call::<peer_contract::registry::ProjectBotList>(&Default::default())

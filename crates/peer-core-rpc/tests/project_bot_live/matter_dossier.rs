@@ -2665,6 +2665,25 @@ async fn verify_worker_matter_delivery(git_workspace: bool, use_roster: bool) {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["resume"]["profileId"], "reviewer");
             assert_eq!(rows[0]["resume"]["rosterRevision"], 1);
+
+            // Editing the owner's roster only affects subsequent admissions.
+            let roster = client
+                .call("project.bot.roster.get", json!({"workspaceId":scope}))
+                .await;
+            let removed = client
+                .call(
+                    "project.bot.roster.patch",
+                    json!({
+                        "workspaceId":scope,"registrationId":roster["registrationId"],
+                        "expectedRevision":1,"operationId":"remove-reviewer",
+                        "edit":{"action":"remove","id":"reviewer"}
+                    }),
+                )
+                .await;
+            assert_eq!(removed["rosterRevision"], 2, "{removed}");
+            let frozen = store.worker_inventory(Some(plan)).unwrap();
+            assert_eq!(frozen.len(), 1);
+            assert_eq!(frozen[0]["resume"], rows[0]["resume"]);
         }
         let report = store
             .latest_matter_artifacts(scope, plain_id)

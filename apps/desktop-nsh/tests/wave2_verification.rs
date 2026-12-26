@@ -848,6 +848,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
 
         // Completely dynamic catalog proving ZERO hardcoded model or effort lists.
         let catalog = RuntimeCatalogState {
+            roster_instances: None,
             loaded: true,
             engines: vec![
                 RuntimeEngineOption {

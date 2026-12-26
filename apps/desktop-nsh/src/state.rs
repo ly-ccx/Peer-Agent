@@ -976,7 +976,7 @@ pub struct RuntimeBridge {
     pub(crate) login: crate::platform::login::Login,
     embedded_capture: AtomicBool,
     #[cfg(target_os = "macos")]
-    pub(crate) capture_scene: OnceLock<Box<RuntimeSnapshot>>,
+    capture_scene: OnceLock<Box<RuntimeSnapshot>>,
     pub(crate) last_probe: Mutex<Option<(u64, u64, std::time::Instant)>>,
     pub(crate) usage_generation: std::sync::atomic::AtomicU64,
     pub(crate) settings_loaded: Mutex<Option<std::time::Instant>>,
@@ -1124,6 +1124,7 @@ impl RuntimeBridge {
         if let Ok(mut guard) = self.snapshot.lock() {
             let before = guard.clone();
             f(&mut guard);
+            subagent_roster::reconcile(&mut guard, &before);
             // Hydration and unrelated preference saves can finish after a selection.
             if let Some((_, choice)) = guard.pending_locale.clone() {
                 guard.locale = choice.clone();
@@ -1823,6 +1824,16 @@ impl RuntimeBridge {
                 )
             });
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_capture_scene(&self, scene: RuntimeSnapshot) {
+        assert!(self.is_embedded_capture());
+        assert!(self.capture_scene.set(Box::new(scene)).is_ok());
+        // The shell coalesces duplicate wakes by version. A frozen scene is
+        // a presentation change even if no more Core events arrive.
+        self.snapshot_version.fetch_add(1, Ordering::Release);
+        self.ui_wake.notify_waiters();
     }
 
     pub(crate) fn presentation_snapshot(&self) -> RuntimeSnapshot {
@@ -3187,7 +3198,7 @@ impl RuntimeBridge {
                                             if let Some(ws)=params["workspaceIds"][0].as_str().map(str::to_owned){
                                                 let rpc_c = rpc.clone();
                                                 let bridge_c = Arc::clone(&bridge);
-                                                let receipt = params.get("rosterReceipt").cloned();
+                                                let receipt = subagent_roster::event_receipt(params);
                                                 tokio::spawn(async move {
                                                     subagent_roster::load(&rpc_c,&bridge_c,&ws,None,receipt.as_ref()).await;
                                                 });
@@ -5014,6 +5025,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
 
     // Dynamic multi-engine runtime/model/effort catalog (populated as if probed from Core).
     snapshot.runtime_catalog = RuntimeCatalogState {
+        roster_instances: None,
         loaded: true,
         engines: vec![
             RuntimeEngineOption {

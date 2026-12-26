@@ -3,6 +3,28 @@ use super::*;
 use crate::common::BotListItem;
 use crate::conversation::ComposerAttachmentPayload;
 
+/// The owner supplies a single operation. A projection is never a replacement list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum RosterEdit {
+    Upsert { item: crate::events::RosterProfile },
+    Remove { id: String },
+    SetEditAllowed { allowed: bool },
+}
+
+/// A successful owner patch and the corresponding notification share one receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RosterPatchResult {
+    Committed(Box<crate::events::RosterCommit>),
+    Rejected {
+        ok: bool,
+        code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+}
+
 records! {
     BotHostConfigureParams {enabled:bool} [proactivity:String,concurrency:usize,heartbeat_interval_ms:u64,interactive_results:bool]
     BotHostStatusResult {enabled:bool} [ok:bool,error_code:String,code:String,message:String,error:String]
@@ -68,10 +90,9 @@ records! {
     GroupGetParams {group_chat_id:String} []
     GroupEffectiveMember {bot_id:String} [name:String]
     GroupGetResult {ok:bool} [meta:crate::common::GroupChatMeta,latest_seq:u64,preview:String,unread:u32,bot_receipt:crate::common::GroupBotReceipt,effective_members:Vec<GroupEffectiveMember>,code:String]
-    RosterItemRow {id:String} [display_name:String,name:String,description:String,role:String,enabled:bool,kind:String,instance_id:String,acp_product_id:String,manifest_id:String,model:String,effort:String,access_mode:String,workspace_binding:String]
+    RosterItemRow {id:String,name:String,description:String} [runtime_instance_id:String,model_id:String,reasoning_effort:String,state:String,available:bool]
     RosterViewResult {ok:bool} [workspace_id:String,registration_id:String,revision:u64,allow_chat_roster_edit:bool,items:Vec<RosterItemRow>,code:String]
-    RosterPatchParams {workspace_id:String} [expected_revision:u64,registration_id:String,operation_id:String,input_id:String,items:Vec<RosterItemRow>,allow_chat_roster_edit:bool]
-    RosterPatchResult {ok:bool} [changed:bool,replayed:bool,workspace_id:String,registration_id:String,roster_revision:u64,profile_id:String,input_id:String,operation_id:String,code:String]
+    #[serde(deny_unknown_fields)] RosterPatchParams {workspace_id:String,registration_id:String,operation_id:String,expected_revision:u64,edit:RosterEdit} []
     ListApprovalsParams {} [workspace_id:String,conversation_id:String,direct_turn:bool,state:String,stream_id:String]
     ApprovalRefsWire {approval_id:String,capability_id:String} [conversation_id:String,session_id:String]
     ApprovalReviewGroupMember {bot_id:String,name:String} []

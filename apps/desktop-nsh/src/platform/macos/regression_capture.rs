@@ -224,6 +224,10 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             "r35-right-timeline-scrolled-jump-btn-obsidian-2x.png",
         ),
 
+        "r32-bot-drawer-roster-live" => (
+            "r32-bot-drawer-roster-live-paper-2x.png",
+            "r32-bot-drawer-roster-live-obsidian-2x.png",
+        ),
         "r32-bot-drawer-roster-and-chat-receipt" => (
             "r32-bot-drawer-roster-and-chat-receipt-paper-2x.png",
             "r32-bot-drawer-roster-and-chat-receipt-obsidian-2x.png",

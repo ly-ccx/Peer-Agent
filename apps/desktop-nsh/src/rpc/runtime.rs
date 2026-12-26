@@ -217,10 +217,42 @@ impl RuntimeEngineOption {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeCatalogState {
     pub engines: Vec<RuntimeEngineOption>,
+    // A product picker may coalesce aliases. A fixed roster binding may not.
+    pub roster_instances: Option<Vec<RuntimeEngineOption>>,
     pub loaded: bool,
 }
 
 impl RuntimeCatalogState {
+    pub(crate) fn roster_engines(&self) -> &[RuntimeEngineOption] {
+        self.roster_instances.as_deref().unwrap_or(&self.engines)
+    }
+
+    /// Only Core's built-in Peer id has a documented legacy alias.
+    pub fn roster_engine(&self, id: &str) -> Option<&RuntimeEngineOption> {
+        if id.trim().is_empty() {
+            return None;
+        }
+        let engines = self.roster_engines();
+        engines
+            .iter()
+            .find(|e| e.instance_id.as_deref() == Some(id))
+            .or_else(|| {
+                engines
+                    .iter()
+                    .find(|e| e.instance_id.is_none() && e.id == id && id.starts_with("local:"))
+            })
+            .or_else(|| {
+                engines.iter().find(|e| {
+                    e.kind == "peer"
+                        && matches!(id, "peer-builtin" | "local:peer")
+                        && matches!(
+                            e.instance_id.as_deref().unwrap_or(&e.id),
+                            "peer" | "local:peer" | "peer-builtin"
+                        )
+                })
+            })
+    }
+
     pub fn engine_for_binding(
         &self,
         binding: Option<&RuntimeBinding>,
@@ -800,7 +832,9 @@ pub fn decode_runtime_catalog_with_llm(
 
     // Deduplicate engines by canonical product identity (e.g. `grok_build` / `grok-build`
     // with duplicate instance rows) keeping the most complete/admitted entry (r45f Fix 14).
-    let mut engines = dedup_runtime_engines(engines);
+    let instances = engines;
+    let mut engines = dedup_runtime_engines(instances.clone());
+    let roster_instances = (instances.len() != engines.len()).then_some(instances);
 
     // Keep Peer Core pinned first so the default engine always leads cleanly.
     if let Some(pos) = engines
@@ -813,6 +847,7 @@ pub fn decode_runtime_catalog_with_llm(
     }
 
     RuntimeCatalogState {
+        roster_instances,
         engines,
         loaded: true,
     }

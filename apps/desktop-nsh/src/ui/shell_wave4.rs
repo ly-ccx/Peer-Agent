@@ -437,21 +437,33 @@ pub(super) fn bot_drawer_layer(
     bridge: Arc<RuntimeBridge>,
 ) -> impl IntoElement {
     let memory_bridge = bridge.clone();
+    let roster_snapshot =
+        use_context::<crate::ui::runtime_fields::RuntimeFields>().map_or(snapshot, |f| f.live);
+    let owner = computed(move || {
+        if !signals.bot_drawer_open.get() {
+            return None;
+        }
+        let selected = selection.get();
+        roster_snapshot.with(|s| {
+            let bot = match &selected {
+                Some(RosterSelection::Bot(ws)) => s.bots.iter().find(|b| &b.workspace_id == ws),
+                _ => s.bots.first(),
+            }?;
+            Some((
+                bot.workspace_id.clone(),
+                bot.bot_id.clone(),
+                bot.profile.registration_id.clone(),
+                s.generation,
+                s.connected,
+                s.runtime_directory.revision,
+            ))
+        })
+    });
     effect(move || {
-        if signals.bot_drawer_open.get() {
-            let ws = match selection.get() {
-                Some(RosterSelection::Bot(ws)) => Some(ws),
-                _ => snapshot
-                    .get_untracked()
-                    .bots
-                    .first()
-                    .map(|b| b.workspace_id.clone()),
-            };
-            if let Some(ws) = ws {
-                memory_bridge.send_worker_command(AppCommand::ReadAccess(ws.clone()));
-                memory_bridge.send_worker_command(AppCommand::BotRoster(ws.clone(), None));
-                memory_bridge.send_worker_command(AppCommand::LoadBotMemory(ws));
-            }
+        if let Some((ws, _, _, _, true, _)) = owner.get() {
+            memory_bridge.send_worker_command(AppCommand::ReadAccess(ws.clone()));
+            memory_bridge.send_worker_command(AppCommand::BotRoster(ws.clone(), None));
+            memory_bridge.send_worker_command(AppCommand::LoadBotMemory(ws));
         }
     });
     let b_drawer = bridge.clone();

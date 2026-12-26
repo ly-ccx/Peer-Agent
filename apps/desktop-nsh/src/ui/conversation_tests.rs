@@ -1309,11 +1309,24 @@ fn roster_drawer_keeps_drafts_and_scopes_edits_to_the_displayed_revision() {
         980.,
     );
     let mut worker = bridge.test_worker();
+    bridge.update_snapshot(|s| {
+        s.runtime_catalog
+            .engines
+            .push(crate::rpc::RuntimeEngineOption {
+                id: "acp-opencode".into(),
+                kind: "acp".into(),
+                instance_id: Some("acp-opencode".into()),
+                acp_product_id: Some("opencode".into()),
+                admitted: true,
+                ..Default::default()
+            });
+        s.runtime_catalog.loaded = true;
+    });
     let update = |rev: u64, id: &str, saved: Option<String>| {
         bridge.update_snapshot(|s| {
             let state = s.subagent_rosters.entry(ws.clone()).or_default();
             state.data = json!({"registrationId":"primary","revision":rev,"allowChatRosterEdit":true,
-                "items":[{"id":"photo","name":id,"runtimeInstanceId":"test","modelId":"auto",
+                "items":[{"id":"photo","name":id,"runtimeInstanceId":"acp-opencode","modelId":"auto",
                           "description":"校对画面","available":true,"state":"ready"}]});
             state.saved = saved;
             s.subagent_rosters.entry("other".into()).or_default().data =
@@ -1354,7 +1367,9 @@ fn roster_drawer_keeps_drafts_and_scopes_edits_to_the_displayed_revision() {
     assert_eq!(edit["edit"]["item"]["name"], "画面核对");
     assert_eq!(edit["edit"]["item"]["modelId"], "auto");
     bridge.update_snapshot(|s| {
-        s.subagent_rosters.get_mut(&ws).unwrap().error = Some("配置已更新".into());
+        let state = s.subagent_rosters.get_mut(&ws).unwrap();
+        state.error = Some("配置已更新".into());
+        state.failed = edit["operationId"].as_str().map(str::to_owned);
     });
     app.wait_for("配置已更新").unwrap();
     assert!(app.shows("保存"));
@@ -3214,4 +3229,143 @@ fn r45f_late_receipt_auto_reconciles_timed_out_local_send() {
     );
     assert_eq!(matching_b[0].id, "input-inp-late-b");
     assert!(matching_b[0].cards.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn roster_core_drawer_edit_commit_and_reload_keep_the_fixed_instance() {
+    use crate::{
+        rpc::PeerRpcClient,
+        state::{AppCommand, subagent_roster::load},
+    };
+    use peer_core_rpc::{CoreServerConfig, LocalCoreClientConfig, TransportMode, serve_io};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    // The provider is catalog metadata only. This test never starts a run.
+    std::fs::write(home.join("llm-providers.json"),json!([{"id":"peer-main","groupId":"main","provider":"openai","model":"gpt-main","apiKeyConfigured":true,"isDefault":true,"supportsVision":true}]).to_string()).unwrap();
+    let (rpc, task, bot) = rt.block_on(async {
+        let (client, server) = tokio::io::duplex(65536);
+        let (sr, sw) = tokio::io::split(server);
+        let task = tokio::spawn(serve_io(
+            sr,
+            sw,
+            CoreServerConfig::new("0.2.0-test", home.clone()),
+            Default::default(),
+        ));
+        let (cr, cw) = tokio::io::split(client);
+        let rpc = PeerRpcClient::connect_io(
+            cr,
+            cw,
+            LocalCoreClientConfig::new(&home)
+                .with_transport(TransportMode::Stdio)
+                .with_heartbeat_interval(None),
+        )
+        .await
+        .unwrap();
+        rpc.ensure_global_bot().await.unwrap();
+        rpc.activate_bot_host().await.unwrap();
+        let bot = rpc
+            .list_bots()
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|b| b.is_global())
+            .unwrap();
+        (rpc, task, bot)
+    });
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| s.bots.push(bot.clone()));
+    let (mut app, bridge, ws) = mount_with(
+        json!({"messages":[{"id":"msg","kind":"agent_reply","content":"fixture"}]}),
+        980.,
+        bridge,
+    );
+    assert_eq!(ws, bot.workspace_id);
+    let instances = rt.block_on(rpc.runtime_instances_list()).unwrap();
+    let manifests = rt.block_on(rpc.runtime_manifests_list()).unwrap();
+    let models = rt.block_on(rpc.llm_catalog()).unwrap();
+    bridge.update_snapshot(|s| {
+        s.bots[0] = bot;
+        s.runtime_catalog = crate::rpc::runtime::decode_runtime_catalog_with_llm(
+            None,
+            Some(&instances),
+            Some(&manifests),
+            &[],
+            Some(&models),
+            None,
+        );
+        assert!(s.runtime_catalog.roster_engine("peer-builtin").is_some());
+    });
+    let mut worker = bridge.test_worker();
+    let initial = rt.block_on(rpc.bot_roster(&ws)).unwrap();
+    assert_eq!(initial.revision, Some(0));
+    let patch = json!({"workspaceId":ws,"registrationId":initial.registration_id,"operationId":"add-worker","expectedRevision":0,
+        "edit":{"action":"upsert","item":{"id":"art","name":"插图校对","description":"检查插图","runtimeInstanceId":"peer-builtin","modelId":"main::gpt-main"}}});
+    let apply = |p| rt.block_on(load(&rpc, &bridge, &ws, p, None));
+    apply(Some(patch));
+    let current = || bridge.snapshot().subagent_rosters[&ws].clone();
+    assert_eq!(current().data["revision"], 1, "{:?}", current().error);
+    bridge.send_ui_command(AppCommand::SetBotDrawerOpen(true));
+    app.wait_for("随机搭配").unwrap();
+    app.press("大脑").unwrap();
+    app.wait_for("插图校对").unwrap();
+    app.press("id:bot-drawer >> 编辑 >> nth=0").unwrap();
+    app.wait_for("保存").unwrap();
+    app.type_text("子 Agent 名称", "复核").unwrap();
+    app.press("id:bot-drawer >> 保存").unwrap();
+    let edit = loop {
+        match worker.try_recv().unwrap() {
+            AppCommand::BotRoster(target, Some(body)) => {
+                assert_eq!(target, ws);
+                break body;
+            }
+            AppCommand::SwitchConversationRuntime { .. } => panic!("roster edit changed main chat"),
+            _ => {}
+        }
+    };
+    let item = &edit["edit"]["item"];
+    assert!(item["name"].as_str().unwrap().contains("复核"));
+    assert_eq!(item["runtimeInstanceId"], "peer-builtin");
+    assert_eq!(item["modelId"], "main::gpt-main");
+    assert!(item.get("reasoningEffort").is_none());
+    apply(Some(edit.clone()));
+    assert_eq!(current().data["revision"], 2, "{:?}", current().error);
+    assert_eq!(current().saved.as_deref(), edit["operationId"].as_str());
+    app.wait_for(item["name"].as_str().unwrap()).unwrap();
+    let replay = rt
+        .block_on(rpc.patch_bot_roster(&serde_json::from_value(edit.clone()).unwrap()))
+        .unwrap();
+    assert!(
+        matches!(replay,peer_contract::responses::RosterPatchResult::Committed(r) if r.replayed)
+    );
+    let mut stale = edit.clone();
+    stale["operationId"] = json!("conflict");
+    apply(Some(stale));
+    assert_eq!(current().failed.as_deref(), Some("conflict"));
+    apply(None);
+    let reread = current().data;
+    assert_eq!(reread["revision"], 2);
+    for key in ["id", "name", "description", "runtimeInstanceId", "modelId"] {
+        assert_eq!(reread["items"][0][key], item[key]);
+    }
+    for (rev, delta) in [
+        (2, json!({"action":"setEditAllowed","allowed":false})),
+        (3, json!({"action":"setEditAllowed","allowed":true})),
+        (4, json!({"action":"remove","id":"art"})),
+    ] {
+        apply(Some(
+            json!({"workspaceId":ws,"registrationId":initial.registration_id,"expectedRevision":rev,"operationId":format!("edit-{rev}"),"edit":delta}),
+        ));
+        assert_eq!(current().data["revision"], rev + 1);
+        assert_eq!(current().data["allowChatRosterEdit"], rev != 2);
+    }
+    assert_eq!(current().data["items"], json!([]));
+    task.abort();
 }

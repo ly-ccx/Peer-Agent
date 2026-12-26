@@ -608,10 +608,57 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     } else if scenes {
         let mut scene = bridge.snapshot();
         assert!(scene.ready && scene.connected && bridge.is_embedded_capture());
-        regression_capture::prepare(&mut scene, capture_dir, &capture_suite);
+        if capture_suite == "r32-bot-drawer-roster-live" {
+            // This scene must be backed by a pre-seeded isolated Core, never by prepare_roster.
+            let ws = scene
+                .bots
+                .iter()
+                .find(|b| !b.is_global() && b.display_name() == "Live golden path")
+                .expect("isolated roster fixture")
+                .workspace_id
+                .clone();
+            // The drawer normally requests a new observation when the catalog
+            // generation changes. In a frozen capture there is no drawer yet.
+            let until = Instant::now() + Duration::from_secs(45);
+            let mut requested = None;
+            loop {
+                pump_run_loop(&app, Duration::from_millis(100));
+                scene = bridge.snapshot();
+                let owner = (scene.generation, scene.runtime_directory.revision);
+                if scene.connected && scene.runtime_catalog.loaded && requested != Some(owner) {
+                    requested = Some(owner);
+                    bridge.send_worker_command(AppCommand::BotRoster(ws.clone(), None));
+                }
+                if scene.subagent_rosters.get(&ws).is_some_and(|state| {
+                    !state.unconfirmed
+                        && state.data["items"].as_array().is_some_and(|rows| {
+                            !rows.is_empty()
+                                && rows.iter().all(|r| {
+                                    r["runtimeInstanceId"]
+                                        .as_str()
+                                        .and_then(|id| scene.runtime_catalog.roster_engine(id))
+                                        .is_some()
+                                })
+                        })
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < until,
+                    "Core roster and catalog did not hydrate"
+                );
+            }
+            let idx = scene
+                .bots
+                .iter()
+                .position(|b| b.workspace_id == ws)
+                .unwrap();
+            scene.bots.swap(1, idx);
+        } else {
+            regression_capture::prepare(&mut scene, capture_dir, &capture_suite);
+        }
         regression_capture::prepare_queues(&bridge, &scene, &capture_suite);
-        assert!(bridge.capture_scene.set(Box::new(scene)).is_ok());
-        bridge.ui_wake().notify_waiters();
+        bridge.install_capture_scene(scene);
         pump_run_loop(&app, Duration::from_millis(250));
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
     } else if actions {

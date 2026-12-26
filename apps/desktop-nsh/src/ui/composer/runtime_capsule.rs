@@ -134,6 +134,59 @@ pub fn resolve_capsule_summary(
     (kind, manifest, model_label, effort_label)
 }
 
+/// Roster rows and their edit trigger both represent a fixed saved selection.
+/// A catalog may supply a label, never a replacement instance, model or effort.
+pub(crate) fn roster_summary(
+    catalog: &RuntimeCatalogState,
+    binding: Option<&RuntimeBinding>,
+    strings: UiStrings,
+) -> (String, Option<String>, String, String) {
+    let unknown = if strings.locale.is_zh() {
+        "尚未确认"
+    } else {
+        "Unconfirmed"
+    };
+    let engine = binding.and_then(|b| catalog.roster_engine(b.instance_id.as_deref()?));
+    let model = match binding {
+        None => unknown.into(),
+        Some(b) => match b.model.as_deref() {
+            None => unknown.into(),
+            Some("auto") => {
+                if strings.locale.is_zh() {
+                    "引擎自动选模".into()
+                } else {
+                    "Automatic model selection".into()
+                }
+            }
+            Some(id) => engine
+                .and_then(|e| {
+                    e.models
+                        .iter()
+                        .find(|m| m.id == id || m.entry_id.as_deref() == Some(id))
+                })
+                .map(|m| m.label.clone())
+                .filter(|label| !looks_like_uuid(label))
+                .or_else(|| {
+                    id.rsplit("::")
+                        .next()
+                        .filter(|s| !s.is_empty() && !looks_like_uuid(s))
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| unknown.into()),
+        },
+    };
+    let effort = binding
+        .and_then(|b| b.effort.as_deref())
+        .map(|e| strings.effort_display_label(e))
+        .unwrap_or_default();
+    (
+        engine.map_or("acp", |e| e.kind.as_str()).into(),
+        engine.and_then(|e| e.acp_product_id.clone()),
+        model,
+        effort,
+    )
+}
+
 /// Renders the borderless resting runtime+model+effort trigger button and its
 /// floating unified popover when open.
 #[allow(clippy::too_many_arguments)]
@@ -175,6 +228,11 @@ pub fn unified_runtime_capsule_trigger(
         let cat = live
             .map(|f| f.catalog.get())
             .unwrap_or_else(|| catalog.clone());
+        if is_form {
+            let (kind, manifest, model, effort) =
+                roster_summary(&cat, binding_val.as_ref(), strings);
+            return (kind, manifest, model, effort, String::new(), false);
+        }
         let (kind, manifest, model_label, effort_label) =
             resolve_capsule_summary(&cat, binding_val.as_ref(), strings);
         let routing_engine_name = cat
@@ -331,20 +389,34 @@ pub fn unified_runtime_popover_overlay(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let roster = use_context::<crate::ui::controls::RosterForm>().is_some();
     let fallback_catalog = catalog.clone();
     let catalog_memo = computed(move || {
         let mut cat = live
             .map(|f| f.catalog.get())
             .unwrap_or_else(|| fallback_catalog.clone());
-        cat.engines = crate::rpc::runtime::dedup_runtime_engines(cat.engines);
+        if roster {
+            if let Some(instances) = cat.roster_instances.take() {
+                cat.engines = instances;
+            }
+        } else {
+            cat.engines = crate::rpc::runtime::dedup_runtime_engines(cat.engines);
+        }
         cat
     });
     let initial_catalog = catalog_memo.get_untracked();
     let current_binding = choice.get_untracked();
-    let initial_engine_id = initial_catalog
-        .engine_for_binding(current_binding.as_ref())
-        .map(|e| e.id.clone())
-        .unwrap_or_else(|| "peer".to_owned());
+    let selected_engine = move |cat: &RuntimeCatalogState, binding: Option<&RuntimeBinding>| {
+        if roster {
+            binding
+                .and_then(|b| cat.roster_engine(b.instance_id.as_deref()?))
+                .map(|e| e.id.clone())
+        } else {
+            cat.engine_for_binding(binding).map(|e| e.id.clone())
+        }
+    };
+    let initial_engine_id = selected_engine(&initial_catalog, current_binding.as_ref())
+        .unwrap_or_else(|| if roster { String::new() } else { "peer".into() });
     let browsing_engine_id = signal(initial_engine_id);
 
     let active_model_initial = current_binding
@@ -361,11 +433,11 @@ pub fn unified_runtime_popover_overlay(
     // Track confirmed and optimistic model changes, including rollback.
     effect(move || {
         if let Some(binding) = choice.get()
-            && let Some(engine) =
-                catalog_memo.with_untracked(|cat| cat.engine_for_binding(Some(&binding)).cloned())
+            && let Some(id) =
+                catalog_memo.with_untracked(|cat| selected_engine(cat, Some(&binding)))
         {
-            if browsing_engine_id.get_untracked() != engine.id {
-                browsing_engine_id.set(engine.id.clone());
+            if browsing_engine_id.get_untracked() != id {
+                browsing_engine_id.set(id);
             }
             let model = binding.model.unwrap_or_default();
             if active_model_sig.get_untracked() != model {
@@ -399,7 +471,7 @@ pub fn unified_runtime_popover_overlay(
             cat.engines
                 .iter()
                 .find(|e| e.id == active_eid)
-                .or_else(|| cat.engines.first())
+                .or_else(|| if roster { None } else { cat.engines.first() })
                 .cloned()
         })
     });
@@ -407,6 +479,13 @@ pub fn unified_runtime_popover_overlay(
         let current = active_model_sig.get();
         active_engine_memo.with(|opt| {
             opt.as_ref().and_then(|eng| {
+                if roster {
+                    return eng
+                        .models
+                        .iter()
+                        .find(|m| m.id == current || m.entry_id.as_deref() == Some(&current))
+                        .map(|m| m.id.clone());
+                }
                 eng.models
                     .iter()
                     .find(|m| m.matches_key(&current))
@@ -443,7 +522,16 @@ pub fn unified_runtime_popover_overlay(
         let dark = theme.get().is_dark();
         let engines = catalog_memo.with(|c| c.engines.clone());
         let mut left_col = view().w_full().px(px(8.)).pb(px(8.)).flex_col().gap(px(3.));
-        for eng in engines {
+        for eng in &engines {
+            let label = if roster
+                && engines
+                    .iter()
+                    .any(|e| e.id != eng.id && e.display_name == eng.display_name)
+            {
+                format!("{} · {}", eng.display_name, eng.id)
+            } else {
+                eng.display_name.clone()
+            };
             let eid = eng.id.clone();
             let eid_sel = eid.clone();
             let eid_bg = eid.clone();
@@ -462,7 +550,7 @@ pub fn unified_runtime_popover_overlay(
                 crate::ui::controls::PeerSelectableRow::new(
                     theme,
                     crate::ui::controls::RowSurface::Paper,
-                    eng.display_name.clone(),
+                    label.clone(),
                 )
                 .selected_when(move || browsing_engine_id.with(|cur| cur == &eid_sel))
                 .radius(RADIUS_ROW)
@@ -472,6 +560,8 @@ pub fn unified_runtime_popover_overlay(
                         .filter(|binding| binding.kind == kind && binding.instance_id == instance)
                     {
                         active_model_sig.set(previous.model.unwrap_or_default());
+                    } else if roster {
+                        active_model_sig.set(String::new());
                     } else if !default_mid.is_empty() {
                         active_model_sig.set(default_mid.clone());
                     }
@@ -500,7 +590,7 @@ pub fn unified_runtime_popover_overlay(
                     dark,
                 ))
                 .child(
-                    text(eng.display_name.clone())
+                    text(label)
                         .text_size(px(FONT_SIZE_META))
                         .style_with(move |s| {
                             if browsing_engine_id.with(|cur| cur == &eid_wt) {
@@ -536,7 +626,7 @@ pub fn unified_runtime_popover_overlay(
                     kind: eng.kind.clone(),
                     instance_id: eng.instance_id.clone(),
                     acp_product_id: eng.acp_product_id.clone(),
-                    model: None,
+                    model: roster.then(|| "auto".to_owned()),
                     effort: None,
                     fast_mode: None,
                 }
@@ -707,8 +797,18 @@ pub fn unified_runtime_popover_overlay(
         let effective_model_for_engine = selected_model.get();
         let active_ref = active_engine.as_ref();
         let effort_segments = active_ref
-            .filter(|eng| !eng.models.is_empty())
+            .filter(|eng| {
+                !eng.models.is_empty() && (!roster || effective_model_for_engine.is_some())
+            })
             .map(|eng| {
+                if roster {
+                    return eng
+                        .models
+                        .iter()
+                        .find(|m| Some(&m.id) == effective_model_for_engine.as_ref())
+                        .map(|m| unique_effort_segments(&m.supported_efforts, strings))
+                        .unwrap_or_default();
+                }
                 unique_effort_segments(
                     &eng.efforts_for_model(effective_model_for_engine.as_deref()),
                     strings,
@@ -738,7 +838,7 @@ pub fn unified_runtime_popover_overlay(
             let pos = segments
                 .iter()
                 .position(|(wire, lbl)| wire == &value || (!value.is_empty() && lbl == &label))
-                .unwrap_or_default();
+                .unwrap_or(if roster { usize::MAX } else { 0 });
             selected_effort_idx.set(pos);
         });
 
@@ -777,9 +877,13 @@ pub fn unified_runtime_popover_overlay(
                                 .filter(|_| supports_fast),
                             kind: eng_clone.kind.clone(),
                             instance_id: eng_clone.instance_id.clone(),
-                            model: model_for_commit
-                                .clone()
-                                .or_else(|| eng_clone.models.first().map(|m| m.id.clone())),
+                            model: model_for_commit.clone().or_else(|| {
+                                if roster {
+                                    None
+                                } else {
+                                    eng_clone.models.first().map(|m| m.id.clone())
+                                }
+                            }),
                             effort: Some(eff.clone()),
                             acp_product_id: eng_clone.acp_product_id.clone(),
                         }
@@ -801,7 +905,9 @@ pub fn unified_runtime_popover_overlay(
             }
             footer = footer.child(effort_seg);
         }
-        if let (Some(eng), Some(model)) = (active_ref, model.filter(|m| m.supports_fast_mode)) {
+        if !roster
+            && let (Some(eng), Some(model)) = (active_ref, model.filter(|m| m.supports_fast_mode))
+        {
             let current = choice.get().filter(|b| {
                 b.kind == eng.kind
                     && b.instance_id
@@ -996,6 +1102,7 @@ mod tests {
     fn capsule_summary_never_exposes_raw_uuid_even_if_binding_holds_uuid() {
         let uuid = "7dae505d-d00a-4dc7-8c06-0f06b06d7537";
         let catalog = RuntimeCatalogState {
+            roster_instances: None,
             loaded: true,
             engines: vec![RuntimeEngineOption {
                 diagnostic: None,
@@ -1075,6 +1182,7 @@ mod tests {
             })
             .collect();
         let catalog = RuntimeCatalogState {
+            roster_instances: None,
             loaded: true,
             engines,
         };
@@ -1247,6 +1355,7 @@ mod tests {
                 ..Default::default()
             };
             snap.runtime_catalog = RuntimeCatalogState {
+                roster_instances: None,
                 loaded: true,
                 engines: vec![
                     RuntimeEngineOption {

@@ -172,6 +172,18 @@ fn retain_observations(
             row.command_preview.clone_from(&old.command_preview);
         }
         row.cli_missing = old.cli_missing;
+        if let Some(engine) = catalog
+            .roster_instances
+            .iter_mut()
+            .flatten()
+            .find(|e| e.id == row.instance_id)
+            && let Some(prev) = s.runtime_catalog.roster_engine(&row.instance_id)
+        {
+            engine.models.clone_from(&prev.models);
+            engine.supported_efforts.clone_from(&prev.supported_efforts);
+            engine.admitted = prev.admitted;
+            engine.diagnostic.clone_from(&prev.diagnostic);
+        }
         if let Some(engine) = catalog.engines.iter_mut().find(|e| e.id == row.instance_id)
             && let Some(prev) = s.runtime_catalog.engines.iter().find(|e| {
                 e.id == engine.id
@@ -212,6 +224,16 @@ fn merge_probe(
         {
             s.installation = None;
         }
+    }
+    if let Some(row) = s
+        .runtime_catalog
+        .roster_instances
+        .iter_mut()
+        .flatten()
+        .find(|e| e.id == id)
+        && let Some(next) = catalog.roster_engine(id)
+    {
+        row.clone_from(next);
     }
     if let Some(next) = catalog.engines.into_iter().find(|e| e.id == id)
         && let Some(row) = s.runtime_catalog.engines.iter_mut().find(|e| e.id == id)
@@ -261,7 +283,13 @@ fn login_dispatched(s: &mut RuntimeSnapshot, id: &str, revision: u64) {
         row.status_label = "待复查".into();
         row.probe_state = "awaiting_login".into();
     }
-    if let Some(engine) = s.runtime_catalog.engines.iter_mut().find(|r| r.id == id) {
+    for engine in s
+        .runtime_catalog
+        .engines
+        .iter_mut()
+        .chain(s.runtime_catalog.roster_instances.iter_mut().flatten())
+        .filter(|r| r.id == id)
+    {
         engine.admitted = false;
         engine.models.clear();
         engine.supported_efforts.clear();
