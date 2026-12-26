@@ -12,6 +12,8 @@ use std::{
 
 mod initialize;
 mod reader;
+#[cfg(test)]
+mod receipt_tests;
 pub mod vault_rules;
 pub(crate) mod vault_store;
 pub use initialize::PolicyInitialization;
@@ -253,6 +255,10 @@ impl PolicyStore {
             .open(true, Duration::from_secs(3))
             .map_err(sqlite_error)?;
         initialize::require_initialized(&connection)?;
+        #[cfg(test)]
+        if receipt_tests::ABORT_COMMIT.replace(false) {
+            connection.commit_hook(Some(|| true));
+        }
         Ok(connection)
     }
 
@@ -359,7 +365,22 @@ fn finish_write(connection: &Connection) -> Result<(), StoreError> {
 }
 
 fn finish_policy_write(connection: &Connection) {
-    if let Err(error) = restore_checkpoint(connection) {
+    #[cfg(test)]
+    if let Some(action) = receipt_tests::AFTER_COMMIT.take() {
+        action();
+    }
+    #[cfg(test)]
+    let result = if receipt_tests::FAIL_CLOSE.replace(false) {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            None,
+        ))
+    } else {
+        restore_checkpoint(connection)
+    };
+    #[cfg(not(test))]
+    let result = restore_checkpoint(connection);
+    if let Err(error) = result {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),

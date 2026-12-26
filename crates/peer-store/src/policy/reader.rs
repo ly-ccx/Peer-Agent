@@ -253,4 +253,53 @@ mod tests {
         drop(writer);
         assert_eq!(store.read_existing("ws").unwrap().revision, 1);
     }
+
+    #[test]
+    fn write_receipts_do_not_require_an_available_policy_reader() {
+        use LocalAccessLevel::{AskBeforeLocal as Ask, RestrictedLocal as Restricted};
+        for occupied in [4, 3] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path();
+            let store = PolicyStore::new(home);
+            store.initialize(Ask, "migrate", None).unwrap();
+            seed(home, Ask);
+            let watch = crate::subscribe_auth_epoch(home, "ws");
+            let pool = readers(&home.join("project-runtime/bot-access.sqlite")).unwrap();
+            let loans: Vec<_> = (0..occupied)
+                .map(|_| {
+                    pool.request(Instant::now() + Duration::from_secs(1))
+                        .unwrap()
+                        .wait()
+                        .unwrap()
+                })
+                .collect();
+            let original = store.read_or_register("ws", "new").unwrap();
+            assert_eq!(original.source, "new_bot");
+            assert_eq!(store.read_or_register("ws", "existing").unwrap(), original);
+            assert_eq!(
+                store.update_existing("ws", 1, Ask, "same").unwrap(),
+                original
+            );
+            assert_eq!(watch.borrow().revision, 0);
+            let actual = store
+                .update_existing("ws", 1, Restricted, "changed")
+                .unwrap();
+            assert_eq!(actual.revision, 2);
+            assert_eq!(
+                store.update_existing("ws", 1, Restricted, "stale"),
+                Err(PolicyUpdateError::Conflict(actual.clone()))
+            );
+            assert_eq!(watch.borrow().revision, 1);
+            assert_eq!(pool.occupied(), occupied);
+            if occupied == 4 {
+                assert_eq!(store.read_existing("ws"), Err(StoreError::LockBusy));
+            }
+            drop(loans);
+            assert_eq!(store.read_existing("ws").unwrap(), actual);
+            eprintln!(
+                "occupied={occupied} response={actual:?} watch={:?}",
+                watch.borrow()
+            );
+        }
+    }
 }
