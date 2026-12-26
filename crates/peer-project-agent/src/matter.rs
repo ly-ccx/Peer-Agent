@@ -7,7 +7,7 @@ use peer_protocol::project_matter::{
     MatterStatus as Status,
 };
 use peer_store::matter::{
-    Activity, MatterCommit, MatterGroup, MatterRead, MatterStore, MatterStoreError, MatterVersions,
+    Activity, MatterCommit, MatterRead, MatterStore, MatterStoreError, MatterVersions,
     MatterWrite,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

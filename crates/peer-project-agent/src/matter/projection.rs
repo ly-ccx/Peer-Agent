@@ -78,10 +78,15 @@ impl Cursor {
 }
 
 pub(super) fn run_plan_snapshot(read: &MatterRead<'_>, scope: &str, run: &Value) -> Option<Value> {
-    let plan = crate::supervisor::checkpoint::project(
+    checkpoint_plan(
         read.worker_snapshot(run["planId"].as_str()?, run["runId"].as_str()?)
             .ok()??,
-    );
+        scope,
+        run,
+    )
+}
+fn checkpoint_plan(snapshot: Value, scope: &str, run: &Value) -> Option<Value> {
+    let plan = crate::supervisor::checkpoint::project(snapshot);
     let origin = &plan["delegationOrigin"];
     (origin["workspaceId"] == scope
         && origin["matterId"] == run["matterId"]
@@ -122,7 +127,10 @@ fn project_worker_approval(home: &std::path::Path, scope: &str, run: &mut Value)
 
 fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) {
     let checkpoint = run_plan_snapshot(read, scope, run);
-    if let Some(plan) = checkpoint.as_ref() {
+    apply_checkpoint(checkpoint.as_ref(), run)
+}
+fn apply_checkpoint(checkpoint: Option<&Value>, run: &mut Value) {
+    if let Some(plan) = checkpoint {
         if let Some(identity) = crate::session_projection::frozen_runtime_identity(plan) {
             run["attemptId"] = identity["attemptId"].clone();
             run["runtimeIdentity"] = identity.clone();
@@ -161,7 +169,7 @@ fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) 
     }
     if run["failureCode"] == "matter_delivery_persist_failed"
         && run["deliveryReasonCode"].is_null()
-        && let Some(plan) = run_plan_snapshot(read, scope, run)
+        && let Some(plan) = checkpoint
         && plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or(0)
@@ -176,8 +184,8 @@ fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) 
             .as_str()
             .is_none_or(|reason| reason.trim().is_empty())
     {
-        let plan = run_plan_snapshot(read, scope, run);
-        let reason = plan.as_ref().and_then(execution::run_block_reason);
+        let plan = checkpoint;
+        let reason = plan.and_then(execution::run_block_reason);
         run["blockReason"] = json!(
             reason
                 .or_else(|| run["failureCode"]
@@ -195,13 +203,13 @@ fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) 
     if matches!(
         run["hostStatus"].as_str(),
         Some("result_ready" | "verification_failed")
-    ) && let Some(plan) = run_plan_snapshot(read, scope, run)
+    ) && let Some(plan) = checkpoint
         && plan["delegationOrigin"]["followUpEpoch"]
             .as_u64()
             .unwrap_or_default()
             == run["followUpEpoch"].as_u64().unwrap_or_default()
     {
-        normalize_legacy_gate(run, &plan);
+        normalize_legacy_gate(run, plan);
         if run["verificationV2"].is_null()
             && plan["verificationV2"].is_null()
             && plan["verificationReport"].is_object()
@@ -211,54 +219,6 @@ fn project_run_host_status(read: &MatterRead<'_>, scope: &str, run: &mut Value) 
             ));
         }
     }
-}
-
-fn slice(
-    home: &Path,
-    read: Option<&MatterRead<'_>>,
-    scope: &str,
-    group: MatterGroup,
-    key: &str,
-    cursor: Option<&str>,
-    limit: u32,
-) -> Result<(Vec<Value>, Option<String>)> {
-    let cursor = Cursor::decode(cursor, scope, key)?;
-    let mut rows = match read {
-        Some(read) => read.list(
-            group,
-            cursor.as_ref().map(|c| (c.at.as_str(), c.number)),
-            limit + 1,
-        )?,
-        None => Vec::new(),
-    };
-    let has_next = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
-    let next = has_next
-        .then(|| Cursor::from_row(scope, key, rows.last()?))
-        .flatten();
-    let batch = if let Some(read) = read {
-        let ids: Vec<&str> = rows
-            .iter()
-            .filter_map(|row| row["matterId"].as_str().filter(|s| !s.is_empty()))
-            .collect();
-        if ids.is_empty() {
-            None
-        } else {
-            Some(read.list_batch_signals(&ids)?)
-        }
-    } else {
-        None
-    };
-    let items = rows
-        .iter()
-        .map(|row| {
-            let entry = row["matterId"]
-                .as_str()
-                .and_then(|id| batch.as_ref().and_then(|map| map.get(id)));
-            row_summary_with_batch(home, scope, read, row, entry)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((items, next))
 }
 
 fn identity_text(v: &Value, effort: bool) -> Option<&str> {
@@ -357,37 +317,20 @@ fn candidate_document(doc: &Value) -> std::borrow::Cow<'_, Value> {
     std::borrow::Cow::Owned(candidate)
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
 fn row_summary(
     home: &Path,
     scope: &str,
-    read: Option<&MatterRead<'_>>,
     doc: &Value,
+    entry: &peer_store::matter::MatterListBatchEntry,
+    snapshot: Option<Value>,
 ) -> Result<Value> {
-    row_summary_with_batch(home, scope, read, doc, None)
-}
-
-fn row_summary_with_batch(
-    home: &Path,
-    scope: &str,
-    read: Option<&MatterRead<'_>>,
-    doc: &Value,
-    batch: Option<&peer_store::matter::MatterListBatchEntry>,
-) -> Result<Value> {
-    let id = doc["matterId"].as_str().unwrap_or("");
-    let (run_count, mut latest_host_status) = match batch {
-        Some(entry) => (entry.run_count, entry.latest_host_status.clone()),
-        None => match read {
-            Some(read) if !id.is_empty() => read.run_summary_signal(id)?,
-            _ => (0, None),
-        },
-    };
+    let id = doc["matterId"].as_str().ok_or_else(invalid)?;
+    let (run_count, mut latest_host_status) = (entry.run_count, entry.latest_host_status.clone());
     let mut lifecycle_run = None;
     let mut projected_doc = None;
     let mut candidate_review = Value::Null;
     let mut finalization = None;
-    let latest_run_opt = if let Some(entry) = batch {
+    let latest_run_opt = {
         if matches!(
             latest_host_status.as_deref(),
             Some(
@@ -406,45 +349,21 @@ fn row_summary_with_batch(
         } else {
             None
         }
-    } else if let Some(read) = read
-        && (matches!(
-            latest_host_status.as_deref(),
-            Some(
-                "verification_failed"
-                    | "result_ready"
-                    | "accepted"
-                    | "verifying"
-                    | "blocked"
-                    | "cancelled"
-            )
-        ) || (run_count > 0 && latest_host_status.is_none())
-            || worker_wait_run(doc).is_some()
-            || doc["status"] == "delivered")
-    {
-        read.runs(id, 0, 1, false)?.into_iter().next()
-    } else {
-        None
     };
-    if let Some(read) = read
-        && let Some(mut latest_run) = latest_run_opt
-    {
+    if let Some(mut latest_run) = latest_run_opt {
         if latest_host_status.as_deref() == Some("result_ready")
             || latest_run["state"] == "blocked"
             || latest_run["hostStatus"] == "blocked"
         {
-            project_run_host_status(read, scope, &mut latest_run);
+            let plan = snapshot.and_then(|s| checkpoint_plan(s, scope, &latest_run));
+            apply_checkpoint(plan.as_ref(), &mut latest_run);
             if let Some(status) = latest_run["hostStatus"].as_str() {
                 latest_host_status = Some(status.to_owned());
             }
         }
-        candidate_review = super::candidate_review::project_review(
-            home,
-            read,
-            &candidate_document(doc),
-            &latest_run,
-            false,
-        )?;
-        finalization = super::finalization::projection(read, doc, &latest_run, home, None, false)?;
+        candidate_review =
+            super::candidate_review::review_projection(&candidate_document(doc), &latest_run)?;
+        finalization = super::finalization::projected(doc, &latest_run)?;
         if let Some(wake) = &finalization {
             let phase = match wake["kind"].as_str() {
                 Some("running") => "reviewing",
@@ -465,14 +384,7 @@ fn row_summary_with_batch(
         lifecycle_run = Some(latest_run);
     }
     let doc = projected_doc.as_ref().unwrap_or(doc);
-    let events = match batch {
-        Some(entry) => entry.open_collaboration_events.clone(),
-        None => read
-            .filter(|_| !id.is_empty())
-            .map(|read| read.open_collaboration_events(id))
-            .transpose()?
-            .unwrap_or_default(),
-    };
+    let events = &entry.open_collaboration_events;
     let runs = lifecycle_run
         .or_else(|| {
             latest_host_status
@@ -482,7 +394,7 @@ fn row_summary_with_batch(
         .into_iter()
         .collect::<Vec<_>>();
     let (lifecycle, waiting_on) =
-        peer_protocol::project_matter::derive_matter_lifecycle(doc, &runs, &events);
+        peer_protocol::project_matter::derive_matter_lifecycle(doc, &runs, events);
     let mut summary = json!({
         "matterId": doc["matterId"], "number":doc["number"], "title":doc["title"],
         "revision":doc["revision"], "briefRevision":doc["briefRevision"],
@@ -517,17 +429,10 @@ fn row_summary_with_batch(
     if candidate_review.is_object() {
         summary["candidateReview"] = candidate_review;
     }
-    if let Some(entry) = batch {
-        attach_collaboration_from_batch(entry, doc, &mut summary);
-        if let Some(gate) = &entry.open_gate {
-            summary["openGate"] = gate.clone();
-            summary["needsYou"] = true.into();
-        }
-    } else {
-        attach_collaboration(read, id, doc, &mut summary)?;
-        if let Some(read) = read {
-            decision_gate::project(read, id, &mut summary, false)?;
-        }
+    attach_collaboration_from_batch(entry, doc, &mut summary);
+    if let Some(gate) = &entry.open_gate {
+        summary["openGate"] = gate.clone();
+        summary["needsYou"] = true.into();
     }
     let awaiting_approval = runs
         .first()
@@ -539,9 +444,9 @@ fn row_summary_with_batch(
     });
     attach_presentation_with_records(
         home,
-        match batch.and_then(|entry| entry.presentation_records.as_ref()) {
+        match entry.presentation_records.as_ref() {
             Some(records) => PresentationSource::Preloaded(records),
-            None => PresentationSource::Read(read),
+            None => PresentationSource::Read(None),
         },
         id,
         doc,
@@ -755,54 +660,67 @@ impl MatterService {
         }
         let limit = page.limit.unwrap_or(25).clamp(1, 100);
         let delivered_limit = page.delivered_limit.unwrap_or(5).clamp(1, 100);
-        self.read(scope, |read| {
-            let groups = [
-                (
-                    NeedsYou,
-                    "needsYou",
-                    "needsYouCursor",
-                    &page.needs_you_cursor,
-                    limit,
-                ),
-                (Active, "active", "activeCursor", &page.active_cursor, limit),
-                (
-                    Delivered,
-                    "delivered",
-                    "deliveredCursor",
-                    &page.delivered_cursor,
-                    delivered_limit,
-                ),
-                (
-                    Cancelled,
-                    "cancelled",
-                    "cancelledCursor",
-                    &page.cancelled_cursor,
-                    limit,
-                ),
-            ];
-            let (active, cancelled) = read
-                .map(MatterRead::counts)
-                .transpose()?
-                .unwrap_or_default();
-            let mut result = json!({
-                "ok":true, "version": VERSION, "workspaceId":scope, "activeCount":active,
-                "cancelledCount":cancelled,
-            });
-            for (group, key, cursor_key, cursor, limit) in groups {
-                let (items, next) = slice(
-                    &self.home,
-                    read,
-                    scope,
-                    group,
-                    key,
-                    cursor.as_deref(),
-                    limit,
-                )?;
-                result[key] = json!(items);
-                result[cursor_key] = json!(next);
-            }
-            Ok(result)
-        })
+        let groups = [
+            (
+                NeedsYou,
+                "needsYou",
+                "needsYouCursor",
+                &page.needs_you_cursor,
+                limit,
+            ),
+            (Active, "active", "activeCursor", &page.active_cursor, limit),
+            (
+                Delivered,
+                "delivered",
+                "deliveredCursor",
+                &page.delivered_cursor,
+                delivered_limit,
+            ),
+            (
+                Cancelled,
+                "cancelled",
+                "cancelledCursor",
+                &page.cancelled_cursor,
+                limit,
+            ),
+        ];
+        let requests = groups
+            .iter()
+            .map(|(group, key, _, cursor, limit)| {
+                Ok((
+                    *group,
+                    Cursor::decode(cursor.as_deref(), scope, key)?.map(|c| (c.at, c.number)),
+                    *limit,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ((active, cancelled), pages) = self
+            .observe(
+                scope,
+                peer_store::matter::MatterQuery::list_window(requests),
+            )?
+            .unwrap_or_else(|| ((0, 0), groups.iter().map(|_| (Vec::new(), false)).collect()));
+        let mut result = json!({
+            "ok":true, "version": VERSION, "workspaceId":scope, "activeCount":active,
+            "cancelledCount":cancelled,
+        });
+        for ((_, key, cursor_key, _, _), (rows, more)) in groups.into_iter().zip(pages) {
+            let next = if more {
+                rows.last()
+                    .and_then(|(doc, _, _)| Cursor::from_row(scope, key, doc))
+            } else {
+                None
+            };
+            let items = rows
+                .into_iter()
+                .map(|(doc, entry, checkpoint)| {
+                    row_summary(&self.home, scope, &doc, &entry, checkpoint)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            result[key] = json!(items);
+            result[cursor_key] = json!(next);
+        }
+        Ok(result)
     }
 
     pub fn get(&self, scope: &str, id: &str, page: &DetailPage) -> Result<Value> {
@@ -905,8 +823,6 @@ impl MatterService {
                 read.runs(&id, 0, 1, false)?.into_iter().next()
             };
             doc["candidateReview"] = super::candidate_review::review_projection(
-                &self.home,
-                read,
                 &candidate_document(&doc),
                 latest.as_ref().unwrap_or(&Value::Null),
             )?;
@@ -1488,50 +1404,68 @@ impl MatterService {
     }
 
     pub(crate) fn turn_context(&self, scope: &str, id: &str) -> Result<Value> {
-        self.read(scope, |read| {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let doc = read.get(id)?;
-            let last_seq = read
-                .activities(id, 0, 1)?
-                .first()
-                .map(|a| a.seq)
-                .unwrap_or(0);
-            let mut runs = read.runs(id, 0, 8, false)?;
-            let provenance = peer_store::ToolProvenance::new(&self.home);
-            for run in &mut runs {
-                execution::retain_human_timeline_evidence(run);
-                project_run_host_status(read, scope, run);
-                project_worker_approval(&self.home,scope,run);
-                let checkpoint=run_plan_snapshot(read,scope,run);
-                let worker=checkpoint.as_ref().and_then(|p|p["delegationOrigin"]["workerConversationId"].as_str());
-                let verifier=checkpoint.as_ref().filter(|p|p["verificationReport"]["passed"]==true && p["delegationOrigin"]["independentVerifier"]=="passed").and_then(|p|p["delegationOrigin"]["verifierConversationId"].as_str());
-                let indexed=checkpoint.as_ref().and_then(|p|provenance.list_for_plan_record(p,None).ok()).unwrap_or_default();
-                let accepted=checkpoint.as_ref().map(review::result_evidence).unwrap_or_default();
-                run["evidenceCatalog"] = json!(indexed.iter()
-                    .filter(|row| (row["planId"].is_string() && row["planId"] == run["planId"]
-                            || row["planId"].is_null() && row["conversationId"].as_str().is_some_and(|c| Some(c)==worker || Some(c)==verifier))
-                        && row["evidenceRef"].as_str().is_some_and(|reference| accepted.iter().any(|kept| kept == reference)))
+        let (doc, last_seq, inputs, mut activities) =
+            self.require_query(scope, peer_store::matter::MatterQuery::turn_context(id))?;
+        let (mut runs, checkpoints): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
+        let provenance = peer_store::ToolProvenance::new(&self.home);
+        for (run, snapshot) in runs.iter_mut().zip(checkpoints) {
+            execution::retain_human_timeline_evidence(run);
+            let checkpoint = snapshot.and_then(|s| checkpoint_plan(s, scope, run));
+            apply_checkpoint(checkpoint.as_ref(), run);
+            project_worker_approval(&self.home, scope, run);
+
+            let worker = checkpoint
+                .as_ref()
+                .and_then(|p| p["delegationOrigin"]["workerConversationId"].as_str());
+            let verifier = checkpoint
+                .as_ref()
+                .filter(|p| {
+                    p["verificationReport"]["passed"] == true
+                        && p["delegationOrigin"]["independentVerifier"] == "passed"
+                })
+                .and_then(|p| p["delegationOrigin"]["verifierConversationId"].as_str());
+            let indexed = checkpoint
+                .as_ref()
+                .and_then(|p| provenance.list_for_plan_record(p, None).ok())
+                .unwrap_or_default();
+            let accepted = checkpoint
+                .as_ref()
+                .map(review::result_evidence)
+                .unwrap_or_default();
+            run["evidenceCatalog"] = json!(
+                indexed
+                    .iter()
+                    .filter(
+                        |row| (row["planId"].is_string() && row["planId"] == run["planId"]
+                            || row["planId"].is_null()
+                                && row["conversationId"]
+                                    .as_str()
+                                    .is_some_and(|c| Some(c) == worker || Some(c) == verifier))
+                            && row["evidenceRef"].as_str().is_some_and(|reference| accepted
+                                .iter()
+                                .any(|kept| kept == reference))
+                    )
                     .map(|row| json!({"evidenceRef":row["evidenceRef"],"toolName":row["toolName"]}))
-                    .collect::<Vec<_>>());
-            }
-            let mut activities = read.recent_activities(id, 6)?;
-            activities.reverse();
-            Ok(json!({
-                "target":safe_row(&doc), "goal":doc["goal"], "constraints":doc["constraints"],
-                "doneMeans":doc["doneMeans"], "revision":doc["revision"],
-                "briefRevision":doc["briefRevision"], "waiting":doc["waiting"],
-                "waitingOn":doc["waitingOn"],
-                "externalLinks":if activity::protected_history(&doc) {
-                    doc["externalLinks"].as_array().map(|links| links.iter().take(10).cloned().collect::<Vec<_>>()).unwrap_or_default()
-                } else { Vec::new() },
-                "activityStartSeq":last_seq, "historyWithheld":doc["historyWithheld"],
-                "reopenedAt":doc["reopenedAt"],"review":doc["review"],
-                "runs":runs,
-                "activities": activities.iter().map(|a| json!({
-                    "seq":a.seq,"kind":a.kind,"body":a.body.chars().take(500).collect::<String>(),
-                })).collect::<Vec<_>>(),
-            }))
-        })
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        activities.reverse();
+        Ok(json!({
+            "target":safe_row(&doc), "goal":doc["goal"], "constraints":doc["constraints"],
+            "doneMeans":doc["doneMeans"], "revision":doc["revision"],
+            "briefRevision":doc["briefRevision"], "waiting":doc["waiting"],
+            "waitingOn":doc["waitingOn"],
+            "externalLinks":if activity::protected_history(&doc) {
+                doc["externalLinks"].as_array().map(|links| links.iter().take(10).cloned().collect::<Vec<_>>()).unwrap_or_default()
+            } else { Vec::new() },
+            "activityStartSeq":last_seq, "historyWithheld":doc["historyWithheld"],
+            "reopenedAt":doc["reopenedAt"],"review":doc["review"],
+            "runs":runs,
+            "activities": activities.iter().map(|a| json!({
+                "seq":a.seq,"kind":a.kind,"body":a.body.chars().take(500).collect::<String>(),
+            })).collect::<Vec<_>>(),
+        }))
     }
 
     pub fn export_matter_markdown(&self, scope: &str, id: &str) -> Result<String> {
@@ -1857,28 +1791,23 @@ fn r43_matter_list_65_batched_parity_and_activity_limit() {
     eprintln!("BENCH project_matter_list_65: {list_ms:.2}ms (total={total})");
 
     // Verify single-row parity between batched list entry and direct `row_summary`.
-    service
-        .read(ws, |read| {
-            let read = read.unwrap();
-            let row = read.get(&first_id).unwrap();
-            let direct = row_summary(home, ws, Some(read), &row).unwrap();
-            let from_list = listed["needsYou"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .chain(listed["active"].as_array().unwrap().iter())
-                .find(|item| item["matterId"] == first_id)
-                .unwrap();
-            assert_eq!(from_list["matterId"], direct["matterId"]);
-            assert_eq!(from_list["status"], direct["status"]);
-            assert_eq!(from_list["lifecycleState"], direct["lifecycleState"]);
-            assert_eq!(from_list["runCount"], direct["runCount"]);
-            assert_eq!(from_list["latestSeq"], direct["latestSeq"]);
-            assert_eq!(from_list["presentation"], direct["presentation"]);
-            Ok(())
-        })
+    let (row, entry, checkpoint) = service
+        .require_query(ws, peer_store::matter::MatterQuery::summary_item(&first_id))
         .unwrap();
-
+    let direct = row_summary(home, ws, &row, &entry, checkpoint).unwrap();
+    let from_list = listed["needsYou"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(listed["active"].as_array().unwrap().iter())
+        .find(|item| item["matterId"] == first_id)
+        .unwrap();
+    assert_eq!(from_list["matterId"], direct["matterId"]);
+    assert_eq!(from_list["status"], direct["status"]);
+    assert_eq!(from_list["lifecycleState"], direct["lifecycleState"]);
+    assert_eq!(from_list["runCount"], direct["runCount"]);
+    assert_eq!(from_list["latestSeq"], direct["latestSeq"]);
+    assert_eq!(from_list["presentation"], direct["presentation"]);
     // Verify `activity_limit` genuinely caps `project.matter.get` response activities.
     let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
     for i in 1..=12u32 {

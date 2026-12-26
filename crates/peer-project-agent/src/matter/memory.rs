@@ -406,7 +406,10 @@ mod request_read_tests {
         }
         let read = service.store.query_with_memory(
             scope,
-            peer_store::matter::MatterQuery::first_page(MatterGroup::Active, 10),
+            peer_store::matter::MatterQuery::first_page(
+                peer_store::matter::MatterGroup::Active,
+                10,
+            ),
             revoke_before_second_check,
         );
         assert!(matches!(

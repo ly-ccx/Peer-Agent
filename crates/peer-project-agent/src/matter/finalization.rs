@@ -1,17 +1,7 @@
 //! Legacy wire shapes derive solely from the exact run result and indexed L anchor.
 use super::*;
 
-pub(super) fn projection(
-    _read: &MatterRead<'_>,
-    doc: &Value,
-    run: &Value,
-    _home: &Path,
-    _card: Option<&str>,
-    _read_reply: bool,
-) -> Result<Option<Value>> {
-    projected(doc, run)
-}
-fn projected(doc: &Value, run: &Value) -> Result<Option<Value>> {
+pub(super) fn projected(doc: &Value, run: &Value) -> Result<Option<Value>> {
     if !activity::protected_history(doc) || run["resultId"].is_null() {
         return Ok(None);
     }
@@ -56,7 +46,7 @@ impl MatterService {
         if !activity::protected_history(doc) {
             return Ok(());
         }
-        if let Some(state) = projection(read, doc, run, &self.home, None, true)? {
+        if let Some(state) = projected(doc, run)? {
             if state["kind"] == "exhausted" {
                 run["exhaustedWake"] = state.clone();
             }

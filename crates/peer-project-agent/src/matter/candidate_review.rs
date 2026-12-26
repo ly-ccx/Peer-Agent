@@ -110,23 +110,7 @@ fn run_phase_started_at(run: &Value) -> Option<&str> {
         })
 }
 
-pub(super) fn review_projection(
-    home: &Path,
-    tx: &MatterRead<'_>,
-    doc: &Value,
-    run: &Value,
-) -> Result<Value> {
-    project_review(home, tx, doc, run, true)
-}
-
-// List reads use the reconciled document and indexed wake, never fold a thread.
-pub(super) fn project_review(
-    home: &Path,
-    tx: &MatterRead<'_>,
-    doc: &Value,
-    run: &Value,
-    read_reply: bool,
-) -> Result<Value> {
+pub(super) fn review_projection(doc: &Value, run: &Value) -> Result<Value> {
     if doc["status"] == "delivered" {
         return Ok(json!({"phase":Phase::Delivered}));
     }
@@ -177,7 +161,7 @@ pub(super) fn project_review(
     {
         return Ok(saved_review(saved));
     }
-    if let Some(state) = super::finalization::projection(tx, doc, run, home, None, read_reply)? {
+    if let Some(state) = super::finalization::projected(doc, run)? {
         match state["kind"].as_str() {
             Some("running") => {
                 review["phase"] = json!(Phase::Reviewing);
@@ -370,106 +354,95 @@ mod tests {
         let at = "2026-12-13T10:00:00.000Z";
 
         // Verifying & Submitting prefer the explicit phase start, fall back to run.startedAt, and omit when absent.
-        service
-            .read(scope, |read| {
-                let read = read.unwrap();
-                let doc = read.get(id)?;
-                let run = json!({"sessionId":"old","state":"settled","hostStatus":"result_ready",
+        {
+            let doc = service
+                .require_query(scope, peer_store::matter::MatterQuery::get(id))
+                .unwrap();
+            let run = json!({"sessionId":"old","state":"settled","hostStatus":"result_ready",
                     "resultRevision":at,"briefRevision":doc["briefRevision"]});
-                let mut history = doc.clone();
-                history["candidateReview"] = json!({"candidate":identity(&doc,&run).unwrap(),
+            let mut history = doc.clone();
+            history["candidateReview"] = json!({"candidate":identity(&doc,&run).unwrap(),
                     "phase":"awaiting_confirmation","leadSummary":"[任务](matter:uuid) **完成**"});
-                let projected = project_review(home.path(), read, &history, &run, false)?;
-                assert_eq!(projected["leadSummary"], "任务 完成");
-                assert_eq!(
-                    history["candidateReview"]["leadSummary"],
-                    "[任务](matter:uuid) **完成**"
-                );
-                let verifying_updated = review_projection(
-                    home.path(),
-                    read,
-                    &doc,
-                    &json!({
-                        "hostStatus": "verifying",
-                        "startedAt": "2026-12-13T09:50:00.000Z",
-                        "phaseStartedAt": "2026-12-13T09:55:00.000Z",
-                    }),
-                )?;
-                assert_eq!(verifying_updated["phase"], "verifying");
-                assert_eq!(verifying_updated["startedAt"], "2026-12-13T09:55:00.000Z");
-
-                let verifying_fallback = review_projection(
-                    home.path(),
-                    read,
-                    &doc,
-                    &json!({
-                        "phase": "verifying",
-                        "updatedAt": "   ",
-                        "startedAt": "2026-12-13T09:50:00.000Z",
-                    }),
-                )?;
-                assert_eq!(verifying_fallback["phase"], "verifying");
-                assert_eq!(verifying_fallback["startedAt"], "2026-12-13T09:50:00.000Z");
-
-                let verifying_none = review_projection(
-                    home.path(),
-                    read,
-                    &doc,
-                    &json!({ "hostStatus": "verifying" }),
-                )?;
-                assert_eq!(verifying_none, json!({ "phase": "verifying" }));
-
-                let submitting_updated = review_projection(
-                    home.path(),
-                    read,
-                    &doc,
-                    &json!({
-                        "state": "running",
-                        "hostStatus": "result_ready",
-                        "startedAt": "2026-12-13T09:40:00.000Z",
-                        "phaseStartedAt": "2026-12-13T09:58:00.000Z",
-                    }),
-                )?;
-                assert_eq!(submitting_updated["phase"], "submitting");
-                assert_eq!(submitting_updated["startedAt"], "2026-12-13T09:58:00.000Z");
-
-                let submitting_fallback = review_projection(
-                    home.path(),
-                    read,
-                    &doc,
-                    &json!({
-                        "state": "running",
-                        "hostStatus": "result_ready",
-                        "startedAt": "2026-12-13T09:40:00.000Z",
-                    }),
-                )?;
-                assert_eq!(submitting_fallback["phase"], "submitting");
-                assert_eq!(submitting_fallback["startedAt"], "2026-12-13T09:40:00.000Z");
-
-                let submitting_none = review_projection(
-                    home.path(),
-                    read,
-                    &doc,
-                    &json!({ "state": "running", "hostStatus": "result_ready" }),
-                )?;
-                assert_eq!(submitting_none, json!({ "phase": "submitting" }));
-                Ok(())
-            })
+            let projected = review_projection(&history, &run).unwrap();
+            assert_eq!(projected["leadSummary"], "任务 完成");
+            assert_eq!(
+                history["candidateReview"]["leadSummary"],
+                "[任务](matter:uuid) **完成**"
+            );
+            let verifying_updated = review_projection(
+                &doc,
+                &json!({
+                    "hostStatus": "verifying",
+                    "startedAt": "2026-12-13T09:50:00.000Z",
+                    "phaseStartedAt": "2026-12-13T09:55:00.000Z",
+                }),
+            )
             .unwrap();
+            assert_eq!(verifying_updated["phase"], "verifying");
+            assert_eq!(verifying_updated["startedAt"], "2026-12-13T09:55:00.000Z");
 
-        service.read(scope,|read|{
-            let read=read.unwrap();
-            let doc=read.get(id)?;
-            let mut run=json!({"sessionId":"run-timing","state":"settled","hostStatus":"result_ready","briefRevision":1,"followUpEpoch":0,"resultRevision":"result","resultId":"result","finalizationStatus":"running","finalizationStartedAt":at});
-            let during=review_projection(home.path(),read,&doc,&run)?;
-            assert_eq!(during["phase"],"reviewing");
-            assert_eq!(during["startedAt"],at);
-            run["finalizationStatus"]=json!("pending");
-            let after=review_projection(home.path(),read,&doc,&run)?;
-            assert_eq!(after["phase"],"awaiting_review");
+            let verifying_fallback = review_projection(
+                &doc,
+                &json!({
+                    "phase": "verifying",
+                    "updatedAt": "   ",
+                    "startedAt": "2026-12-13T09:50:00.000Z",
+                }),
+            )
+            .unwrap();
+            assert_eq!(verifying_fallback["phase"], "verifying");
+            assert_eq!(verifying_fallback["startedAt"], "2026-12-13T09:50:00.000Z");
+
+            let verifying_none =
+                review_projection(&doc, &json!({ "hostStatus": "verifying" })).unwrap();
+            assert_eq!(verifying_none, json!({ "phase": "verifying" }));
+
+            let submitting_updated = review_projection(
+                &doc,
+                &json!({
+                    "state": "running",
+                    "hostStatus": "result_ready",
+                    "startedAt": "2026-12-13T09:40:00.000Z",
+                    "phaseStartedAt": "2026-12-13T09:58:00.000Z",
+                }),
+            )
+            .unwrap();
+            assert_eq!(submitting_updated["phase"], "submitting");
+            assert_eq!(submitting_updated["startedAt"], "2026-12-13T09:58:00.000Z");
+
+            let submitting_fallback = review_projection(
+                &doc,
+                &json!({
+                    "state": "running",
+                    "hostStatus": "result_ready",
+                    "startedAt": "2026-12-13T09:40:00.000Z",
+                }),
+            )
+            .unwrap();
+            assert_eq!(submitting_fallback["phase"], "submitting");
+            assert_eq!(submitting_fallback["startedAt"], "2026-12-13T09:40:00.000Z");
+
+            let submitting_none = review_projection(
+                &doc,
+                &json!({ "state": "running", "hostStatus": "result_ready" }),
+            )
+            .unwrap();
+            assert_eq!(submitting_none, json!({ "phase": "submitting" }));
+        }
+
+        {
+            let doc = service
+                .require_query(scope, peer_store::matter::MatterQuery::get(id))
+                .unwrap();
+            let mut run = json!({"sessionId":"run-timing","state":"settled","hostStatus":"result_ready","briefRevision":1,"followUpEpoch":0,"resultRevision":"result","resultId":"result","finalizationStatus":"running","finalizationStartedAt":at});
+            let during = review_projection(&doc, &run).unwrap();
+            assert_eq!(during["phase"], "reviewing");
+            assert_eq!(during["startedAt"], at);
+            run["finalizationStatus"] = json!("pending");
+            let after = review_projection(&doc, &run).unwrap();
+            assert_eq!(after["phase"], "awaiting_review");
             assert!(after["startedAt"].is_null());
-            Ok(())
-        }).unwrap();
+        }
     }
 
     #[test]
