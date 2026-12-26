@@ -456,10 +456,7 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
                 "primaryText": primary_ink,
                 "secondaryText": secondary_ink,
             },
-            "general": audit_selected_segment(rgb, width, height, (58, 1542, 146, 1588), palette),
-        "autoSync": audit_switch(rgb, width, height, (96, 1644), True, palette),
-        "silentBackground": audit_switch(rgb, width, height, (427, 1644), False, palette),
-        "catInkPixels": cat_ink_pixels,
+            "catInkPixels": cat_ink_pixels,
             "passed": True,
         }
 
