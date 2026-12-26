@@ -122,6 +122,10 @@ fn joint_desktop() {
         s.generation = 1;
         s.locale = "zh".into()
     });
+    if case.starts_with("edits") {
+        rt.block_on(edits_round(&rpc, &other, &bridge, &case));
+        return;
+    }
     if case.starts_with("old") {
         let read = edits::Read::issue(&rpc, &bridge, true, false);
         let view = rt.block_on(rpc.read_providers(read.source.connection));
@@ -724,5 +728,253 @@ fn joint_desktop() {
             }
         }
         _ => panic!("invalid case"),
+    }
+}
+
+async fn other_change(other: &PeerRpcClient, change: Change) -> String {
+    let peer_core_rpc::ConnectionState::Connected { generation, .. } = other.state() else {
+        panic!()
+    };
+    let DirectoryView::Conditional {
+        groups,
+        scope,
+        next_operation,
+        ..
+    } = other.inner().read_directory(generation).await.unwrap()
+    else {
+        panic!()
+    };
+    let g = groups.last().unwrap();
+    let target = match &change {
+        Change::RemoveRow {} => {
+            assert_eq!(g.rows[0].id, "X");
+            g.rows[0].conditions.complete.clone()
+        }
+        Change::AddModel { .. } => {
+            assert!(g.rows.is_empty());
+            g.conditions.complete.clone()
+        }
+        Change::Rename { .. } => g.conditions.rename.clone(),
+        _ => panic!(),
+    }
+    .unwrap();
+    let req = DirectoryMutation {
+        version: Version::V1,
+        scope,
+        operation: next_operation,
+        target,
+        change,
+    };
+    let res = other
+        .inner()
+        .mutate_directory(generation, &req, Default::default())
+        .await
+        .unwrap();
+    let Reply::Committed { effects } = res.outcome else {
+        panic!("B not committed")
+    };
+    if matches!(req.change, Change::RemoveRow {}) {
+        assert_eq!(effects.group_id, "X");
+        assert_eq!(effects.removed, ["X"]);
+        assert!(effects.group.as_ref().unwrap().rows.is_empty());
+    }
+    effects.added.first().cloned().unwrap_or_default()
+}
+
+// Same assertions as state_wave4/edits/tests.rs. SaveProvider enters the original
+// provider_save::save through the worker; only the private Core holds the file.
+async fn edits_round(
+    rpc: &PeerRpcClient,
+    other: &PeerRpcClient,
+    bridge: &Arc<RuntimeBridge>,
+    case: &str,
+) {
+    use crate::state_wave4::{provider_save::Writes, refresh_providers_and_catalog};
+    use edits::install_directory;
+    refresh_providers_and_catalog(rpc, bridge).await;
+    match case {
+        "editsDefault" => {
+            let command = |id: &str| AppCommand::SetDefaultProviderModel {
+                source: bridge.snapshot().edits.source,
+                provider_id: id.into(),
+                group_id: "X".into(),
+                expected: bridge.snapshot().edits.conditions[id].complete.clone(),
+            };
+            let stale = command("X");
+            other_change(other, Change::RemoveRow {}).await;
+            let y = other_change(other, Change::AddModel { model: "y".into() }).await;
+            assert!(!y.is_empty());
+            assert_ne!(y, "X");
+            // The host checks original bytes around the exact ProviderSelect and cold reads both attempts.
+            handle_wave4_worker_command(rpc, bridge, stale).await;
+            let current = bridge.snapshot();
+            assert!(current.command_error.is_some());
+            assert!(current.settings_saved.is_none());
+            assert!(
+                current
+                    .providers
+                    .iter()
+                    .any(|p| p.group_id == "N" && p.is_default)
+            );
+            assert!(
+                current
+                    .providers
+                    .iter()
+                    .flat_map(|g| &g.model_entries)
+                    .any(|m| m.id == y && m.model == "y")
+            );
+            handle_wave4_worker_command(rpc, bridge, command(&y)).await;
+            let current = bridge.snapshot();
+            assert!(
+                current.command_error.is_none(),
+                "{:?}",
+                current.command_error
+            );
+            assert_eq!(
+                current
+                    .providers
+                    .iter()
+                    .flat_map(|p| &p.model_entries)
+                    .filter(|m| m.is_default)
+                    .map(|m| &m.id)
+                    .collect::<Vec<_>>(),
+                vec![&y]
+            );
+            println!("X removed and re-added as {y}, stale rejected, fresh sole default");
+        }
+        "editsFive" => {
+            let state = bridge.snapshot();
+            let mut row = state.providers[0].clone();
+            let source = state.edits.source;
+            let mut basis = ProviderBaseline::capture(&row, state.edits.catalog.clone(), false);
+            let start = basis.clone();
+            for (op, name, url) in [
+                ("one", "B", "https://a.invalid/v1"),
+                ("two", "C", "https://a.invalid/v1"),
+                ("three", "C", "https://b.invalid/v1"),
+                ("four", "C", "https://a.invalid/v1"),
+                ("five", "A", "https://a.invalid/v1"),
+            ] {
+                row.name = name.into();
+                row.base_url = url.into();
+                let edit = ProviderSave {
+                    source,
+                    operation: op.into(),
+                    original: Some(basis.clone()),
+                };
+                bridge.update_snapshot(|s| {
+                    assert!(Writes::admit(s, &row, &edit));
+                    assert!(!Writes::admit(s, &row, &edit));
+                });
+                handle_wave4_worker_command(
+                    rpc,
+                    bridge,
+                    AppCommand::SaveProvider(Box::new(row.clone()), edit),
+                )
+                .await;
+                let current = bridge.snapshot();
+                let (ack, result) = &current.edits.providers.results[&row.id];
+                assert_eq!(op, ack);
+                let Outcome::Confirmed(next) = result else {
+                    panic!("unconfirmed {op}")
+                };
+                assert_eq!((&next.name, &next.url), (&row.name, &row.base_url));
+                assert_eq!(next.patch(&row), None);
+                basis = next.as_ref().clone();
+            }
+            other_change(
+                other,
+                Change::Rename {
+                    name: "Another".into(),
+                },
+            )
+            .await;
+            refresh_providers_and_catalog(rpc, bridge).await;
+            row.name = "Keep draft".into();
+            let edit = ProviderSave {
+                source,
+                operation: "old".into(),
+                original: Some(basis),
+            };
+            bridge.update_snapshot(|s| assert!(Writes::admit(s, &row, &edit)));
+            handle_wave4_worker_command(
+                rpc,
+                bridge,
+                AppCommand::SaveProvider(Box::new(row.clone()), edit.clone()),
+            )
+            .await;
+            assert_eq!(
+                bridge.snapshot().edits.providers.results[&row.id].1,
+                Outcome::Rejected
+            );
+            assert_eq!(bridge.snapshot().providers[0].name, "Another");
+            bridge.update_snapshot(|s| {
+                assert!(Writes::admit(s, &row, &edit));
+                Writes::finish(s, Outcome::Unknown);
+                assert!(!Writes::admit(s, &row, &edit));
+            });
+            refresh_providers_and_catalog(other, bridge).await;
+            handle_wave4_worker_command(
+                rpc,
+                bridge,
+                AppCommand::SaveProvider(Box::new(row.clone()), edit.clone()),
+            )
+            .await;
+            bridge.update_snapshot(|s| assert!(!Writes::admit(s, &row, &edit)));
+            assert!(bridge.snapshot().edits.providers.results.is_empty());
+            assert_eq!(bridge.snapshot().providers[0].name, "Another");
+            assert_eq!(start.name, "A");
+            assert_eq!(row.name, "Keep draft");
+            println!(
+                "five confirmations, Another, rejected, Unknown blocked, switched, draft={}",
+                row.name
+            );
+        }
+        "editsPending" => {
+            let state = bridge.snapshot();
+            let mut row = state.providers[0].clone();
+            let edit = ProviderSave {
+                source: state.edits.source,
+                operation: "stale".into(),
+                original: Some(ProviderBaseline::capture(
+                    &row,
+                    state.edits.catalog.clone(),
+                    false,
+                )),
+            };
+            row.name = "B".into();
+            bridge.update_snapshot(|s| assert!(Writes::admit(s, &row, &edit)));
+            let request = handle_wave4_worker_command(
+                rpc,
+                bridge,
+                AppCommand::SaveProvider(Box::new(row.clone()), edit.clone()),
+            );
+            tokio::pin!(request);
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            // The pinned future owns the directory lane until the test resumes it.
+            // Send a read barrier directly on the same connection, outside that lane.
+            let _ = rpc
+                .inner()
+                .read_directory(edit.source.connection)
+                .await
+                .unwrap();
+            bridge.update_snapshot(|s| install_directory(s, None));
+            assert!(bridge.snapshot().providers.is_empty());
+            assert_eq!(
+                bridge.snapshot().edits.providers.results[&row.id].1,
+                Outcome::Unknown
+            );
+            bridge.update_snapshot(|s| s.connected = false);
+            request.await;
+            assert!(bridge.snapshot().edits.providers.results.is_empty());
+            assert!(bridge.snapshot().settings_saved.is_none());
+            assert!(bridge.snapshot().providers.is_empty());
+            println!("pending once, read barrier, unknown, disconnected, no stale publication");
+        }
+        _ => panic!(),
     }
 }

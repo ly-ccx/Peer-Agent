@@ -302,3 +302,65 @@ async fn provider_disconnect_and_revocation_invalidate_pending_before_late_reply
     assert!(bridge.snapshot().settings_saved.is_none());
     assert!(bridge.snapshot().providers.is_empty());
 }
+
+// Old-client preconditions from all three original regressions must remain
+// rejected even with a well-formed request and an existing selection stamp.
+#[tokio::test]
+async fn original_edits_legacy_changes_have_no_implicit_write_authority() {
+    use peer_core_rpc::{LocalCoreError, LocalCoreEvent};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("llm-providers.json");
+    let rpc = connect(home.path()).await;
+    let mut events = rpc.subscribe_events().with_state_changes(false);
+    let add = || {
+        rpc.llm_provider_add(json!({"channelId":"openai-compatible","provider":"openai","authMethod":"api_key","name":"A","baseUrl":"https://a.invalid/v1","model":"m"}))
+    };
+    let denied = |e: LocalCoreError| {
+        assert!(
+            matches!(e,LocalCoreError::Rpc(ref x) if x.code==-32600 && x.message=="CONDITIONAL_EDIT_REQUIRED"),
+            "{e:?}"
+        );
+    };
+    for _ in 0..2 {
+        denied(add().await.unwrap_err());
+        assert!(!path.exists());
+    }
+    let config = json!({"version":2,
+        "channels":(["N","X"].map(|k|json!({"id":k,"provider":"openai","channelId":"openai-compatible","name":k,"baseUrl":"https://example.invalid/v1","authMethod":"api_key"}))),
+        "models":[{"id":"N","groupId":"N","model":"n","isDefault":true,"enabled":true},
+        {"id":"X","groupId":"X","model":"x","isDefault":false,"enabled":true}]});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let original = || {
+        (
+            std::fs::read(&path).unwrap(),
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+        )
+    };
+    let before = original();
+    let read = directory(&rpc).await.unwrap();
+    assert!(read.catalog.is_none());
+    denied(rpc.llm_provider_remove("X").await.unwrap_err());
+    assert_eq!(before, original());
+    denied(
+        rpc.llm_provider_add_model("X", json!({"model":"y"}))
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(before, original());
+    std::fs::write(&path,json!({"version":2,"channels":[{"id":"g","name":"A","channelId":"openai-compatible","provider":"openai","authMethod":"api_key","baseUrl":"https://a.invalid/v1"}],"models":[{"id":"m","groupId":"g","model":"m","isDefault":true,"enabled":true}]}).to_string()).unwrap();
+    let before = original();
+    let read = directory(&rpc).await.unwrap();
+    denied(rpc.checked_request::<peer_contract::registry::ProviderApply>(json!({
+        "selection":{"id":"m","groupId":"g","expected":read.selection.conditions["m"].rename},"name":"Another"
+    })).await.unwrap_err());
+    assert_eq!(before, original());
+    assert!(directory(&rpc).await.unwrap().catalog.is_none());
+    while let Ok(e) = events.try_recv() {
+        assert!(
+            !matches!(e, LocalCoreEvent::Notification{method,..} if method==peer_contract::registry::LLM_PROVIDERS_CHANGED)
+        );
+    }
+    println!(
+        "default legacy add*2 remove add_model applyChanges denied, missing root intact, existing bytes + mtime unchanged, notifications=0"
+    );
+}

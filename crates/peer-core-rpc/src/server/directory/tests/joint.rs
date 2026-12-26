@@ -97,6 +97,9 @@ async fn relay(
     let mut log = String::new();
     let mut reads = 0;
     let mut selections = 0;
+    let mut selecting = None;
+    let mut selected = 0;
+
     loop {
         tokio::select! {
             req=from_nsh.next_line()=>{
@@ -129,6 +132,10 @@ async fn relay(
                     to_nsh.write_all(format!("{stub}\n").as_bytes()).await.unwrap();
                     continue;
                 }
+                if case=="editsDefault" && v["method"]==peer_contract::registry::PROVIDER_SELECT {
+                    let path=engine.config.data_home.join("llm-providers.json");
+                    assert!(selecting.replace((v["id"].clone(),fs::read(&path).unwrap(),cold(&engine))).is_none());
+                }
                 if v["method"]==MUTATE_DIRECTORY{
                     calls+=1;
                     if case=="revoke"{control.revoked.store(true,Ordering::SeqCst);}
@@ -160,6 +167,25 @@ async fn relay(
                     to_nsh.write_all(format!("{altered}\n").as_bytes()).await.unwrap();
                     continue;
                 }
+                if selecting.as_ref().is_some_and(|(id,_,_)|id==&v["id"]) {
+                    let (_,bytes,snapshot)=selecting.take().unwrap();
+                    selected+=1;
+                    let path=engine.config.data_home.join("llm-providers.json");
+                    let after=cold(&engine);
+                    let raw=fs::read(path).unwrap();
+                    if selected==1{
+                        assert!(v.get("error").is_some(),"{v}");
+                        assert_eq!(bytes,raw);
+                        assert_eq!(snapshot,after);
+                        assert_eq!(fs::read(dest.join("B-2.json")).unwrap(),raw);
+                    }else{
+                        assert_eq!(selected,2);
+                        assert!(v["result"].is_array());
+                        assert_ne!(bytes,raw);
+                    }
+                    println!("select={selected} error={} changed={}",v["error"]["code"],bytes!=raw);
+                    record(&engine,dest,&format!("select-{selected}"));
+                }
                 if pending.as_ref().is_some_and(|(id,_)|id==&v["id"]){
                     let (_,before)=pending.take().unwrap();
                     let after=cold(&engine);
@@ -189,6 +215,24 @@ async fn relay(
     );
     assert_eq!(responses, calls);
     println!("client={name} readDirectory={reads} readForEdit={selections}");
+    if case.starts_with("edits") {
+        let expected = match (case, name) {
+            ("editsDefault", "A") => (0, 0, 2, 3),
+            ("editsDefault", "B") => (2, 2, 0, 3),
+            ("editsFive", "A") => (6, 5, 0, 6),
+            ("editsFive", "B") => (1, 1, 0, 6),
+            ("editsPending", "A") => (1, 1, 0, 1),
+            ("editsPending", "B") => (0, 0, 0, 1),
+            _ => panic!(),
+        };
+        assert_eq!((calls, writes, selected, events), expected);
+        if case == "editsFive" && name == "A" {
+            assert_eq!(
+                fs::read(dest.join("B-1.json")).unwrap(),
+                fs::read(dest.join("A-6.json")).unwrap()
+            );
+        }
+    }
     if case.starts_with("no") && name == "A" {
         assert_eq!(
             (reads, selections),
@@ -259,6 +303,14 @@ async fn joint_host() {
     if matches!(case.as_str(), "empty" | "first") {
         doc["models"].as_array_mut().unwrap().remove(0);
     }
+    if case == "editsDefault" {
+        doc = json!({"version":2,
+        "channels":(["N","X"].map(|k|json!({"id":k,"provider":"openai","channelId":"openai-compatible","name":k,"baseUrl":"https://example.invalid/v1","authMethod":"api_key"}))),
+        "models":[{"id":"N","groupId":"N","model":"n","isDefault":true,"enabled":true},
+        {"id":"X","groupId":"X","model":"x","isDefault":false,"enabled":true}]});
+    } else if case.starts_with("edits") {
+        doc = json!({"version":2,"channels":[{"id":"g","name":"A","channelId":"openai-compatible","provider":"openai","authMethod":"api_key","baseUrl":"https://a.invalid/v1"}],"models":[{"id":"m","groupId":"g","model":"m","isDefault":true,"enabled":true}]});
+    }
     let (owner, control) = owner(&doc);
     let root = owner.isolation.home().to_owned();
     let config = CoreServerConfig::new("test", root.clone());
@@ -314,6 +366,25 @@ async fn joint_host() {
         engine.llm.pending_oauth(),
         control.occupied.load(Ordering::SeqCst)
     );
+    if case == "editsPending" {
+        assert_eq!(after["channels"][0]["name"], "B");
+    }
+    if case == "editsFive" {
+        assert_eq!(after["channels"][0]["name"], "Another");
+        assert_eq!(after["channels"][0]["baseUrl"], "https://a.invalid/v1");
+    }
+    if case == "editsDefault" {
+        let defaults: Vec<_> = after["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["isDefault"] == true)
+            .collect();
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0]["groupId"], "X");
+        assert_eq!(defaults[0]["model"], "y");
+        assert_ne!(defaults[0]["id"], "X");
+    }
     if case.starts_with("copy") {
         assert_eq!(
             after["models"].as_array().unwrap().len(),
