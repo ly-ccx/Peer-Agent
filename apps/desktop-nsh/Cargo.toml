@@ -41,7 +41,11 @@ windows-registry = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "=0.11.0", default-features = false, features = ["svg", "editor", "math", "term", "updater", "webview"] }
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libproc = "=0.14.11"
+
 [dev-dependencies]
+tokio = { version = "=1.48.0", features = ["test-util"] }
 peer-project-agent = { path = "../../crates/peer-project-agent" }
 peer-store = { path = "../../crates/peer-store", features = ["test-fixtures"] }
 nsh-engine = { version = "=0.11.0", default-features = false }

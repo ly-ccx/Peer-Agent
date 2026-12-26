@@ -338,20 +338,29 @@ async fn tray_three_state_arbitration_zero_idle_timers_and_reduce_motion() {
     assert_eq!(ctrl.spawned_timer_tasks(), 0);
 
     // 1. Idle -> Working: starts 4-frame loop.
-    let frames_seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let started = Instant::now();
+    let frames_seen = Arc::new(Mutex::new(Vec::new()));
     let frames_cb = Arc::clone(&frames_seen);
     let mode = ctrl.apply_activity_with_tokio_driver(0, 2, false, false, move |idx, _| {
         if let Ok(mut guard) = frames_cb.lock() {
-            guard.push(idx);
+            guard.push((idx, started.elapsed()));
         }
     });
     assert_eq!(mode, TrayIconMode::Working);
+    let scheduled = started.elapsed();
+    tokio::task::yield_now().await;
+    let first_turn = started.elapsed();
     assert_eq!(ctrl.active_tray_timers(), 1);
-    tokio::time::sleep(Duration::from_millis(160)).await;
+    let window = Duration::from_millis(160);
+    tokio::time::sleep_until(tokio::time::Instant::from_std(started + window)).await;
     {
         let seen = frames_seen.lock().expect("lock frames");
+        eprintln!(
+            "tray scheduled={scheduled:?} first_turn={first_turn:?} elapsed={:?} frames={seen:?}",
+            started.elapsed()
+        );
         assert!(
-            seen.len() >= 3,
+            seen.len() >= 3 && seen[2].1 <= window,
             "expected >=3 working animation frames, got {:?}",
             *seen
         );
@@ -464,16 +473,53 @@ async fn tray_popover_lazy_creation_cancel_on_reopen_and_auto_unmount() {
 // 3. Isolated 10-Second Idle Soak & `< 0.1%` CPU Benchmark
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[cfg(target_os = "macos")]
-fn sample_pid_cpu_seconds(pid: u32) -> Option<f64> {
-    let out = Command::new("/bin/ps")
-        .args(["-p", &pid.to_string(), "-o", "time="])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+#[tokio::test(start_paused = true)]
+async fn tray_clock_and_pending_unload_before_idle() {
+    let ctrl = TrayController::new(Duration::from_millis(25));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ctrl.apply_activity_with_tokio_driver(0, 1, false, false, move |frame, _| {
+        tx.send(frame).unwrap()
+    });
+    tokio::task::yield_now().await;
+    for expected in [1, 2, 3, 0] {
+        tokio::time::advance(Duration::from_millis(26)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(rx.try_recv(), Ok(expected));
     }
-    parse_ps_cputime(String::from_utf8_lossy(&out.stdout).trim())
+    ctrl.stop();
+    let popover = TrayPopoverLifecycle::new(Duration::from_millis(30));
+    popover.open(None);
+    popover.hide_and_schedule_unload(|| panic!("cancelled generation unmounted"));
+    assert_eq!(popover.active_unload_tasks(), 1);
+    popover.open(None);
+    popover.hide_and_schedule_unload(|| {});
+    tokio::task::yield_now().await;
+    assert_eq!(popover.active_unload_tasks(), 1);
+    assert!(popover.popover_view_mounted());
+    tokio::time::advance(Duration::from_millis(31)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(popover.unmount_count(), 1);
+    assert_eq!(popover.active_unload_tasks(), 0);
+    assert_eq!(popover.active_unload_timers(), 0);
+    assert_eq!(ctrl.spawned_timer_tasks(), 0);
+    assert_eq!(ctrl.frame_ticks(), 4);
+}
+
+#[cfg(target_os = "macos")]
+fn sample_pid_cpu_seconds(pid: u32) -> Result<f64, String> {
+    use libproc::libproc::pid_rusage::{RUsageInfoV0, pidrusage};
+    let r = pidrusage::<RUsageInfoV0>(pid.try_into().expect("child pid"))
+        .map_err(|reason| format!("proc_pid_rusage failed for idle child: {reason}"))?;
+    eprintln!(
+        "child cpu ns user={} system={}",
+        r.ri_user_time, r.ri_system_time
+    );
+    Ok(Duration::from_nanos(
+        r.ri_user_time
+            .checked_add(r.ri_system_time)
+            .ok_or("CPU counter overflow")?,
+    )
+    .as_secs_f64())
 }
 
 #[cfg(target_os = "linux")]
@@ -512,28 +558,47 @@ fn sample_pid_cpu_seconds(pid: u32) -> Option<f64> {
         .and_then(|s| s.replace(',', ".").parse::<f64>().ok())
 }
 
-#[cfg(target_os = "macos")]
-fn parse_ps_cputime(raw: &str) -> Option<f64> {
-    let parts: Vec<&str> = raw.split(':').collect();
-    match parts.as_slice() {
-        [mm, ss] => {
-            let m: f64 = mm.trim().parse().ok()?;
-            let s: f64 = ss.trim().parse().ok()?;
-            Some(m * 60.0 + s)
+struct IdleChild(std::process::Child);
+
+impl IdleChild {
+    fn sample(&mut self) -> f64 {
+        assert!(
+            self.0.try_wait().expect("check idle child").is_none(),
+            "idle child exited before CPU sample"
+        );
+        #[cfg(target_os = "macos")]
+        let seconds = sample_pid_cpu_seconds(self.0.id()).expect("idle child CPU sampling error");
+        #[cfg(not(target_os = "macos"))]
+        let seconds = sample_pid_cpu_seconds(self.0.id()).expect("missing idle child CPU sample");
+        assert!(seconds.is_finite() && seconds >= 0.0, "invalid CPU sample");
+        seconds
+    }
+}
+
+impl Drop for IdleChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        [hh, mm, ss] => {
-            let h: f64 = hh.trim().parse().ok()?;
-            let m: f64 = mm.trim().parse().ok()?;
-            let s: f64 = ss.trim().parse().ok()?;
-            Some(h * 3600.0 + m * 60.0 + s)
-        }
-        _ => None,
     }
 }
 
 #[tokio::test]
 async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
     if std::env::var_os("PEER_WAVE5_IDLE_SOAK_CHILD").is_some() {
+        // Calibrate against this exact child before starting any idle timers.
+        println!("CPU_CALIBRATION");
+        std::io::stdout().flush().unwrap();
+        let mut start = [0];
+        std::io::stdin().read_exact(&mut start).unwrap();
+        assert_eq!(start, [1]);
+        let busy = Instant::now();
+        while busy.elapsed() < Duration::from_millis(120) {
+            std::hint::spin_loop();
+        }
+        println!("CPU_CALIBRATED");
+        std::io::stdout().flush().unwrap();
         // Isolated child process: warm Working -> Idle + Popover Open -> Hide -> Unmount,
         // then stay genuinely idle for 10.6 seconds with zero background polling.
         let tray = TrayController::new(Duration::from_millis(20));
@@ -543,8 +608,12 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
 
         let popover = TrayPopoverLifecycle::new(Duration::from_millis(30));
         popover.open(None);
-        popover.hide_and_schedule_unload(|| {});
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let unloaded = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&unloaded);
+        popover.hide_and_schedule_unload(move || signal.notify_one());
+        tokio::time::timeout(Duration::from_secs(2), unloaded.notified())
+            .await
+            .expect("popover did not unmount before READY");
 
         let sched = HourlyCheckScheduler::new(true, Duration::from_secs(3600));
         assert!(sched.is_enabled());
@@ -560,7 +629,7 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
         std::thread::spawn(move || {
             let mut buf = [0u8; 1];
-            let _ = std::io::stdin().read(&mut buf);
+            assert_eq!(std::io::stdin().read(&mut buf).unwrap(), 0, "expected EOF");
             let _ = eof_tx.send(());
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -568,7 +637,7 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         let ticks_before = tray.frame_ticks();
         println!("IDLE_SOAK_READY");
         let _ = std::io::stdout().flush();
-        let _ = eof_rx.await;
+        eof_rx.await.expect("stdin waiter exited without EOF");
 
         let active_tray_timers = tray.active_tray_timers();
         let spurious_ticks = tray.spurious_ticks() + (tray.frame_ticks() - ticks_before);
@@ -586,7 +655,7 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
     // Parent: spawn this exact test in an isolated child process so sibling parallel tests
     // never contaminate the child's OS-measured CPU time.
     let exe = std::env::current_exe().expect("current test binary path");
-    let mut child = Command::new(exe)
+    let child = Command::new(exe)
         .args([
             "--exact",
             "idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark",
@@ -599,14 +668,27 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         .spawn()
         .expect("spawn isolated 10s idle soak child");
 
-    let child_pid = child.id();
-    let child_stdin = child.stdin.take().expect("take child stdin");
-    let stdout = child.stdout.take().expect("take child stdout");
+    let mut child = IdleChild(child);
+    let mut child_stdin = child.0.stdin.take().expect("take child stdin");
+    let stdout = child.0.stdout.take().expect("take child stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
+    let mut calibration = None;
+    let mut calibrated = false;
     let mut saw_ready = false;
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
-        if line.contains("IDLE_SOAK_READY") {
+        if line.contains("CPU_CALIBRATION") {
+            calibration = Some(child.sample());
+            child_stdin.write_all(&[1]).unwrap();
+        } else if line.contains("CPU_CALIBRATED") {
+            let delta = child.sample() - calibration.take().expect("calibration start");
+            assert!(
+                delta > 0.0,
+                "child CPU did not increase under load: {delta}"
+            );
+            calibrated = true;
+        } else if line.contains("IDLE_SOAK_READY") {
+            assert!(calibrated, "missing nonzero load control");
             saw_ready = true;
             break;
         }
@@ -617,27 +699,31 @@ async fn idle_ten_second_zero_timer_and_sub_0_1_percent_cpu_benchmark() {
         "isolated idle soak child must signal IDLE_SOAK_READY"
     );
 
-    let cpu_before = sample_pid_cpu_seconds(child_pid).expect("sample child CPU before 10s idle");
+    let cpu_before = child.sample();
     let wall_start = Instant::now();
     tokio::time::sleep(Duration::from_secs(10)).await;
-    let cpu_after = sample_pid_cpu_seconds(child_pid).expect("sample child CPU after 10s idle");
     let wall_secs = wall_start.elapsed().as_secs_f64();
+    let cpu_after = child.sample();
     // Release child stdin EOF only after both CPU samples succeed.
     drop(child_stdin);
 
     let mut rest = String::new();
-    while reader.read_line(&mut rest).unwrap_or(0) > 0 {}
-    let status = child.wait().expect("wait idle soak child");
+    reader.read_to_string(&mut rest).unwrap();
+    let status = child.0.wait().expect("wait idle soak child");
     assert!(
         status.success(),
         "isolated idle soak child exited with {status}"
     );
     assert!(
-        rest.contains("active_tray_timers=0") && rest.contains("spurious_ticks=0"),
+        rest.contains("active_unload_timers=0")
+            && rest.contains("active_tray_timers=0")
+            && rest.contains("spurious_ticks=0"),
         "child must report 0 timers and 0 spurious ticks, got: {rest}"
     );
 
-    let cpu_delta_secs = (cpu_after - cpu_before).max(0.0);
+    assert!(wall_secs >= 10.0, "idle window too short");
+    assert!(cpu_after >= cpu_before, "CPU counter regressed");
+    let cpu_delta_secs = cpu_after - cpu_before;
     let idle_cpu_percent = (cpu_delta_secs / wall_secs) * 100.0;
     println!(
         "[Wave5 10s Idle Benchmark] wall_secs={wall_secs:.2} cpu_delta_secs={cpu_delta_secs:.4} idle_cpu_percent={idle_cpu_percent:.4}% active_tray_timers=0 spurious_ticks=0"
