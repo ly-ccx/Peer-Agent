@@ -160,6 +160,7 @@ export class Project {
       surface: 'desktop', inputId, text, ...params,
     });
     const history = await this.bot('readConversation', {conversationId:this.conversationId, latest:true});
+    assert.ok(Array.isArray(history.messages), JSON.stringify([history.code, history.error, history.message]));
     const anchor = history.messages.find(row => row.inputId === inputId)?.id;
     assert.ok(anchor, JSON.stringify(Object.keys(input)));
     (this.inputs ??= new Map()).set(anchor, inputId);

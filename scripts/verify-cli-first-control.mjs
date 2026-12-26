@@ -55,7 +55,7 @@ async function checkThin({names,bytes,rpc}) {
   return {names,bytes,denied};
 }
 
-async function fixture(trace, binary) {
+async function fixture(trace, binary, queue = false) {
   const record = row => appendFileSync(trace,JSON.stringify(row)+'\n');
   if(process.argv.includes('--version')) {
     assert.ok(!process.env.PEER_CONTROL_MCP_TOKEN && !process.env.PEER_CLI_BIN);
@@ -72,7 +72,7 @@ async function fixture(trace, binary) {
       const {id,method,params:p} = JSON.parse(line);
       if(id==null)continue;
       const reply = result => emit({jsonrpc:'2.0',id,result});
-      if(method==='initialize') reply({protocolVersion:1,agentInfo:{name:'gate',version:'2.6.7'},agentCapabilities:{loadSession:true,mcpCapabilities:{http:true}}});
+      if(method==='initialize') reply({protocolVersion:1,agentInfo:{name:'gate',version:'2.6.7'},agentCapabilities:{...(queue && {promptCapabilities:{image:true}}),loadSession:true,mcpCapabilities:{http:true}}});
       else if(['session/new','session/resume','session/load'].includes(method)){
         session=p.sessionId??randomUUID();
         servers=p.mcpServers;
@@ -91,6 +91,21 @@ async function fixture(trace, binary) {
         reply(catalog());
       } else if(method==='session/prompt'){
         const text=p.prompt.map(part=>part.text).join('\n');
+        if (queue) {
+          const tag = text.match(/\[queue:[A-Z]+\]/g)?.at(-1);
+          record({tag, parts:p.prompt.map(part=>part.type)});
+          if (tag === '[queue:STOP]') await sleep(30_000);
+          if (tag === '[queue:A]' || tag === '[queue:FAIL]') await sleep(2200);
+          if (tag === '[queue:FAIL]') process.exit(12);
+          emit({jsonrpc:'2.0',method:'session/update',params:{sessionId:session,update:{
+            sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Local fixture reply.'},
+          }}});
+          const usage = tag === '[queue:B]'
+            ? {inputTokens:107064, outputTokens:19370, cachedReadTokens:1393130}
+            : {inputTokens:30, outputTokens:5, cachedReadTokens:10};
+          reply({stopReason:'end_turn', usage});
+          continue;
+        }
         let answer='Local fixture finished.';
         if(control && text.includes('[gate:thin]')){
           assert.equal(servers.length,1);
@@ -460,7 +475,8 @@ async function main(){
     await deletion(binary,box,env);
   }finally{rmSync(box,{recursive:true,force:true});}
 }
-if(process.argv[2]==='--fixture')await fixture(process.argv[3],process.argv[4]);
+if(process.argv[2]==='--queue-fixture')await fixture(process.argv[3],process.argv[4],true);
+else if(process.argv[2]==='--fixture')await fixture(process.argv[3],process.argv[4]);
 else if(process.argv[2]==='--native'){
   const [trace,engine,...args]=process.argv.slice(3);
   if(args[0]==='--version')console.log(engine==='claude'?'2.1.354 (Claude Code)':'codex-cli 0.179.0');
