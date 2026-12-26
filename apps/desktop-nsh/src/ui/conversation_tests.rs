@@ -1664,6 +1664,165 @@ fn local_settings_core(home: &std::path::Path) -> crate::rpc::PeerRpcClient {
     .unwrap()
 }
 
+fn assert_probe_row(
+    app: &mut Headless,
+    b: &RuntimeBridge,
+    row: &peer_contract::responses::Provider,
+) {
+    let snap = b.snapshot();
+    let entry = snap
+        .providers
+        .iter()
+        .find(|p| Some(&p.group_id) == row.group_id.as_ref())
+        .unwrap()
+        .model_entries
+        .iter()
+        .find(|e| e.id == row.id)
+        .unwrap();
+    assert_eq!(snap.model_feedback[&row.id]["ok"], false);
+    assert_eq!(entry.model, row.model.as_deref().unwrap());
+    assert_eq!(entry.context_window, row.context_window);
+    assert_eq!(
+        entry.supports_reasoning,
+        row.supports_reasoning == Some(true)
+    );
+    assert_eq!(entry.supports_vision, row.supports_vision == Some(true));
+    let mut parts = vec!["连接失败，请检查密钥和地址", row.model.as_deref().unwrap()];
+    if let Some(size) = row.context_window {
+        assert_eq!(size, 1_000_000);
+        parts.push("1M 上下文");
+    }
+    if row.supports_reasoning == Some(true) {
+        parts.push("深度推理");
+    }
+    if row.supports_vision == Some(true) {
+        parts.push("视觉理解");
+    }
+    let exact = parts.join(" · ");
+    app.wait_for(&exact).unwrap();
+    let texts = app.screen().texts();
+    assert_eq!(
+        texts.iter().filter(|line| **line == exact).count(),
+        1,
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn r19_capability_lines_follow_each_groups_snapshot() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount(
+        json!({"messages":[{"id":"settings","role":"user","content":"设置"}]}),
+        1280.,
+    );
+    for (i, patch) in [
+        json!({}),
+        json!({"supportsReasoning":false,"supportsVision":false}),
+        json!({"supportsReasoning":true}),
+        json!({"supportsVision":true}),
+        json!({"contextWindow":1000000,"supportsVision":true,"supportsReasoning":true}),
+        json!({}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = json!({"id":"model-2","groupId":"grp-test","name":"Fixture","model":"minimax-m4","modelLabel":"MiniMax M4","enabled":true,"isDefault":true,"channelId":"openai-compatible","provider":"openai","reasoningEffortLevels":["high"]});
+        row.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        let rows: Vec<peer_contract::responses::Provider> =
+            serde_json::from_value(json!([row])).unwrap();
+        b.update_snapshot(|s| {
+            s.providers = crate::rpc::decode_providers_list(&rows);
+            s.model_feedback
+                .insert("model-2".into(), json!({"ok":false}));
+        });
+        if i == 0 {
+            b.send_ui_command(crate::state::AppCommand::OpenSettingsSection(
+                crate::rpc::SettingsSection::Providers,
+            ));
+        }
+        app.settle();
+        assert_probe_row(&mut app, &b, &rows[0]);
+    }
+}
+
+#[test]
+fn r19_live_backfill_notification_rereads_current_provider_set() {
+    if std::env::var_os("PEER_CORE_BINARY_PATH").is_none() {
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    std::fs::create_dir(&cache).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(cache.join("models-dev-registry.json"),json!({"schemaVersion":1,"fetchedAt":now,"data":{"openai":{"models":{"r19-local":{"id":"r19-local","reasoning":true,"modalities":{"input":["text","image"]},"limit":{"context":1000000}}}}}}).to_string()).unwrap();
+    std::fs::write(dir.path().join("llm-providers.json"),json!({"version":2,
+        "channels":[{"id":"grp-test","groupId":"grp-test","name":"Fixture","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","baseUrl":"http://127.0.0.1:1/v1","createdAt":"2026-11-10T08:00:00.000Z"}],
+        "models":[{"id":"original","model":"r19-local","modelLabel":"Fixture","groupId":"grp-test","enabled":true,"isDefault":true,"createdAt":"2026-11-10T08:00:00.000Z"}]}).to_string()).unwrap();
+    rt.block_on(check_backfill_event(dir.path()));
+}
+
+async fn check_backfill_event(home: &std::path::Path) {
+    use peer_core_rpc::LocalCoreEvent;
+    let rpc = local_settings_core(home);
+    let b = RuntimeBridge::new_isolated();
+    let mut events = rpc.subscribe_events();
+    let before = rpc.llm_providers_groups().await.unwrap();
+    assert_eq!(before[0].supports_reasoning, None);
+    b.update_snapshot(|s| s.providers = crate::rpc::decode_providers_list(&before));
+    // Control the instant of the real Core backfill. No timer or online directory
+    // determines which side of the metadata transition this assertion sees.
+    let receipt = rpc
+        .inner()
+        .request("classic.llm.pricing.backfill", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(receipt["updated"], 1);
+    let (method, params) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let LocalCoreEvent::Notification { method, params } = events.recv().await.unwrap()
+                && method == peer_contract::registry::LLM_PROVIDERS_CHANGED
+                && params["reason"] == "pricing_backfill"
+            {
+                break (method, params);
+            }
+        }
+    })
+    .await
+    .expect("missing real backfill event");
+    assert!(!b.snapshot().providers[0].model_entries[0].supports_reasoning);
+    crate::state::dispatch_test_notification(&rpc, &b, &method, params.clone())
+        .await
+        .unwrap();
+    let snap = b.snapshot();
+    let updated = &snap.providers[0].model_entries[0];
+    assert_eq!(updated.id, "original");
+    assert_eq!(updated.context_window, Some(1_000_000));
+    assert!(updated.supports_reasoning && updated.supports_vision);
+    // Delay the same notification across deletion and replacement. The
+    // consumer must re-read current groups, never restore the old payload.
+    rpc.llm_provider_add_model("grp-test", json!({"model":"r19-other"}))
+        .await
+        .unwrap();
+    rpc.llm_provider_remove("original").await.unwrap();
+    crate::state::dispatch_test_notification(&rpc, &b, &method, params)
+        .await
+        .unwrap();
+    let snap = b.snapshot();
+    let rows = &snap.providers[0].model_entries;
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0].id, "original");
+    assert_eq!(rows[0].model, "r19-other");
+    assert!(!rows[0].supports_reasoning);
+    rpc.shutdown(true).await.unwrap();
+}
+
 #[test]
 fn r19_real_model_actions() {
     use crate::{
@@ -1678,7 +1837,15 @@ fn r19_real_model_actions() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("llm-providers.json");
-    let models=["deepseek-chat","qwen4-max","minimax-m4"].into_iter().enumerate().map(|(i,slug)|json!({"id":format!("model-{i}"),"model":slug,"modelLabel":(["DeepSeek","Qwen4 Max","MiniMax M4"][i]),"groupId":"grp-test","enabled":true,"isDefault":i==0,"createdAt":"2026-11-10T08:00:00.000Z"})).collect::<Vec<_>>();
+    let models=["deepseek-chat","qwen4-max","minimax-m4"].into_iter().enumerate().map(|(i,slug)|{
+        let mut row=json!({"id":format!("model-{i}"),"model":slug,"modelLabel":(["DeepSeek","Qwen4 Max","MiniMax M4"][i]),"groupId":"grp-test","enabled":true,"isDefault":i==0,"createdAt":"2026-11-10T08:00:00.000Z","metadataSource":"manual","pricingSource":"manual"});
+        if i==2 {
+            row["supportsReasoning"]=json!(true);
+            row["supportsVision"]=json!(true);
+            row["contextWindow"]=json!(1_000_000);
+        }
+        row
+    }).collect::<Vec<_>>();
     std::fs::write(&file,json!({"version":2,"channels":[{"id":"grp-test","groupId":"grp-test","name":"Test channel","provider":"openai","channelId":"openai-compatible","authMethod":"api_key","baseUrl":"http://127.0.0.1:1/v1","createdAt":"2026-11-10T08:00:00.000Z"}],"models":models}).to_string()).unwrap();
     let rpc = rt.block_on(async { local_settings_core(dir.path()) });
     let (mut app, b, _) = mount(
@@ -1762,23 +1929,20 @@ fn r19_real_model_actions() {
         ("拉取目录", "grp-test"),
     ] {
         if key == "grp-test" {
-            // The completed probe replaces the busy row and its native menu anchor.
-            // Model metadata can finish loading before the probe result is painted.
-            let probe_rows = [
-                "连接失败，请检查密钥和地址 · minimax-m4 · 深度推理",
-                "连接失败，请检查密钥和地址 · minimax-m4 · 1M 上下文 · 深度推理 · 视觉理解",
-            ];
-            for _ in 0..300 {
-                if probe_rows.iter().any(|row| app.shows(row)) {
-                    break;
-                }
-                app.wait(Duration::from_millis(16)).unwrap();
-            }
-            assert!(
-                probe_rows.iter().any(|row| app.shows(row)),
-                "{:?}",
-                app.screen().texts()
+            let groups = rt.block_on(rpc.llm_providers_groups()).unwrap();
+            let target = groups.iter().find(|r| r.id == "model-2").unwrap();
+            assert_eq!(target.group_id.as_deref(), Some("grp-test"));
+            assert_eq!(target.model.as_deref(), Some("minimax-m4"));
+            assert_eq!(target.is_default, Some(true));
+            assert_eq!(
+                (
+                    target.context_window,
+                    target.supports_reasoning,
+                    target.supports_vision
+                ),
+                (Some(1_000_000), Some(true), Some(true))
             );
+            assert_probe_row(&mut app, &b, target);
             // The preceding save toast temporarily overlaps the menu in Headless.
             app.wait_for_gone("已保存", Duration::from_secs(3)).unwrap();
             app.settle();
@@ -1794,6 +1958,13 @@ fn r19_real_model_actions() {
             app.press(button).unwrap();
         }
         let command = worker.try_recv().unwrap();
+        if key == "model-2" {
+            assert!(matches!(&command,AppCommand::TestProvider(id) if id==key));
+        } else {
+            assert!(
+                matches!(&command,AppCommand::FetchProviderModels{group_id,..} if group_id==key)
+            );
+        }
         rt.block_on(handle_wave4_worker_command(&rpc, &b, command));
         assert_eq!(b.snapshot().model_feedback[key]["ok"], false);
     }

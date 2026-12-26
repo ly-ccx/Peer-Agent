@@ -4,6 +4,15 @@
 #![forbid(unsafe_code)]
 
 mod notifications;
+#[cfg(test)]
+pub(crate) async fn dispatch_test_notification(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<(), serde_json::Error> {
+    notifications::dispatch(rpc, bridge, method, params).await
+}
 mod ordered;
 pub mod reads;
 use crate::{
