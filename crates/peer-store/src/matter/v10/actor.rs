@@ -414,16 +414,19 @@ impl MatterActor {
     /// cannot attach the writer's seq/epoch to different, externally written rows.
     pub fn snapshot_checked(&self) -> Result<Arc<MatterReadModelSnapshot>, ActorError> {
         lease::check_entry()?;
-        self.read(|db| {
-            let published = self.snapshot();
-            if published.data_version < 0
-                || !confirms(db, &published)?
-                || !Arc::ptr_eq(&published, &self.snapshot())
-            {
-                return Err(store_error("snapshot_unconfirmed"));
-            }
-            Ok(published)
-        })
+        let publication = self.snapshot.clone();
+        self.ro_pool
+            .run(Instant::now() + Duration::from_secs(5), move |k| {
+                let db = &k.db;
+                let published = publication.load();
+                if published.data_version < 0
+                    || !confirms(db, &published)?
+                    || !Arc::ptr_eq(&published, &publication.load())
+                {
+                    return Err(store_error("snapshot_unconfirmed"));
+                }
+                Ok(published)
+            })
     }
 
     pub fn subscribe_auth_epoch(&self) -> watch::Receiver<u64> {
@@ -441,15 +444,15 @@ impl MatterActor {
         self.snapshot.load().seq
     }
 
-    /// A callback that leaves a transaction open or unwinds loses its handle.
-    pub fn read<T>(
+    #[cfg(test)]
+    fn read<T>(
         &self,
         f: impl FnOnce(&Connection) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
         self.ro_pool.compat(None, f)
     }
 
-    pub fn read_compat<T>(
+    pub(super) fn read_compat<T>(
         &self,
         bot: Option<&str>,
         f: impl FnOnce(&Connection) -> Result<T, ActorError>,
@@ -457,7 +460,7 @@ impl MatterActor {
         self.ro_pool.compat(bot, f)
     }
 
-    fn observe<T: Send + 'static>(
+    pub(in crate::matter) fn observe<T: Send + 'static>(
         &self,
         query: impl FnOnce(&MatterKernelV10) -> super::Result<T> + Send + 'static,
     ) -> Result<T, ActorError> {
@@ -700,13 +703,10 @@ impl MatterActor {
         workspace_id: &str,
         logical_conversation_id: Option<&str>,
     ) -> std::result::Result<bool, ActorError> {
-        self.read(|conn| {
-            crate::matter::v11::has_active_foreground_attempt(
-                conn,
-                workspace_id,
-                logical_conversation_id,
-            )
-            .map_err(ActorError::from_kernel)
+        let workspace = workspace_id.to_owned();
+        let logical = logical_conversation_id.map(str::to_owned);
+        self.observe(move |k| {
+            crate::matter::v11::has_active_foreground_attempt(&k.db, &workspace, logical.as_deref())
         })
     }
 
@@ -825,13 +825,12 @@ impl MatterActor {
         ),
         ActorError,
     > {
-        self.read(|conn| {
-            let tx = conn.unchecked_transaction().map_err(ActorError::from_sql)?;
-            let head = crate::matter::v11::get_delivery_head(&tx, scope, target_kind, target_id)
-                .map_err(ActorError::from_kernel)?;
+        let (scope, target_id) = (scope.to_owned(), target_id.to_owned());
+        self.observe(move |k| {
+            let head =
+                crate::matter::v11::get_delivery_head(&k.db, &scope, target_kind, &target_id)?;
             let items =
-                crate::matter::v11::list_queued_deliveries(&tx, scope, target_kind, target_id)
-                    .map_err(ActorError::from_kernel)?;
+                crate::matter::v11::list_queued_deliveries(&k.db, &scope, target_kind, &target_id)?;
             Ok((head, items))
         })
     }
@@ -842,9 +841,9 @@ impl MatterActor {
         target_kind: crate::matter::v11::DeliveryTargetKind,
         target_id: &str,
     ) -> std::result::Result<Option<crate::matter::v11::WorkerDeliveryHead>, ActorError> {
-        self.read(|conn| {
-            crate::matter::v11::get_delivery_head(conn, scope, target_kind, target_id)
-                .map_err(ActorError::from_kernel)
+        let (scope, target_id) = (scope.to_owned(), target_id.to_owned());
+        self.observe(move |k| {
+            crate::matter::v11::get_delivery_head(&k.db, &scope, target_kind, &target_id)
         })
     }
 
@@ -856,18 +855,9 @@ impl MatterActor {
         target_kind: crate::matter::v11::DeliveryTargetKind,
         target_id: &str,
     ) -> std::result::Result<crate::matter::v11::ProjectedSlotSnapshot, ActorError> {
-        self.read(|conn| {
-            conn.unchecked_transaction()
-                .map_err(ActorError::from_sql)
-                .and_then(|tx| {
-                    crate::matter::v11::read_projected_slot_snapshot(
-                        &tx,
-                        scope,
-                        target_kind,
-                        target_id,
-                    )
-                    .map_err(ActorError::from_kernel)
-                })
+        let (scope, target_id) = (scope.to_owned(), target_id.to_owned());
+        self.observe(move |k| {
+            crate::matter::v11::read_projected_slot_snapshot(&k.db, &scope, target_kind, &target_id)
         })
     }
 
@@ -957,6 +947,18 @@ impl MatterActor {
             )
             .map_err(ActorError::from_kernel)?;
             Ok((targets, false))
+        })
+    }
+    pub(in crate::matter) fn writer_generation(
+        &self,
+        scope: &str,
+    ) -> Result<Option<i64>, ActorError> {
+        let scope = scope.to_owned();
+        self.observe(move |k| {
+            Ok(k.db
+                .prepare_cached("SELECT generation FROM workspace_writer WHERE workspace_id=?1")?
+                .query_row([scope], |r| r.get::<_, i64>(0))
+                .optional()?)
         })
     }
 

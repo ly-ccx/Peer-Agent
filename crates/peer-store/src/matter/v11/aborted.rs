@@ -122,22 +122,19 @@ impl MatterActor {
         writer: &str,
         epoch: &str,
     ) -> std::result::Result<Option<AbortedPreparation>, ActorError> {
-        self.read(|db| {
-            let tx = db.unchecked_transaction().map_err(ActorError::from_sql)?;
-            let observed = observe(
-                &tx,
-                scope,
-                logical,
-                writer,
-                epoch,
+        let actor = Arc::downgrade(self);
+        let [scope, logical, writer, epoch] = [scope, logical, writer, epoch].map(str::to_owned);
+        let observed = self.observe(move |kernel| {
+            observe(
+                kernel.db_ref(),
+                &scope,
+                &logical,
+                &writer,
+                &epoch,
                 chrono::Utc::now().timestamp_millis(),
             )
-            .map_err(ActorError::from_kernel)?;
-            Ok(observed.map(|observed| AbortedPreparation {
-                actor: Arc::downgrade(self),
-                observed,
-            }))
-        })
+        })?;
+        Ok(observed.map(|observed| AbortedPreparation { actor, observed }))
     }
 
     pub fn clear_aborted_preparation(

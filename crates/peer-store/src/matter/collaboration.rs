@@ -428,13 +428,7 @@ impl MatterStore {
             Err(err) if err.is_transient_lock() => return LeaseBeatStatus::TransientBusy,
             Err(_) => return LeaseBeatStatus::FenceLost,
         };
-        let generation = match actor.read(|conn| {
-            conn.prepare_cached("SELECT generation FROM workspace_writer WHERE workspace_id=?1")
-                .map_err(super::v10::actor::ActorError::from_sql)?
-                .query_row([scope], |r| r.get::<_, i64>(0))
-                .optional()
-                .map_err(super::v10::actor::ActorError::from_sql)
-        }) {
+        let generation = match actor.writer_generation(scope) {
             Ok(Some(generation)) => generation,
             Err(err) if err.is_transient_lock() => return LeaseBeatStatus::TransientBusy,
             _ => return LeaseBeatStatus::FenceLost,

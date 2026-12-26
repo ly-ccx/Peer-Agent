@@ -13,6 +13,12 @@ pub(crate) enum Failure {
     Cancelled,
 }
 
+// Used both when work finishes and when its recipient can actually adopt it.
+// A wakeup is not a reservation for success at the earlier instant.
+fn remaining(until: Instant, now: Instant) -> Option<Duration> {
+    until.checked_duration_since(now).filter(|d| !d.is_zero())
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 
 pub(crate) struct Pool<T> {
@@ -142,7 +148,7 @@ impl<'a, T> Request<'a, T> {
             if s.closed {
                 return Err(Failure::Closed);
             }
-            let Some(left) = self.deadline.checked_duration_since(Instant::now()) else {
+            let Some(left) = remaining(self.deadline, Instant::now()) else {
                 drop(s);
                 self.cancel();
                 return Err(Failure::Busy);
@@ -272,7 +278,7 @@ impl<T: Send + 'static> Pool<T> {
                 }
                 let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(slot)));
                 let state = pool.lock();
-                if !state.closed && Instant::now() < deadline {
+                if !state.closed && remaining(deadline, Instant::now()).is_some() {
                     *reply.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
                     pool.ready.notify_all();
                 }
@@ -283,7 +289,7 @@ impl<T: Send + 'static> Pool<T> {
             if state.closed {
                 return Err(Failure::Closed);
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            let Some(left) = remaining(deadline, Instant::now()) else {
                 #[cfg(test)]
                 trace("decision", Instant::now());
                 return Err(Failure::Busy);
@@ -329,6 +335,23 @@ fn trace(label: &'static str, at: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_requires_time_at_completion_and_again_at_adoption() {
+        let d = Instant::now() + Duration::from_secs(1);
+        let tick = Duration::from_nanos(1);
+        for (finish, adopt, success) in [
+            (d - tick, d - tick, true),
+            (d - tick, d, false),
+            (d - tick, d + tick, false),
+            (d, d, false),
+            (d + tick, d + tick, false),
+        ] {
+            let ready = remaining(d, finish).is_some();
+            let accepted = ready && remaining(d, adopt).is_some();
+            assert_eq!(accepted, success);
+        }
+    }
 
     #[test]
     fn capacity_includes_opening_and_every_exit_returns_its_permit() {
