@@ -498,7 +498,7 @@ pub fn providers_settings_view(
         };
 
         let form=drafts.active(prov).expect("selected above");
-        let Form{original,editing_name,editing_url,editing_key,new_model_draft,budget_draft,dirty,key_version,..}=form;
+        let Form{original,editing_name,editing_url,editing_key,new_model_draft,budget_draft,dirty,..}=form;
         let selected=prov.clone();
         let current=computed(move ||rows.get().into_iter().find(|p|super::channel::identity(p)==super::channel::identity(&selected)).unwrap_or_else(||selected.clone()));
         let protocol_label=protocol_display_label(&prov.protocol,zh);
@@ -819,7 +819,6 @@ pub fn providers_settings_view(
                         key_placeholder,
                         "provider-key",
                         move |v| {
-                            key_version.update(|seq| *seq+=1);
                             editing_key.set(v.to_owned());
                             dirty.set(true);
                         },

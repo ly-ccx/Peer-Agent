@@ -592,6 +592,11 @@ pub fn publish_directory(s: &mut RuntimeSnapshot, result: &Result<Reading, Local
             s.settings_domain_errors
                 .insert("providers".into(), provider_save::read_only(s).into());
         }
+        Err(LocalCoreError::Rpc(e)) if e.code == peer_contract::errors::CODE_UNAUTHORIZED => {
+            install_directory(s, None);
+            s.command_error = Some(provider_save::read_only(s).into());
+            s.settings_saved = None;
+        }
         Err(_) => install_directory(s, None),
     }
 }

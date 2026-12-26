@@ -353,3 +353,113 @@ async fn missing_ability_lost_isolation_and_revocation_never_probe_a_write() {
         f.check(0, 0);
     }
 }
+
+#[test]
+fn model_and_budget_receipts_preserve_the_other_inputs_and_next_edit() {
+    use crate::ui::conversation_tests::{SERIAL, mount_with};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut peer = Peer::default();
+    let mut g = group();
+    peer.read(vec![g.clone()], 1);
+    g.rows.push(DirectoryRow {
+        id: "new".into(),
+        model: "new-model".into(),
+        is_default: false,
+        conditions: Default::default(),
+    });
+    issue(&mut g, "added", None, true);
+    let mut reply = effects(Some(g.clone()));
+    reply.added = vec!["new".into()];
+    peer.committed(reply);
+    issue(&mut g, "fresh", None, true);
+    peer.read(vec![g], 2);
+    let view = |r: &str, amount: &str| json!({"revision":r,"periodKey":"p","config":{"enabled":true,"monthlyLimitUsd":amount}});
+    peer.budgets.extend([
+        view("r1", "10"),
+        view("r1", "10"),
+        json!({"revision":"r2"}),
+        view("r2", "42"),
+    ]);
+    let mut f = rt.block_on(Fixture::start(peer));
+    let initial = f.bridge.snapshot();
+    let (mut app, b, _) = mount_with(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":"设置"}]}),
+        1440.,
+        f.bridge.clone(),
+    );
+    b.update_snapshot(|s| {
+        s.providers = initial.providers;
+        s.providers[0].budget_revision = "r1".into();
+        s.edits = initial.edits;
+        s.generation = initial.generation;
+        s.locale = "zh".into()
+    });
+    b.send_ui_command(AppCommand::OpenSettingsSection(
+        crate::rpc::SettingsSection::Providers,
+    ));
+    app.wait_for("保存渠道").unwrap();
+    let mut worker = b.test_worker();
+    app.type_text("provider-key", "synthetic").unwrap();
+    app.type_text("add-channel-model", "new-model").unwrap();
+    app.press("id:channel-add-model").unwrap();
+    let cmd = worker.try_recv().unwrap();
+    app.clear("add-channel-model").unwrap();
+    app.type_text("add-channel-model", "later-model").unwrap();
+    rt.block_on(handle_wave4_worker_command(&f.rpc, &b, cmd));
+    app.wait(Duration::from_millis(110)).unwrap();
+    assert_eq!(b.snapshot().providers[0].model_entries.len(), 3);
+    assert_eq!(
+        app.screen().input_text("add-channel-model").unwrap(),
+        Some("later-model")
+    );
+    assert_eq!(
+        app.screen().input_text("provider-key").unwrap(),
+        Some("synthetic")
+    );
+    app.type_text("budget-limit", "42").unwrap();
+    app.press("保存预算").unwrap();
+    let cmd = worker.try_recv().unwrap();
+    app.clear("budget-limit").unwrap();
+    app.type_text("budget-limit", "88").unwrap();
+    rt.block_on(handle_wave4_worker_command(&f.rpc, &b, cmd));
+    app.wait(Duration::from_millis(110)).unwrap();
+    assert_eq!(app.screen().input_text("budget-limit").unwrap(), Some("88"));
+    assert_eq!(b.snapshot().providers[0].budget_revision, "r2");
+    assert_eq!(f.count(CLASSIC_USAGE_SAVE_CHANNEL_BUDGET), 1);
+    assert!(!f.check(1, 1)[0].to_string().contains("synthetic"));
+}
+
+#[tokio::test]
+async fn no_event_is_needed_and_a_read_cannot_synthesize_a_commit() {
+    for case in ["committed", "unchanged", "stale", "sequence", "denied"] {
+        let mut peer = Peer::default();
+        let mut g = group();
+        peer.read(vec![g.clone()], 1);
+        g.base_url = "https://second.invalid/v1".into();
+        let reply = match case {
+            "committed" => json!(Reply::Committed {
+                effects: Box::new(edited(&g, Action::Address, "confirmed", true))
+            }),
+            "unchanged" => json!({"status":"unchanged"}),
+            "denied" => json!({"error":peer_contract::errors::CODE_UNAUTHORIZED}),
+            _ => json!({"status":"rejected","reason":case}),
+        };
+        peer.replies.push_back((reply, false));
+        issue(&mut g, "read", None, true);
+        peer.read(vec![g.clone()], 2);
+        let mut f = Fixture::start(peer).await;
+        let (mut row, edit) = f.edit(case);
+        row.base_url.clone_from(&g.base_url);
+        assert!(
+            f.run(AppCommand::SaveProvider(Box::new(row.clone()), edit))
+                .await
+        );
+        let s = f.bridge.snapshot();
+        assert_eq!(s.settings_saved.is_some(), case == "committed");
+        assert_eq!(s.providers.is_empty(), case == "denied");
+        assert_eq!(s.edits.uncertain, case == "sequence");
+        assert_eq!(row.base_url, g.base_url);
+        assert_eq!(f.check(1, 0)[0]["target"], "g-a");
+    }
+}

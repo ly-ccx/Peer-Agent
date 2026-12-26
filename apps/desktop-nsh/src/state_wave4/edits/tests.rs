@@ -283,7 +283,13 @@ async fn provider_disconnect_and_revocation_invalidate_pending_before_late_reply
         std::task::Poll::Ready(())
     })
     .await;
-    let _ = directory(&rpc).await.unwrap();
+    // The pinned future owns the directory lane until the test resumes it.
+    // Send a read barrier directly on the same connection, outside that lane.
+    let _ = rpc
+        .inner()
+        .read_directory(edit.source.connection)
+        .await
+        .unwrap();
     bridge.update_snapshot(|s| install_directory(s, None));
     assert!(bridge.snapshot().providers.is_empty());
     assert_eq!(

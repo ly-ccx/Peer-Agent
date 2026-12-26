@@ -37,7 +37,6 @@ pub(super) struct Form {
     pub budget_draft: Signal<String>,
     budget_origin: Signal<String>,
     pub dirty: Signal<bool>,
-    pub key_version: Signal<u64>,
 }
 impl Form {
     pub fn budget_changed(self) -> bool {
@@ -55,7 +54,6 @@ struct Pending {
     id: String,
     operation: String,
     form: Form,
-    key_version: u64,
     first_model: Option<String>,
     model: String,
     budget: String,
@@ -170,11 +168,8 @@ impl ChannelDraft {
                     form.new_model_draft.set(String::new());
                 }
             }
-            if form.key_version.get_untracked() == sent.key_version
-                && !form.editing_key.get_untracked().is_empty()
-            {
-                form.editing_key.set(String::new());
-            }
+            // No directory action confirms a credential. Keep unrelated
+            // input local to this form until revocation or detachment.
             form.dirty.set(
                 form.editing_name.get_untracked() != baseline.name
                     || form.editing_url.get_untracked() != baseline.url
@@ -279,7 +274,6 @@ impl ChannelDraft {
                 editing_name: signal(row.name.clone()),
                 editing_url: signal(row.base_url.clone()),
                 editing_key: signal(String::new()),
-                key_version: signal(0),
                 new_model_draft: signal(String::new()),
                 budget_draft: signal(row.monthly_budget_limit.clone().unwrap_or_default()),
                 budget_origin: signal(row.monthly_budget_limit.clone().unwrap_or_default()),
@@ -351,7 +345,6 @@ impl ChannelDraft {
             operation: operation.clone(),
             id: row.id.clone(),
             form,
-            key_version: form.key_version.get_untracked(),
             model: form.new_model_draft.get_untracked(),
             budget: form.budget_draft.get_untracked(),
             first_model: original
