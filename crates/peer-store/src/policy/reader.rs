@@ -156,7 +156,8 @@ impl PolicyStore {
             }
             reader.profiles.insert(workspace.to_owned(), profile);
         }
-        slot.recycle().map_err(|_| StoreError::PolicyUnavailable)?;
+        slot.recycle_until(Some(deadline))
+            .map_err(|_| StoreError::LockBusy)?;
         Ok(policy)
     }
 }

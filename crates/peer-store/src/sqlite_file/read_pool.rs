@@ -177,10 +177,16 @@ impl<T> Drop for Request<'_, T> {
 
 impl<T> Slot<'_, T> {
     // Linearization point for successful delivery relative to close.
-    pub(crate) fn recycle(mut self) -> Result<(), Failure> {
+    pub(crate) fn recycle(self) -> Result<(), Failure> {
+        self.recycle_until(None)
+    }
+    pub(crate) fn recycle_until(mut self, deadline: Option<Instant>) -> Result<(), Failure> {
         let mut s = self.pool.lock();
         if s.closed {
             return Err(Failure::Closed);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Failure::Busy);
         }
         if let Some(reader) = self.reader.take() {
             s.idle.push_back(reader);

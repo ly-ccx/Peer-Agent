@@ -457,25 +457,36 @@ impl MatterActor {
         self.ro_pool.compat(bot, f)
     }
 
+    fn observe<T>(
+        &self,
+        query: impl FnOnce(&MatterKernelV10) -> super::Result<T>,
+    ) -> Result<T, ActorError> {
+        self.ro_pool
+            .run(Instant::now() + Duration::from_secs(5), |k| {
+                k.read_versioned(query).map_err(ActorError::from_kernel)
+            })
+    }
+
     pub fn read_logical_for_bot(
         &self,
         workspace_id: &str,
         bot_id: &str,
     ) -> Result<Option<String>, ActorError> {
-        self.ro_pool
-            .run(Instant::now() + Duration::from_secs(5), |k| {
-                k.logical_for_bot_in(workspace_id, bot_id)
-                    .map_err(ActorError::from_kernel)
-            })
+        self.observe(|k| k.logical_for_bot_in(workspace_id, bot_id))
     }
 
     pub fn list_matters_fast(&self, scope: &str) -> Result<Vec<MatterSummary>, ActorError> {
         if scope.trim().is_empty() {
             return Err(ActorError::from_kernel(Error::Invalid));
         }
-        self.read(|db|{
-            db.prepare_cached("SELECT matter_id, scope, number, status, revision, active_run_id, changed_at FROM main.matters WHERE scope=? ORDER BY matter_id")
-                .and_then(|mut s|s.query_map([scope],summary)?.collect()).map_err(ActorError::from_sql)
+        self.observe(|k| {
+            let mut stmt = k.db.prepare_cached(
+                "SELECT matter_id,scope,number,status,revision,active_run_id,changed_at
+                 FROM main.matters WHERE scope=? ORDER BY matter_id",
+            )?;
+            Ok(stmt
+                .query_map([scope], summary)?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 
@@ -487,9 +498,12 @@ impl MatterActor {
         if scope.trim().is_empty() || matter_id.trim().is_empty() {
             return Err(ActorError::from_kernel(Error::Invalid));
         }
-        self.read(|db|{
-            db.prepare_cached("SELECT matter_id, scope, number, status, revision, active_run_id, changed_at FROM main.matters WHERE scope=? AND matter_id=?")
-                .and_then(|mut s|s.query_row([scope,matter_id],summary)).optional().map_err(ActorError::from_sql)
+        self.observe(|k| {
+            let mut stmt = k.db.prepare_cached(
+                "SELECT matter_id,scope,number,status,revision,active_run_id,changed_at
+                 FROM main.matters WHERE scope=? AND matter_id=?",
+            )?;
+            Ok(stmt.query_row([scope, matter_id], summary).optional()?)
         })
     }
 

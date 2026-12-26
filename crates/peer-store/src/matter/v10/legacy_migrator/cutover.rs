@@ -316,6 +316,7 @@ pub(in crate::matter::v10) fn require_live_header(path: &Path) -> Result<()> {
 pub(in crate::matter::v10) fn require_live_header_locked(
     path: &Path,
     has_active_writer: bool,
+    wait_until: Option<std::time::Instant>,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_file() {
@@ -409,7 +410,11 @@ pub(in crate::matter::v10) fn require_live_header_locked(
                 rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
                 true,
             )?;
-            db.busy_timeout(std::time::Duration::from_millis(5000))?;
+            db.busy_timeout(
+                wait_until
+                    .map(|d| d.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap_or(std::time::Duration::from_secs(5)),
+            )?;
             version(&db)
         });
         match check {
@@ -444,7 +449,13 @@ pub(in crate::matter::v10) fn require_live_header_locked(
             {
                 attempt += 1;
                 let wait_ms = (5u64.saturating_add(attempt as u64)).min(25);
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                let wait = std::time::Duration::from_millis(wait_ms);
+                if wait_until
+                    .is_some_and(|d| d.saturating_duration_since(std::time::Instant::now()) <= wait)
+                {
+                    return Err(super::read_timeout());
+                }
+                std::thread::sleep(wait);
             }
             Err(err) => return Err(err),
         }

@@ -82,8 +82,50 @@ pub use upgrade::upgrade_v9_to_v10_candidate;
 pub use v10_timeline::deterministic_message_id;
 
 struct PathGate {
-    open_lock: std::sync::Mutex<()>,
+    open_lock: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
     active_rw: std::sync::atomic::AtomicUsize,
+}
+
+fn read_timeout() -> Error {
+    Error::Sql(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some("reader_busy".into()),
+    ))
+}
+fn remaining(deadline: std::time::Instant) -> Result<std::time::Duration> {
+    deadline
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|v| !v.is_zero())
+        .ok_or_else(read_timeout)
+}
+
+// Keep the existing per-path serialized header/open sequence, but do not
+// hold a mutex across SQLite. A reader shares its deadline with this wait.
+struct Opening<'a>(&'a PathGate);
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        *self.0.open_lock.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        self.0.opened.notify_all();
+    }
+}
+impl PathGate {
+    fn enter(&self, until: Option<std::time::Instant>) -> Result<Opening<'_>> {
+        let mut opening = self.open_lock.lock().unwrap_or_else(|p| p.into_inner());
+        while *opening {
+            opening = match until {
+                None => self.opened.wait(opening).unwrap_or_else(|p| p.into_inner()),
+                Some(deadline) => {
+                    self.opened
+                        .wait_timeout(opening, remaining(deadline)?)
+                        .unwrap_or_else(|p| p.into_inner())
+                        .0
+                }
+            };
+        }
+        *opening = true;
+        Ok(Opening(self))
+    }
 }
 
 pub(super) struct ActivePathGuard(std::sync::Arc<PathGate>, Option<actor::Source>);
@@ -120,7 +162,8 @@ fn path_gate(canonical: &Path) -> std::sync::Arc<PathGate> {
     map.entry(canonical.to_owned())
         .or_insert_with(|| {
             Arc::new(PathGate {
-                open_lock: Mutex::new(()),
+                open_lock: Mutex::new(false),
+                opened: Default::default(),
                 active_rw: std::sync::atomic::AtomicUsize::new(0),
             })
         })
@@ -134,21 +177,29 @@ pub(super) fn acquire_live_guard(root: &Path) -> Result<std::fs::File> {
 pub(super) fn require_live_header(path: &Path) -> Result<()> {
     let canonical = canonical_db_path(path)?;
     let gate = path_gate(&canonical);
-    let _serial = gate.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = gate.enter(None)?;
     let has_active_writer = gate.active_rw.load(std::sync::atomic::Ordering::Acquire) > 0;
-    cutover::require_live_header_locked(&canonical, has_active_writer)
+    cutover::require_live_header_locked(&canonical, has_active_writer, None)
 }
 
 pub(super) fn open_live_with_header<T>(
     path: &Path,
     open: impl FnOnce(&Path) -> Result<T>,
 ) -> Result<(T, ActivePathGuard)> {
+    open_with_deadline(path, None, None, open)
+}
+fn open_with_deadline<T>(
+    path: &Path,
+    until: Option<std::time::Instant>,
+    busy_until: Option<std::time::Instant>,
+    open: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, ActivePathGuard)> {
     use std::sync::atomic::Ordering;
     let canonical = canonical_db_path(path)?;
     let gate = path_gate(&canonical);
-    let _serial = gate.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _serial = gate.enter(until)?;
     let has_active_writer = gate.active_rw.load(Ordering::Acquire) > 0;
-    cutover::require_live_header_locked(&canonical, has_active_writer)?;
+    cutover::require_live_header_locked(&canonical, has_active_writer, busy_until)?;
     let value = open(&canonical)?;
     gate.active_rw.fetch_add(1, Ordering::Release);
     Ok((value, ActivePathGuard(gate.clone(), None)))
@@ -446,6 +497,15 @@ impl MatterKernelV10 {
     /// Lightweight read-only handle for roster/index lookups that skips
     /// `TEMP TRIGGER` installation and write-directory creation.
     pub fn open_live_readonly(data_home: &Path) -> Result<Self> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        Self::open_readonly_until(data_home, deadline, deadline)
+    }
+    fn open_readonly_until(
+        data_home: &Path,
+        deadline: std::time::Instant,
+        wait_until: std::time::Instant,
+    ) -> Result<Self> {
+        remaining(deadline)?;
         let path = data_home.join(super::MATTER_DATABASE);
         let root = path.parent().ok_or(Error::Invalid)?;
         if !path.try_exists()? {
@@ -456,24 +516,31 @@ impl MatterKernelV10 {
             .map_err(|_| Error::Invalid)?;
         let source = actor::read_source(&path)?;
         let guard = cutover::reader_guard(root)?;
-        let (db, mut active) = open_live_with_header(&admitted, |canonical| {
-            let db = rusqlite::Connection::open_with_flags(
-                canonical,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            db.set_db_config(
-                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-                true,
-            )?;
-            db.busy_timeout(std::time::Duration::from_millis(5000))?;
-            db.execute_batch(
+        let (db, mut active) =
+            open_with_deadline(&admitted, Some(deadline), Some(wait_until), |canonical| {
+                remaining(deadline)?;
+                let db = rusqlite::Connection::open_with_flags(
+                    canonical,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                db.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    true,
+                )?;
+                db.busy_timeout(wait_until.saturating_duration_since(std::time::Instant::now()))?;
+                db.progress_handler(256, Some(move || std::time::Instant::now() >= deadline));
+                db.execute_batch(
                 "PRAGMA trusted_schema=OFF; PRAGMA cache_size=-4096; PRAGMA mmap_size=268435456;",
             )?;
-            Ok(db)
-        })?;
+                Ok(db)
+            })?;
+        remaining(deadline)?;
+        db.busy_timeout(wait_until.saturating_duration_since(std::time::Instant::now()))?;
         upgrade::validate_live(&db, &admitted)?;
+        db.progress_handler(0, None::<fn() -> bool>);
+        remaining(deadline)?;
         active.1 = Some(source);
         if source != actor::read_source(&path)? {
             return Err(Error::Fenced);
@@ -819,17 +886,29 @@ impl MatterKernelV10 {
         }))
     }
 
-    fn verify_reader(&self) -> Result<()> {
-        if let Some(source) = self._active.as_ref().and_then(|g| g.1) {
-            source.verify(&self.root.join("matters.sqlite"))?;
-        }
-        Ok(())
+    // A pooled handle can outlive an external change to user_version. Check
+    // the live format in the same transaction as the requested rows.
+    fn read_versioned<T>(&self, query: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let tx = self.db.unchecked_transaction()?;
+        version(&tx)?;
+        let result = query(self)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    fn direct_mapping<T>(&self, query: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let Some(source) = self._active.as_ref().and_then(|g| g.1) else {
+            // A writer may already own a transaction.
+            return query(self);
+        };
+        let path = self.root.join("matters.sqlite");
+        source.verify(&path)?;
+        let value = self.read_versioned(query)?;
+        source.verify(&path)?;
+        Ok(value)
     }
     pub fn logical_for_bot(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
-        self.verify_reader()?;
-        let result = self.logical_for_bot_in(workspace, bot)?;
-        self.verify_reader()?;
-        Ok(result)
+        self.direct_mapping(|k| k.logical_for_bot_in(workspace, bot))
     }
     fn logical_for_bot_in(&self, workspace: &str, bot: &str) -> Result<Option<String>> {
         if workspace.trim().is_empty()
@@ -862,10 +941,7 @@ impl MatterKernelV10 {
     pub fn logical_for_bots_all(
         &self,
     ) -> Result<std::collections::HashMap<(String, String), String>> {
-        self.verify_reader()?;
-        let result = self.logical_for_bots_unchecked()?;
-        self.verify_reader()?;
-        Ok(result)
+        self.direct_mapping(Self::logical_for_bots_unchecked)
     }
     fn logical_for_bots_unchecked(
         &self,

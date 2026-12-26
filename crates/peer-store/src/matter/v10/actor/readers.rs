@@ -119,7 +119,12 @@ impl RoPool {
         deadline: Instant,
         f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
-        self.run_with(deadline, deadline, false, f)
+        self.run_with(
+            deadline,
+            deadline.min(Instant::now() + Duration::from_millis(50)),
+            false,
+            f,
+        )
     }
 
     pub(super) fn run_with<T>(
@@ -141,7 +146,8 @@ impl RoPool {
                 .parent()
                 .and_then(Path::parent)
                 .ok_or_else(changed)?;
-            let k = MatterKernelV10::open_live_readonly(home).map_err(ActorError::from_kernel)?;
+            let k = MatterKernelV10::open_readonly_until(home, deadline, wait_until)
+                .map_err(ActorError::from_kernel)?;
 
             self.verify()?;
             slot.reader = Some(Reader {
@@ -151,15 +157,21 @@ impl RoPool {
         }
         let reader = slot.reader.as_mut().ok_or_else(changed)?;
         let k = &reader.kernel;
+        super::super::remaining(deadline).map_err(ActorError::from_kernel)?;
+        k.db.busy_timeout(wait_until.saturating_duration_since(Instant::now()))
+            .map_err(ActorError::from_sql)?;
+        // The VM hook runs on the borrowing thread. No deferred interrupt can
+        // escape the loan. Errors or unwind drop the handle instead of reusing it.
+        k.db.progress_handler(256, Some(move || Instant::now() >= deadline));
         if compat && !reader.compat {
             super::super::apply_compat_schema(&k.db).map_err(ActorError::from_sql)?;
             reader.compat = true;
         }
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(|| unavailable(Failure::Busy))?;
-        k.db.busy_timeout(left).map_err(ActorError::from_sql)?;
-        let result = f(k)?;
+        super::super::remaining(deadline).map_err(ActorError::from_kernel)?;
+        let result = f(k);
+        k.db.progress_handler(0, None::<fn() -> bool>);
+        super::super::remaining(deadline).map_err(ActorError::from_kernel)?;
+        let result = result?;
         if !k.db.is_autocommit() {
             return Err(store_error("unfinished_read_transaction"));
         }
@@ -167,7 +179,7 @@ impl RoPool {
         if Instant::now() >= deadline {
             return Err(unavailable(Failure::Busy));
         }
-        slot.recycle().map_err(unavailable)?;
+        slot.recycle_until(Some(deadline)).map_err(unavailable)?;
         Ok(result)
     }
 }
@@ -200,27 +212,92 @@ impl RoPool {
         f: impl FnOnce(&Connection) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        self.run_with(deadline, deadline, true, |k| {
-            let db = &k.db;
-            if let Some(bot) = bot {
-                db.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
-                    .and_then(|mut s| s.execute([bot]))
-                    .map_err(ActorError::from_sql)?;
-            }
-            let value = f(db)?;
-            if db.is_autocommit() {
-                db.prepare_cached("DELETE FROM temp.caller")
-                    .and_then(|mut s| s.execute([]))
-                    .map_err(ActorError::from_sql)?;
-            }
-            Ok(value)
-        })
+        self.run_with(
+            deadline,
+            deadline.min(Instant::now() + Duration::from_millis(50)),
+            true,
+            |k| {
+                let db = &k.db;
+                if let Some(bot) = bot {
+                    db.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
+                        .and_then(|mut s| s.execute([bot]))
+                        .map_err(ActorError::from_sql)?;
+                }
+                let value = f(db)?;
+                if db.is_autocommit() {
+                    db.prepare_cached("DELETE FROM temp.caller")
+                        .and_then(|mut s| s.execute([]))
+                        .map_err(ActorError::from_sql)?;
+                }
+                Ok(value)
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warm_observations_recheck_format_and_failed_openings_release_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let mut writer = MatterKernelV10::open_live(home).unwrap();
+        let bot = "11111111-1111-4111-8111-111111111111";
+        let id = writer.register_bot("ws", bot).unwrap();
+        let direct = MatterKernelV10::open_live_readonly(home).unwrap();
+        let version = writer
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap();
+        let reader = DirectoryReader::open(home).unwrap();
+        writer.db.pragma_update(None, "user_version", 99).unwrap();
+        for _ in 0..7 {
+            assert!(matches!(
+                reader.lookup(&[("ws", bot)], false),
+                Err(Error::Version(99))
+            ));
+        }
+        writer
+            .db
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        let actor = MatterActor::open(home).unwrap();
+        assert_eq!(
+            actor.read_logical_for_bot("ws", bot).unwrap().as_deref(),
+            Some(id.as_str())
+        );
+        assert!(actor.list_matters_fast("ws").unwrap().is_empty());
+        assert!(actor.get_matter_summary("ws", "absent").unwrap().is_none());
+        writer.db.pragma_update(None, "user_version", 99).unwrap();
+        assert_eq!(
+            actor.read_logical_for_bot("ws", bot).unwrap_err().kind,
+            ActorErrorKind::Schema(99)
+        );
+        assert_eq!(
+            actor.list_matters_fast("ws").unwrap_err().kind,
+            ActorErrorKind::Schema(99)
+        );
+        assert_eq!(
+            actor.get_matter_summary("ws", "absent").unwrap_err().kind,
+            ActorErrorKind::Schema(99)
+        );
+        assert!(matches!(
+            direct.logical_for_bot("ws", bot),
+            Err(Error::Version(99))
+        ));
+        assert!(matches!(
+            direct.logical_for_bots_all(),
+            Err(Error::Version(99))
+        ));
+        writer
+            .db
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert_eq!(actor.read_logical_for_bot("ws", bot).unwrap(), Some(id));
+        actor.shutdown();
+    }
+
     #[test]
     fn isolated_caller_unwind_and_close_during_read() {
         let home = tempfile::tempdir().unwrap();

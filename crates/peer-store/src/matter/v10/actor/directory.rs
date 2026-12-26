@@ -17,29 +17,48 @@ impl DirectoryReader {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(5);
-        let wait_until = if details {
-            deadline
+        let budget = if details {
+            Duration::from_secs(5)
         } else {
-            now + Duration::from_millis(1)
+            Duration::from_millis(50)
         };
+        self.lookup_until(keys, details, Instant::now() + budget)
+    }
+
+    /// The caller may supply a shorter absolute deadline. A cold open never
+    /// gets a fresh lock budget after queueing.
+    pub fn lookup_until(
+        &self,
+        keys: &[(&str, &str)],
+        details: bool,
+        deadline: Instant,
+    ) -> StoreResult<Vec<Entry>> {
+        let wait = if details {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(1)
+        };
+        let wait_until = deadline.min(Instant::now() + wait);
         self.0
             .run_with(deadline, wait_until, false, |k| {
-                read(k, keys, details).map_err(ActorError::from_kernel)
+                read(k, keys, details, deadline).map_err(ActorError::from_kernel)
             })
             .map_err(Into::into)
     }
 }
 
-fn read(k: &MatterKernelV10, keys: &[(&str, &str)], details: bool) -> StoreResult<Vec<Entry>> {
+fn read(
+    k: &MatterKernelV10,
+    keys: &[(&str, &str)],
+    details: bool,
+    deadline: Instant,
+) -> StoreResult<Vec<Entry>> {
     let tx = k.db.unchecked_transaction()?;
     version(&tx)?;
     let mut entries = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(128) {
-        if let &[(w, b)] = chunk {
-            entries.push(Ok(k.logical_for_bot_in(w, b)?.map(|id| (id, None))));
-        } else {
+        super::super::remaining(deadline)?;
+        {
             // Ordinals make missing rows and duplicate keys unambiguous. The
             // unique (workspace_id,bot_id) index bounds each probe.
             let mut statement = tx.prepare_cached(
@@ -85,15 +104,29 @@ fn read(k: &MatterKernelV10, keys: &[(&str, &str)], details: bool) -> StoreResul
     }
     if details {
         for (&(w, b), entry) in keys.iter().zip(&mut entries) {
+            super::super::remaining(deadline)?;
             if let Ok(Some((id, page))) = entry {
                 match k.directory_snapshot_in(&tx, w, b, id) {
                     Ok(snapshot) => *page = Some(snapshot),
-                    Err(e) if tx.is_autocommit() || e.is_busy() => return Err(e),
+                    Err(e)
+                        if tx.is_autocommit()
+                            || e.is_busy()
+                            || matches!(
+                                &e,
+                                Error::Sql(rusqlite::Error::SqliteFailure(..))
+                                    | Error::Io(_)
+                                    | Error::Version(_)
+                                    | Error::Fenced
+                            ) =>
+                    {
+                        return Err(e);
+                    }
                     Err(e) => *entry = Err(e),
                 }
             }
         }
     }
+    super::super::remaining(deadline)?;
     tx.commit()?;
     Ok(entries)
 }
@@ -131,6 +164,82 @@ mod tests {
         assert!(old.iter().all(|v| matches!(v, Ok(None))));
         let updated = reader.lookup(&keys, false).unwrap();
         assert!(updated.iter().all(|v| matches!(v, Ok(Some(_)))));
-        assert!(reader.lookup(&[("", bot)], false).is_err());
+        assert!(matches!(
+            reader.lookup(&[("", bot)], false).unwrap().as_slice(),
+            [Err(Error::Invalid)]
+        ));
+    }
+
+    #[test]
+    fn isolated_invalid_text_keeps_neighbors_regardless_of_chunk_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(root.path()).unwrap();
+        let bot = "11111111-1111-4111-8111-111111111111";
+        let l = k.register_bot("healthy", bot).unwrap();
+        k.db.execute_batch(
+            "INSERT INTO workspace_writer VALUES('bad',1,'host',60000,'active',0);
+            INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id)
+            VALUES(CAST(X'80' AS TEXT),'bad','11111111-1111-4111-8111-111111111111')",
+        )
+        .unwrap();
+        let reader = DirectoryReader::open(root.path()).unwrap();
+        for details in [false, true] {
+            for n in [1, 127, 128, 129, 255, 256, 257] {
+                let mut keys = vec![("healthy", bot); n];
+                for i in [0, n / 2, n / 2 + 1, n - 1] {
+                    if i < n {
+                        keys[i] = ("bad", bot);
+                    }
+                }
+                let result = reader.lookup(&keys, details).unwrap();
+                assert_eq!(result.len(), keys.len());
+                for ((w, _), entry) in keys.iter().zip(result) {
+                    if *w == "bad" {
+                        assert!(entry.is_err());
+                    } else {
+                        let (found, page) = entry.unwrap().unwrap();
+                        assert_eq!(found, l);
+                        assert_eq!(page.is_some(), details);
+                    }
+                }
+            }
+        }
+        k.db.execute_batch("ALTER TABLE logical_conversations RENAME TO missing_for_test")
+            .unwrap();
+        for details in [true, false] {
+            assert!(reader.lookup(&[("healthy", bot)], details).is_err());
+        }
+    }
+
+    #[test]
+    fn expired_loan_cannot_interrupt_a_subsequent_query() {
+        let root = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(root.path()).unwrap();
+        let key = ("ws", "11111111-1111-4111-8111-111111111111");
+        let l = k.register_bot(key.0, key.1).unwrap();
+        let reader = DirectoryReader::open(root.path()).unwrap();
+        assert!(reader.lookup_until(&[key], false, Instant::now()).is_err());
+        reader.lookup(&[key], false).unwrap();
+        AFTER_CHUNK.with(|slot| {
+            slot.set(Some(Box::new(|| {
+                std::thread::sleep(Duration::from_millis(15))
+            })))
+        });
+        assert!(
+            reader
+                .lookup_until(&[key], true, Instant::now() + Duration::from_millis(10))
+                .is_err()
+        );
+        AFTER_CHUNK.with(|slot| slot.set(None));
+        assert_eq!(
+            reader
+                .lookup(&[key], true)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .unwrap()
+                .0,
+            l
+        );
     }
 }
