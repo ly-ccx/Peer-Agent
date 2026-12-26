@@ -19,26 +19,41 @@ fn acquire_renew_takeover_and_stale_handles_preserve_current_owner() {
         panic!("first owner");
     };
     assert_eq!(token.record().heartbeat_at, "1970-01-01T00:00:01.000Z");
-    token.heartbeat(6000).unwrap();
+    let renewed_at = 6_000;
+    token.heartbeat(renewed_at).unwrap();
     assert!(token.holds().unwrap());
-    assert!(matches!(
-        store.acquire("w", &b, 25_999).unwrap(),
-        AcquireLease::Held(_)
-    ));
+    assert_eq!(token.record().acquired_at, "1970-01-01T00:00:01.000Z");
+    assert_eq!(token.record().heartbeat_at, "1970-01-01T00:00:06.000Z");
+    // At age 55s the original acquisition is already 60s old. Only the
+    // last heartbeat starts the takeover window (ADR 163, #723).
+    for age in [19_999, 20_000, 55_000, 59_999] {
+        let AcquireLease::Held(holder) = store.acquire("w", &b, renewed_at + age).unwrap() else {
+            panic!("premature takeover at heartbeat age {age} ms");
+        };
+        assert_eq!(&holder, token.record());
+        assert_eq!(store.inspect("w").unwrap().as_ref(), Some(token.record()));
+    }
     let AcquireLease::Acquired {
         token: successor,
         took_over: true,
-    } = store.acquire("w", &b, 26_000).unwrap()
+    } = store.acquire("w", &b, renewed_at + 60_000).unwrap()
     else {
         panic!("stale takeover");
     };
+    assert_eq!(successor.record().host_id, "b");
+    assert_eq!(successor.record().pid, 202);
+    assert_eq!(successor.record().acquired_at, "1970-01-01T00:01:06.000Z");
     assert!(!token.holds().unwrap());
-    assert_eq!(token.heartbeat(27_000), Err(StoreError::LeaseOwnershipLost));
+    assert_eq!(token.heartbeat(67_000), Err(StoreError::LeaseOwnershipLost));
     assert_eq!(token.release(), Err(StoreError::LeaseOwnershipLost));
-    assert_eq!(store.inspect("w").unwrap().unwrap().host_id, "b");
+    assert_eq!(
+        store.inspect("w").unwrap().as_ref(),
+        Some(successor.record())
+    );
+    assert!(successor.holds().unwrap());
     successor.release().unwrap();
     assert!(matches!(
-        store.acquire("w", &a, 28_000).unwrap(),
+        store.acquire("w", &a, 68_000).unwrap(),
         AcquireLease::Acquired {
             took_over: false,
             ..
