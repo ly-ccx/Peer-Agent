@@ -290,7 +290,7 @@ fn preferences_flush_on_navigation_and_save_on_change() {
             on_test_provider: Rc::new(|_| {}),
             on_add_provider_model: Rc::new(|_, _, _| {}),
             on_remove_provider_model: Rc::new(|_, _| {}),
-            on_set_default_provider_model: Rc::new(|_, _, _| {}),
+            on_set_default_provider_model: Rc::new(|_, _, _, _| {}),
             on_fetch_provider_models: Rc::new(|_, _| {}),
             on_start_oauth: Rc::new(|_, _| {}),
             on_submit_oauth_code: Rc::new(|_, _| {}),
