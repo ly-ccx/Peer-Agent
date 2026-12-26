@@ -15,7 +15,46 @@ use peer_project_agent::{
 };
 use serde_json::{Value, json};
 
+// Projection may outlive its requester. Only the receiver is allowed to
+// reconcile subscriptions, and only while its original deadline is current.
+pub(crate) struct Observation {
+    reply: Value,
+    keep: Option<Vec<String>>,
+    attention: Vec<(String, Option<String>)>,
+}
+impl Observation {
+    pub(crate) fn plain(reply: Value) -> Self {
+        Self {
+            reply,
+            keep: None,
+            attention: vec![],
+        }
+    }
+    pub(crate) fn adopt(
+        self,
+        ctx: &ServerContext,
+        until: std::time::Instant,
+    ) -> Result<Value, RpcError> {
+        if std::time::Instant::now() >= until {
+            return Err(crate::project_io::busy());
+        }
+        if let Some(ids) = self.keep {
+            ctx.project_host.retain_attention_expiries(&ids)
+        }
+        for (workspace, expiration) in self.attention {
+            ctx.project_host
+                .observe_attention_expiry(&workspace, expiration.as_deref());
+        }
+        Ok(self.reply)
+    }
+}
+
 pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let until = peer_store::ReadDeadline::after(std::time::Duration::from_secs(5));
+    let _deadline = peer_store::ReadDeadline::enter(until);
+    prepare_list(ctx, params)?.adopt(ctx, until)
+}
+pub(crate) fn prepare_list(ctx: &ServerContext, params: Value) -> Result<Observation, RpcError> {
     let query = params.get("query").and_then(Value::as_str);
     let needs_you_only = params.get("needsYouOnly").and_then(Value::as_bool) == Some(true);
     let data_home = &ctx.config.data_home;
@@ -26,9 +65,9 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
             .directory()
             .initial_roster()
             .map_err(|e| RpcError::internal_error(e.code))?;
-        return Ok(
+        return Ok(Observation::plain(
             json!({"ok":true,"items":items,"initialRoster":true,"isolatedProjects":isolated}),
-        );
+        ));
     }
     let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
     let (items, isolated) = ctx
@@ -38,17 +77,22 @@ pub fn handle_bot_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
         .query_items_checked(&sessions_by_ws, query, needs_you_only)
         .map_err(|e| RpcError::internal_error(e.code))?;
     let has_query = query.is_some_and(|q| !q.trim().is_empty());
-    if isolated == 0 && !has_query && !needs_you_only {
-        let ids: Vec<String> = items.iter().map(|i| i.workspace_id.clone()).collect();
-        ctx.project_host.retain_attention_expiries(&ids);
-    }
-    for item in &items {
-        ctx.project_host.observe_attention_expiry(
-            &item.workspace_id,
-            item.state.attention_expires_at.as_deref(),
-        );
-    }
-    Ok(json!({ "ok": true, "items": items }))
+    let keep = (isolated == 0 && !has_query && !needs_you_only)
+        .then(|| items.iter().map(|i| i.workspace_id.clone()).collect());
+    let attention = items
+        .iter()
+        .map(|item| {
+            (
+                item.workspace_id.clone(),
+                item.state.attention_expires_at.clone(),
+            )
+        })
+        .collect();
+    Ok(Observation {
+        reply: json!({ "ok":true,"items":items }),
+        keep,
+        attention,
+    })
 }
 
 pub fn handle_bot_list_attention(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
@@ -94,6 +138,11 @@ pub fn handle_bot_list_attention(ctx: &ServerContext, params: Value) -> Result<V
 }
 
 pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let until = peer_store::ReadDeadline::after(std::time::Duration::from_secs(5));
+    let _deadline = peer_store::ReadDeadline::enter(until);
+    prepare_get(ctx, params)?.adopt(ctx, until)
+}
+pub(crate) fn prepare_get(ctx: &ServerContext, params: Value) -> Result<Observation, RpcError> {
     let workspace_id = params
         .get("workspaceId")
         .and_then(Value::as_str)
@@ -108,27 +157,31 @@ pub fn handle_bot_get(ctx: &ServerContext, params: Value) -> Result<Value, RpcEr
         .get_bot(workspace_id, &sessions_by_ws)
     {
         Ok(detail) => {
-            ctx.project_host.observe_attention_expiry(
-                &detail.item.workspace_id,
-                detail.item.state.attention_expires_at.as_deref(),
-            );
+            let attention = vec![(
+                detail.item.workspace_id.clone(),
+                detail.item.state.attention_expires_at.clone(),
+            )];
             let path_exists =
                 !detail.path.is_empty() && std::path::Path::new(&detail.path).is_dir();
             let (model_options, model_views) = crate::model_routing_rpc::project_bot_model_controls(
                 ctx,
                 detail.item.profile.model_policy.as_ref(),
             );
-            Ok(json!({
-                "ok": true,
-                "item": detail.item,
-                "path": detail.path,
-                "pathExists": path_exists,
-                "profile": detail.profile,
-                "modelOptions": model_options,
-                "modelViews": model_views,
-            }))
+            Ok(Observation {
+                attention,
+                keep: None,
+                reply: json!({
+                    "ok": true,
+                    "item": detail.item,
+                    "path": detail.path,
+                    "pathExists": path_exists,
+                    "profile": detail.profile,
+                    "modelOptions": model_options,
+                    "modelViews": model_views,
+                }),
+            })
         }
-        Err(err) => Ok(json!({ "ok": false, "code": err.code })),
+        Err(err) => Ok(Observation::plain(json!({ "ok": false, "code": err.code }))),
     }
 }
 

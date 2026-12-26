@@ -4656,6 +4656,28 @@ mod roster_observation {
             json!([])
         );
         assert!(!active.is_cancelled());
+        // The real list query has completed. Hold its receiver across D:
+        // the stale complete list must not cancel the still-live subscription.
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(100);
+        let late = {
+            let _guard = peer_store::ReadDeadline::enter(deadline);
+            crate::project_bot_read::prepare_list(&context, json!({})).unwrap()
+        };
+        let ready = start.elapsed();
+        assert!(std::time::Instant::now() < deadline);
+        let (release, wait) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            let _ = release.send(());
+        });
+        wait.await.unwrap();
+        assert!(late.adopt(&context, deadline).is_err());
+        eprintln!(
+            "list ready={ready:?} deadline=100ms adoption={:?}",
+            start.elapsed()
+        );
+        assert!(!active.is_cancelled());
         std::fs::rename(projects.join(ws), path.join("archived")).unwrap();
         assert_eq!(list(json!({})).unwrap()["items"], json!([]));
         assert!(active.is_cancelled());

@@ -22,6 +22,9 @@ impl BotDirectory {
         let bootstrap = crate::global_bot::pending_bootstrap(&self.data_home)?;
         let ids = self.profiles.checked_workspace_ids()?;
         for id in &ids {
+            if peer_store::ReadDeadline::expired() {
+                return Err(unavailable());
+            }
             if bootstrap.as_ref() == Some(id) {
                 continue;
             }
@@ -84,7 +87,8 @@ impl BotDirectory {
             }
             valid.push((snapshot.profile, facts));
         }
-        if entries.next().is_some()
+        if peer_store::ReadDeadline::expired()
+            || entries.next().is_some()
             || (valid.is_empty() && isolated > 0)
             || crate::global_bot::pending_bootstrap(&self.data_home)? != bootstrap
             || self.profiles.checked_workspace_ids()? != ids
@@ -165,6 +169,7 @@ impl BotDirectory {
                     messages,
                 ));
                 if complete
+                    && !peer_store::ReadDeadline::expired()
                     && let Some(stamp) = stamp
                     && self.conversations.history_body_revision(id).as_ref() == Ok(&stamp)
                 {
@@ -194,6 +199,9 @@ impl BotDirectory {
                 now_ms,
                 Some(&facts.row),
             ));
+        }
+        if peer_store::ReadDeadline::expired() {
+            return Err(ProjectError::code("ROSTER_UNAVAILABLE"));
         }
         if isolated == 0 {
             cache().finish_pass();

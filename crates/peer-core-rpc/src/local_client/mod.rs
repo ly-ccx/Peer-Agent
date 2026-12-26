@@ -1399,6 +1399,21 @@ async fn send_request_on_connection(
     cancel: CancellationToken,
     probe_health_on_timeout: bool,
 ) -> Result<Value, LocalCoreError> {
+    let read_until = matches!(
+        method,
+        peer_contract::registry::PROJECT_BOT_LIST
+            | "project.bot.get"
+            | peer_contract::registry::PROJECT_ACCESS_READ
+    )
+    .then(|| tokio::time::Instant::now().checked_add(timeout))
+    .flatten();
+    let timed_out = || LocalCoreError::Timeout {
+        method: method.to_owned(),
+        timeout,
+    };
+    if read_until.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        return Err(timed_out());
+    }
     let req_id = inner.next_req_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
     {
@@ -1421,16 +1436,25 @@ async fn send_request_on_connection(
         "params": params,
     });
     let priority = write_priority_for_method(method);
-    if let Err(err) = conn
-        .writer
-        .send_value_with_priority(&payload, priority, Some(inner.config.write_enqueue_timeout))
-        .await
-    {
-        return Err(map_write_error(method, err));
+    let send = conn.writer.send_value_with_priority(
+        &payload,
+        priority,
+        Some(inner.config.write_enqueue_timeout),
+    );
+    if let Some(until) = read_until {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled()=>return Err(LocalCoreError::Cancelled),
+            _ = tokio::time::sleep_until(until)=>return Err(timed_out()),
+            result = send=>result.map_err(|e|map_write_error(method,e))?,
+        }
+    } else {
+        send.await.map_err(|e| map_write_error(method, e))?;
     }
     record_activity(inner);
-
-    let sleep = tokio::time::sleep(timeout);
+    let sleep = read_until
+        .map(tokio::time::sleep_until)
+        .unwrap_or_else(|| tokio::time::sleep(timeout));
     tokio::pin!(sleep);
 
     tokio::select! {
@@ -1458,6 +1482,7 @@ async fn send_request_on_connection(
         }
         reply = rx => {
             slot_guard.disarm();
+            if read_until.is_some_and(|d|tokio::time::Instant::now()>=d){return Err(timed_out());}
             match reply {
                 Ok(res) => res,
                 Err(_) => Err(LocalCoreError::Disconnected {

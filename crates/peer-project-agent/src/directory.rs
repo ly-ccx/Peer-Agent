@@ -456,7 +456,15 @@ fn retry_version_changed<T>(
             Err(error) if error.code == StoreError::VersionChanged.code() => {
                 // Give an atomic writer time to finish publishing its sources.
                 // 8+16+32+64 ms stays inside one interactive budget.
-                std::thread::sleep(Duration::from_millis(delay));
+                let delay = Duration::from_millis(delay);
+                let next = Instant::now() + delay;
+                if peer_store::ReadDeadline::restrict(next) < next {
+                    return Err(error);
+                }
+                std::thread::sleep(delay);
+                if peer_store::ReadDeadline::expired() {
+                    return Err(error);
+                }
             }
             result => return result,
         }

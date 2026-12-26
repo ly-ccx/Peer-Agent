@@ -461,7 +461,7 @@ impl Default for ProjectIo {
     }
 }
 
-fn busy() -> RpcError {
+pub(crate) fn busy() -> RpcError {
     let mut error = RpcError::internal_error("Project I/O queue is full");
     error.data = Some(serde_json::json!({ "code": "PROJECT_IO_BUSY", "retryable": true }));
     error
@@ -592,6 +592,41 @@ impl ProjectIo {
         params: Value,
         handle: Handler,
     ) -> Reply {
+        if matches!(
+            method.as_ref(),
+            peer_contract::registry::PROJECT_BOT_LIST
+                | "project.bot.get"
+                | peer_contract::registry::PROJECT_ACCESS_READ
+        ) {
+            // No file-token coalescing: a later get requires its own WAL view.
+            // Keep the lane permit with the work even after a timeout or drop.
+            let until = peer_store::ReadDeadline::after(std::time::Duration::from_secs(5));
+            let observation = tokio::time::timeout_at(until.into(), async {
+                let admission = self.admit(lane)?;
+                let permit = self.permit(lane).await?;
+                let ctx = context.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
+                    let _permit = permit;
+                    let _deadline = peer_store::ReadDeadline::enter(until);
+                    if peer_store::ReadDeadline::expired() {
+                        return Err(busy());
+                    }
+                    match method.as_ref() {
+                        peer_contract::registry::PROJECT_BOT_LIST => {
+                            project_bot_read::prepare_list(&ctx, params)
+                        }
+                        "project.bot.get" => project_bot_read::prepare_get(&ctx, params),
+                        _ => handle(&ctx, params).map(project_bot_read::Observation::plain),
+                    }
+                })
+                .await
+                .map_err(|e| RpcError::internal_error(e.to_string()))?
+            })
+            .await
+            .map_err(|_| busy())??;
+            return observation.adopt(&context, until);
+        }
         let is_replay_projection = method.as_ref()
             == peer_contract::registry::PROJECT_BOT_READ_PROJECTION_V1
             && params.get("afterSeq").is_some_and(|v| !v.is_null());
@@ -701,11 +736,9 @@ impl Drop for PresenceFlightGuard<'_> {
 }
 
 fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
-    if !matches!(
-        method.as_ref(),
-        "project.bot.get" | peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
-    ) || method.as_ref() == peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
-        && (params["view"] != "interactions" || !params["matterId"].is_null())
+    if method.as_ref() != peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
+        || params["view"] != "interactions"
+        || !params["matterId"].is_null()
     {
         return None;
     }
@@ -716,9 +749,7 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
         .read(workspace)
         .filter(|p| p.is_active())?;
     // The physical conversation mtimes cannot validate a logical timeline snapshot.
-    if profile.registration_id.is_some()
-        && method.as_ref() == peer_contract::registry::PROJECT_BOT_READ_CONVERSATION
-    {
+    if profile.registration_id.is_some() {
         return None;
     }
     let cid = profile.agent_conversation_id.as_deref()?;
@@ -733,7 +764,7 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
     }
     let runtime = home.join("project-runtime").join(workspace);
     let conversations = home.join("conversations");
-    let mut paths = vec![
+    let paths = [
         home.join("projects/registry.json"),
         home.join("runtime-instances.json"),
         home.join("projects").join(workspace).join("profile.json"),
@@ -746,14 +777,6 @@ fn read_key(home: &Path, method: &Arc<str>, params: &Value) -> Option<ReadKey> {
         runtime.join("turns"),
         runtime.join("recovery.json"),
     ];
-    if method.as_ref() == "project.bot.get" {
-        paths.extend([
-            home.join("goal-plans/index.jsonl"),
-            home.join("approvals"),
-            runtime.join("read-cursor.json"),
-            runtime.join("coordination-v2/head.json"),
-        ]);
-    }
     Some(ReadKey {
         method: Arc::clone(method),
         params: params.to_string(),
