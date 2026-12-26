@@ -16,6 +16,8 @@ pub mod button;
 pub mod feedback;
 pub mod presence;
 pub mod row;
+#[cfg(test)]
+mod theme_tests;
 
 pub use async_action::{AsyncActionState, PeerAsyncAction, async_button, delayed_spinner};
 pub(crate) use button::busy_button;
@@ -242,23 +244,26 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             .disabled(false)
             .disabled_style(|s| s.opacity(0.45).cursor(Cursor::NotAllowed))
             .bg(move || palette(theme.get()).segment_track.opacity(0.0))
+            // Keep the hover layer present even when selected. Removing it
+            // loses a stationary pointer until the next mouse event.
             .hover(move |s| {
-                let p = palette(theme.get());
-                if selected.get() == value {
-                    s
-                } else {
-                    s.bg(p.control_hover)
-                }
+                s.bg(move || {
+                    let p = palette(theme.get());
+                    if selected.get() == value {
+                        p.segment_track.opacity(0.0)
+                    } else {
+                        p.control_hover
+                    }
+                })
             })
             .active(move |s| {
-                let p = palette(theme.get());
-                let s = s.bg(p.control_active);
+                let s = s.bg(move || palette(theme.get()).control_active);
                 if reduced() { s } else { s.scale(0.975) }
             })
             .focus_visible(move |s| {
                 s.outline(px(2.0))
                     .outline_offset(px(1.0))
-                    .outline_color(palette(theme.get()).focus_ring)
+                    .outline_color(move || palette(theme.get()).focus_ring)
             })
             .accessibility_state(move || AccessibilityState {
                 selected: selected.get() == value,
@@ -272,8 +277,8 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
             .child(when(
                 move || selected.get() == value,
                 move || {
-                    let t = theme.get();
-                    let p = palette(t);
+                    // The branch is mounted only when selection flips. Keep
+                    // its shared bounds and bind each paint value in place.
                     let pill = view()
                         .test_id("segment-active-thumb")
                         .absolute()
@@ -284,17 +289,23 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
                         .shared_bounds(Some(std::sync::Arc::clone(&key)))
                         .shared_transition(Some(morph));
                     if glass_thumb
-                        && crate::ui::surface_effects::SurfaceEffectPolicy::current(t).glass()
+                        && crate::ui::surface_effects::SurfaceEffectPolicy::current(
+                            theme.get_untracked(),
+                        )
+                        .glass()
                     {
                         pill.glass_effect(crate::ui::surface_effects::interactive_regular_glass())
-                            .glass_tint_color(Some(
-                                crate::ui::surface_effects::interactive_glass_tint(t).into(),
-                            ))
-                            .shadow(glass_pill_shadow(t))
+                            .glass_tint_color(move || {
+                                Some(
+                                    crate::ui::surface_effects::interactive_glass_tint(theme.get())
+                                        .into(),
+                                )
+                            })
+                            .style_with(move |s| s.shadow(glass_pill_shadow(theme.get())))
                             .into_element()
                     } else {
-                        pill.bg(p.segment_active_bg)
-                            .shadow(segment_active_shadow(t))
+                        pill.bg(move || palette(theme.get()).segment_active_bg)
+                            .style_with(move |s| s.shadow(segment_active_shadow(theme.get())))
                             .into_element()
                     }
                 },
@@ -366,26 +377,28 @@ pub fn choice_strip_on_change<T: Copy + Eq + 'static>(
                 }
             })
             .hover(move |s| {
-                let p = theme.get().palette();
-                if selected.get() == value {
-                    s.opacity(0.88)
-                } else {
-                    s.bg(p.control_hover)
-                }
+                s.style_with(move |s| {
+                    if selected.get() == value {
+                        s.opacity(0.88)
+                    } else {
+                        s.bg(theme.get().palette().control_hover)
+                    }
+                })
             })
             .active(move |s| {
-                let p = theme.get().palette();
-                let s = if selected.get() == value {
-                    s.opacity(0.80)
-                } else {
-                    s.bg(p.control_active)
-                };
+                let s = s.style_with(move |s| {
+                    if selected.get() == value {
+                        s.opacity(0.80)
+                    } else {
+                        s.bg(theme.get().palette().control_active)
+                    }
+                });
                 if reduced() { s } else { s.scale(0.975) }
             })
             .focus_visible(move |s| {
                 s.outline(px(2.0))
                     .outline_offset(px(1.0))
-                    .outline_color(theme.get().palette().focus_ring)
+                    .outline_color(move || theme.get().palette().focus_ring)
             })
             .accessibility_state(move || AccessibilityState {
                 selected: selected.get() == value,
@@ -432,7 +445,6 @@ pub fn frost_switch_on_change(
     on_change: Rc<dyn Fn(bool)>,
 ) -> View {
     let slide = super::motion::follow(move || if checked.get() { 1. } else { 0. }, 150.);
-    let palette = theme.get_untracked().palette();
     let title = label_text.into();
     let ring = move || theme.get().palette().focus_ring;
     let hover_ms = move || if reduced() { 0.0 } else { DURATION_HOVER_IN };
@@ -452,9 +464,9 @@ pub fn frost_switch_on_change(
         .ease_out()
         .disabled(false)
         .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
-        .hover(move |s| s.bg(theme.get().palette().control_hover.opacity(0.55)))
+        .hover(move |s| s.bg(move || theme.get().palette().control_hover.opacity(0.55)))
         .active(move |s| {
-            let s = s.bg(theme.get().palette().control_active.opacity(0.75));
+            let s = s.bg(move || theme.get().palette().control_active.opacity(0.75));
             if reduced() { s } else { s.scale(0.985) }
         })
         .on_press(move || {
@@ -465,14 +477,17 @@ pub fn frost_switch_on_change(
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(2.0))
-                .outline_color(ring())
+                .outline_color(ring)
         })
         .accessibility_state(move || AccessibilityState {
             selected: checked.get(),
             ..AccessibilityState::default()
         })
         .label(title.clone())
-        .child(
+        // Interpolation endpoints are constants. Rebind only the matched
+        // track subtree on palette changes, retaining the slide and button.
+        .child(dynamic(move || {
+            let palette = theme.get().palette();
             view()
                 .w(px(36.0))
                 .h(px(20.0))
@@ -491,10 +506,10 @@ pub fn frost_switch_on_change(
                         .h(px(16.))
                         .rounded(px(RADIUS_PILL))
                         .border_curve(CURVE_PILL)
-                        .bg(move || theme.get().palette().switch_thumb)
+                        .bg(palette.switch_thumb)
                         .bind_translate_x(&slide.interpolate(&[0., 1.], &[0., 16.])),
-                ),
-        )
+                )
+        }))
         .child(
             text(title)
                 .text_size(px(FONT_SIZE_META))
@@ -545,16 +560,16 @@ pub fn frost_checkbox(
         .ease_out()
         .disabled(false)
         .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
-        .hover(move |s| s.bg(theme.get().palette().control_hover.opacity(0.55)))
+        .hover(move |s| s.bg(move || theme.get().palette().control_hover.opacity(0.55)))
         .active(move |s| {
-            let s = s.bg(theme.get().palette().control_active.opacity(0.75));
+            let s = s.bg(move || theme.get().palette().control_active.opacity(0.75));
             if reduced() { s } else { s.scale(0.985) }
         })
         .on_press(move || checked.update(|v| *v = !*v))
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(2.0))
-                .outline_color(ring())
+                .outline_color(ring)
         })
         .accessibility_state(move || AccessibilityState {
             selected: checked.get(),

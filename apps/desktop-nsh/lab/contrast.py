@@ -257,6 +257,52 @@ def audit_ink_contrast(
     }
 
 
+def audit_selected_segment(rgb: bytes, width: int, height: int, bounds: tuple, palette: dict) -> dict:
+    """Sample a 2x two-glyph label against its own thumb, excluding the track and shadow."""
+    left, top, right, bottom = bounds
+    if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+        raise AssertionError(f"invalid segment bounds {bounds}")
+    center = (left + right) // 2
+    ink = rgb_to_hex(palette["segment_active_fg"][:3])
+    fill = rgb_to_hex(palette["segment_active_bg"][:3])
+    # NSH pads a short label by 10pt on each side. Both halves must have
+    # solid glyph cores and the same local fill in their inner padding.
+    halves = []
+    for x0, x1, pad in ((left + 20, center, left + 8), (center, right - 20, right - 16)):
+        padding = region_histogram(rgb, width, height, (pad, top + 10, pad + 8, bottom - 10), step=1)
+        label = region_histogram(rgb, width, height, (x0, top + 6, x1, bottom - 6), step=1)
+        if not padding:
+            raise AssertionError("missing thumb padding")
+        bg = padding.most_common(1)[0][0]
+        contrast = audit_ink_contrast(label, ink, [bg], min_pixels=40, tolerance=2)
+        surface = audit_surface(padding, fill, min_pixels=150, tolerance=2)
+        # Also require the fill between the strokes, not just beside the label.
+        match_target(label, rgb_to_hex(bg), min_pixels=160, tolerance=2)
+        halves.append({"surface": surface, "text": contrast})
+    return {"bounds": bounds, "halves": halves}
+
+
+def audit_switch(rgb: bytes, width: int, height: int, center: tuple, checked: bool, palette: dict) -> dict:
+    """The two ends of a 36x20pt track are 16pt apart at rest."""
+    x, y = center
+    offset = 16 if checked else -16
+    result = {}
+    track = "switch_track_on" if checked else "switch_track_off"
+    for token, cx in ((track, x - offset), ("switch_thumb", x + offset)):
+        samples = region_histogram(rgb, width, height, (cx - 6, y - 6, cx + 6, y + 6), step=1)
+        result[token] = audit_surface(samples, rgb_to_hex(palette[token][:3]), min_pixels=120, tolerance=2)
+    ratio = contrast_ratio(
+        hex_to_rgb(result[track]["sampled"]), hex_to_rgb(result["switch_thumb"]["sampled"])
+    )
+    # Gate both states on their actual palette. Existing off-state tokens
+    # are below 3:1 even on cold mount. Expose that deficit independently.
+    result["meetsThumbTrackContrast"] = ratio >= 3.0
+    if checked and ratio < 3.0:
+        raise AssertionError(f"on-switch thumb/track contrast {ratio:.2f} < 3.0")
+    result["thumbTrackRatio"] = ratio
+    return result
+
+
 def audit_shot(path: Path, kind: str, theme: str) -> dict:
     width, height, rgb = decode_png_rgb(path)
     if (width, height) != (2560, 1720):
@@ -265,6 +311,21 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
     sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
     is_dark = theme == "obsidian"
     max_spread = 7 if is_dark else 16
+
+    # Both fixtures pin the expected active label and on-switch at 2x.
+    # Searching the whole image can accidentally match another control.
+    if kind in ("roster", "showcase"):
+        source = Path(__file__).resolve().parents[1] / "src" / "ui" / "theme.rs"
+        palette = _parse_theme_palette_tokens(source)[int(is_dark)]
+
+    if kind == "roster":
+        return {
+            "file": path.name, "sha256": sha256, "width": width, "height": height,
+            "theme": theme, "kind": kind,
+            "brain": audit_selected_segment(rgb, width, height, (1750, 134, 1838, 180), palette),
+            "allowEdit": audit_switch(rgb, width, height, (2400, 660), True, palette),
+            "passed": True,
+        }
 
     if kind == "shell":
         sidebar_hist = region_histogram(rgb, width, height, (24, 120, 504, 1620), step=2)
@@ -395,7 +456,10 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
                 "primaryText": primary_ink,
                 "secondaryText": secondary_ink,
             },
-            "catInkPixels": cat_ink_pixels,
+            "general": audit_selected_segment(rgb, width, height, (58, 1542, 146, 1588), palette),
+        "autoSync": audit_switch(rgb, width, height, (96, 1644), True, palette),
+        "silentBackground": audit_switch(rgb, width, height, (427, 1644), False, palette),
+        "catInkPixels": cat_ink_pixels,
             "passed": True,
         }
 
@@ -460,6 +524,9 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
             "passed": True,
         }
 
+    if kind != "showcase":
+        raise AssertionError(f"unrecognized capture kind {kind}")
+
     # Showcase specimen page
     full_hist = region_histogram(rgb, width, height, (40, 40, 2520, 1680), step=2)
     fine_hist = region_histogram(rgb, width, height, (40, 40, 2520, 1680), step=1)
@@ -495,6 +562,9 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
             "primaryText": primary_ink,
             "secondaryText": secondary_ink,
         },
+        "general": audit_selected_segment(rgb, width, height, (58, 1542, 146, 1588), palette),
+        "autoSync": audit_switch(rgb, width, height, (96, 1644), True, palette),
+        "silentBackground": audit_switch(rgb, width, height, (427, 1644), False, palette),
         "catInkPixels": cat_ink_pixels,
         "passed": True,
     }
@@ -641,6 +711,46 @@ def run_self_tests() -> None:
     assert contrast_ratio((0xF2, 0xF3, 0xF5), (0x19, 0x19, 0x1C)) > 15.0
     assert contrast_ratio((0xA1, 0xA5, 0xAE), (0x19, 0x19, 0x1C)) > 6.5
     assert rgb_spread((0x15, 0x15, 0x18)) == 3
+
+    # Glyph pixels alone must never rescue a stale or empty thumb.
+    light, dark = _parse_theme_palette_tokens(Path(__file__).resolve().parents[1] / "src" / "ui" / "theme.rs")
+    bounds = (0, 0, 88, 46)
+
+    def sample(fill, ink, strokes):
+        row = bytes(fill[:3]) * 88
+        stripe = bytes(fill[:3]) * 24 + bytes(ink[:3]) * 4 + bytes(fill[:3]) * 24
+        stripe += bytes(ink[:3]) * 4 + bytes(fill[:3]) * 32
+        return row * 10 + stripe * strokes + row * (36 - strokes)
+
+    for palette, other in ((light, dark), (dark, light)):
+        bg, fg = palette["segment_active_bg"], palette["segment_active_fg"]
+        audit_selected_segment(sample(bg, fg, 20), 88, 46, bounds, palette)
+        for invalid in (
+            sample(bg, fg, 0), sample(bg, fg, 1),
+            sample(other["segment_active_bg"], fg, 20),
+            sample(other["segment_active_bg"], other["segment_active_fg"], 20),
+            sample(bg, palette["graphite_soft"], 20),
+        ):
+            try:
+                audit_selected_segment(invalid, 88, 46, bounds, palette)
+            except AssertionError:
+                continue
+            raise AssertionError("invalid active segment was accepted")
+
+        for checked in (True, False):
+            token = "switch_track_on" if checked else "switch_track_off"
+            for track_palette, thumb_palette in ((palette, palette), (other, palette), (palette, other)):
+                track = bytes(track_palette[token][:3]) * 32
+                thumb = bytes(thumb_palette["switch_thumb"][:3]) * 32
+                pixels = (track + thumb if checked else thumb + track) * 16
+                try:
+                    audit_switch(pixels, 64, 16, (32, 8), checked, palette)
+                except AssertionError:
+                    if track_palette is palette and thumb_palette is palette:
+                        raise
+                else:
+                    if track_palette is other or thumb_palette is other:
+                        raise AssertionError("stale switch color was accepted")
     assert rgb_spread((0x19, 0x19, 0x1C)) == 3
 
     import tempfile
@@ -702,6 +812,10 @@ def main() -> int:
         return 0
 
     shots_dir = Path(args.shots_dir)
+    roster_expected = [
+        (f"r32-bot-drawer-roster-and-chat-receipt-{theme}-2x.png", "roster", theme)
+        for theme in ("paper", "obsidian")
+    ]
     real_parity_expected = [
         ("real-parity-providers-paper-2x.png", "settings", "paper"),
         ("real-parity-providers-obsidian-2x.png", "settings", "obsidian"),
@@ -744,6 +858,7 @@ def main() -> int:
         ("wave1-cats-icons-paper-2x.png", "showcase", "paper"),
         ("wave1-cats-icons-obsidian-2x.png", "showcase", "obsidian"),
     ]
+    has_roster = any((shots_dir / name).is_file() for name, _, _ in roster_expected)
     has_real_parity = any((shots_dir / name).is_file() for name, _, _ in real_parity_expected)
     has_wave6 = any((shots_dir / name).is_file() for name, _, _ in wave6_expected)
     has_wave5 = any((shots_dir / name).is_file() for name, _, _ in wave5_expected)
@@ -763,8 +878,13 @@ def main() -> int:
         expected = wave3_expected
     elif has_wave2 and not has_wave1:
         expected = wave2_expected
+    elif has_roster and not has_wave1:
+        expected = []
     else:
         expected = wave1_expected
+
+    if has_roster:
+        expected = expected + roster_expected
 
     results = {}
     failures = []
@@ -800,8 +920,13 @@ def main() -> int:
             print(f"  - {item}", file=sys.stderr)
         return 1
 
+    for name, shot in results.items():
+        switch = shot.get("silentBackground")
+        if switch and not switch["meetsThumbTrackContrast"]:
+            print(f"{name}: off-switch palette matches, thumb/track contrast {switch['thumbTrackRatio']:.2f} < 3.0")
+
     print(
-        f"Peer Native OS Design System contrast & neutrality audit PASSED ({len(results)}/4 2x Retina captures verified)."
+        f"Peer Native OS Design System contrast & neutrality audit PASSED ({len(results)}/{len(expected)} 2x Retina captures verified)."
     )
     return 0
 
