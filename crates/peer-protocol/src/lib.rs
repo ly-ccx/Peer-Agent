@@ -94,7 +94,9 @@ pub use execution_identity::{
 pub mod bot_bus;
 mod bounded_json;
 pub mod interactive_result;
+mod json_identity;
 mod permission_digest;
+pub use json_identity::{JsonIdentityDomain, is_legacy_json_fingerprint};
 mod store;
 mod transcript;
 pub use transcript::{
