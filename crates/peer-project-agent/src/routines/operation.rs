@@ -66,23 +66,50 @@ impl<'a> Operation<'a> {
     }
 
     fn valid_receipt(&self, r: &Value) -> bool {
+        let Some(fields) = r.as_object() else {
+            return false;
+        };
+        let count = fields.len();
         match self.method {
             "set_runtime_paused" => {
-                r["globallyPaused"].is_boolean()
+                count == 4
+                    && r["globallyPaused"].is_boolean()
                     && r["globallyPaused"] == self.payload["paused"]
-                    && r["activeRunIds"]
-                        .as_array()
-                        .is_some_and(|ids| ids.iter().all(Value::is_string))
+                    && r["activeRunIds"].as_array().is_some_and(|ids| {
+                        ids.iter()
+                            .all(|id| id.as_str().is_some_and(|s| !s.is_empty()))
+                    })
                     && r["updatedAt"].as_str().is_some_and(|t| instant(t).is_ok())
             }
             "cancel" | "run_now" => {
                 let Ok(run) = serde_json::from_value::<RoutineRun>(r["run"].clone()) else {
                     return false;
                 };
+                if json!(&run) != r["run"] || run.id.is_empty() || run.routine_id.is_empty() {
+                    return false;
+                }
                 if self.method == "cancel" {
-                    run.id == self.target && r["cancelLive"].is_boolean()
+                    let live = matches!(
+                        run.status,
+                        RoutineRunStatus::Running
+                            | RoutineRunStatus::WaitingPermission
+                            | RoutineRunStatus::WaitingUser
+                    );
+                    count == 3
+                        && run.id == self.target
+                        && r["cancelLive"] == live
+                        && !matches!(
+                            run.status,
+                            RoutineRunStatus::Queued | RoutineRunStatus::Preparing
+                        )
                 } else {
-                    run.routine_id == self.target
+                    count == 4
+                        && run.routine_id == self.target
+                        && run.retry_of.as_deref() == self.payload["retryOf"].as_str()
+                        && matches!(
+                            run.status,
+                            RoutineRunStatus::Queued | RoutineRunStatus::Skipped
+                        )
                         && r["runId"] == run.id
                         && r["status"] == json!(run.status)
                         && self.payload["expectedRevision"] == run.definition_revision
@@ -97,40 +124,116 @@ impl<'a> Operation<'a> {
                 let Ok(row) = serde_json::from_value::<Routine>(r["routine"].clone()) else {
                     return false;
                 };
+                let expected = if self.target.is_empty() {
+                    Some(1)
+                } else {
+                    self.payload["expectedRevision"]
+                        .as_u64()
+                        .and_then(|n| n.checked_add(1))
+                };
                 if row.id.is_empty()
-                    || if self.target.is_empty() {
-                        row.revision != 1
-                    } else {
-                        row.id != self.target
-                            || self.payload["expectedRevision"]
-                                .as_u64()
-                                .and_then(|n| n.checked_add(1))
-                                != Some(row.revision)
+                    || json!(&row) != r["routine"]
+                    || (!self.target.is_empty() && row.id != self.target)
+                    || expected != Some(row.revision)
+                {
+                    return false;
+                }
+                if self.method.ends_with("_compatibility") {
+                    return count == 3 && self.valid_compatibility(&row, &r["definition"]);
+                }
+                if self.method == "create" {
+                    return count == 2 && !row.archived && json!(row.definition) == self.payload;
+                }
+                if self.method == "update" {
+                    let Some(patch) = self.payload["patch"].as_object() else {
+                        return false;
+                    };
+                    // Re-project the original typed patch on the receipt itself.
+                    // No present-day definition can prove what this call changed.
+                    let mut shape = json!(&row.definition);
+                    for (key, value) in patch {
+                        if shape.get(key).is_none() {
+                            return false;
+                        }
+                        shape[key] = value.clone();
                     }
-                {
-                    return false;
-                }
-                if self.method.ends_with("_compatibility")
-                    && (r["definition"]["automationId"] != row.id
-                        || r["definition"]["version"] != row.revision)
-                {
-                    return false;
-                }
-                if self.method == "create" && json!(row.definition) != self.payload {
-                    return false;
+                    if serde_json::from_value::<RoutineDefinition>(shape)
+                        .as_ref()
+                        .ok()
+                        != Some(&row.definition)
+                    {
+                        return false;
+                    }
                 }
                 if self.method == "toggle" && self.payload["enabled"] != row.definition.enabled {
                     return false;
                 }
-                if self.method == "delete" && !row.archived {
+                if self.method == "delete" && (!row.archived || row.definition.enabled) {
                     return false;
                 }
-                r.get("activeRun").is_none_or(|run| {
-                    serde_json::from_value::<RoutineRun>(run.clone())
-                        .is_ok_and(|run| run.routine_id == row.id)
-                })
+                match r.get("activeRun") {
+                    None => count == 2,
+                    Some(raw) => {
+                        count == 3
+                            && serde_json::from_value::<RoutineRun>(raw.clone())
+                                .is_ok_and(|run| run.routine_id == row.id && json!(&run) == *raw)
+                    }
+                }
             }
             _ => false,
         }
+    }
+
+    fn valid_compatibility(&self, row: &Routine, definition: &Value) -> bool {
+        if definition["automationId"] != row.id
+            || definition["version"] != row.revision
+            || definition["name"] != row.definition.name
+            || definition["prompt"] != row.definition.prompt
+            || definition.get("nextRunAt") != Some(&json!(row.next_run_at))
+            || !definition["workspacePath"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            || !["createdAt", "updatedAt"]
+                .iter()
+                .all(|k| definition[*k].as_str().is_some_and(|t| instant(t).is_ok()))
+        {
+            return false;
+        }
+        let create = self.method == "create_compatibility";
+        let Some(input) = self.payload[if create { "definition" } else { "patch" }].as_object()
+        else {
+            return false;
+        };
+        let paused = definition["status"] == "paused"
+            && !row.definition.enabled
+            && matches!(
+                definition["diagnostic"].as_str(),
+                Some(
+                    "LEGACY_TARGET_UNBOUND"
+                        | "LEGACY_TRIGGER_REVIEW_REQUIRED"
+                        | "LEGACY_GRANT_REVIEW_REQUIRED"
+                )
+            );
+        if create
+            && (definition["createdAt"] != definition["updatedAt"]
+                || (!paused
+                    && definition["status"]
+                        != if input.get("enable") == Some(&Value::Bool(true)) {
+                            "active"
+                        } else {
+                            "draft"
+                        }))
+        {
+            return false;
+        }
+        input.iter().all(|(key, value)| {
+            (create
+                && matches!(
+                    key.as_str(),
+                    "automationId" | "version" | "createdAt" | "updatedAt" | "status" | "nextRunAt"
+                ))
+                || (paused && matches!(key.as_str(), "status" | "diagnostic"))
+                || definition.get(key) == Some(value)
+        })
     }
 }

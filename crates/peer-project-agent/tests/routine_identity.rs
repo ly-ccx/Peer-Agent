@@ -178,7 +178,25 @@ fn semantic_manual_run_and_live_cancel_are_not_reissued_after_restart() {
         .unwrap();
     assert_eq!(first, second);
     assert_eq!(notifications, 1);
+    // Commit past the SQLite boundary, lose the live notification, then
+    // restart. The receipt only describes the request, never its delivery.
+    let lost = json!({"operationId":"interrupted","runId":run.id});
+    let committed = service().request_cancel(&lost).unwrap();
+    assert_eq!(committed["cancelLive"], true);
     service().recover().unwrap();
+    assert_eq!(
+        service()
+            .request_cancel_and_notify(&lost, |_| notifications += 1)
+            .unwrap(),
+        committed
+    );
+    assert_eq!(notifications, 1);
+    let recovered = service().get_run(&lost).unwrap();
+    assert_eq!(recovered["item"]["status"], "blocked");
+    assert_eq!(
+        recovered["item"]["reason"],
+        "ROUTINE_EXECUTION_REQUIRES_RECONCILIATION"
+    );
     let delete =
         json!({"routineId":id,"operationId":"delete","expectedRevision":2,"confirmed":true});
     let deleted = service().mutate("delete", &delete, now).unwrap();
@@ -214,5 +232,52 @@ fn semantic_pause_concurrent_retries_only_commit_one_receipt() {
         db.query_row("SELECT count(*) FROM operation", [], |r| r.get::<_, i64>(0))
             .unwrap(),
         1
+    );
+}
+
+#[test]
+fn semantic_contradictions_in_well_shaped_legacy_receipts_are_not_success() {
+    use sha2::{Digest, Sha256};
+    let home = tempfile::tempdir().unwrap();
+    let service = RoutineService::new(home.path());
+    let now = Utc::now();
+    let q = json!({"operationId":"legacy","definition":{"name":"Task","prompt":"Do","schedule":{"kind":"once","at":"2035-01-01T00:00:00Z"},"workspacePath":home.path()}});
+    let first = service.create_compatibility(&q, now).unwrap();
+    let db = Connection::open(home.path().join("routines/routines.sqlite")).unwrap();
+    let fp = format!(
+        "{:x}",
+        Sha256::digest(peer_protocol::javascript_json_string(&q).unwrap())
+    );
+    let mut record = json!({"fingerprint":fp,"receipt":first});
+    db.execute("UPDATE operation SET data=?", [record.to_string()])
+        .unwrap();
+    assert_eq!(service.create_compatibility(&q, now).unwrap(), first);
+    for path in [
+        "/definition/name",
+        "/definition/prompt",
+        "/routine/name",
+        "/definition/schedule/at",
+    ] {
+        record["receipt"] = first.clone();
+        *record["receipt"].pointer_mut(path).unwrap() = json!("corrupt");
+        let raw = record.to_string();
+        db.execute("UPDATE operation SET data=?", [&raw]).unwrap();
+        assert_eq!(
+            service.create_compatibility(&q, now).unwrap_err().code,
+            "OPERATION_ID_CONFLICT"
+        );
+        assert_eq!(
+            db.query_row("SELECT data FROM operation", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            raw
+        );
+    }
+    let pause = json!({"operationId":"p","paused":false});
+    let mut receipt = service.set_runtime_paused(&pause).unwrap();
+    receipt["unknown"] = json!(true);
+    db.execute("UPDATE operation SET data=json_set(data,'$.receipt',json(?)) WHERE json_type(data,'$.receipt.globallyPaused') IS NOT NULL",[receipt.to_string()]).unwrap();
+    assert_eq!(
+        service.set_runtime_paused(&pause).unwrap_err().code,
+        "OPERATION_ID_CONFLICT"
     );
 }
