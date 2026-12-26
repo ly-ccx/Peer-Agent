@@ -131,6 +131,12 @@ pub trait Dispatcher {
     fn single_concurrency(&self, _: &Bot) -> bool {
         false
     }
+    /// ADR 176 §3.2 Priority 3: when MainChat has user queued deliveries ready
+    /// to auto-drain, defer background `worker_mailbox` (`Mail`) wakes until
+    /// user queued follow-ups finish draining.
+    fn defer_mail_for_user_queue(&self, _k: &db::MatterKernelV10, _workspace: &str) -> bool {
+        false
+    }
     fn claim(
         &mut self,
         k: &mut db::MatterKernelV10,
@@ -259,6 +265,9 @@ impl UnifiedScheduler {
             let mut started = 0usize;
             for item in ready_items.into_iter().take(32) {
                 let kind = item.kind;
+                if kind == Mail && d.defer_mail_for_user_queue(k, &item.workspace_id) {
+                    continue;
+                }
                 let source = source_name(&kind);
                 let bkey = (item.workspace_id.clone(), kind);
                 if let Some(state) = backoffs.get(&bkey)

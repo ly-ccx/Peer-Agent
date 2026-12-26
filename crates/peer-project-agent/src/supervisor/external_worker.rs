@@ -1121,16 +1121,6 @@ impl SessionSupervisor {
             persist_external_transcript(&transcript_builder, interrupted_note, failure_code);
         }
         *held_lease = lease;
-        let _ = super::delivery_resume::settle_or_drain_worker(
-            &self.data_home,
-            workspace,
-            if matter_id.is_some() {
-                peer_store::matter::v11::DeliveryTargetKind::MatterRun
-            } else {
-                peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
-            },
-            &canonical_run_id,
-        );
         Ok(result)
     }
 

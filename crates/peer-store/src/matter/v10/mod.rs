@@ -172,6 +172,21 @@ pub enum Error {
     DigestConflict,
     DeadLetter,
 }
+impl Error {
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Sql(err)
+                if matches!(
+                    err.sqlite_error_code(),
+                    Some(
+                        rusqlite::ErrorCode::DatabaseBusy
+                            | rusqlite::ErrorCode::DatabaseLocked
+                    )
+                )
+        )
+    }
+}
 impl From<rusqlite::Error> for Error {
     fn from(e: rusqlite::Error) -> Self {
         Self::Sql(e)
@@ -257,7 +272,7 @@ impl Operation<'_> {
 pub struct MatterKernelV10 {
     db: Connection,
     root: PathBuf,
-    _guard: std::fs::File,
+    _guard: Option<std::fs::File>,
     _active: Option<ActivePathGuard>,
 }
 impl MatterKernelV10 {
@@ -273,7 +288,22 @@ impl MatterKernelV10 {
 
     /// Hold the version guard through service drain, even between connections.
     pub fn service_guard(data_home: &Path) -> Result<std::fs::File> {
-        Ok(Self::open_live(data_home)?._guard)
+        Self::open_live(data_home)?._guard.ok_or(Error::Invalid)
+    }
+
+    /// Construct a short-lived kernel handle backed by `MatterActor`'s single-writer
+    /// connection (ADR 176 §4.3). Caller MUST return the connection via `into_conn`.
+    pub(super) fn from_borrowed_conn(root: PathBuf, db: Connection) -> Self {
+        Self {
+            db,
+            root,
+            _guard: None,
+            _active: None,
+        }
+    }
+
+    pub(super) fn into_conn(self) -> Connection {
+        self.db
     }
 
     /// Unknown external effects and parked turns are live obligations even
@@ -365,7 +395,7 @@ impl MatterKernelV10 {
         Ok(Self {
             db,
             root: root.to_owned(),
-            _guard: guard,
+            _guard: Some(guard),
             _active: active,
         })
     }
@@ -443,7 +473,7 @@ impl MatterKernelV10 {
         Ok(Self {
             db,
             root: root.to_owned(),
-            _guard: guard,
+            _guard: Some(guard),
             _active: Some(active),
         })
     }
@@ -452,6 +482,10 @@ impl MatterKernelV10 {
     /// active/pending durable work (matters, unsettled runs, open/answered gates,
     /// non-terminal turn attempts, pending timeline outbox, open approvals,
     /// gate continuations, or active orphan epochs).
+    pub fn has_auto_queued_main_chat_deliveries(&self, scope: &str) -> Result<bool> {
+        super::v11::has_auto_queued_main_chat_deliveries(&self.db, scope)
+    }
+
     pub fn scopes_with_active_obligations(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self.db.prepare(
             "SELECT DISTINCT scope FROM matters WHERE status IN ('pending','in_progress','waiting')

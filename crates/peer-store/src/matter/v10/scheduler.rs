@@ -578,7 +578,7 @@ impl MatterKernelV10 {
                 AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=?6 AND c.state='leased') RETURNING kind",params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
             if kind=="settled" {
                 one(db.execute("UPDATE matter_results SET finalization_status='running',version=version+1
-                  WHERE workspace_id=? AND matter_id=? AND run_id=? AND epoch=? AND finalization_status IN ('pending','failed')",params![f.workspace,matter,run,epoch])?)?;
+                  WHERE workspace_id=? AND matter_id=? AND run_id=? AND epoch=? AND finalization_status IN ('pending','failed','running')",params![f.workspace,matter,run,epoch])?)?;
             }
             Ok(kind)
         })?;

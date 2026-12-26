@@ -102,7 +102,7 @@ fn r08_migration_and_perf() -> Result<()> {
             let fresh = if cold {
                 Some(MatterKernelV10 {
                     root: root.clone(),
-                    _guard: cutover::writer_guard(&root)?,
+                    _guard: Some(cutover::writer_guard(&root)?),
                     db: upgrade::connect(&root.join("candidate.sqlite"))?,
                     _active: None,
                 })

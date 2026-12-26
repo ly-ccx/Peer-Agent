@@ -179,9 +179,9 @@ impl WorkerSpecification {
 
     pub(crate) fn cli_prompt_for_binding(&self, is_worktree: bool) -> String {
         let location = if is_worktree {
-            "Use the assigned Git worktree."
+            "Use the assigned Git worktree. After finishing code edits and checks, commit all task-local changes cleanly using \"$PEER_CLI_BIN\" matter commit --all --message \"<summary>\" --json (or --paths <file1,file2>) BEFORE calling matter submit (do not rely on raw git add/commit inside a sandboxed shell; zero commits is valid when no code change is needed). Write any temporary screenshots or scratch artifacts inside \"$PEER_WORKER_SCRATCH_DIR\" (never under ~/.gemini or protected home directories)."
         } else {
-            "Use the authorized workspace."
+            "Use the authorized workspace. Write any temporary scratch artifacts inside \"$PEER_WORKER_SCRATCH_DIR\" (never under ~/.gemini or protected home directories)."
         };
         format!(
             "{}\n{location} Read \"$PEER_CLI_BIN\" matter read --include-spec --json. Follow specNextOffset with --spec-offset until complete and verify SHA-256 against the bound digest. Submit using \"$PEER_CLI_BIN\" matter submit --short-summary <summary> --report-file - --json with the complete report on stdin. Reconcile unknown submission results before any retry.\n{}\n{}",

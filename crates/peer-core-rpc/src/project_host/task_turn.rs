@@ -930,6 +930,7 @@ fn try_autonomous_wake_handoff(
     let run_epoch = snap.authority.run.epoch;
     let run_version = snap.authority.run.version;
     let mail_seq = mail.seq;
+    let mail_attempts = mail.attempts;
     let mail_lease_generation = mail.lease_generation;
     let mail_version = mail.version;
     let result = snap.result.take().ok_or(Error::SourceMissing)?;
@@ -1008,8 +1009,13 @@ fn try_autonomous_wake_handoff(
                 rt.emit_changed(vec![scope]);
                 return Ok(());
             }
-            let input_id =
+            let base_input_id =
                 peer_project_agent::vnext::input::autonomous_wake_input_id(&result.result_id);
+            let input_id = if mail_attempts > 1 {
+                format!("{base_input_id}:r{mail_attempts}")
+            } else {
+                base_input_id
+            };
             let prompt = build_autonomous_wake_prompt(
                 AutonomousWakeSubject {
                     matter_id: &matter_id,

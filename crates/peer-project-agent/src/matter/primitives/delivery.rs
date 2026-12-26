@@ -1,6 +1,42 @@
 use super::*;
 
 impl MatterService {
+    fn check_code_patch_worktree_clean(
+        &self,
+        id: &str,
+        run_id: &str,
+        doc: &Value,
+        args: &Value,
+    ) -> Result<()> {
+        if args["allowUncommitted"].as_bool() == Some(true)
+            || args["allow_uncommitted"].as_bool() == Some(true)
+        {
+            return Ok(());
+        }
+        if doc["deliveryContract"].as_str() != Some("code_patch") {
+            return Ok(());
+        }
+        let meta = self.meta(id, run_id);
+        let Some(wt) = meta["worktree"].as_str().filter(|s| !s.trim().is_empty()) else {
+            return Ok(());
+        };
+        let wt_path = std::path::Path::new(wt);
+        if !wt_path.is_dir() {
+            return Ok(());
+        }
+        let out = std::process::Command::new("git")
+            .args(["status", "--porcelain=v1"])
+            .current_dir(wt_path)
+            .output();
+        if let Ok(output) = out
+            && output.status.success()
+            && !String::from_utf8_lossy(&output.stdout).trim().is_empty()
+        {
+            return Err(MatterError::Rejected("UNCOMMITTED_WORKTREE_CHANGES"));
+        }
+        Ok(())
+    }
+
     pub fn matter_submit(&self, scope: &str, args: &Value, auto: bool) -> Result<Value> {
         if args.get("deliveryContract").is_some() || args.get("delivery_contract").is_some() {
             return Err(MatterError::Rejected("delivery_contract_frozen"));
@@ -32,6 +68,9 @@ impl MatterService {
             .ok_or_else(invalid)?;
         if !late && self.run_closed(id, &run_id) {
             return Err(MatterError::Rejected("RUN_CLOSED"));
+        }
+        if !auto && !late {
+            self.check_code_patch_worktree_clean(id, &run_id, &doc, args)?;
         }
         let report_body = args["reportBody"]
             .as_str()
@@ -157,6 +196,11 @@ impl MatterService {
         validate_key(required_text(args, "operationId")?)?;
         validate_text(required_text(args, "shortSummary")?, 1000)?;
         validate_artifact_text(required_text(args, "reportBody")?, "reportBody")?;
+        if let Ok(doc) = self.store.read(scope, |read| {
+            read.ok_or(MatterStoreError::NotFound)?.get(id)
+        }) {
+            self.check_code_patch_worktree_clean(id, run, &doc, args)?;
+        }
         self.store.write(scope,|tx|{
         if !tx.worker_run_lease_is_current(id,run,epoch,token,now_ms())? || tx.retired_worker(run,epoch)? {return Err(MatterError::Rejected("LEASE_REQUIRED"))}
         let body=args.to_string();

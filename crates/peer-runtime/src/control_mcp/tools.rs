@@ -717,15 +717,16 @@ impl ControlTool {
                 }
             }
             Self::MatterSubmit => (
-                json!({"matter_id":{"type":"string","maxLength":128},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160}}),
+                json!({"matter_id":{"type":"string","maxLength":128},"short_summary":{"type":"string","maxLength":1000},"report_body":{"type":"string"},"operation_id":{"type":"string","pattern":"^[A-Za-z0-9_:.-]{1,160}$","maxLength":160},"allow_uncommitted":{"type":"boolean","default":false}}),
                 json!(["short_summary", "operation_id"]),
             ),
             Self::CommitTaskChanges => (
                 json!({
                     "paths":{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":32},
+                    "all":{"type":"boolean","default":false,"description":"Stage and commit all modified and untracked task-local files inside the isolated worktree."},
                     "message":{"type":"string","minLength":1,"maxLength":1024}
                 }),
-                json!(["paths", "message"]),
+                json!(["message"]),
             ),
             Self::MatterCancel => (
                 json!({
@@ -925,9 +926,11 @@ pub enum ControlCall {
         short_summary: String,
         report_body: Option<String>,
         operation_id: String,
+        allow_uncommitted: bool,
     },
     CommitTaskChanges {
         paths: Vec<String>,
+        all: bool,
         message: String,
     },
     MatterCancel {
@@ -1966,7 +1969,13 @@ pub(super) fn call(
         ControlTool::MatterSubmit => {
             check_allowed_keys(
                 &input,
-                &["matter_id", "short_summary", "report_body", "operation_id"],
+                &[
+                    "matter_id",
+                    "short_summary",
+                    "report_body",
+                    "operation_id",
+                    "allow_uncommitted",
+                ],
             )?;
             let matter_id = bound_matter(scope)?;
             let short_summary = input["short_summary"].as_str().unwrap_or("");
@@ -1974,12 +1983,18 @@ pub(super) fn call(
             if !valid_text(short_summary, 1000) || !valid_text(operation_id, 160) {
                 return Err(ControlError::InvalidArguments);
             }
+            let allow_uncommitted = match input.get("allow_uncommitted") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
             ControlCall::MatterSubmit {
                 matter_id,
                 run_id: scope.run_id.clone(),
                 short_summary: short_summary.to_owned(),
                 report_body: input["report_body"].as_str().map(str::to_owned),
                 operation_id: operation_id.to_owned(),
+                allow_uncommitted,
             }
         }
         ControlTool::CommitTaskChanges => {
@@ -1990,25 +2005,35 @@ pub(super) fn call(
             {
                 return Err(ControlError::ToolNotAllowed);
             }
-            check_allowed_keys(&input, &["paths", "message"])?;
-            let paths = input["paths"]
-                .as_array()
-                .filter(|items| !items.is_empty() && items.len() <= 32)
-                .ok_or(ControlError::InvalidArguments)?
-                .iter()
-                .map(|item| {
-                    item.as_str()
-                        .filter(|p| !p.is_empty() && p.len() <= 1024 && !p.contains('\0'))
-                        .map(str::to_owned)
-                        .ok_or(ControlError::InvalidArguments)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            check_allowed_keys(&input, &["paths", "all", "message"])?;
+            let all = match input.get("all") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => return Err(ControlError::InvalidArguments),
+            };
+            let paths = match input.get("paths") {
+                None | Some(Value::Null) if all => Vec::new(),
+                Some(Value::Array(items)) if !items.is_empty() && items.len() <= 32 => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .filter(|p| !p.is_empty() && p.len() <= 1024 && !p.contains('\0'))
+                            .map(str::to_owned)
+                            .ok_or(ControlError::InvalidArguments)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+                _ => return Err(ControlError::InvalidArguments),
+            };
             let message = input["message"]
                 .as_str()
                 .filter(|m| !m.trim().is_empty() && m.len() <= 1024 && !m.contains('\0'))
                 .ok_or(ControlError::InvalidArguments)?
                 .to_owned();
-            ControlCall::CommitTaskChanges { paths, message }
+            ControlCall::CommitTaskChanges {
+                paths,
+                all,
+                message,
+            }
         }
         ControlTool::MatterCancel => {
             if !matches!(scope.role, HarnessRole::Direct) {

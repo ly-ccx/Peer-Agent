@@ -721,6 +721,69 @@ impl MatterActor {
         Ok(value)
     }
 
+    /// Execute a `MatterKernelV10` closure directly on the actor's single-writer
+    /// WAL connection without calling `open_live` or contending with other
+    /// writers (ADR 176 §4.3). Never hold across `.await`.
+    pub fn with_kernel<T>(
+        &self,
+        dirty_on_ok: bool,
+        f: impl FnOnce(&mut MatterKernelV10) -> super::Result<T>,
+    ) -> super::Result<T> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ActorCmd::BorrowWriter { reply: reply_tx })
+            .map_err(|_| Error::Fenced)?;
+        let borrowed =
+            reply_rx
+                .recv()
+                .map_err(|_| Error::Fenced)?
+                .map_err(|err| match err.kind {
+                    ActorErrorKind::Busy => Error::Sql(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        Some(err.message),
+                    )),
+                    ActorErrorKind::Locked => Error::Sql(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+                        Some(err.message),
+                    )),
+                    ActorErrorKind::Fenced => Error::Fenced,
+                    ActorErrorKind::Invalid => Error::Invalid,
+                    ActorErrorKind::Schema(v) => Error::Version(v),
+                    ActorErrorKind::Store | ActorErrorKind::Shutdown => Error::Unknown,
+                })?;
+        struct BorrowedKernel {
+            kernel: Option<MatterKernelV10>,
+            durability: Durability,
+            dirty: bool,
+            return_tx: mpsc::SyncSender<(Connection, Durability, bool)>,
+        }
+        impl Drop for BorrowedKernel {
+            fn drop(&mut self) {
+                if let Some(kernel) = self.kernel.take() {
+                    let _ = self
+                        .return_tx
+                        .send((kernel.into_conn(), self.durability, self.dirty));
+                }
+            }
+        }
+        let root = self
+            .db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut lease = BorrowedKernel {
+            kernel: Some(MatterKernelV10::from_borrowed_conn(root, borrowed.conn)),
+            durability: borrowed.durability,
+            dirty: false,
+            return_tx: borrowed.return_tx,
+        };
+        let res = f(lease.kernel.as_mut().expect("borrowed kernel"));
+        if res.is_ok() && dirty_on_ok {
+            lease.dirty = true;
+        }
+        res
+    }
+
     /// Release idle SQLite page cache memory on both the writer connection and
     /// all currently idle connections in the RO pool.
     pub fn shrink_memory(&self) {

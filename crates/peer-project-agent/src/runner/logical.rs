@@ -57,6 +57,43 @@ pub(crate) fn current(id: &str) -> Option<LogicalTurn> {
 fn denied() -> ProjectError {
     ProjectError::code("foreground_attempt_fenced")
 }
+fn map_kernel_err(err: db::Error) -> ProjectError {
+    if err.is_busy() {
+        ProjectError::code("store_lock_busy")
+    } else {
+        denied()
+    }
+}
+fn with_live_kernel<T>(
+    home: &Path,
+    dirty: bool,
+    mut f: impl FnMut(&mut db::MatterKernelV10) -> db::Result<T>,
+) -> Result<T, ProjectError> {
+    let mut last_busy = false;
+    for attempt in 0..4u32 {
+        match db::actor_for(home) {
+            Ok(actor) => match actor.with_kernel(dirty, &mut f) {
+                Ok(value) => return Ok(value),
+                Err(err) if err.is_busy() => {
+                    last_busy = true;
+                }
+                Err(err) => return Err(map_kernel_err(err)),
+            },
+            Err(err) if err.is_transient_lock() => {
+                last_busy = true;
+            }
+            Err(_) => return Err(denied()),
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(15 * (1u64 << attempt)));
+        }
+    }
+    if last_busy {
+        Err(ProjectError::code("store_lock_busy"))
+    } else {
+        Err(denied())
+    }
+}
 impl LogicalTurn {
     pub(super) fn for_background(
         home: &std::path::Path,
@@ -143,7 +180,7 @@ impl LogicalTurn {
                     lease_generation: t.claim.lease_generation,
                 },
             )
-            .map_err(|_| denied())?,
+            .map_err(map_kernel_err)?,
             phase: Arc::new(AtomicU8::new(0)),
             interruption: Default::default(),
             model_rejected: Arc::new(AtomicBool::new(false)),
@@ -171,38 +208,30 @@ impl LogicalTurn {
             lease_generation: self.lease,
         }
     }
-    fn kernel(&self) -> Result<db::MatterKernelV10, ProjectError> {
-        db::MatterKernelV10::open_live(&self.home).map_err(|_| denied())
+    fn with_kernel<T>(
+        &self,
+        dirty: bool,
+        f: impl FnMut(&mut db::MatterKernelV10) -> db::Result<T>,
+    ) -> Result<T, ProjectError> {
+        with_live_kernel(&self.home, dirty, f)
     }
     pub(super) fn external_launch(&self) -> Result<(), ProjectError> {
         if !self.input_ref.is_empty() {
             self.check()?;
-            self.kernel()?
-                .authorize_external_launch(self.token())
-                .map_err(|_| denied())?;
+            self.with_kernel(true, |k| k.authorize_external_launch(self.token()))?;
         }
         Ok(())
     }
     pub(super) fn end_external(&self, end: db::ExternalExit) -> Result<(), ProjectError> {
-        self.kernel()?
-            .end_external_foreground(self.token(), end)
-            .map_err(|_| denied())
+        self.with_kernel(true, |k| k.end_external_foreground(self.token(), end))
     }
     pub(super) fn transport(&self, m: &Value) -> Result<bool, &'static str> {
-        self.kernel()
-            .and_then(|mut k| {
-                k.record_foreground_transport(self.token(), m)
-                    .map_err(|_| denied())
-            })
+        self.with_kernel(true, |k| k.record_foreground_transport(self.token(), m))
             .map_err(|_| "runtime_receipt_unconfirmed")
     }
     pub(super) fn acp_before_intake(&self) -> Result<(), &'static str> {
         self.account()
-            .and_then(|_| {
-                self.kernel()?
-                    .acp_before_intake(self.token())
-                    .map_err(|_| denied())
-            })
+            .and_then(|_| self.with_kernel(true, |k| k.acp_before_intake(self.token())))
             .map_err(|_| "runtime_attempt_effect_unknown")
     }
     pub(super) fn external_permission(
@@ -210,9 +239,9 @@ impl LogicalTurn {
         row: &Value,
         decision: Option<bool>,
     ) -> Result<(), ProjectError> {
-        self.kernel()?
-            .external_permission(self.token(), row, decision, || self.account().is_ok())
-            .map_err(|_| denied())
+        self.with_kernel(true, |k| {
+            k.external_permission(self.token(), row, decision, || self.account().is_ok())
+        })
     }
     pub(super) fn secondary_read(
         &self,
@@ -220,28 +249,22 @@ impl LogicalTurn {
         decision: Option<bool>,
     ) -> Result<(), ProjectError> {
         self.account()?;
-        let mut k = self.kernel()?;
-        match decision {
+        self.with_kernel(true, |k| match decision {
             None => k.open_secondary_read(self.token(), approval),
             Some(approved) => k.consume_secondary_read(self.token(), approval, approved),
-        }
-        .map_err(|_| denied())
+        })
     }
     pub(super) fn park(&self, approval: &Value) -> Result<(), ProjectError> {
         self.account()?;
-        self.kernel()?
-            .park_approval(self.token(), approval)
-            .map_err(|_| denied())
+        self.with_kernel(true, |k| k.park_approval(self.token(), approval))
     }
     pub(super) fn resume(&self, approval: &Value) -> Result<bool, ProjectError> {
         self.account()?;
-        self.kernel()?
-            .resume_approval(
-                self.token(),
-                approval["toolCallId"].as_str().ok_or_else(denied)?,
-                approval["approvalId"].as_str().ok_or_else(denied)?,
-            )
-            .map_err(|_| denied())
+        let tool_call_id = approval["toolCallId"].as_str().ok_or_else(denied)?;
+        let approval_id = approval["approvalId"].as_str().ok_or_else(denied)?;
+        self.with_kernel(true, |k| {
+            k.resume_approval(self.token(), tool_call_id, approval_id)
+        })
     }
     fn account(&self) -> Result<(), ProjectError> {
         if !self.input_ref.is_empty() {
@@ -260,23 +283,18 @@ impl LogicalTurn {
     }
     pub(crate) fn check(&self) -> Result<(), ProjectError> {
         self.account()?;
-        self.kernel()?
-            .check_foreground_tool(self.token())
-            .map_err(|_| denied())
+        self.with_kernel(false, |k| k.check_foreground_tool(self.token()))
     }
     pub(crate) fn seal(&self, m: &Value) -> Result<String, ProjectError> {
-        let id = self
-            .kernel()?
-            .seal_foreground_reply(self.token(), m)
-            .map_err(|_| denied())?;
+        let id = self.with_kernel(true, |k| k.seal_foreground_reply(self.token(), m))?;
         self.phase.store(1, Ordering::Release);
         Ok(id)
     }
     pub(super) fn private_intake(&self, digest: &str) -> Result<Value, ProjectError> {
         let row = self
-            .kernel()?
-            .foreground_execution(self.token(), &super::direct_recovery::intake_id(&self.turn))
-            .map_err(|_| denied())?
+            .with_kernel(false, |k| {
+                k.foreground_execution(self.token(), &super::direct_recovery::intake_id(&self.turn))
+            })?
             .ok_or_else(denied)?;
         if row["directIntakeDigest"] != digest
             || row["turnId"] != self.turn
@@ -287,36 +305,33 @@ impl LogicalTurn {
         Ok(row)
     }
     pub(super) fn private(&self, m: &Value) -> Result<(), ProjectError> {
-        let mut k = self.kernel()?;
-        let c = self.token();
-        if m["kind"] == "agent_turn" && self.phase.load(Ordering::Acquire) == 1 {
-            k.finish_native_reply(c, &self.session, m, &[])
-                .map_err(|_| denied())?;
+        let finish_reply = m["kind"] == "agent_turn" && self.phase.load(Ordering::Acquire) == 1;
+        self.with_kernel(true, |k| {
+            let c = self.token();
+            if finish_reply {
+                k.finish_native_reply(c, &self.session, m, &[])
+            } else {
+                k.record_foreground_execution(c, m, &[])
+            }
+        })?;
+        if finish_reply {
             self.phase.store(2, Ordering::Release);
-        } else {
-            k.record_foreground_execution(c, m, &[])
-                .map_err(|_| denied())?;
         }
         Ok(())
     }
     pub(super) fn previous_slice(&self) -> Result<Option<Value>, ProjectError> {
-        self.kernel()?
-            .previous_slice(self.token())
-            .map_err(|_| denied())
+        self.with_kernel(false, |k| k.previous_slice(self.token()))
     }
     pub(super) fn previous_interruption(&self) -> Result<Option<Value>, ProjectError> {
-        self.kernel()?
-            .prior_interrupted_turn(self.token())
-            .map_err(|_| denied())
+        self.with_kernel(false, |k| k.prior_interrupted_turn(self.token()))
     }
     pub(super) fn background_checkpoint(
         &self,
         prior: &str,
     ) -> Result<Option<ProviderCheckpoint>, ProjectError> {
-        let record = self
-            .kernel()?
-            .previous_background_checkpoint(self.token(), prior)
-            .map_err(|_| denied())?;
+        let record = self.with_kernel(false, |k| {
+            k.previous_background_checkpoint(self.token(), prior)
+        })?;
         Ok(record.and_then(|v| serde_json::from_value(v).ok()))
     }
     pub(crate) fn previous_session(
@@ -331,17 +346,13 @@ impl LogicalTurn {
         if self.task.is_some() || self.input_ref.is_empty() {
             return Ok(None);
         }
-        self.kernel()?
-            .previous_foreground_session(self.token())
-            .map_err(|_| denied())
+        self.with_kernel(false, |k| k.previous_foreground_session(self.token()))
     }
     pub(crate) fn handoff_prompt(&self) -> Result<Option<String>, ProjectError> {
         if self.task.is_some() || self.input_ref.is_empty() {
             return Ok(None);
         }
-        self.kernel()?
-            .first_handoff_pack(self.token())
-            .map_err(|_| denied())?
+        self.with_kernel(false, |k| k.first_handoff_pack(self.token()))?
             .map(|pack| {
                 peer_runtime::context_handoff::context_handoff_prompt(&pack)
                     .map_err(ProjectError::code)
@@ -352,82 +363,73 @@ impl LogicalTurn {
         if self.task.is_some() {
             return Err(denied());
         }
-        let k = self.kernel()?;
-        k.check_foreground_tool(self.token())
-            .map_err(|_| denied())?;
-        let head = k
-            .foreground_head(&self.workspace, &self.bot, &self.logical)
-            .map_err(|_| denied())?;
-        if head.generation != self.generation {
-            return Err(denied());
-        }
-        let mut snapshot = k
-            .interaction_snapshot(&self.workspace, &self.bot, &self.logical, None)
-            .map_err(|_| denied())?;
-        let mut messages = Vec::new();
-        while let Some(row) = snapshot.previous_raw().map_err(|_| denied())? {
-            if row["seq"].as_i64().is_none_or(|seq| seq < head.first_seq) {
-                break;
+        self.with_kernel(false, |k| {
+            k.check_foreground_tool(self.token())?;
+            let head = k.foreground_head(&self.workspace, &self.bot, &self.logical)?;
+            if head.generation != self.generation {
+                return Err(db::Error::Fenced);
             }
-            if let Some(m) = crate::vnext::conversation::message(&self.workspace, row) {
-                messages.push(m)
+            let mut snapshot =
+                k.interaction_snapshot(&self.workspace, &self.bot, &self.logical, None)?;
+            let mut messages = Vec::new();
+            while let Some(row) = snapshot.previous_raw()? {
+                if row["seq"].as_i64().is_none_or(|seq| seq < head.first_seq) {
+                    break;
+                }
+                if let Some(m) = crate::vnext::conversation::message(&self.workspace, row) {
+                    messages.push(m)
+                }
             }
-        }
-        messages.reverse();
-        Ok(messages)
+            messages.reverse();
+            Ok(messages)
+        })
     }
     pub(super) fn quoted_fact(&self, id: &str) -> Result<Option<Value>, ProjectError> {
         if self.task.is_some() || id.len() > 512 {
             return Ok(None);
         }
-        let k = self.kernel()?;
-        k.check_foreground_tool(self.token())
-            .map_err(|_| denied())?;
-        let h = k
-            .foreground_head(&self.workspace, &self.bot, &self.logical)
-            .map_err(|_| denied())?;
-        if h.generation != self.generation {
-            return Ok(None);
-        }
-        let snap = k
-            .interaction_snapshot(&self.workspace, &self.bot, &self.logical, None)
-            .map_err(|_| denied())?;
-        match snap.message(id) {
-            Ok(row) if row["seq"].as_i64().is_some_and(|seq| seq >= h.first_seq) => {
-                Ok(crate::vnext::conversation::message(&self.workspace, row))
+        self.with_kernel(false, |k| {
+            k.check_foreground_tool(self.token())?;
+            let h = k.foreground_head(&self.workspace, &self.bot, &self.logical)?;
+            if h.generation != self.generation {
+                return Ok(None);
             }
-            Ok(_) | Err(db::Error::Fenced) => Ok(None),
-            Err(_) => Err(denied()),
-        }
+            let snap = k.interaction_snapshot(&self.workspace, &self.bot, &self.logical, None)?;
+            match snap.message(id) {
+                Ok(row) if row["seq"].as_i64().is_some_and(|seq| seq >= h.first_seq) => {
+                    Ok(crate::vnext::conversation::message(&self.workspace, row))
+                }
+                Ok(_) | Err(db::Error::Fenced) => Ok(None),
+                Err(err) => Err(err),
+            }
+        })
     }
     pub(crate) fn history(&self, row: Option<&ProjectInput>) -> Result<Vec<Value>, ProjectError> {
-        let k = self.kernel()?;
-        k.check_foreground_tool(self.token())
-            .map_err(|_| denied())?;
         if self.task.is_some() {
+            self.with_kernel(false, |k| k.check_foreground_tool(self.token()))?;
             let row = row.ok_or_else(denied)?;
             let mut current = row.conversation_message(row.attachments.as_deref())?;
             current["id"] = json!(self.input_ref);
             return Ok(vec![current]);
         }
-        let h = k
-            .foreground_head(&self.workspace, &self.bot, &self.logical)
-            .map_err(|_| denied())?;
-        let page = k
-            .read_conversation_window(
+        let (h, page, marker) = self.with_kernel(false, |k| {
+            k.check_foreground_tool(self.token())?;
+            let h = k.foreground_head(&self.workspace, &self.bot, &self.logical)?;
+            let page = k.read_conversation_window(
                 &self.workspace,
                 &self.bot,
                 &self.logical,
                 row.map(|_| self.input_ref.as_str()),
                 100,
-            )
-            .map_err(|_| denied())?;
+            )?;
+            let marker = if row.is_some() {
+                k.prior_compaction(self.token())?
+            } else {
+                None
+            };
+            Ok((h, page, marker))
+        })?;
         let mut history = Vec::new();
-        let marker = if row.is_some() {
-            k.prior_compaction(self.token()).map_err(|_| denied())?
-        } else {
-            None
-        };
         for item in page.messages {
             if item["seq"].as_i64().is_none_or(|seq| seq < h.first_seq) {
                 continue;
@@ -481,7 +483,7 @@ impl crate::NativeProjectHost {
                 _=tokio::time::sleep_until(next), if !running.is_cancelled() && ctx.phase.load(Ordering::Acquire)==0=>{
                     next=tokio::time::Instant::now()+renewal;
                     if self.heartbeat_logical_input(w,&epoch).is_err() ||
-                       ctx.kernel().and_then(|mut k|k.heartbeat_foreground(ctx.token()).map_err(|_|denied())).is_err(){
+                       ctx.with_kernel(false, |k| k.heartbeat_foreground(ctx.token())).is_err(){
                         running.cancel();
                     }
                 }
@@ -511,7 +513,6 @@ impl crate::NativeProjectHost {
             return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
         let events = crate::inbox::wake_event_ids(opts.wake_events).ok_or_else(denied)?;
-        let mut k = db::MatterKernelV10::open_live(self.data_home()).map_err(|_| denied())?;
         crate::verifier::delegated_access(self.data_home(), w)?;
         let (profile, policy) = self
             .input_principal(w, bot)
@@ -546,50 +547,65 @@ impl crate::NativeProjectHost {
             }
         }
         let isolated = std::cell::Cell::new(false);
-        let (attempt, turn) = match k
-            .claim_checked_inbox_batch(
-                fence,
-                bot,
-                l,
-                generation,
-                &batch,
-                &binding,
-                prior,
-                || {
-                    if deliveries.is_empty() || prior.is_some() {
-                        return Ok(None);
-                    }
-                    let cursor = self.inbox().read_cursor_document(w);
-                    let mut count = None;
-                    for (id, rev) in deliveries {
-                        let item = cursor.pending_deliveries.get(id).ok_or(db::Error::Fenced)?;
-                        if item.stage != crate::inbox::DeliveryStage::Wake
-                            || item.revision != rev
-                            || !item.is_due(fence.now)
-                            || count.is_some_and(|n| n != item.attempts)
-                        {
-                            return Err(db::Error::Fenced);
-                        }
-                        count = Some(item.attempts);
-                    }
-                    Ok(count)
-                },
-                |admission, before| {
-                    isolated.set(true);
-
-                    admission.binding == selection.exact_binding()
-                        && self.revalidate_input(w, admission).is_ok()
-                        && prior.is_none()
-                        && self.independent_terminal_batch(opts, before)
-                },
-            )
+        let claim_res = db::actor_for(self.data_home())
             .map_err(|e| {
-                ProjectError::code(if matches!(e, db::Error::Unknown) {
-                    "background_effect_unknown"
+                ProjectError::code(if e.is_transient_lock() {
+                    "store_lock_busy"
                 } else {
                     "background_claim"
                 })
-            })? {
+            })?
+            .with_kernel(true, |k| {
+                k.claim_checked_inbox_batch(
+                    fence,
+                    bot,
+                    l,
+                    generation,
+                    &batch,
+                    &binding,
+                    prior,
+                    || {
+                        if deliveries.is_empty() || prior.is_some() {
+                            return Ok(None);
+                        }
+                        let cursor = self.inbox().read_cursor_document(w);
+                        let mut count = None;
+                        for (id, rev) in &deliveries {
+                            let item = cursor
+                                .pending_deliveries
+                                .get(*id)
+                                .ok_or(db::Error::Fenced)?;
+                            if item.stage != crate::inbox::DeliveryStage::Wake
+                                || item.revision != *rev
+                                || !item.is_due(fence.now)
+                                || count.is_some_and(|n| n != item.attempts)
+                            {
+                                return Err(db::Error::Fenced);
+                            }
+                            count = Some(item.attempts);
+                        }
+                        Ok(count)
+                    },
+                    |admission, before| {
+                        isolated.set(true);
+
+                        admission.binding == selection.exact_binding()
+                            && self.revalidate_input(w, admission).is_ok()
+                            && prior.is_none()
+                            && self.independent_terminal_batch(opts, before)
+                    },
+                )
+            })
+            .map_err(|e| {
+                ProjectError::code(if matches!(e, db::Error::Unknown) {
+                    "background_effect_unknown"
+                } else if e.is_busy() {
+                    "store_lock_busy"
+                } else {
+                    "background_claim"
+                })
+            })?;
+        let (attempt, turn) = match claim_res {
             db::BackgroundClaim::New { attempt, turn } => (attempt, turn),
             db::BackgroundClaim::Completed { turn, message } => {
                 return Ok(AgentTurnOutcome {
@@ -667,21 +683,21 @@ impl crate::NativeProjectHost {
                 },
                 _ => db::BackgroundEnd::Unknown,
             };
-            match k.end_background(ctx.token(), end) {
+            match ctx.with_kernel(true, |k| k.end_background(ctx.token(), end.clone())) {
                 Ok(()) => (),
-                Err(db::Error::Unknown) if matches!(&result,Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT")) =>
+                Err(_) if matches!(&result,Ok(o) if matches!(&o.end,TurnEndKind::Failed{code} if code=="WAKE_TIMEOUT")) =>
                     {}
-                _ => return Err(denied()),
+                Err(err) => return Err(err),
             }
         } else {
-            for _ in 0..64 {
-                if k.commit_next_timeline_item(ctx.token().fence, l)
-                    .map_err(|_| denied())?
-                    .is_none()
-                {
-                    break;
+            ctx.with_kernel(true, |k| {
+                for _ in 0..64 {
+                    if k.commit_next_timeline_item(ctx.token().fence, l)?.is_none() {
+                        break;
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
         result
     }
@@ -696,18 +712,27 @@ impl crate::NativeProjectHost {
         if self.host_id() != t.fence.owner || !self.holds_lease(w) {
             return Err(denied());
         }
-        let k = db::MatterKernelV10::open_live(self.data_home()).map_err(|_| denied())?;
-        let checked = k
-            .claimed_input(t.fence, t.bot, t.logical, t.claim)
-            .map_err(|_| denied())?
-            .filter(|a| {
-                !a.isolated
-                    && (a.matter.is_none()
-                        || a.surface == "decision_gate"
-                        || a.admission.binding.kind
-                            == peer_protocol::runtime_harness::RuntimeKind::Peer)
-            })
-            .ok_or_else(denied)?;
+        let (checked, raw_submission) = with_live_kernel(self.data_home(), false, |k| {
+            let checked = k
+                .claimed_input(t.fence, t.bot, t.logical, t.claim)?
+                .filter(|a| {
+                    !a.isolated
+                        && (a.matter.is_none()
+                            || a.surface == "decision_gate"
+                            || a.admission.binding.kind
+                                == peer_protocol::runtime_harness::RuntimeKind::Peer)
+                })
+                .ok_or(db::Error::Fenced)?;
+            let raw_submission = if checked.matter.is_some() {
+                None
+            } else {
+                Some(
+                    k.foreground_submission(w, t.bot, t.logical, &t.claim.input_id)?
+                        .ok_or(db::Error::Fenced)?,
+                )
+            };
+            Ok((checked, raw_submission))
+        })?;
         let wake_surface = checked.surface.clone();
         let source_result_id = checked.source_result_id.clone();
         let a = &checked.admission;
@@ -716,9 +741,7 @@ impl crate::NativeProjectHost {
             json!({"workspaceId":w,"inputId":t.claim.input_id,"createdAt":checked.created_at,
             "surface":checked.surface,"text":checked.text,"lockedRuntime":a.locked,"runtimeOverride":a.binding})
         } else {
-            k.foreground_submission(w, t.bot, t.logical, &t.claim.input_id)
-                .map_err(|_| denied())?
-                .ok_or_else(denied)?
+            raw_submission.ok_or_else(denied)?
         })
         .map_err(|_| denied())?;
         let _active = self
@@ -767,15 +790,17 @@ impl crate::NativeProjectHost {
             && row.quote_refs.is_empty()
             && row.history_ref.is_none()
         {
-            ctx.owner_reply = crate::vnext::context::OwnerReply::read(
-                &k,
-                w,
-                t.bot,
-                t.logical,
-                &row,
-                checked.matter.as_deref(),
-            )
-            .map(Arc::new);
+            ctx.owner_reply = with_live_kernel(self.data_home(), false, |k| {
+                Ok(crate::vnext::context::OwnerReply::read(
+                    k,
+                    w,
+                    t.bot,
+                    t.logical,
+                    &row,
+                    checked.matter.as_deref(),
+                )
+                .map(Arc::new))
+            })?;
         }
         ctx.task_account = Some((
             a.policy_revision,
@@ -786,7 +811,6 @@ impl crate::NativeProjectHost {
             ctx.task = Some((id, checked.brief_revision.ok_or_else(denied)?));
         }
         ctx.check()?;
-        drop(k);
         let opts = RunTurnOptions {
             workspace_id: w,
             workspace_path: &path,
@@ -799,10 +823,7 @@ impl crate::NativeProjectHost {
             manual_trial: true,
         };
         let running = cancel.child_token();
-        let original = ctx
-            .kernel()?
-            .original_turn(ctx.token())
-            .map_err(|_| denied())?;
+        let original = ctx.with_kernel(false, |k| k.original_turn(ctx.token()))?;
         let _active_input = self.active_input_guard(w, original, t.turn, running.clone())?;
         let runner = LOGICAL.scope(
             ctx.clone(),
@@ -853,14 +874,13 @@ impl crate::NativeProjectHost {
                     if wake_surface == "autonomous_wake"
                         && let Some(rid) = source_result_id.as_deref()
                     {
-                        let _ = ctx.kernel().and_then(|mut k| {
+                        let _ = ctx.with_kernel(true, |k| {
                             k.link_autonomous_finalization_reply(
                                 ctx.token().fence,
                                 t.logical,
                                 &t.claim.attempt_id,
                                 rid,
                             )
-                            .map_err(|_| denied())
                         });
                     }
                 }
@@ -869,9 +889,7 @@ impl crate::NativeProjectHost {
                     if wake_surface == "autonomous_wake"
                         && ctx.phase.load(Ordering::Acquire) == 0 =>
                 {
-                    ctx.kernel()?
-                        .finish_quiet_autonomous_turn(ctx.token())
-                        .map_err(|_| denied())?;
+                    ctx.with_kernel(true, |k| k.finish_quiet_autonomous_turn(ctx.token()))?;
                 }
                 TurnEndKind::UserStopped => ctx.end_external(db::ExternalExit::Stopped)?,
                 TurnEndKind::Failed { code }
@@ -896,42 +914,48 @@ impl crate::NativeProjectHost {
         }
         let result = result?;
         if let TurnEndKind::AwaitingChildren { session_ids } = &result.end {
-            ctx.kernel()?
-                .wait_for_children(ctx.token(), result.tool_calls, session_ids)
-                .map_err(|_| denied())?;
+            ctx.with_kernel(true, |k| {
+                k.wait_for_children(ctx.token(), result.tool_calls, session_ids)?;
+                if wake_surface == "autonomous_wake" {
+                    k.ack_autonomous_wake_after_delegation(
+                        ctx.token().fence,
+                        t.logical,
+                        &t.claim.attempt_id,
+                    )?;
+                }
+                Ok(())
+            })?;
         }
         if matches!(result.end, TurnEndKind::Yielded | TurnEndKind::UserStopped) {
             let stop = matches!(result.end, TurnEndKind::UserStopped);
-            let transition = if stop {
-                db::Transition::Stopped(result.tool_calls)
-            } else {
-                db::Transition::Suspend(result.tool_calls)
-            };
-            let mut k = ctx.kernel()?;
-            let f = ctx.token().fence;
-            k.transition_attempt(
-                db::Operation {
-                    fence: f,
-                    key: &format!("slice-end:{}", t.turn),
-                },
-                &t.claim.attempt_id,
-                t.claim.version,
-                transition,
-            )
-            .map_err(|_| denied())?;
-            if !stop
-                && k.suspended_turn(f, t.logical, &t.claim.attempt_id)
-                    .map_err(|_| denied())?
-                    .is_none()
-            {
-                return Err(denied());
-            }
+            ctx.with_kernel(true, |k| {
+                let transition = if stop {
+                    db::Transition::Stopped(result.tool_calls)
+                } else {
+                    db::Transition::Suspend(result.tool_calls)
+                };
+                let f = ctx.token().fence;
+                k.transition_attempt(
+                    db::Operation {
+                        fence: f,
+                        key: &format!("slice-end:{}", t.turn),
+                    },
+                    &t.claim.attempt_id,
+                    t.claim.version,
+                    transition,
+                )?;
+                if !stop
+                    && k.suspended_turn(f, t.logical, &t.claim.attempt_id)?
+                        .is_none()
+                {
+                    return Err(db::Error::Fenced);
+                }
+                Ok(())
+            })?;
         }
         if matches!(result.end, TurnEndKind::QuietSettled { .. }) {
             if wake_surface == "autonomous_wake" && ctx.phase.load(Ordering::Acquire) == 0 {
-                ctx.kernel()?
-                    .finish_quiet_autonomous_turn(ctx.token())
-                    .map_err(|_| denied())?;
+                ctx.with_kernel(true, |k| k.finish_quiet_autonomous_turn(ctx.token()))?;
             } else {
                 return Err(denied());
             }
@@ -943,14 +967,13 @@ impl crate::NativeProjectHost {
             if wake_surface == "autonomous_wake"
                 && let Some(rid) = source_result_id.as_deref()
             {
-                let _ = ctx.kernel().and_then(|mut k| {
+                let _ = ctx.with_kernel(true, |k| {
                     k.link_autonomous_finalization_reply(
                         ctx.token().fence,
                         t.logical,
                         &t.claim.attempt_id,
                         rid,
                     )
-                    .map_err(|_| denied())
                 });
             }
         }
@@ -1105,7 +1128,7 @@ impl LogicalTurn {
         serde_json::from_str(&raw).unwrap()
     }
     pub(super) fn close_fixture(&self) {
-        let mut k = self.kernel().unwrap();
+        let mut k = db::MatterKernelV10::open_live(&self.home).unwrap();
         let token = self.token();
         let id = k.foreground_execution(token, &self.turn).unwrap();
         assert!(id.is_none());

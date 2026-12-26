@@ -2740,6 +2740,9 @@ impl ProjectHostRuntime {
                 if let Ok(mut active) = rt.active_workers.lock() {
                     active.remove(&sid);
                 }
+                if rt.is_enabled() && !cancel.is_cancelled() {
+                    rt.promote_and_spawn_queued_workers(&ws);
+                }
                 rt.due_work.notify_one();
                 if let Some(mid) = bound_matter_id.as_deref() {
                     rt.emit_matter_changed(&ws, mid, 0);

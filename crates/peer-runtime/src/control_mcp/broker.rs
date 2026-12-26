@@ -265,14 +265,25 @@ pub(crate) fn control_model_call(
             short_summary,
             report_body,
             operation_id,
+            allow_uncommitted,
         } => (
             "peer_control_matter_submit",
-            json!({"matterId": matter_id, "runId": run_id, "shortSummary": short_summary, "reportBody": report_body, "operationId": operation_id}),
+            json!({"matterId": matter_id, "runId": run_id, "shortSummary": short_summary, "reportBody": report_body, "operationId": operation_id, "allowUncommitted": allow_uncommitted}),
         ),
-        ControlCall::CommitTaskChanges { paths, message } => (
-            "commit_task_changes",
-            json!({"paths": paths, "message": message}),
-        ),
+        ControlCall::CommitTaskChanges {
+            paths,
+            all,
+            message,
+        } => {
+            let mut arguments = json!({"message": message});
+            if !paths.is_empty() {
+                arguments["paths"] = json!(paths);
+            }
+            if *all {
+                arguments["all"] = json!(true);
+            }
+            ("commit_task_changes", arguments)
+        }
         ControlCall::MatterCancel {
             matter_id,
             operation_id,
@@ -512,6 +523,11 @@ fn dispatch_actionable_hint(code: &str) -> Option<&'static str> {
 
 fn classify_host_error(code: &str) -> (&'static str, bool, &'static str) {
     match code {
+        "UNCOMMITTED_WORKTREE_CHANGES" => (
+            "preflight",
+            true,
+            "The isolated code_patch worktree has uncommitted changes. Run \"$PEER_CLI_BIN\" matter commit --all --message \"<summary>\" --json (or --paths <p1,p2>) before calling matter submit, or pass --allow-uncommitted only when intentionally leaving changes uncommitted.",
+        ),
         "write_scope_changed" | "worktree_identity_mismatch" | "runtime_scope_mismatch" => (
             "worktree_resolve",
             false,

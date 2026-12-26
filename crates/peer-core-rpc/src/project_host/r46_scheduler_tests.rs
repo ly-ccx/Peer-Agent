@@ -682,3 +682,152 @@ async fn r46_startup_reconcile_heals_pre_r46_zombie_head_and_drains_stuck_queue(
 
     engine.shutdown_and_drain().await;
 }
+
+/// ADR 176 §3.2 Priority 2 > Priority 3: when BOTH a user queued follow-up and a
+/// ready settled `worker_mailbox` exist while Turn 1 is active, releasing Turn 1
+/// MUST execute the user queued follow-up BEFORE the parent wake, and MUST then
+/// execute the parent wake right after the user queue drains (zero dropped wakes!).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("project");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turn1_entered = Arc::new(Notify::new());
+    let turn1_release = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let srv = start_gated_mock_server(
+        Arc::clone(&turns),
+        Arc::clone(&turn1_entered),
+        Arc::clone(&turn1_release),
+        Arc::clone(&seen),
+    )
+    .await;
+    let engine = start_engine(&home, srv.endpoint.clone());
+    let (ws, _bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
+
+    // 1. Start Turn 1 and hold it inside the mock model server.
+    let sub1 = rpc_call(
+        &engine,
+        "project.bot.submitInput",
+        json!({
+            "workspaceId": ws,
+            "inputId": "r46-p-t1",
+            "text": "initial turn one",
+            "surface": "desktop",
+        }),
+    )
+    .await;
+    assert_eq!(sub1["result"]["ok"], true, "{sub1}");
+    timeout(Duration::from_secs(5), turn1_entered.notified())
+        .await
+        .expect("Turn 1 must enter mock server");
+
+    // 2. While Turn 1 is running, enqueue a user follow-up (Priority 2) AND settle
+    //    a background worker run creating a ready `worker_mailbox(kind='settled')` (Priority 3).
+    let q_user = rpc_call(
+        &engine,
+        "worker.delivery.send",
+        json!({
+            "workspaceId": ws,
+            "targetKind": "main_chat",
+            "targetId": logical,
+            "operationId": "r46-p-user-q1",
+            "text": "USER_QUEUE_PRIORITY_2_MSG",
+        }),
+    )
+    .await;
+    assert_eq!(q_user["result"]["ok"], true, "{q_user}");
+    assert_eq!(
+        q_user["result"]["outcome"], "queued_for_next_turn",
+        "{q_user}"
+    );
+
+    {
+        let mut k = MatterKernelV10::open_live(&home).unwrap();
+        let writer = k.workspace_writer_state(&ws).unwrap().unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let fence = db::Fence {
+            workspace: &ws,
+            owner: &writer.owner,
+            generation: writer.generation,
+            now: now_ms,
+        };
+        let run = db::Run {
+            matter: "m-prio-92",
+            run: "run-prio-92",
+            epoch: 0,
+            version: 1,
+        };
+        k.initialize_run(
+            db::Operation {
+                fence,
+                key: "r46-prio-init",
+            },
+            &logical,
+            run,
+            "sess-prio-92",
+            &json!({"deliveryContract":"research_report","executionMode":"read_only","isolation":"none"}),
+            60_000,
+        )
+        .unwrap();
+        k.settle_run(
+            db::Operation {
+                fence,
+                key: "r46-prio-settle",
+            },
+            run,
+            db::Evidence {
+                report_digest: "prio-rep-sha",
+                commit: None,
+                evidence_refs: vec!["proof".into()],
+                outcome: "completed",
+                lease_token: 1,
+            },
+        )
+        .unwrap();
+    }
+    engine.project_host.notify_due_work_and_wake(&ws);
+
+    // 3. Release Turn 1 -> MUST run Turn 2 = USER_QUEUE_PRIORITY_2_MSG BEFORE Turn 3 = ParentWake!
+    turn1_release.notify_one();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let k = MatterKernelV10::open_live_readonly(&home).unwrap();
+            let acked: i64 = k
+                .db_ref()
+                .query_row(
+                    "SELECT count(*) FROM worker_mailbox WHERE run_id='run-prio-92' AND state='acked'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if turns.load(Ordering::SeqCst) >= 3 && acked == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Both user queued follow-up AND deferred worker_mailbox parent wake must complete");
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert!(
+        recorded[0].contains("initial turn one"),
+        "Turn 1 mismatch: {recorded:?}"
+    );
+    assert!(
+        recorded[1].contains("USER_QUEUE_PRIORITY_2_MSG"),
+        "Priority 2 user queued message MUST execute BEFORE Priority 3 worker wake! got={recorded:?}"
+    );
+    assert!(
+        recorded[2].contains("[Autonomous Progression Wake]"),
+        "Priority 3 ready worker_mailbox wake MUST execute right after user queue drains! got={recorded:?}"
+    );
+
+    engine.shutdown_and_drain().await;
+}

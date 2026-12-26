@@ -36,6 +36,7 @@ pub struct ExternalLaunchResources {
     lifetime: CancellationToken,
     gateway: Option<GatewayMount>,
     control: Option<ControlMount>,
+    scratch_dir: Option<tempfile::TempDir>,
     open_code: bool,
 }
 
@@ -82,6 +83,7 @@ impl ExternalLaunchResources {
                 lifetime,
                 gateway: None,
                 control: None,
+                scratch_dir: None,
                 open_code,
             });
         }
@@ -180,6 +182,7 @@ impl ExternalLaunchResources {
         Ok(Self {
             lifetime,
             control: None,
+            scratch_dir: None,
             open_code,
             gateway: Some(GatewayMount {
                 _bridge: bridge,
@@ -196,6 +199,7 @@ impl ExternalLaunchResources {
             lifetime: CancellationToken::new(),
             gateway: None,
             control: None,
+            scratch_dir: None,
             open_code: true,
         }
     }
@@ -221,6 +225,20 @@ impl ExternalLaunchResources {
     ) -> Result<(), &'static str> {
         if plan.mode() == ControlSurfaceMode::None || plan.tools() != &scope.allowed_tools {
             return Err("runtime_control_unavailable");
+        }
+        if matches!(scope.role, crate::harness::HarnessRole::Worker)
+            && scope.permission_tier
+                != peer_protocol::runtime_manifest::RuntimePermissionLevel::Readonly
+            && self.scratch_dir.is_none()
+            && let Ok(dir) = tempfile::Builder::new().prefix("peer-scratch-").tempdir()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+            }
+            self.scratch_dir = Some(dir);
         }
         let mut server = PeerControlMcpServer::mount_scoped(
             instance.manifest(),
@@ -368,9 +386,22 @@ pub(super) fn cli_environment(
             if let Some(socket) = m.http.socket_path() {
                 env.push(("PEER_CONTROL_SOCKET", socket.as_os_str().to_os_string()));
             }
+            if let Some(scratch) = r.scratch_dir.as_ref() {
+                env.push((
+                    "PEER_WORKER_SCRATCH_DIR",
+                    scratch.path().as_os_str().to_os_string(),
+                ));
+            }
             Ok(env)
         })
         .unwrap_or_else(|_| Ok(vec![]))
+}
+
+pub(super) fn worker_scratch_dir() -> Option<PathBuf> {
+    LAUNCH_RESOURCES
+        .try_with(|r| r.scratch_dir.as_ref().map(|d| d.path().to_path_buf()))
+        .ok()
+        .flatten()
 }
 
 pub(super) fn control_socket_dir() -> Option<PathBuf> {

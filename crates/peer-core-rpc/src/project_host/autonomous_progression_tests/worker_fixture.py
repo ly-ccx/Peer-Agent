@@ -154,7 +154,31 @@ for raw in sys.stdin:
         import time, urllib.request
 
         def tool(name, **arguments):
-            client, url, headers = control_connection
+            conn = globals().get("control_connection")
+            if conn is None:
+                # ADR 176 / r45h CliFirst: workspace-write Codex mounts 0 MCP servers
+                # (tools/list is empty) and exposes the authenticated local control bridge
+                # + scratch dir via env. Perform MCP initialize + notifications/initialized
+                # (same frames as peer CLI's managed_transport) before calling tools/call.
+                assert os.environ.get("PEER_CONTROL_URL"), "missing PEER_CONTROL_URL in CliFirst"
+                assert os.environ.get("PEER_CONTROL_TOKEN"), "missing PEER_CONTROL_TOKEN in CliFirst"
+                assert os.environ.get("PEER_WORKER_SCRATCH_DIR"), "missing PEER_WORKER_SCRATCH_DIR in CliFirst"
+                client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                url = os.environ["PEER_CONTROL_URL"]
+                headers = {
+                    "Authorization": "Bearer " + os.environ["PEER_CONTROL_TOKEN"],
+                    "Content-Type": "application/json",
+                }
+                for init_payload in (
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                    {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                ):
+                    req_init = urllib.request.Request(url, json.dumps(init_payload).encode(), headers)
+                    with client.open(req_init, timeout=5) as resp_init:
+                        resp_init.read()
+                conn = (client, url, headers)
+                globals()["control_connection"] = conn
+            client, url, headers = conn
             payload = dict(jsonrpc="2.0", id=82, method="tools/call",
                            params=dict(name=name, arguments=arguments))
             request = urllib.request.Request(url, json.dumps(payload).encode(), headers)

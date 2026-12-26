@@ -19,6 +19,7 @@ struct Turn {
     interrupted: Option<usize>,
     disposition: Option<peer_store::matter::v11::FinalizeTurnDisposition>,
     turn_still_active: bool,
+    was_autonomous_wake: bool,
 }
 type Outcome = Result<Option<String>, Option<FailureFacts>>;
 impl Turn {
@@ -85,6 +86,9 @@ impl Turn {
         Ok(input)
     }
     async fn execute(&mut self, input: db::ClaimedInput, cancel: &CancellationToken) -> Outcome {
+        if input.surface == "autonomous_wake" {
+            self.was_autonomous_wake = true;
+        }
         let failure = |c| Some(fault(c, ()));
         let binding = &input.admission.binding;
         let peer = if binding.kind == RuntimeKind::Peer {
@@ -320,6 +324,46 @@ impl Turn {
         }
         let ws = self.item.workspace_id.clone();
         let logical = self.item.key.clone();
+
+        // ADR 176 §4.2 (INV-18): if an `autonomous_wake` attempt failed, stopped,
+        // lost execution, or hit `effect_unknown` without acking its leased
+        // `worker_mailbox` row, release for bounded retry (< 3) or emit a
+        // deterministic MainChat fallback review card (>= 3). Never silently drop.
+        let is_auto_wake = self.was_autonomous_wake || self.a.input_id.starts_with("auto-wake:");
+        if is_auto_wake && !self.turn_still_active {
+            let wake_err_code: Option<String> = effect_unknown_code
+                .clone()
+                .or_else(|| failed_code.clone())
+                .or_else(|| match &self.disposition {
+                    Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
+                        code, ..
+                    }) => Some(code.clone()),
+                    Some(peer_store::matter::v11::FinalizeTurnDisposition::EffectUnknown {
+                        code,
+                    }) => Some(code.clone()),
+                    Some(peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser) => {
+                        Some("stopped_by_user".to_owned())
+                    }
+                    _ => None,
+                });
+            if let Some(code) = wake_err_code
+                && let Ok(recovery) = k.reconcile_failed_autonomous_wake(
+                    self.fence(now),
+                    &logical,
+                    &self.a.attempt_id,
+                    &code,
+                )
+            {
+                match recovery {
+                    db::AutonomousWakeRecoveryOutcome::ReleasedForRetry { .. } => {
+                        self.rt.notify_due_work_and_wake(&ws);
+                    }
+                    db::AutonomousWakeRecoveryOutcome::EmittedFallbackCard { .. }
+                    | db::AutonomousWakeRecoveryOutcome::AlreadySettled => {}
+                }
+            }
+        }
+
         self.rt.emit_conversation_changed(&ws, Some(&logical));
         self.rt.emit_changed(vec![ws.clone()]);
 
@@ -441,6 +485,7 @@ pub(super) fn claim(
         interrupted: None,
         disposition: None,
         turn_still_active: false,
+        was_autonomous_wake: false,
         a,
     };
     rt.emit_conversation_changed(&turn.item.workspace_id, Some(&turn.item.key));

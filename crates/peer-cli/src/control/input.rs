@@ -104,10 +104,14 @@ fn flags(wire: &str, tail: &[String], schema: &Value, root: Option<&str>) -> Rep
                     if args.get(field).is_none() {
                         args[field] = json!([])
                     }
-                    args[field]
-                        .as_array_mut()
-                        .ok_or_else(invalid)?
-                        .push(json!(raw));
+                    let arr = args[field].as_array_mut().ok_or_else(invalid)?;
+                    if field == "paths" && raw.contains(',') {
+                        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            arr.push(json!(part));
+                        }
+                    } else {
+                        arr.push(json!(raw));
+                    }
                     continue;
                 }
                 "array" | "object" => decode(raw)?,
@@ -255,4 +259,42 @@ fn strict_wire_json() {
         assert!(decode(raw).is_err())
     }
     assert_eq!(decode(r#"{"a":"中文\r\n\\"}"#).unwrap()["a"], "中文\r\n\\");
+}
+
+#[test]
+fn r46_matter_commit_cli_flags_support_all_and_csv_paths() {
+    let route = managed_route(&["matter".into(), "commit".into(), "--all".into()])
+        .expect("matter commit must resolve to commit_task_changes");
+    assert_eq!(route.0.wire, "commit_task_changes");
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "paths": {"type": "array"},
+            "all": {"type": "boolean"},
+            "message": {"type": "string"}
+        }
+    });
+    let all_args = flags(
+        "commit_task_changes",
+        &["--all".into(), "--message".into(), "ship fix".into()],
+        &schema,
+        None,
+    )
+    .unwrap();
+    assert_eq!(all_args["all"], true);
+    assert_eq!(all_args["message"], "ship fix");
+
+    let csv_args = flags(
+        "commit_task_changes",
+        &[
+            "--paths".into(),
+            "a.rs, b.rs".into(),
+            "--message".into(),
+            "two files".into(),
+        ],
+        &schema,
+        None,
+    )
+    .unwrap();
+    assert_eq!(csv_args["paths"], json!(["a.rs", "b.rs"]));
 }

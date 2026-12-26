@@ -388,6 +388,61 @@ pub fn count_queued_for_target(
     Ok(n.max(0) as usize)
 }
 
+/// Returns `true` when the workspace's MainChat has active/queued user messages
+/// (either in `worker_deliveries(queued|claimed)` under `Auto` or a live user
+/// foreground `turn_attempts` row), so `UnifiedScheduler` strictly enforces
+/// ADR 176 §3.2 Priority 1/2 > Priority 3 and defers background child `Mail`
+/// wakes until the user queue finishes draining.
+pub fn has_auto_queued_main_chat_deliveries(db: &Connection, scope: &str) -> Result<bool> {
+    if scope.is_empty() || !super::has_v11_schema(db)? {
+        return Ok(false);
+    }
+    let has_slots = super::has_scheduler_slots_table(db)?;
+    let exists: i64 = if has_slots {
+        db.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM worker_deliveries d
+                 LEFT JOIN worker_scheduler_slots s
+                   ON s.scope=d.scope AND s.target_kind=d.target_kind AND s.target_id=d.target_id
+                 WHERE d.scope=?1
+                   AND d.target_kind='main_chat'
+                   AND d.delivery_status IN ('queued', 'claimed')
+                   AND COALESCE(s.drain_policy, 'auto') = 'auto'
+             ) OR EXISTS(
+                 SELECT 1 FROM turn_attempts a
+                 JOIN logical_conversations c
+                   ON c.logical_conversation_id=a.logical_conversation_id
+                 WHERE c.workspace_id=?1
+                   AND a.attempt_kind='foreground'
+                   AND a.superseded_by_attempt_id IS NULL
+                   AND a.state IN ('queued', 'preparing', 'running')
+                   AND a.input_id NOT LIKE 'auto-wake:%'
+             )",
+            [scope],
+            |r| r.get(0),
+        )?
+    } else {
+        db.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM worker_deliveries
+                 WHERE scope=?1 AND target_kind='main_chat' AND delivery_status IN ('queued', 'claimed')
+             ) OR EXISTS(
+                 SELECT 1 FROM turn_attempts a
+                 JOIN logical_conversations c
+                   ON c.logical_conversation_id=a.logical_conversation_id
+                 WHERE c.workspace_id=?1
+                   AND a.attempt_kind='foreground'
+                   AND a.superseded_by_attempt_id IS NULL
+                   AND a.state IN ('queued', 'preparing', 'running')
+                   AND a.input_id NOT LIKE 'auto-wake:%'
+             )",
+            [scope],
+            |r| r.get(0),
+        )?
+    };
+    Ok(exists != 0)
+}
+
 pub fn bump_slot_revision(
     db: &Connection,
     scope: &str,

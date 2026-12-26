@@ -600,6 +600,7 @@ impl CodexAppServerHarness {
         }
         let cli_active = super::launch_resources::cli_active();
         let socket_dir = super::launch_resources::control_socket_dir();
+        let scratch_dir = super::launch_resources::worker_scratch_dir();
         let sandbox_kind = match super::RuntimePermissionTranslator::from(access)
             .codex()
             .sandbox
@@ -610,9 +611,13 @@ impl CodexAppServerHarness {
         };
         let socket_root_override = match (sandbox_kind, socket_dir.as_deref()) {
             (Sandbox::WorkspaceWrite, Some(dir)) => {
-                let raw = dir.to_string_lossy();
+                let mut roots = vec![format!("{:?}", dir.to_string_lossy())];
+                if let Some(scratch) = scratch_dir.as_deref() {
+                    roots.push(format!("{:?}", scratch.to_string_lossy()));
+                }
                 Some(vec![format!(
-                    "sandbox_workspace_write.writable_roots=[{raw:?}]"
+                    "sandbox_workspace_write.writable_roots=[{}]",
+                    roots.join(", ")
                 )])
             }
             (Sandbox::ReadOnlyControlSpool, Some(dir)) => {
@@ -643,14 +648,19 @@ impl CodexAppServerHarness {
             let alias = super::launch_resources::managed_cli_alias_path()?;
             let sock = sock_dir.join("c.sock");
             let unavailable = cwd.join(".peer-managed-unavailable");
+            let scratch_entry = scratch_dir
+                .as_deref()
+                .map(|s| format!(", PEER_WORKER_SCRATCH_DIR = {:?}", s.to_string_lossy()))
+                .unwrap_or_default();
             // Expose only non-secret per-attempt paths to Codex's exec shell; bearer
             // never enters argv and is read from the 0600 `.auth` file inside `sock_dir`.
             Some(format!(
-                "shell_environment_policy.set={{ PEER_CONTROL_SOCKET = {:?}, PEER_CLI_BIN = {:?}, PEER_CLI_COMMAND = {:?}, PEER_AGENT_HOME = {:?} }}",
+                "shell_environment_policy.set={{ PEER_CONTROL_SOCKET = {:?}, PEER_CLI_BIN = {:?}, PEER_CLI_COMMAND = {:?}, PEER_AGENT_HOME = {:?}{} }}",
                 sock.to_string_lossy(),
                 alias.to_string_lossy(),
                 alias.to_string_lossy(),
                 unavailable.to_string_lossy(),
+                scratch_entry,
             ))
         })
         .flatten();

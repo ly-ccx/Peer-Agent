@@ -173,6 +173,7 @@ async fn spawned_codex_gets_only_one_attempts_loopback_credentials_and_stop_rele
         lifetime,
         control: None,
         open_code: false,
+        scratch_dir: None,
         gateway: Some(GatewayMount {
             _bridge: gateway,
             grant,
@@ -340,6 +341,7 @@ async fn claude_control_hook_allowlist_follows_mounted_tools_and_keeps_opencode_
         gateway: None,
         control: None,
         open_code: true,
+        scratch_dir: None,
     };
     resources
         .mount_control(

@@ -78,7 +78,34 @@ impl TaskCommitProvider {
     }
 }
 
-fn commit_paths(args: &Value) -> Result<Vec<&str>, HostError> {
+fn validate_commit_path(path: &str) -> Result<&str, HostError> {
+    if path.is_empty() || path.len() > 1024 {
+        return Err(HostError("tool_arguments_invalid"));
+    }
+    if path.contains(['\\', ':', '\0'])
+        || Path::new(path)
+            .components()
+            .any(|component| match component {
+                Component::Normal(name) => {
+                    let raw = name.to_string_lossy();
+                    let trimmed = raw.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+                    trimmed == ".git"
+                        || (trimmed.starts_with(".env")
+                            && !matches!(
+                                trimmed.as_str(),
+                                ".env.example" | ".env.sample" | ".env.template"
+                            ))
+                }
+                _ => true,
+            })
+        || peer_runtime::harness::is_protected_runtime_path(Path::new(path))
+    {
+        return Err(HostError("tool_arguments_invalid"));
+    }
+    Ok(path)
+}
+
+fn commit_paths(args: &Value) -> Result<Vec<String>, HostError> {
     let paths = args["paths"]
         .as_array()
         .filter(|paths| !paths.is_empty() && paths.len() <= 32)
@@ -86,33 +113,38 @@ fn commit_paths(args: &Value) -> Result<Vec<&str>, HostError> {
     paths
         .iter()
         .map(|path| {
-            let path = path
-                .as_str()
-                .filter(|path| !path.is_empty() && path.len() <= 1024)
-                .ok_or(HostError("tool_arguments_invalid"))?;
-            if path.contains(['\\', ':', '\0'])
-                || Path::new(path)
-                    .components()
-                    .any(|component| match component {
-                        Component::Normal(name) => {
-                            let raw = name.to_string_lossy();
-                            let trimmed = raw.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-                            trimmed == ".git"
-                                || (trimmed.starts_with(".env")
-                                    && !matches!(
-                                        trimmed.as_str(),
-                                        ".env.example" | ".env.sample" | ".env.template"
-                                    ))
-                        }
-                        _ => true,
-                    })
-                || peer_runtime::harness::is_protected_runtime_path(Path::new(path))
-            {
-                return Err(HostError("tool_arguments_invalid"));
-            }
-            Ok(path)
+            let path = path.as_str().ok_or(HostError("tool_arguments_invalid"))?;
+            validate_commit_path(path).map(str::to_owned)
         })
         .collect()
+}
+
+fn discover_dirty_worktree_paths(tree: &Path) -> Result<Vec<String>, HostError> {
+    let raw = local_checkout_git(tree, &["status", "--porcelain=v1", "-uall"])
+        .map_err(|_| HostError("worktree_git_index_unavailable"))?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let body = line[3..].trim();
+        let candidate = body
+            .rsplit_once(" -> ")
+            .map(|(_, after)| after)
+            .unwrap_or(body)
+            .trim_matches('"');
+        if candidate.is_empty() {
+            continue;
+        }
+        validate_commit_path(candidate)?;
+        if !out.iter().any(|p| p == candidate) {
+            out.push(candidate.to_owned());
+        }
+    }
+    if out.is_empty() || out.len() > 32 {
+        return Err(HostError("tool_arguments_invalid"));
+    }
+    Ok(out)
 }
 
 impl CapabilityProvider for TaskCommitProvider {
@@ -122,16 +154,17 @@ impl CapabilityProvider for TaskCommitProvider {
             json!({
                 "capabilityId": TASK_COMMIT_CAPABILITY,
                 "displayName": "Commit task changes",
-                "description": "Commit the listed task-local paths onto the bound task branch before handing off. This changes only the task branch and Git metadata needed for the commit.",
+                "description": "Commit the listed task-local paths (or all modified/untracked files when all=true) onto the bound task branch before handing off. This changes only the task branch and Git metadata needed for the commit.",
                 "riskLevel": "L2_low_write",
                 "modeScopes": ["chat","goal"],
                 "inputSchema": {
                     "type":"object",
                     "properties": {
                         "paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32},
+                        "all":{"type":"boolean"},
                         "message":{"type":"string","minLength":1,"maxLength":1024},
                     },
-                    "required":["paths","message"],"additionalProperties":false,
+                    "required":["message"],"additionalProperties":false,
                 }
             }),
         )]
@@ -147,14 +180,26 @@ impl CapabilityProvider for TaskCommitProvider {
         if capability != TASK_COMMIT_CAPABILITY || workspace != self.path("executionRoot")? {
             return Err(HostError("worktree_identity_mismatch"));
         }
-        if args.as_object().is_none_or(|args| args.len() != 2)
+        let Some(obj) = args.as_object() else {
+            return Err(HostError("tool_arguments_invalid"));
+        };
+        if obj
+            .keys()
+            .any(|k| !matches!(k.as_str(), "paths" | "all" | "message"))
             || !args["message"].as_str().is_some_and(|message| {
                 !message.trim().is_empty() && message.len() <= 1024 && !message.contains('\0')
             })
         {
             return Err(HostError("tool_arguments_invalid"));
         }
-        commit_paths(&args)?;
+        let all = match args.get("all") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => return Err(HostError("tool_arguments_invalid")),
+        };
+        if !all || args.get("paths").is_some_and(|v| !v.is_null()) {
+            commit_paths(&args)?;
+        }
         Ok(Box::new(TaskCommit {
             provider: self.clone(),
             args,
@@ -316,16 +361,31 @@ impl TaskCommit {
                     "Verify the bound managed worktree via matter_diagnostics.",
                 )
             })?;
-            let paths = commit_paths(&self.args).map_err(|e| {
-                CommitFailure::new(
-                    "preflight",
-                    e.0,
-                    None,
-                    "one or more paths are invalid or protected",
-                    false,
-                    "Pass 1-32 relative non-sensitive paths inside the task worktree.",
-                )
-            })?;
+            let paths = if self.args["all"].as_bool() == Some(true)
+                && self.args.get("paths").is_none_or(Value::is_null)
+            {
+                discover_dirty_worktree_paths(tree).map_err(|e| {
+                    CommitFailure::new(
+                        "preflight",
+                        e.0,
+                        None,
+                        "no valid uncommitted task-local paths found (or >32/protected paths)",
+                        false,
+                        "Inspect git status and ensure 1-32 non-sensitive modified files exist inside the worktree.",
+                    )
+                })?
+            } else {
+                commit_paths(&self.args).map_err(|e| {
+                    CommitFailure::new(
+                        "preflight",
+                        e.0,
+                        None,
+                        "one or more paths are invalid or protected",
+                        false,
+                        "Pass 1-32 relative non-sensitive paths inside the task worktree.",
+                    )
+                })?
+            };
             let before = resolve_commit(tree, "HEAD").ok_or_else(|| {
                 CommitFailure::new(
                     "worktree_resolve",
@@ -390,7 +450,7 @@ impl TaskCommit {
             })?;
             let git_add = ["--literal-pathspecs", "add", "--all", "--"]
                 .into_iter()
-                .chain(paths)
+                .chain(paths.iter().map(String::as_str))
                 .collect::<Vec<_>>();
             let dir = tempfile::tempdir_in(home).map_err(|e| {
                 CommitFailure::new(
@@ -963,5 +1023,35 @@ mod r41_commit_guard_tests {
                 "should reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn r46_discover_dirty_worktree_paths_collects_modified_and_untracked_and_rejects_sensitive() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out);
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Peer Test"]);
+        git(&["config", "user.email", "peer@example.test"]);
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        git(&["add", "a.rs"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Modify tracked file + add untracked file -> both discovered cleanly.
+        std::fs::write(dir.path().join("a.rs"), "fn a() { 1 }\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+        let mut paths = discover_dirty_worktree_paths(dir.path()).unwrap();
+        paths.sort();
+        assert_eq!(paths, vec!["a.rs".to_owned(), "b.rs".to_owned()]);
+
+        // Sensitive `.env` file must be rejected even under `--all`.
+        std::fs::write(dir.path().join(".env"), "SECRET=1\n").unwrap();
+        assert!(discover_dirty_worktree_paths(dir.path()).is_err());
     }
 }

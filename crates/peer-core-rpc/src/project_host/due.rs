@@ -134,6 +134,11 @@ impl Dispatcher for LiveDispatcher {
             .is_some_and(|b| b.kind != RuntimeKind::Peer)
     }
 
+    fn defer_mail_for_user_queue(&self, k: &db::MatterKernelV10, workspace: &str) -> bool {
+        k.has_auto_queued_main_chat_deliveries(workspace)
+            .unwrap_or(false)
+    }
+
     fn claim(
         &mut self,
         k: &mut db::MatterKernelV10,

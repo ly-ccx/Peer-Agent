@@ -1391,3 +1391,107 @@ fn auto_submit_uses_supervisor_nested_scope_and_does_not_duplicate() {
         .count();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn r46_code_patch_submit_rejects_dirty_worktree_and_succeeds_after_commit_or_allow_uncommitted() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let git_in = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out);
+    };
+    git_in(repo.path(), &["init", "-q"]);
+    git_in(repo.path(), &["config", "user.name", "Peer Test"]);
+    git_in(repo.path(), &["config", "user.email", "peer@example.test"]);
+    std::fs::write(repo.path().join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    git_in(repo.path(), &["add", "lib.rs"]);
+    git_in(repo.path(), &["commit", "-q", "-m", "base"]);
+
+    let host = crate::NativeProjectHost::new(home.path(), "test-r46", None).unwrap();
+    let (workspace, profile) = host.bind_workspace(repo.path(), None).unwrap();
+    let scope = &workspace.workspace_id;
+    host.ensure_lease(scope).unwrap();
+    let parent = host.logical_main(&profile).unwrap();
+    let supervisor = host.supervisor();
+    let service = MatterService::new(home.path());
+    let mut request = args("op-r46-code-patch", "Update lib.rs and commit.\n");
+    request["deliveryContract"] = json!("code_patch");
+    request["workspaceMode"] = json!("worktree");
+    request["isolation"] = json!("worktree");
+    let opened = service
+        .dispatch_supervised(
+            supervisor,
+            &LiveDispatch {
+                scope,
+                workspace: repo.path(),
+                conversation_id: &parent,
+                anchors: &[],
+                holds_lease: true,
+            },
+            &request,
+        )
+        .unwrap();
+    let matter = opened["matterId"].as_str().unwrap();
+    let run = opened["runId"].as_str().unwrap();
+    let plan = supervisor.find_plan_by_session(scope, run).unwrap();
+    let wt_path = Path::new(plan["deliveryBinding"]["worktreePath"].as_str().unwrap()).to_owned();
+
+    // Uncommitted edit in isolated worktree -> explicit submit MUST reject with UNCOMMITTED_WORKTREE_CHANGES.
+    std::fs::write(wt_path.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    let err = service
+        .matter_submit(
+            scope,
+            &json!({
+                "matterId": matter,
+                "runId": run,
+                "operationId": "op-r46-submit-dirty",
+                "shortSummary": "Dirty submit",
+                "reportBody": "Tried to submit without committing.\n",
+            }),
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, MatterError::Rejected("UNCOMMITTED_WORKTREE_CHANGES")),
+        "expected UNCOMMITTED_WORKTREE_CHANGES, got {err:?}"
+    );
+
+    // Explicit `allowUncommitted: true` -> allowed.
+    let allowed = service
+        .matter_submit(
+            scope,
+            &json!({
+                "matterId": matter,
+                "runId": run,
+                "operationId": "op-r46-submit-allow-dirty",
+                "shortSummary": "Explicitly allowed dirty submit",
+                "reportBody": "Intentionally leaving worktree dirty.\n",
+                "allowUncommitted": true,
+            }),
+            false,
+        )
+        .unwrap();
+    assert_eq!(allowed["ok"], true);
+
+    // After committing in isolated worktree -> normal submit succeeds without `allowUncommitted`.
+    git_in(&wt_path, &["add", "lib.rs"]);
+    git_in(&wt_path, &["commit", "-q", "-m", "update lib"]);
+    let clean = service
+        .matter_submit(
+            scope,
+            &json!({
+                "matterId": matter,
+                "runId": run,
+                "operationId": "op-r46-submit-clean",
+                "shortSummary": "Clean committed submit",
+                "reportBody": "Committed lib.rs cleanly.\n",
+            }),
+            false,
+        )
+        .unwrap();
+    assert_eq!(clean["ok"], true);
+}
