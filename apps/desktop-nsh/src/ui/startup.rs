@@ -308,9 +308,11 @@ mod tests {
         }
         let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<BootShell>());
         config.viewport = Size::new(px(1280.), px(860.));
+        let started = std::time::Instant::now();
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.first_render().unwrap();
         app.wait_for("正在启动…").unwrap();
+        let boot = started.elapsed();
         assert!(!app.shows("尚无机器人") && !app.shows("选择一位机器人开始协作"));
         assert!(TIMERS.get() <= 1);
         bridge.update_snapshot(|s| s.last_error = Some("连接超时".into()));
@@ -318,13 +320,20 @@ mod tests {
         assert_eq!(TIMERS.get(), 0);
         bridge.update_snapshot(|s| s.last_error = None);
         app.wait_for("正在启动…").unwrap();
+        let retry = started.elapsed();
         bridge.update_snapshot(|s| {
             apply_wave1_verification_fixture(s);
             s.connected = true;
             s.ready = true;
         });
-        app.wait_for_gone("正在启动…", Duration::from_secs(4))
-            .unwrap();
+        let ready = started.elapsed();
+        let gone = app.wait_for_gone("正在启动…", Duration::from_secs(4));
+        eprintln!(
+            "startup headless boot={boot:?} retry={retry:?} ready={ready:?} wait={:?} gone={}",
+            started.elapsed() - ready,
+            gone.is_ok()
+        );
+        gone.unwrap();
         app.wait_for("展开为全宽").unwrap();
         assert_eq!(TIMERS.get(), 0);
         assert!(app.shows("Peer"));
