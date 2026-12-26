@@ -146,7 +146,7 @@ pub(super) fn serve(
             // A raw loan has no typed per-operation authority change set.
             // Conservatively invalidate on any main commit, including Err.
             publisher
-                .publish(&db, true)
+                .publish(&db, true, true)
                 .map_err(|e| store_error(format!("committed_unpublished: {}", e.message)))?;
         }
         Ok(())

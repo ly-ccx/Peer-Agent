@@ -1207,10 +1207,25 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn publish(&self, db: &Connection, invalidate: bool) -> Result<(), ActorError> {
+    fn publish(&self, db: &Connection, invalidate: bool, reload: bool) -> Result<(), ActorError> {
         let prev = self.snapshot.load();
         let epoch = prev.auth_epoch + u64::from(invalidate);
-        let next = load_snapshot_from_conn(db, prev.seq + 1, epoch)?;
+        // Heartbeats and queue-only mutations need no full table scans.
+        // Compare data_version only on this same persistent writer handle.
+        let next = if reload
+            || db
+                .pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0))
+                .map_err(ActorError::from_sql)?
+                != prev.data_version
+        {
+            load_snapshot_from_conn(db, prev.seq + 1, epoch)?
+        } else {
+            MatterReadModelSnapshot {
+                seq: prev.seq + 1,
+                auth_epoch: epoch,
+                ..(*prev).clone()
+            }
+        };
         self.snapshot.store(Arc::new(next));
         if invalidate {
             self.auth_epoch_tx.send_replace(epoch);

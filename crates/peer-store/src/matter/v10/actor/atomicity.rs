@@ -738,3 +738,46 @@ fn exit_after_commit_before_receipt_reopens_one_effect() {
         1
     );
 }
+
+#[test]
+fn published_batch_tracks_main_rows_and_preserves_unaffected_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let actor = MatterActor::open(dir.path()).unwrap();
+    actor.write(Durability::Strong,|db|{
+        db.execute_batch("INSERT INTO workspace_writer VALUES('w',1,'host',60000,'active',0);
+                          INSERT INTO logical_conversations(logical_conversation_id,workspace_id,bot_id)
+                          VALUES('l','w','b')").unwrap();
+        Ok(((),true))
+    }).unwrap();
+    let original = actor.snapshot();
+    assert_eq!(original.roster.get(&("w".into(), "b".into())).unwrap(), "l");
+    actor
+        .write(Durability::Transient, |db| {
+            db.execute("UPDATE workspace_writer SET lease_until=70000", [])
+                .unwrap();
+            Ok(((), false))
+        })
+        .unwrap();
+    assert!(Arc::ptr_eq(&actor.snapshot().roster, &original.roster));
+    for name in ["c", "d"] {
+        actor
+            .write(Durability::Strong, move |db| {
+                db.prepare_cached("UPDATE logical_conversations SET bot_id=?")
+                    .unwrap()
+                    .execute([name])
+                    .unwrap();
+                Ok(((), true))
+            })
+            .unwrap();
+        assert_eq!(
+            actor
+                .snapshot()
+                .roster
+                .get(&("w".into(), name.into()))
+                .unwrap(),
+            "l"
+        );
+        assert_eq!(original.roster.get(&("w".into(), "b".into())).unwrap(), "l");
+    }
+    assert_eq!((actor.current_seq(), actor.snapshot().auth_epoch), (4, 3));
+}

@@ -8,6 +8,7 @@ struct Fence {
     in_op: AtomicBool,
     denied: AtomicBool,
     rolled_back: AtomicBool,
+    summary_write: AtomicBool,
 }
 
 // The rollback hook observes even SQLite's implicit outer rollback. The
@@ -34,6 +35,22 @@ impl<'a> Batch<'a> {
             {
                 auth.denied.store(true, Ordering::Relaxed);
                 return Authorization::Deny;
+            }
+            // This is only a conservative cache invalidation hint. Preparing
+            // SQL is never evidence that a write happened or was committed.
+            if matches!(
+                ctx.action,
+                AuthAction::Insert {
+                    table_name: "matters" | "logical_conversations"
+                } | AuthAction::Delete {
+                    table_name: "matters" | "logical_conversations"
+                } | AuthAction::Update {
+                    table_name: "matters" | "logical_conversations",
+                    ..
+                } | AuthAction::DropTable { .. }
+                    | AuthAction::AlterTable { .. }
+            ) {
+                auth.summary_write.store(true, Ordering::Relaxed);
             }
             Authorization::Allow
         }));
@@ -150,6 +167,7 @@ pub(super) fn execute(
     let mut outcomes = Vec::with_capacity(ops.len());
     let mut reuse = true;
     let mut failure = None;
+    let mut reload = false;
     match Batch::begin(db) {
         Err(e) => {
             reuse = db.is_autocommit();
@@ -157,6 +175,7 @@ pub(super) fn execute(
         }
         Ok(tx) => {
             let attempt = apply_all(&tx, ops.into_iter(), replies.len() > 1, &mut outcomes);
+            reload = tx.fence.summary_write.load(Ordering::Relaxed);
             if attempt.is_err() || outcomes.iter().all(Result::is_err) {
                 failure = match tx.abort() {
                     Ok(()) => attempt.err(),
@@ -174,10 +193,11 @@ pub(super) fn execute(
             }
         }
     }
-    let committed = failure.is_none() && outcomes.iter().any(Result::is_ok);
+    let successful = outcomes.iter().filter(|r| r.is_ok()).count() as u64;
+    let committed = failure.is_none() && successful > 0;
     if committed {
         let invalidate = outcomes.iter().any(|r| matches!(r, Ok((_, true))));
-        if let Err(error) = publisher.publish(db, invalidate) {
+        if let Err(error) = publisher.publish(db, invalidate, reload) {
             reuse = false;
             failure = Some(store_error(format!(
                 "committed_unpublished: {}",
@@ -220,16 +240,15 @@ pub(super) fn execute(
     }
     let mut stats = publisher.stats.lock().unwrap_or_else(|p| p.into_inner());
     stats.batches_committed += u64::from(committed);
+    let applied = if committed { successful } else { 0 };
+    stats.ops_committed += applied;
+    stats.ops_failed += finished.len() as u64 - applied;
     for (_, result) in &finished {
-        match result {
-            Ok(_) => stats.ops_committed += 1,
-            Err(e) => {
-                stats.ops_failed += 1;
-                match e.kind {
-                    ActorErrorKind::Busy => stats.busy_errors += 1,
-                    ActorErrorKind::Locked => stats.locked_errors += 1,
-                    _ => (),
-                }
+        if let Err(e) = result {
+            match e.kind {
+                ActorErrorKind::Busy => stats.busy_errors += 1,
+                ActorErrorKind::Locked => stats.locked_errors += 1,
+                _ => (),
             }
         }
     }
