@@ -56,11 +56,11 @@ impl MatterService {
         matter_id: &str,
     ) -> std::result::Result<(), ProjectError> {
         self.require_query(scope, peer_store::matter::MatterQuery::get(matter_id))
-            .or_else(|e| match e {
+            .map_err(|e| match e {
                 MatterError::Store(MatterStoreError::NotFound) => {
-                    Err(MatterError::Rejected("MATTER_NOT_ACTIVE"))
+                    MatterError::Rejected("MATTER_NOT_ACTIVE")
                 }
-                other => Err(other),
+                other => other,
             })
             .and_then(|doc| {
                 require_active(&doc).map_err(|_| MatterError::Rejected("MATTER_NOT_ACTIVE"))

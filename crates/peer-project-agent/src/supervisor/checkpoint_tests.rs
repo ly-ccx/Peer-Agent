@@ -439,7 +439,17 @@ fn v10_sqlite_lifecycle_projects_real_started_and_ended_timestamps_in_list_sessi
         }
         assert!(store.workspace_workers("unregistered").unwrap().is_empty());
         let sessions = host.supervisor().list_sessions(scope);
-        let projection = host.supervisor().workspace_presence_sessions(scope);
+        {
+            let _expired = peer_store::ReadDeadline::enter(std::time::Instant::now());
+            assert!(matches!(
+                host.supervisor().workspace_presence_sessions(scope),
+                Err(peer_store::matter::MatterStoreError::Busy)
+            ));
+        }
+        let projection = host
+            .supervisor()
+            .workspace_presence_sessions(scope)
+            .unwrap();
         assert_eq!(sessions.len(), projection.len());
         assert_eq!(
             host.supervisor().has_queued_worker(scope),

@@ -311,42 +311,15 @@ impl SessionSupervisor {
             return true;
         }
         let store = checkpoint::worker_store(&self.data_home);
-        // Coalesce the pump and promotion probes, never a grant or a positive
-        // scheduling decision. Any database, WAL or registration change invalidates it.
-        let stamp = || {
-            let profile = fs::symlink_metadata(self.profiles.profile_file(workspace)).ok()?;
-            Some(format!(
-                "{}:{}",
-                store.observation_stamp()?,
-                peer_store::file_stat_token(&profile)
-            ))
-        };
-        let before = stamp();
-        if let Some(key) = before.as_ref()
-            && self.empty_queues.lock().is_ok_and(|entries| {
-                entries.get(workspace).is_some_and(|(stamp, at)| {
-                    stamp == key && at.elapsed() < std::time::Duration::from_millis(500)
-                })
-            })
-        {
-            return false;
-        }
-        if store.has_queued_worker(workspace).unwrap_or(true) {
-            return true;
-        }
-        if let Some(key) = before
-            && stamp().as_ref() == Some(&key)
-            && let Ok(mut entries) = self.empty_queues.lock()
-        {
-            if entries.len() >= 512 {
-                entries.clear()
-            }
-            entries.insert(workspace.into(), (key, std::time::Instant::now()));
-        }
-        false
+        // Unknown may wake the existing owner. Selection still requires a
+        // successful current read and must not clear a queue on a read error.
+        store.has_queued_worker(workspace).unwrap_or(true)
     }
 
-    pub fn workspace_presence_sessions(&self, workspace: &str) -> Vec<WorkSessionSummary> {
+    pub fn workspace_presence_sessions(
+        &self,
+        workspace: &str,
+    ) -> peer_store::matter::MatterStoreResult<Vec<WorkSessionSummary>> {
         let mut rows: Vec<_> = self
             .projected_classic_summaries()
             .iter()
@@ -355,8 +328,7 @@ impl SessionSupervisor {
             .collect();
         rows.extend(
             checkpoint::worker_store(&self.data_home)
-                .worker_presence(workspace)
-                .unwrap_or_default()
+                .worker_presence(workspace)?
                 .into_iter()
                 .map(|row| {
                     let phase = match row.state.as_deref() {
@@ -409,7 +381,7 @@ impl SessionSupervisor {
                     }
                 }),
         );
-        rows
+        Ok(rows)
     }
 
     pub(crate) fn classic_workspace_plans_matching(

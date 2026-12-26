@@ -256,7 +256,7 @@ impl<'a> BatchPresenceContext<'a> {
             .host
             .registry()
             .list()
-            .unwrap_or_default()
+            .map_err(|_| MatterStoreError::Unavailable)?
             .into_iter()
             .map(|entry| entry.workspace_id)
             .collect();
@@ -272,7 +272,7 @@ impl<'a> BatchPresenceContext<'a> {
         for id in ids.iter().filter(|id| profiles.contains_key(*id)) {
             sessions_by_workspace.insert(
                 id.clone(),
-                runtime.host.supervisor().workspace_presence_sessions(id),
+                runtime.host.supervisor().workspace_presence_sessions(id)?,
             );
         }
         let mut matter_store = MatterStore::new(&runtime.data_home);
@@ -311,7 +311,10 @@ impl ProjectHostRuntime {
                 let Some((mut dirty,matters))=runtime.presence.take_due() else {break};
                 if !dirty.is_empty() {
                     let reader = Arc::clone(&runtime);
+                    let deadline = peer_store::ReadDeadline::after(Duration::from_secs(5));
                     let _ = tokio::task::spawn_blocking(move || {
+                        let _limit = peer_store::ReadDeadline::background(deadline);
+                        if peer_store::ReadDeadline::expired() {return;}
                         for (ws,ids) in matters{
                             match MatterStore::new(&reader.data_home).query(&ws,MatterQuery::origin_groups(ids)){
                                 Ok(Some(groups))=>dirty.extend(groups),
@@ -466,10 +469,18 @@ impl ProjectHostRuntime {
         let _limit = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
             Duration::from_secs(5),
         ));
-        let _read = self
-            .presence_observation
-            .lock()
-            .map_err(|_| MatterStoreError::Unavailable)?;
+        let _read = if mark_observed_if_unsent {
+            self.presence_observation
+                .try_lock()
+                .map_err(|_| MatterStoreError::Busy)?
+        } else {
+            self.presence_observation
+                .lock()
+                .map_err(|_| MatterStoreError::Unavailable)?
+        };
+        if peer_store::ReadDeadline::expired() {
+            return Err(MatterStoreError::Busy);
+        }
         let ids = ids.into_iter().collect::<HashSet<_>>();
         let batch = BatchPresenceContext::new(self, &ids)?;
         let mut ready = Vec::with_capacity(ids.len());
@@ -584,7 +595,7 @@ impl ProjectHostRuntime {
         let catalog = self
             .host
             .supervisor()
-            .workspace_presence_sessions(&profile.workspace_id);
+            .workspace_presence_sessions(&profile.workspace_id)?;
         let sessions: Vec<_> = catalog
             .iter()
             .filter(|session| session.workspace_id == profile.workspace_id)
@@ -674,7 +685,7 @@ impl ProjectHostRuntime {
                         .and_then(parse_iso_ms)
                         .is_none_or(|expiry| expiry > now)
                 })
-                .unwrap_or_default(),
+                .map_err(|_| MatterStoreError::Unavailable)?,
         );
         let mut memo = self
             .presence
@@ -795,6 +806,8 @@ impl ProjectHostRuntime {
 }
 
 pub(crate) fn snapshot(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let _limit =
+        peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(Duration::from_secs(5)));
     let query: SnapshotPresence = if params.is_null() {
         SnapshotPresence::default()
     } else {
@@ -835,6 +848,9 @@ pub(crate) fn snapshot(ctx: &ServerContext, params: Value) -> Result<Value, RpcE
         {
             snapshots.push(snapshot);
         }
+    }
+    if peer_store::ReadDeadline::expired() {
+        return Err(RpcError::internal_error("Presence unavailable"));
     }
     runtime.presence.wake.notify_one();
     Ok(json!({"ok":true,"serverGeneration":runtime.presence.generation,"snapshots":snapshots}))

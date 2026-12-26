@@ -737,7 +737,10 @@ impl SessionSupervisor {
             });
         }
         let matter = crate::matter::MatterService::new(&self.data_home);
-        let mut sessions = self.workspace_presence_sessions(workspace_id);
+        let mut sessions = self
+            .workspace_presence_sessions(workspace_id)
+            .map_err(crate::matter::MatterError::from)
+            .map_err(crate::matter::MatterError::project_error)?;
         sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let mut all_plans: Vec<_> = sessions
             .iter()
