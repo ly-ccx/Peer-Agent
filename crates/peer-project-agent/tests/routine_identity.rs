@@ -620,18 +620,88 @@ fn invalid_inherited_creation_time_cannot_be_saved_as_a_new_success() {
         Connection::open(&db)
             .unwrap()
             .execute(
-                "UPDATE routine SET data=json_set(data,'$.legacy.createdAt',?,'$.created_at',?)",
+                "UPDATE routine SET data=json_replace(data,'$.legacy.createdAt',?,'$.createdAt',?)",
                 [time, time],
             )
             .unwrap();
     };
     set_time("invalid");
     let before = history(&db);
-    assert!(service().update_compatibility(&u, now).is_err());
+    assert_eq!(
+        service().update_compatibility(&u, now).unwrap_err().code,
+        "INVALID_ROUTINE_TIME"
+    );
     assert_eq!(history(&db), before);
     let offset = "2025-01-02T12:34:56.123456+05:30";
     set_time(offset);
     let edited = service().update_compatibility(&u, now).unwrap();
     assert_eq!(edited["definition"]["createdAt"], offset);
     assert_eq!(service().update_compatibility(&u, now).unwrap(), edited);
+}
+
+#[test]
+fn compatibility_preserves_supplied_slots_and_rechecks_generated_slots() {
+    let now = "2025-02-01T00:00:00Z".parse().unwrap();
+    for supplied in [json!("2025-03-01T15:23:01+01:00"), json!("legacy hint")] {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("routines/routines.sqlite");
+        let service = || RoutineService::new(home.path());
+        let q = json!({"operationId":"create","definition":{"name":"daily","prompt":"check",
+            "workspacePath":home.path(),"nextRunAt":supplied,
+            "schedule":{"kind":"daily","timezone":"Asia/Shanghai","hour":10,"minute":30}}});
+        let created = service().create_compatibility(&q, now).unwrap();
+        assert_eq!(created["definition"]["diagnostic"], "LEGACY_TARGET_UNBOUND");
+        if supplied != "legacy hint" {
+            assert_eq!(created["routine"]["nextRunAt"], "2025-03-01T14:23:01.000Z");
+        }
+        let u = json!({"operationId":"update","routineId":created["routine"]["id"],
+            "expectedRevision":1,"patch":{"name":"renamed"}});
+        let replay = || service().update_compatibility(&u, now);
+        let updated = replay().unwrap();
+        assert!(
+            updated["routine"]["nextRunAt"]
+                .as_str()
+                .unwrap()
+                .ends_with("T02:30:00.000Z")
+        );
+        assert_eq!(service().create_compatibility(&q, now).unwrap(), created);
+        assert_eq!(replay().unwrap(), updated);
+        let (key, raw) = history(&db)
+            .0
+            .into_iter()
+            .find(|(_, s)| serde_json::from_str::<Value>(s).unwrap()["receipt"] == updated)
+            .unwrap();
+        let mut changed: Value = serde_json::from_str(&raw).unwrap();
+        for part in ["routine", "definition"] {
+            changed["receipt"][part]["nextRunAt"] = json!("2035-01-01T02:31:00.000Z");
+        }
+        check_replay(&db, &key, &changed, false, replay);
+    }
+}
+
+#[test]
+fn compatibility_status_only_keeps_a_consumed_backoff_slot_empty() {
+    let home = tempfile::tempdir().unwrap();
+    let service = || RoutineService::new(home.path());
+    let now = "2025-01-01T00:00:00Z".parse().unwrap();
+    let q = json!({"operationId":"new","definition":{"name":"demo","prompt":"check",
+        "workspacePath":home.path(),"schedule":{"kind":"once","timezone":"UTC","onceAt":"2025-01-01T00:01:00Z"}}});
+    let created = service().create_compatibility(&q, now).unwrap();
+    let db = home.path().join("routines/routines.sqlite");
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE routine SET data=json_replace(data,'$.backoffUntil','2025-01-01T00:02:00Z')",
+            [],
+        )
+        .unwrap();
+    let u = json!({"operationId":"pause","routineId":created["routine"]["id"],
+        "expectedRevision":1,"patch":{"status":"paused"}});
+    let replay = || service().update_compatibility(&u, now);
+    let updated = replay().unwrap();
+    assert_eq!(updated["definition"].get("nextRunAt"), Some(&Value::Null));
+    assert_eq!(updated["routine"].get("nextRunAt"), Some(&Value::Null));
+    let before = history(&db);
+    assert_eq!(replay().unwrap(), updated);
+    assert_eq!(history(&db), before);
 }
