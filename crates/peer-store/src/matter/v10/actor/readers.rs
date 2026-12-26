@@ -230,7 +230,7 @@ impl RoPool {
         bot: Option<&str>,
         f: impl FnOnce(&Connection) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
         let wait_until = deadline.min(Instant::now() + Duration::from_millis(50));
         let slot = self
             .slots

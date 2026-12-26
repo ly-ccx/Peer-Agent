@@ -97,7 +97,7 @@ impl Reader {
 
 impl PolicyStore {
     pub(super) fn observe(&self, workspace: &str) -> Result<BotAccessPolicy, StoreError> {
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = crate::ReadDeadline::after(Duration::from_millis(50));
         let path = self.home.join("project-runtime/bot-access.sqlite");
         let pool = readers(&path)?;
         let owned = Self::new(&self.home);

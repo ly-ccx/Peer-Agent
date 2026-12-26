@@ -666,6 +666,9 @@ impl NativeSessionHost {
         admitted: bool,
         now: &str,
     ) -> Result<Option<HostPermissionGrant>, HostError> {
+        let _budget = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
+            std::time::Duration::from_millis(50),
+        ));
         let permit = self
             .permissions
             .clone()
@@ -701,6 +704,9 @@ impl NativeSessionHost {
             .map(|s| s.value())
             .unwrap_or_else(|| json!(authority.capability));
         let facts = json!({"grantId":format!("grant-{}",uuid::Uuid::new_v4()),"toolCallId":authority.tool_call,"granted":true,"scope":scope_facts,"duration":"once","decidedAt":now,"reason":decision["reason"],"policyRevision":policy_stamp(&authority.policy)});
+        if peer_store::ReadDeadline::expired() {
+            return Err(HostError("access_policy_busy"));
+        }
         Ok(Some(HostPermissionGrant {
             authority,
             facts,

@@ -36,7 +36,7 @@ impl<'a> WaitLedger<'a> {
         ws: &str,
         query: impl FnOnce(&MatterRead<'_>) -> Stored<T> + Send + 'static,
     ) -> Stored<T> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
         let scope = ws.to_owned();
         let pool = actor::RoPool::existing(self.home).map_err(unavailable)?;
         pool.run(deadline, move |k| {

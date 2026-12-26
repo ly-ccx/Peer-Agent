@@ -33,6 +33,7 @@ impl DirectoryReader {
         details: bool,
         deadline: Instant,
     ) -> StoreResult<Vec<Entry>> {
+        let deadline = crate::ReadDeadline::restrict(deadline);
         let wait = if details {
             Duration::from_millis(50)
         } else {

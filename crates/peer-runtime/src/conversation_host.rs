@@ -205,19 +205,37 @@ impl ConversationAccess {
     /// The level and policy revision that the next call is decided under. A
     /// Bot-owned access re-reads its policy here.
     pub fn snapshot(&self) -> Result<(LocalAccessLevel, u64), HostError> {
+        let _budget = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
+            Duration::from_millis(50),
+        ));
+        let (bot, previous) = {
+            let state = self
+                .0
+                .lock()
+                .map_err(|_| HostError("permission_unavailable"))?;
+            let previous = (state.level, state.revision);
+            let Some(bot) = state.bot.clone() else {
+                return Ok(previous);
+            };
+            (bot, previous)
+        };
+        // The principal is immutable. Never wait for external storage while
+        // holding the session mutex or overwrite a concurrent observation.
+        let current = bot.read()?;
         let mut state = self
             .0
             .lock()
             .map_err(|_| HostError("permission_unavailable"))?;
-        let current = state.bot.as_ref().map(BotPolicySource::read).transpose()?;
-        if let Some(current) = current
-            && current != (state.level, state.revision)
-        {
+        let seen = (state.level, state.revision);
+        if peer_store::ReadDeadline::expired() || (seen != previous && seen != current) {
+            return Err(HostError("access_policy_busy"));
+        }
+        if seen != current {
             state.level = current.0;
             state.revision = current.1;
             state.session_approvals.clear();
         }
-        Ok((state.level, state.revision))
+        Ok(current)
     }
     /// Identity of the policy behind a grant or approval at `revision`.
     fn policy_revision(&self, stream_id: &str, revision: u64) -> Result<String, HostError> {

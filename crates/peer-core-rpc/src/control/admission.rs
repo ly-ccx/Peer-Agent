@@ -20,6 +20,9 @@ pub(super) fn local(ctx: &ServerContext, p: &Value, allowed: &[&str]) -> Result<
     Ok(())
 }
 pub(crate) fn authorize(ctx: &ServerContext, ws: &str, write: bool) -> Result<u64, Value> {
+    let _budget = peer_store::ReadDeadline::enter(peer_store::ReadDeadline::after(
+        std::time::Duration::from_millis(50),
+    ));
     let host = ctx.project_host.host();
     let deny = || failure("PERMISSION_DENIED");
     if !peer_project_agent::is_valid_workspace_id(ws)
@@ -30,13 +33,19 @@ pub(crate) fn authorize(ctx: &ServerContext, ws: &str, write: bool) -> Result<u6
     let access = crate::project_bot::handle_access_read(ctx, json!({"workspaceId":ws}))
         .map_err(|_| deny())?;
     let revision = access["policy"]["revision"].as_u64().ok_or_else(deny)?;
+    if peer_store::ReadDeadline::expired() {
+        return Err(deny());
+    }
     if write {
         crate::project_bot_live::ensure_lease_for_mutation(ctx, ws)?;
     }
     let policy = PolicyStore::new(host.data_home())
         .read_existing(ws)
         .map_err(|_| deny())?;
-    if policy.revision != revision || access["policy"] != json!(policy) {
+    if peer_store::ReadDeadline::expired()
+        || policy.revision != revision
+        || access["policy"] != json!(policy)
+    {
         return Err(deny());
     }
     Ok(revision)

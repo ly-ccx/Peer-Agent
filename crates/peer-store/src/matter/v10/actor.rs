@@ -415,8 +415,9 @@ impl MatterActor {
     pub fn snapshot_checked(&self) -> Result<Arc<MatterReadModelSnapshot>, ActorError> {
         lease::check_entry()?;
         let publication = self.snapshot.clone();
-        self.ro_pool
-            .run(Instant::now() + Duration::from_secs(5), move |k| {
+        self.ro_pool.run(
+            crate::ReadDeadline::after(Duration::from_secs(5)),
+            move |k| {
                 let db = &k.db;
                 let published = publication.load();
                 if published.data_version < 0
@@ -426,7 +427,8 @@ impl MatterActor {
                     return Err(store_error("snapshot_unconfirmed"));
                 }
                 Ok(published)
-            })
+            },
+        )
     }
 
     pub fn subscribe_auth_epoch(&self) -> watch::Receiver<u64> {
@@ -465,10 +467,10 @@ impl MatterActor {
         &self,
         query: impl FnOnce(&MatterKernelV10) -> super::Result<T> + Send + 'static,
     ) -> Result<T, ActorError> {
-        self.ro_pool
-            .run(Instant::now() + Duration::from_secs(5), move |k| {
-                k.read_versioned(query).map_err(ActorError::from_kernel)
-            })
+        self.ro_pool.run(
+            crate::ReadDeadline::after(Duration::from_secs(5)),
+            move |k| k.read_versioned(query).map_err(ActorError::from_kernel),
+        )
     }
 
     pub fn read_logical_for_bot(
@@ -1560,7 +1562,7 @@ pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
     let pool = RoPool::existing(home)?;
     let prior = pool.prior.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let previous = prior.clone();
-    let observed=pool.run(Instant::now()+Duration::from_secs(5), move |k| {
+    let observed=pool.run(crate::ReadDeadline::after(Duration::from_secs(5)), move |k| {
         let tx=k.db.unchecked_transaction().map_err(ActorError::from_sql)?;
         version(&tx).map_err(ActorError::from_kernel)?;
         // The legacy API needs every key. Compare the complete current cursor

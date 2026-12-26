@@ -497,7 +497,7 @@ impl MatterKernelV10 {
     /// Lightweight read-only handle for roster/index lookups that skips
     /// `TEMP TRIGGER` installation and write-directory creation.
     pub fn open_live_readonly(data_home: &Path) -> Result<Self> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
         Self::open_readonly_until(data_home, deadline, deadline)
     }
     fn open_readonly_until(
