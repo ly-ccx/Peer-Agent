@@ -9,33 +9,15 @@ impl MatterService {
         event_id: &str,
         holds_lease: bool,
     ) -> Result<Option<String>> {
-        let delivery = self.read(scope, |read| -> Result<_> {
-            let read = read.ok_or(MatterStoreError::NotFound)?;
-            let Some(event) = read.matter_event(matter_id, event_id)? else {
-                return Ok(None);
-            };
-            if !matches!(event.kind.as_str(), "reply" | "revision_request") {
-                return Ok(None);
-            }
-            let payload: Value =
-                serde_json::from_str(&event.payload_json).map_err(|_| invalid())?;
-            let doc = read.get(matter_id)?;
-            let Some(run) = event.run_id.as_deref() else {
-                return Ok(None);
-            };
-            // A replay or concurrent handoff must never redirect a persisted
-            // message. Recheck the original target for receipts from older hosts.
-            if payload["resume"] != true || doc["activeRunId"].as_str() != Some(run) {
-                return Ok(None);
-            }
-            if let Some(reply_to) = &event.reply_to_event_id
-                && let Some(target) = read.matter_event(matter_id, reply_to)?
-                && self.target_run_is_stale(read, &doc, &target)?
-            {
-                return Ok(None);
-            }
-            Ok(Some((event, payload)))
-        })?;
+        let delivery = self
+            .require_query(
+                scope,
+                peer_store::matter::MatterQuery::reply_target(matter_id, event_id),
+            )?
+            .and_then(|(event, payload, target)| {
+                (!target.is_some_and(|run| self.run_closed(matter_id, &run)))
+                    .then_some((event, payload))
+            });
         let Some((event, payload)) = delivery else {
             return Ok(None);
         };

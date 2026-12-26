@@ -389,34 +389,23 @@ impl QuietFeedProjector<'_> {
             .map_err(|_| ())
     }
     pub(super) fn collect_matter_and_session_items(&self, w: TimeWindow) -> Rows {
-        let events = MatterStore::new(self.data_home)
-            .read::<_, MatterStoreError>(self.workspace_id, |db| match db {
-                Some(db) => {
-                    let mut events = db.quiet_activities(&iso(w.start), &iso(w.end), 129)?;
-                    let mut replies = std::collections::HashMap::new();
-                    for (doc, a) in &mut events {
-                        if a.kind == "matter_thread_message" && a.actor_kind == "main_bot" {
-                            let reply = replies
-                                .entry(text(doc, "matterId").to_owned())
-                                .or_insert_with(|| {
-                                    crate::matter::finalization::verification_reply(
-                                        self.data_home,
-                                        db,
-                                        doc,
-                                    )
-                                });
-                            if let Some(reply) = reply
-                                && reply["replyMessageId"] == a.payload["messageId"]
-                            {
-                                a.payload["verificationReply"] = reply.clone();
-                            }
-                        }
-                    }
-                    Ok(events)
-                }
-                None => Ok(vec![]),
-            })
-            .map_err(|_| ())?;
+        let (mut events, runs) = MatterStore::new(self.data_home)
+            .query(
+                self.workspace_id,
+                peer_store::matter::MatterQuery::feed_window(iso(w.start), iso(w.end), 129),
+            )
+            .map_err(|_| ())?
+            .unwrap_or_default();
+        for (doc, a) in &mut events {
+            if a.kind == "matter_thread_message"
+                && a.actor_kind == "main_bot"
+                && let Some(Some(run)) = runs.get(text(doc, "matterId"))
+                && let Some(reply) = crate::matter::finalization::verification_reply(doc, run)
+                && reply["replyMessageId"] == a.payload["messageId"]
+            {
+                a.payload["verificationReply"] = reply;
+            }
+        }
         let mut out = vec![];
         for (doc, a) in events {
             let id = text(&doc, "matterId");

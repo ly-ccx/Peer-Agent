@@ -13,84 +13,76 @@ pub(super) fn read(
     let ws = &q.workspace_id;
     let session = q.session_id.as_deref();
     let limit = q.limit.unwrap_or(20);
-    store
-        .read::<_, MatterStoreError>(ws, |read| {
-            let Some(read) = read else {
-                return Ok(q
-                    .matter_id
-                    .as_ref()
-                    .map(|_| Err(ProjectError::code(OUT_OF_SCOPE))));
-            };
-            let matter = match session {
-                Some(id) => read.coordination_matter(id)?,
-                None => q.matter_id.clone(),
-            };
-            let Some(matter) = matter else {
-                return Ok(None);
-            };
-            let bot = profile
-                .registration_id
-                .as_deref()
-                .ok_or(MatterStoreError::NotFound)?;
-            let count = read.coordination_count(bot, &matter, session, q.follow_up_epoch)?;
-            let doc = read.get(&matter)?;
-            let visible = doc["historyWithheld"] != true
-                && doc["status"] != "cancelled"
-                && doc["cancelSettling"] != true;
-            let scope = digest(&json!([
-                "worker_mailbox",
-                ws,
-                bot,
-                matter,
-                session,
+    // Only a bounded page hint. Authenticate the cursor against the scope
+    // and high watermark from the same transaction before exposing any row.
+    let hint = q
+        .before_cursor
+        .as_deref()
+        .filter(|v| v.len() <= 400)
+        .and_then(|v| v.rsplit_once('.'))
+        .and_then(|(raw, _)| URL_SAFE_NO_PAD.decode(raw).ok())
+        .and_then(|bytes| serde_json::from_slice::<Cursor>(&bytes).ok())
+        .map(|c| c.before);
+    let bot = profile.registration_id.clone();
+    let page = store
+        .query(
+            ws,
+            peer_store::matter::MatterQuery::mailbox(
+                bot.clone(),
+                q.matter_id.clone(),
+                q.session_id.clone(),
                 q.follow_up_epoch,
-                visible
-            ]));
-            let cursor = match q
-                .before_cursor
-                .as_deref()
-                .map(|v| parse_cursor(v, &scope, count))
-                .transpose()
-            {
-                Ok(c) => c,
-                Err(e) => return Ok(Some(Err(e))),
-            };
-            let through = cursor.as_ref().map_or(count, |c| c.through);
-            let before = cursor.map_or(count.saturating_add(1), |c| c.before);
-            let mut rows = read.coordination_page(
-                bot,
-                &matter,
-                session,
-                q.follow_up_epoch,
-                before,
+                hint,
                 u16::from(limit) + 1,
-            )?;
-            let more = rows.len() > usize::from(limit);
-            rows.truncate(usize::from(limit));
-            let next_cursor = if more {
-                rows.last()
-                    .and_then(|r| r["position"].as_u64())
-                    .map(|n| encode_cursor(scope, through, n))
-            } else {
-                None
-            };
-            Ok(Some(
-                rows.iter()
-                    .rev()
-                    .map(|r| item(r, &matter, visible))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(|items| CoordinationLogPage {
-                        items,
-                        next_cursor,
-                        high_watermark: through.to_string(),
-                    }),
-            ))
-        })
+            ),
+        )
         .map_err(|e| match e {
             MatterStoreError::NotFound => ProjectError::code(OUT_OF_SCOPE),
             _ => unavailable(e),
-        })?
-        .transpose()
+        })?;
+    let (matter, count, doc, mut rows) = match page {
+        None if q.matter_id.is_some() => return Err(ProjectError::code(OUT_OF_SCOPE)),
+        None | Some(None) => return Ok(None),
+        Some(Some(page)) => page,
+    };
+    let visible = doc["historyWithheld"] != true
+        && doc["status"] != "cancelled"
+        && doc["cancelSettling"] != true;
+    let scope = digest(&json!([
+        "worker_mailbox",
+        ws,
+        bot,
+        matter,
+        session,
+        q.follow_up_epoch,
+        visible
+    ]));
+    let cursor = q
+        .before_cursor
+        .as_deref()
+        .map(|v| parse_cursor(v, &scope, count))
+        .transpose()?;
+    let through = cursor.as_ref().map_or(count, |c| c.through);
+    let more = rows.len() > usize::from(limit);
+    rows.truncate(usize::from(limit));
+    let next_cursor = if more {
+        rows.last()
+            .and_then(|r| r["position"].as_u64())
+            .map(|n| encode_cursor(scope, through, n))
+    } else {
+        None
+    };
+    rows.iter()
+        .rev()
+        .map(|r| item(r, &matter, visible))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|items| {
+            Some(CoordinationLogPage {
+                items,
+                next_cursor,
+                high_watermark: through.to_string(),
+            })
+        })
 }
 fn item(
     row: &Value,

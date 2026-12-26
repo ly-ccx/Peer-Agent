@@ -9,6 +9,9 @@ pub(super) fn projection(
     _card: Option<&str>,
     _read_reply: bool,
 ) -> Result<Option<Value>> {
+    projected(doc, run)
+}
+fn projected(doc: &Value, run: &Value) -> Result<Option<Value>> {
     if !activity::protected_history(doc) || run["resultId"].is_null() {
         return Ok(None);
     }
@@ -81,13 +84,11 @@ impl MatterService {
         Ok(())
     }
 }
-pub(crate) fn verification_reply(home: &Path, read: &MatterRead<'_>, doc: &Value) -> Option<Value> {
-    let id = matter_id(doc).ok()?;
-    let run = read.runs(id, 0, 1, false).ok()?.into_iter().next()?;
+pub(crate) fn verification_reply(doc: &Value, run: &Value) -> Option<Value> {
     if run["hostStatus"] != "verification_failed" {
         return None;
     }
-    projection(read, doc, &run, home, None, true)
+    projected(doc, run)
         .ok()?
         .filter(|state| state["kind"] == "completed")
 }
