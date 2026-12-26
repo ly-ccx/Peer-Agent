@@ -591,8 +591,7 @@ impl SimMainChatScheduler {
                 .unwrap_or(0);
             self.user_queue[idx].priority_rank = (max_rank + 10).max(1000);
             self.state_revision += 1;
-            if self.slot_phase == SimSlotPhase::Idle {
-                self.drain_policy = SimDrainPolicy::Auto;
+            if self.slot_phase == SimSlotPhase::Idle && self.drain_policy == SimDrainPolicy::Auto {
                 self.advance_from_idle();
             }
         }
@@ -646,6 +645,9 @@ impl SimMainChatScheduler {
     }
 
     pub fn finalize_and_advance(&mut self, stopped_by_user: bool, failed: bool) {
+        if self.slot_phase == SimSlotPhase::RecoveryBlocked {
+            return;
+        }
         let prev = self.active_kind.take();
         // Settle leased two-phase ParentWake strictly on turn completion (INV-18).
         if let Some(SimActiveKind::ParentWake { wake_seq }) = prev
@@ -715,17 +717,12 @@ impl SimMainChatScheduler {
         }
     }
 
-    /// Daemon crash + startup reconciliation (E12): reclaim any leased wake & stale
-    /// running slot, then advance `(Idle, Auto, Queue > 0)` atomically.
+    /// With no dispatch receipt a crash is not proof of non-delivery.
+    /// Keep the exact input or leased wake until independently reconciled.
     pub fn crash_and_reconcile(&mut self) {
-        if let Some(SimActiveKind::ParentWake { wake_seq }) = self.active_kind.take()
-            && let Some(w) = self.mailbox.iter_mut().find(|w| w.seq == wake_seq)
-            && w.state == SimWakeState::Leased
-        {
-            w.state = SimWakeState::Pending;
-        }
-        if self.slot_phase != SimSlotPhase::RecoveryBlocked {
-            self.slot_phase = SimSlotPhase::Idle;
+        if self.active_kind.is_some() {
+            self.slot_phase = SimSlotPhase::RecoveryBlocked;
+            self.drain_policy = SimDrainPolicy::PausedAfterFailure;
         }
         self.state_revision += 1;
         if self.slot_phase == SimSlotPhase::Idle && self.drain_policy == SimDrainPolicy::Auto {
@@ -1219,6 +1216,21 @@ impl SimWorld {
         // INV-15..INV-18: ADR 176 single-writer MainChat scheduler, orthogonal
         // background workers, stop-pauses-queue, and two-phase ParentWake mailbox.
         let s = &self.main_scheduler;
+        if (s.slot_phase == SimSlotPhase::RecoveryBlocked
+            && (s.drain_policy == SimDrainPolicy::Auto || s.active_kind.is_none()))
+            || (s.drain_policy != SimDrainPolicy::Auto
+                && !matches!(
+                    s.slot_phase,
+                    SimSlotPhase::RecoveryBlocked | SimSlotPhase::Idle
+                ))
+        {
+            return Err(InvariantViolation {
+                seed: self.seed,
+                step: self.steps_executed,
+                invariant: "INV-19",
+                detail: "paused or uncertain dispatch advanced".into(),
+            });
+        }
         // INV-15 (ADR 176): Zero `(Idle, Auto, Queue > 0)` stranding!
         if s.slot_phase == SimSlotPhase::Idle
             && s.drain_policy == SimDrainPolicy::Auto
@@ -1639,13 +1651,39 @@ impl SimWorld {
                 17 => {
                     if self.main_scheduler.slot_phase != SimSlotPhase::Idle {
                         let failed = self.rng.next_u64().is_multiple_of(5);
+                        let count = self.main_scheduler.queued_user_count();
                         self.main_scheduler.finalize_and_advance(false, failed);
+                        if failed
+                            && count > 0
+                            && (self.main_scheduler.queued_user_count() != count
+                                || self.main_scheduler.drain_policy
+                                    != SimDrainPolicy::PausedAfterFailure)
+                        {
+                            return Err(InvariantViolation {
+                                seed: self.seed,
+                                step: self.steps_executed,
+                                invariant: "INV-20",
+                                detail: "failure advanced a queued user input".into(),
+                            });
+                        }
                     }
                     self.check_all_invariants()?;
                 }
                 // 18: ADR 176 Stop pauses queue -> verify zero leak -> ResumeQueue or Cancel-to-empty (INV-16).
                 18 => {
-                    if self.main_scheduler.slot_phase != SimSlotPhase::Idle {
+                    if self.main_scheduler.slot_phase == SimSlotPhase::RecoveryBlocked {
+                        let before = self.main_scheduler.state_revision;
+                        self.main_scheduler.resume_queue();
+                        self.main_scheduler.stop_active_turn();
+                        if self.main_scheduler.state_revision != before {
+                            return Err(InvariantViolation {
+                                seed: self.seed,
+                                step: self.steps_executed,
+                                invariant: "INV-21",
+                                detail: "stop or resume cleared uncertainty".into(),
+                            });
+                        }
+                    } else if self.main_scheduler.slot_phase != SimSlotPhase::Idle {
                         let queued_before = self.main_scheduler.queued_user_count();
                         self.main_scheduler.stop_active_turn();
                         if queued_before > 0

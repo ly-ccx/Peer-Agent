@@ -189,14 +189,12 @@ impl Turn {
                     self.disposition =
                         Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                             code: code.clone(),
-                            pause_queue: result.has_thread_failure_hold(),
                         });
                 }
                 TurnEndKind::CircuitOpen => {
                     self.disposition =
                         Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                             code: "CIRCUIT_OPEN".to_owned(),
-                            pause_queue: true,
                         });
                 }
                 TurnEndKind::ReplyCommitted { .. }
@@ -325,6 +323,11 @@ impl Turn {
         let ws = self.item.workspace_id.clone();
         let logical = self.item.key.clone();
 
+        // Read the committed transition, including interruption promoted to unknown.
+        if !self.turn_still_active && k.foreground_effect_unknown(&logical, &self.a.attempt_id)? {
+            effect_unknown_code = Some(format!("effect_unknown:{}", self.a.attempt_id));
+        }
+
         // ADR 176 §4.2 (INV-18): if an `autonomous_wake` attempt failed, stopped,
         // lost execution, or hit `effect_unknown` without acking its leased
         // `worker_mailbox` row, release for bounded retry (< 3) or emit a
@@ -382,19 +385,16 @@ impl Turn {
         if !still_active {
             let steer_interrupt = self.rt.take_steer_interrupt(&ws);
             let user_stopped = self.rt.take_user_stopped(&ws);
-            let disposition = if steer_interrupt {
-                peer_store::matter::v11::FinalizeTurnDisposition::Completed
-            } else if let Some(code) = effect_unknown_code {
+            let disposition = if let Some(code) = effect_unknown_code {
                 peer_store::matter::v11::FinalizeTurnDisposition::EffectUnknown { code }
+            } else if steer_interrupt {
+                peer_store::matter::v11::FinalizeTurnDisposition::Completed
             } else if user_stopped {
                 peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser
             } else if let Some(disp) = self.disposition {
                 disp
             } else if let Some(code) = failed_code {
-                peer_store::matter::v11::FinalizeTurnDisposition::Failed {
-                    code,
-                    pause_queue: true,
-                }
+                peer_store::matter::v11::FinalizeTurnDisposition::Failed { code }
             } else {
                 peer_store::matter::v11::FinalizeTurnDisposition::Completed
             };

@@ -873,20 +873,7 @@ impl crate::NativeProjectHost {
                 Err(error) => return Err(error),
             };
             match &out.end {
-                TurnEndKind::ReplyCommitted { .. } if ctx.phase.load(Ordering::Acquire) == 2 => {
-                    if wake_surface == "autonomous_wake"
-                        && let Some(rid) = source_result_id.as_deref()
-                    {
-                        let _ = ctx.with_kernel(true, |k| {
-                            k.link_autonomous_finalization_reply(
-                                ctx.token().fence,
-                                t.logical,
-                                &t.claim.attempt_id,
-                                rid,
-                            )
-                        });
-                    }
-                }
+                TurnEndKind::ReplyCommitted { .. } if ctx.phase.load(Ordering::Acquire) == 2 => {}
                 TurnEndKind::ReplyCommitted { .. } => return Err(denied()),
                 TurnEndKind::QuietSettled { .. } | TurnEndKind::AwaitingChildren { .. }
                     if wake_surface == "autonomous_wake"
@@ -919,13 +906,6 @@ impl crate::NativeProjectHost {
         if let TurnEndKind::AwaitingChildren { session_ids } = &result.end {
             ctx.with_kernel(true, |k| {
                 k.wait_for_children(ctx.token(), result.tool_calls, session_ids)?;
-                if wake_surface == "autonomous_wake" {
-                    k.ack_autonomous_wake_after_delegation(
-                        ctx.token().fence,
-                        t.logical,
-                        &t.claim.attempt_id,
-                    )?;
-                }
                 Ok(())
             })?;
         }
@@ -966,18 +946,6 @@ impl crate::NativeProjectHost {
         if matches!(result.end, TurnEndKind::ReplyCommitted { .. }) {
             if ctx.phase.load(Ordering::Acquire) != 2 {
                 return Err(denied());
-            }
-            if wake_surface == "autonomous_wake"
-                && let Some(rid) = source_result_id.as_deref()
-            {
-                let _ = ctx.with_kernel(true, |k| {
-                    k.link_autonomous_finalization_reply(
-                        ctx.token().fence,
-                        t.logical,
-                        &t.claim.attempt_id,
-                        rid,
-                    )
-                });
             }
         }
         Ok(result)

@@ -90,25 +90,15 @@ impl WorkerSelection {
         if binding.kind != RuntimeKind::Peer {
             let probe_instance = instance.clone();
             let probe_binding = binding.clone();
-            let checked = std::thread::Builder::new()
-                .name("peer-worker-admission".into())
-                .spawn(move || {
-                    let reactor = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|_| ProjectError::code("runtime_probe_failed"))?;
-                    reactor
-                        .block_on(peer_runtime::harness::admit_worker_instance(
-                            &probe_instance,
-                            &probe_binding,
-                            permissions,
-                        ))
-                        .map_err(|error| ProjectError::new(error.code, json!(error).to_string()))
-                })
-                .map_err(|_| ProjectError::code("runtime_probe_failed"))?;
-            checked
-                .join()
-                .map_err(|_| ProjectError::code("runtime_probe_failed"))??;
+            crate::runtime_probe::run(async move {
+                peer_runtime::harness::admit_worker_instance(
+                    &probe_instance,
+                    &probe_binding,
+                    permissions,
+                )
+                .await
+            })?
+            .map_err(|error| ProjectError::new(error.code, json!(error).to_string()))?;
         }
         let model_selection = (binding.kind == RuntimeKind::Peer
             && (binding.model.is_some() || binding.effort.is_some()))

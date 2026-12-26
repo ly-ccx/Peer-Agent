@@ -708,7 +708,8 @@ impl MatterKernelV10 {
                     "UPDATE worker_mailbox
                      SET lease_until=?1, version=version+1
                      WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND kind='settled'
-                       AND state='leased' AND lease_owner=?5 AND lease_generation=?6 AND version=?7",
+                       AND state='leased' AND lease_owner=?5 AND lease_generation=?6 AND version=?7 AND lease_until>?8
+                       AND EXISTS(SELECT 1 FROM matter_results r WHERE r.run_id=?2 AND r.epoch=?3 AND r.result_id=?9 AND r.workspace_id=?10 AND r.version=?11 AND r.finalization_status='running')",
                     params![
                         extended_until,
                         req.run.run,
@@ -717,6 +718,7 @@ impl MatterKernelV10 {
                         req.lease.owner,
                         req.lease.generation,
                         req.lease.version,
+                        f.now,req.result_id,f.workspace,req.result_version
                     ],
                 )?)?;
 
@@ -744,6 +746,7 @@ impl MatterKernelV10 {
                     "sourceMailboxEpoch": req.run.epoch,
                     "sourceMailboxSeq": req.lease.seq,
                     "sourceLeaseGeneration": req.lease.generation,
+                    "sourceResultVersion":req.result_version,
                     "sourceResultId": req.result_id,
                     "sourceEvidenceDigest": req.evidence_digest,
                     "sourceProgress": req.source_progress,
@@ -1046,113 +1049,14 @@ impl MatterKernelV10 {
                AND lease_generation=?3 AND model_turn_id=?4",
             params![c.fence.now, c.attempt, c.lease_generation, c.turn],
         )?)?;
-        // Phase B2 (ADR 176 INV-18): ack the leased `settled` mailbox row and
-        // finalize `matter_results` as `no_reply` atomically with quiet settlement.
-        if let Some(raw_input) = tx
-            .query_row(
-                "SELECT t.payload_json FROM turn_attempts a
-                 JOIN timeline_outbox t
-                   ON t.deterministic_message_id=a.input_ref
-                  AND t.target_logical_conversation_id=a.logical_conversation_id
-                 WHERE a.attempt_id=?1 AND t.entity_kind='input' AND t.purpose='input'",
-                [c.attempt],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            && let Ok(payload) = serde_json::from_str::<Value>(&raw_input)
-        {
-            if let (Some(run_id), Some(epoch), Some(seq)) = (
-                payload["sourceMailboxRunId"].as_str(),
-                payload["sourceMailboxEpoch"].as_i64(),
-                payload["sourceMailboxSeq"].as_i64(),
-            ) {
-                tx.execute(
-                    "UPDATE worker_mailbox
-                     SET state='acked', ack_at=?1, lease_owner=NULL, lease_until=NULL, version=version+1
-                     WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND kind='settled'
-                       AND state IN ('leased','pending')",
-                    params![c.fence.now, run_id, epoch, seq],
-                )?;
-            }
-            if let Some(res_id) = payload["sourceResultId"].as_str() {
-                tx.execute(
-                    "UPDATE matter_results
-                     SET finalization_status='no_reply',
-                         timeline_delivery_status='none',
-                         version=version+1
-                     WHERE workspace_id=?1 AND result_id=?2 AND finalization_status='running'",
-                    params![c.fence.workspace, res_id],
-                )?;
-            }
-        }
+        finish_parent_wake(&tx, c, true)?;
         c.fence.advance(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Phase B2b: when a built-in `autonomous_wake` dispatches a follow-up child
-    /// worker (`AwaitingChildren`), atomically ack its leased `settled` mailbox
-    /// and record `no_reply` so the wake does not replay.
-    pub fn ack_autonomous_wake_after_delegation(
-        &mut self,
-        f: Fence,
-        logical: &str,
-        attempt_id: &str,
-    ) -> Result<()> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        f.check(&tx)?;
-        if let Some(raw_input) = tx
-            .query_row(
-                "SELECT t.payload_json FROM turn_attempts a
-                 JOIN timeline_outbox t
-                   ON t.deterministic_message_id=a.input_ref
-                  AND t.target_logical_conversation_id=a.logical_conversation_id
-                 WHERE a.logical_conversation_id=?1 AND a.attempt_id=?2
-                   AND t.entity_kind='input' AND t.purpose='input'
-                   AND t.payload_json->>'surface'='autonomous_wake'",
-                params![logical, attempt_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            && let Ok(payload) = serde_json::from_str::<Value>(&raw_input)
-        {
-            if let (Some(run_id), Some(epoch), Some(seq)) = (
-                payload["sourceMailboxRunId"].as_str(),
-                payload["sourceMailboxEpoch"].as_i64(),
-                payload["sourceMailboxSeq"].as_i64(),
-            ) {
-                tx.execute(
-                    "UPDATE worker_mailbox
-                     SET state='acked', ack_at=?1, lease_owner=NULL, lease_until=NULL, version=version+1
-                     WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND kind='settled'
-                       AND state IN ('leased','pending')",
-                    params![f.now, run_id, epoch, seq],
-                )?;
-            }
-            if let Some(res_id) = payload["sourceResultId"].as_str() {
-                tx.execute(
-                    "UPDATE matter_results
-                     SET finalization_status='no_reply',
-                         timeline_delivery_status='none',
-                         version=version+1
-                     WHERE workspace_id=?1 AND result_id=?2 AND finalization_status='running'",
-                    params![f.workspace, res_id],
-                )?;
-            }
-            f.advance(&tx)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Phase B3 (ADR 176 INV-18): recover a failed/stopped/fenced `autonomous_wake`
-    /// attempt so a worker settlement NEVER silently evaporates.
-    /// - If `worker_mailbox.attempts < 3`: releases lease back to `pending` with
-    ///   bounded backoff (`5s * attempts`) and resets `matter_results.finalization_status='pending'`.
-    /// - If `worker_mailbox.attempts >= 3`: atomically acks `worker_mailbox` and
-    ///   writes a deterministic MainChat fallback review message (`finalization_status='completed'`).
+    /// Only a positively pre-dispatch local failure can release a wake.
+    /// Outcome uncertainty and user stops never consume the retry budget.
     pub fn reconcile_failed_autonomous_wake(
         &mut self,
         f: Fence,
@@ -1164,9 +1068,9 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
-        let Some(raw_input) = tx
+        let Some((raw_input, input_digest)) = tx
             .query_row(
-                "SELECT t.payload_json FROM turn_attempts a
+                "SELECT t.payload_json,t.payload_digest FROM turn_attempts a
                  JOIN timeline_outbox t
                    ON t.deterministic_message_id=a.input_ref
                   AND t.target_logical_conversation_id=a.logical_conversation_id
@@ -1174,14 +1078,17 @@ impl MatterKernelV10 {
                    AND t.entity_kind='input' AND t.purpose='input'
                    AND t.payload_json->>'surface'='autonomous_wake'",
                 params![logical, attempt_id],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
         else {
             tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::AlreadySettled);
         };
-        let payload: Value = serde_json::from_str(&raw_input).unwrap_or_default();
+        if hash(raw_input.as_bytes()) != input_digest {
+            return Err(Error::DigestConflict);
+        }
+        let payload: Value = serde_json::from_str(&raw_input)?;
         let (Some(run_id), Some(epoch), Some(seq)) = (
             payload["sourceMailboxRunId"].as_str(),
             payload["sourceMailboxEpoch"].as_i64(),
@@ -1206,10 +1113,38 @@ impl MatterKernelV10 {
             tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::AlreadySettled);
         }
+        if matches!(error_code,"stopped_by_user"|"CANCELLED") || !tx.prepare(
+            "SELECT 1 FROM turn_attempts a WHERE a.attempt_id=?1 AND a.state IN ('queued','failed')
+             AND a.model_turn_id IS NULL AND a.timeline_message_id IS NULL
+             AND NOT EXISTS(SELECT 1 FROM foreground_execution_records e WHERE e.attempt_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM effect_proofs p WHERE p.attempt_id=?1)"
+        )?.exists([attempt_id])? {return Err(Error::Unknown)}
+        validate_wake_lease(&tx, f, logical, &payload)?;
+        // A queued internal attempt has no driver to produce a terminal diagnostic.
+        // Bind a non-retryable diagnostic to this exact attempt in the same transaction.
+        let diagnostic = external_exit::fallback_diagnostic(attempt_id, false)?;
+        tx.execute(
+            "UPDATE turn_attempts SET state='failed',retryable=0,version=version+1,updated_at=?,
+            failure_stage=?,failure_cause_code=?,user_safe_message=?,diagnostic_json=?
+            WHERE attempt_id=? AND state='queued'",
+            params![
+                f.now,
+                diagnostic["failureStage"].as_str(),
+                diagnostic["causeCode"].as_str(),
+                diagnostic["userSafeMessage"].as_str(),
+                diagnostic.to_string(),
+                attempt_id
+            ],
+        )?;
         let res_id = payload["sourceResultId"].as_str();
         let matter_id = payload["sourceMatterId"].as_str().unwrap_or("");
-        if attempts < 3 {
-            let backoff_ms = 5_000_i64.saturating_mul(attempts.max(1));
+        if attempts < 3
+            && matches!(
+                error_code,
+                "store_lock_busy" | "runtime_probe_busy" | "runtime_probe_timeout"
+            )
+        {
+            let backoff_ms = 5_000_i64 << (attempts - 1).clamp(0, 2);
             let next_due = f.now.saturating_add(backoff_ms);
             tx.execute(
                 "UPDATE worker_mailbox
@@ -1262,37 +1197,26 @@ impl MatterKernelV10 {
         } else {
             "子任务".to_owned()
         };
-        let summary = format!(
-            "{label}已完成并结算，但自动验收唤醒未能完成（{error_code}）。请在右侧任务书详情查看结果与改动。"
-        );
+        let summary = format!("{label}已有结果，尚未完成核对。请在任务详情中查看结果与改动。");
         let at = crate::lease::stamp(f.now).map_err(|_| Error::Invalid)?;
         let body = json!({
             "kind": "agent_reply",
-            "text": summary,
+            "summary": summary,
             "createdAt": at,
             "matterId": matter_id,
             "runId": run_id,
             "fallbackReviewCard": true,
+            "resultId":res_id,
+            "wakeAttemptId":attempt_id,
             "errorCode": error_code,
         });
-        let entity = hash(
-            json!([
-                "autonomous_wake_fallback",
-                f.workspace,
-                matter_id,
-                run_id,
-                seq
-            ])
-            .to_string()
-            .as_bytes(),
-        );
         let msg_id = v10_timeline::enqueue(
             &tx,
             f,
             logical,
-            "finalization",
-            &entity,
-            "finalization",
+            "result",
+            res_id.ok_or(Error::Fenced)?,
+            "reply",
             &body,
         )?;
         if let Some(rid) = res_id {
@@ -1453,106 +1377,70 @@ impl MatterKernelV10 {
             },
         )
     }
+}
 
-    /// Idempotently back-link a visible `autonomous_wake` final reply onto its
-    /// originating `matter_results` row without writing a second timeline message.
-    pub fn link_autonomous_finalization_reply(
-        &mut self,
-        f: Fence,
-        logical: &str,
-        attempt_id: &str,
-        source_result_id: &str,
-    ) -> Result<bool> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        f.check(&tx)?;
-        let row: Option<(String, String, Option<String>)> = tx
-            .query_row(
-                "SELECT a.timeline_message_id, t.state, t.payload_json->>'text'
-                 FROM turn_attempts a
-                 JOIN timeline_outbox t
-                   ON t.deterministic_message_id=a.timeline_message_id
-                  AND t.target_logical_conversation_id=a.logical_conversation_id
-                 WHERE a.logical_conversation_id=?1
-                   AND a.attempt_id=?2
-                   AND a.state='answered'
-                   AND a.timeline_message_id IS NOT NULL
-                   AND t.entity_kind='attempt'
-                   AND t.purpose='answer'",
-                params![logical, attempt_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let Some((message_id, outbox_state, reply_text)) = row else {
-            tx.commit()?;
-            return Ok(false);
-        };
-        let summary_owned = reply_text
-            .as_deref()
+// Validate on the same IMMEDIATE transaction as the terminal attempt,
+// result and mailbox writes. A successor or a pending mail is not an ack.
+fn validate_wake_lease(tx: &Connection, f: Fence, logical: &str, p: &Value) -> Result<()> {
+    if !tx.prepare("SELECT 1 FROM worker_mailbox b JOIN matter_results r USING(matter_id,run_id,epoch)
+        JOIN matters m ON m.matter_id=r.matter_id AND m.scope=r.workspace_id
+        WHERE r.workspace_id=?1 AND m.logical_conversation_id=?2 AND r.result_id=?3
+        AND r.version=?4 AND r.finalization_status='running' AND b.kind='settled' AND b.state='leased'
+        AND b.run_id=?5 AND b.epoch=?6 AND b.seq=?7 AND b.lease_generation=?8
+        AND b.lease_owner=?9 AND b.lease_until>?10 AND b.matter_id=?11")?.exists(params![
+        f.workspace,logical,p["sourceResultId"].as_str(),p["sourceResultVersion"].as_i64(),p["sourceMailboxRunId"].as_str(),
+        p["sourceMailboxEpoch"].as_i64(),p["sourceMailboxSeq"].as_i64(),p["sourceLeaseGeneration"].as_i64(),f.owner,f.now,p["sourceMatterId"].as_str()])?{
+        return Err(Error::Fenced)
+    }
+    Ok(())
+}
+
+pub(super) fn finish_parent_wake(
+    tx: &Connection,
+    c: ForegroundExecution,
+    quiet: bool,
+) -> Result<()> {
+    let row:Option<(String,String)>=tx.query_row("SELECT t.payload_json,t.payload_digest FROM turn_attempts a JOIN timeline_outbox t
+        ON t.deterministic_message_id=a.input_ref AND t.target_logical_conversation_id=a.logical_conversation_id
+        WHERE a.attempt_id=?1 AND a.logical_conversation_id=?2 AND a.state='answered'
+        AND t.entity_kind='input' AND t.purpose='input' AND t.payload_json->>'surface'='autonomous_wake'",
+        params![c.attempt,c.logical],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    let Some((raw, digest)) = row else {
+        return Ok(());
+    };
+    if hash(raw.as_bytes()) != digest {
+        return Err(Error::DigestConflict);
+    }
+    let p: Value = serde_json::from_str(&raw)?;
+    if p.get("sourceMailboxRunId").is_none() && p.get("sourceResultId").is_none() {
+        return Ok(());
+    }
+    validate_wake_lease(tx, c.fence, c.logical, &p)?;
+    let rid = p["sourceResultId"].as_str().ok_or(Error::Fenced)?;
+    if quiet {
+        one(tx.execute("UPDATE matter_results SET finalization_status='no_reply',timeline_delivery_status='none',version=version+1
+            WHERE workspace_id=? AND result_id=? AND finalization_status='running'",params![c.fence.workspace,rid])?)?;
+    } else {
+        let (id,state,raw,digest):(String,String,String,String)=tx.query_row("SELECT t.deterministic_message_id,t.state,t.payload_json,t.payload_digest FROM turn_attempts a JOIN timeline_outbox t ON t.deterministic_message_id=a.timeline_message_id
+            WHERE a.attempt_id=?1 AND t.entity_id=?1 AND t.entity_kind='attempt' AND t.purpose='answer' AND t.target_logical_conversation_id=?2",params![c.attempt,c.logical],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        if hash(raw.as_bytes()) != digest || state == "dead_letter" {
+            return Err(Error::DigestConflict);
+        }
+        let body: Value = serde_json::from_str(&raw)?;
+        let summary = body["text"]
+            .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|s| clip_utf8_bytes(s, MAX_LINKED_SUMMARY_BYTES).to_owned());
-        let (delivery_status, timeline_message_id) = match outbox_state.as_str() {
-            "acked" => ("acked", Some(message_id.as_str())),
-            "dead_letter" => ("dead_letter", None),
-            _ => ("pending", None),
-        };
-        let changed = tx.execute(
-            "UPDATE matter_results
-             SET finalization_status='completed',
-                 finalization_reply_message_id=?1,
-                 finalization_summary=?2,
-                 timeline_delivery_status=?3,
-                 timeline_message_id=?4,
-                 version=version+1
-             WHERE workspace_id=?5
-               AND result_id=?6
-               AND finalization_status IN ('running','no_reply')",
-            params![
-                message_id,
-                summary_owned,
-                delivery_status,
-                timeline_message_id,
-                f.workspace,
-                source_result_id
-            ],
-        )?;
-        // Phase B1 (ADR 176 INV-18): ack the leased `settled` mailbox row atomically
-        // with the committed visible acceptance reply.
-        if let Some(raw_input) = tx
-            .query_row(
-                "SELECT t.payload_json FROM turn_attempts a
-                 JOIN timeline_outbox t
-                   ON t.deterministic_message_id=a.input_ref
-                  AND t.target_logical_conversation_id=a.logical_conversation_id
-                 WHERE a.logical_conversation_id=?1 AND a.attempt_id=?2
-                   AND t.entity_kind='input' AND t.purpose='input'",
-                params![logical, attempt_id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            && let Ok(payload) = serde_json::from_str::<Value>(&raw_input)
-            && let (Some(run_id), Some(epoch), Some(seq)) = (
-                payload["sourceMailboxRunId"].as_str(),
-                payload["sourceMailboxEpoch"].as_i64(),
-                payload["sourceMailboxSeq"].as_i64(),
-            )
-        {
-            tx.execute(
-                "UPDATE worker_mailbox
-                 SET state='acked', ack_at=?1, lease_owner=NULL, lease_until=NULL, version=version+1
-                 WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND kind='settled'
-                   AND state IN ('leased','pending')",
-                params![f.now, run_id, epoch, seq],
-            )?;
-        }
-        if changed > 0 {
-            f.advance(&tx)?;
-        }
-        tx.commit()?;
-        Ok(changed > 0)
+            .ok_or(Error::Invalid)?;
+        one(tx.execute("UPDATE matter_results SET finalization_status='completed',finalization_reply_message_id=?1,finalization_summary=?2,
+            timeline_delivery_status=CASE WHEN ?3='acked' THEN 'acked' ELSE 'pending' END,
+            timeline_message_id=CASE WHEN ?3='acked' THEN ?1 END,version=version+1
+            WHERE workspace_id=?4 AND result_id=?5 AND finalization_status='running'",
+            params![id,clip_utf8_bytes(summary,MAX_LINKED_SUMMARY_BYTES),state,c.fence.workspace,rid])?)?;
     }
+    one(tx.execute("UPDATE worker_mailbox SET state='acked',ack_at=?1,lease_owner=NULL,lease_until=NULL,version=version+1
+        WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND state='leased' AND lease_generation=?5",params![c.fence.now,p["sourceMailboxRunId"].as_str(),p["sourceMailboxEpoch"].as_i64(),p["sourceMailboxSeq"].as_i64(),p["sourceLeaseGeneration"].as_i64()])?)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1800,5 +1688,10 @@ mod r46_two_phase_mailbox_tests {
             .unwrap();
         assert_eq!(mail_final, "acked");
         assert_eq!(res_final, "completed");
+        let visible:i64=k.db.query_row("SELECT count(*) FROM timeline_outbox t JOIN matter_results r
+            ON t.deterministic_message_id=r.finalization_reply_message_id AND t.entity_id=r.result_id
+            WHERE r.run_id='r-r46' AND t.entity_kind='result' AND t.purpose='reply'
+              AND t.payload_json->>'fallbackReviewCard'=1 AND length(t.payload_json->>'summary')>0",[],|row|row.get(0)).unwrap();
+        assert_eq!(visible, 1);
     }
 }

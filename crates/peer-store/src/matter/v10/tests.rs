@@ -4906,14 +4906,14 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     assert_eq!(
         count(
             &k.db,
-            "SELECT count(*) FROM worker_mailbox WHERE kind='settled' AND state='acked'"
+            "SELECT count(*) FROM worker_mailbox WHERE kind='settled' AND state='leased'"
         ),
         1
     );
     assert_eq!(
         count(
             &k.db,
-            "SELECT count(*) FROM matter_results WHERE finalization_status='no_reply' AND timeline_delivery_status='none'"
+            "SELECT count(*) FROM matter_results WHERE finalization_status='running' AND timeline_delivery_status='none'"
         ),
         1
     );
@@ -5015,7 +5015,40 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
         &json!({"id":"t-wake-1","turnId":"t-wake-1","kind":"agent_turn"}),
         &[],
     )?;
+    k.db.execute(
+        "UPDATE worker_mailbox SET lease_generation=lease_generation+1 WHERE run_id='r'",
+        [],
+    )?;
+    assert!(matches!(
+        k.finish_quiet_autonomous_turn(wake_exec),
+        Err(Error::Fenced)
+    ));
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='acked'"
+        ),
+        0
+    );
+    k.db.execute(
+        "UPDATE worker_mailbox SET lease_generation=lease_generation-1 WHERE run_id='r'",
+        [],
+    )?;
     k.finish_quiet_autonomous_turn(wake_exec)?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='acked'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE finalization_status='no_reply'"
+        ),
+        1
+    );
     let (wake_state, wake_msg): (String, Option<String>) = k.db.query_row(
         "SELECT state, timeline_message_id FROM turn_attempts WHERE attempt_id=?",
         [&wake_claim.attempt_id],
@@ -5024,7 +5057,7 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     assert_eq!(wake_state, "answered");
     assert!(wake_msg.is_none());
 
-    // 8. Second matter settles -> visible final reply -> link_autonomous_finalization_reply links without duplicate timeline row!
+    // 8. Second matter settles -> visible final reply -> terminal transaction links without duplicate timeline row!
     let r2 = Run {
         matter: "m2",
         run: "r2",
@@ -5095,16 +5128,28 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
         &json!({"id":"t-wake-2","turnId":"t-wake-2","kind":"agent_turn"}),
         &[],
     )?;
-    assert!(k.link_autonomous_finalization_reply(F, &l, &wake2_claim.attempt_id, &res2)?);
-    // Idempotent second call returns false and writes zero extra rows.
-    assert!(!k.link_autonomous_finalization_reply(F, &l, &wake2_claim.attempt_id, &res2)?);
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='acked' AND run_id='r2'"
+        ),
+        1
+    );
+    assert!(
+        k.finish_foreground_reply(
+            wake2_exec,
+            &json!({"id":"t-wake-2","turnId":"t-wake-2","kind":"agent_turn"}),
+            &[]
+        )
+        .is_err()
+    );
     assert_eq!(
         count(
             &k.db,
             "SELECT count(*) FROM timeline_outbox WHERE entity_kind='result' AND purpose='reply'"
         ),
         0,
-        "link_autonomous_finalization_reply must NOT enqueue a second result/reply row"
+        "terminal transaction must NOT enqueue a second result/reply row"
     );
     while k.commit_next_timeline_item(F, &l)?.is_some() {}
     let (fin_status, fin_msg, fin_summary, tl_status, tl_msg): (
@@ -6219,13 +6264,23 @@ fn foreground_crash_fences_only_unreceipted_writes() -> Result<()> {
             "{capability}"
         );
         if expected {
-            let authorize = |_: &InputAdmission| true;
+            assert!(matches!(
+                k.skip_unknown_foreground(
+                    op("forbidden-retry"),
+                    "bot",
+                    &l,
+                    row,
+                    Some(|_: &InputAdmission| true),
+                    "execution_not_proven"
+                ),
+                Err(Error::Invalid)
+            ));
             k.skip_unknown_foreground(
                 op("confirm"),
                 "bot",
                 &l,
                 row,
-                Some(authorize),
+                None::<fn(&InputAdmission) -> bool>,
                 "execution_not_proven",
             )?;
             k.skip_unknown_foreground(
@@ -6233,7 +6288,7 @@ fn foreground_crash_fences_only_unreceipted_writes() -> Result<()> {
                 "bot",
                 &l,
                 row,
-                Some(authorize),
+                None::<fn(&InputAdmission) -> bool>,
                 "execution_not_proven",
             )?;
             assert!(k.foreground_closed("w", "bot", &l, &attempt)?);
@@ -6242,7 +6297,7 @@ fn foreground_crash_fences_only_unreceipted_writes() -> Result<()> {
                     &k.db,
                     "SELECT count(*) FROM turn_attempts WHERE state='queued'"
                 ),
-                1
+                0
             );
         } else {
             k.admit_foreground(ForegroundSubmission {

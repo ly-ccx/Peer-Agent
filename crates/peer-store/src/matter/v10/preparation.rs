@@ -293,47 +293,18 @@ impl MatterWrite<'_> {
     ) -> Stored<()> {
         let f = self.fence.ok_or(E::Unavailable)?;
         f.check(self.db).map_err(|_| E::Unavailable)?;
-        // ADR 176 Two-Phase ParentWake (INV-18): if the currently-running
-        // `autonomous_wake` turn itself activates a successor run on this Matter,
-        // dispatching the successor commits its forward effect — atomically ack
-        // that wake turn's leased `settled` mailbox row and settle `matter_results`
-        // as `no_reply` (still upgradable to `completed` if a visible reply follows).
-        let acked_by_wake = self.db.execute(
-            "UPDATE worker_mailbox
-             SET state='acked', ack_at=?1, lease_owner=NULL, lease_until=NULL, version=version+1
-             WHERE matter_id=?2 AND kind='settled' AND state='leased'
-               AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?4 AND matter_id=?2 AND session_id=?3))
-               AND EXISTS(
-                   SELECT 1 FROM turn_attempts a
-                   JOIN timeline_outbox t
-                     ON t.deterministic_message_id=a.input_ref
-                    AND t.target_logical_conversation_id=a.logical_conversation_id
-                   WHERE a.state='running'
-                     AND t.entity_kind='input' AND t.purpose='input'
-                     AND t.payload_json->>'surface'='autonomous_wake'
-                     AND t.payload_json->>'sourceMailboxRunId'=worker_mailbox.run_id
-                     AND CAST(t.payload_json->>'sourceMailboxEpoch' AS INTEGER)=worker_mailbox.epoch
-                     AND CAST(t.payload_json->>'sourceMailboxSeq' AS INTEGER)=worker_mailbox.seq
-               )",
-            params![f.now, matter, previous, self.scope],
-        )?;
-        if acked_by_wake > 0 {
-            self.db.execute(
-                "UPDATE matter_results
-                 SET finalization_status='no_reply',
-                     timeline_delivery_status='none',
-                     version=version+1
-                 WHERE workspace_id=?1 AND matter_id=?2 AND finalization_status='running'
-                   AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))",
-                params![self.scope, matter, previous],
-            )?;
-        }
         // A leased turn still owns the old result. An unknown turn must be
         // reconciled, never hidden behind a replacement.
         if self.db.prepare("SELECT 1 FROM worker_mailbox WHERE matter_id=?2 AND state IN ('leased','unknown')
+             AND NOT (kind='settled' AND state='leased' AND lease_owner=?4 AND lease_until>?5 AND EXISTS(
+             SELECT 1 FROM turn_attempts a JOIN timeline_outbox t ON t.deterministic_message_id=a.input_ref
+             JOIN matters m ON m.logical_conversation_id=a.logical_conversation_id AND m.matter_id=?2 AND m.scope=?1
+             WHERE a.state='running' AND a.lease_owner=?4 AND a.lease_until>?5 AND t.payload_json->>'surface'='autonomous_wake'
+             AND t.payload_json->>'sourceMailboxRunId'=worker_mailbox.run_id AND t.payload_json->>'sourceMailboxEpoch'=worker_mailbox.epoch
+             AND t.payload_json->>'sourceMailboxSeq'=worker_mailbox.seq AND t.payload_json->>'sourceLeaseGeneration'=worker_mailbox.lease_generation))
              AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))
              UNION ALL SELECT 1 FROM gate_continuation WHERE matter_id=?2 AND state IN ('leased','unknown')
-             AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))")?.exists(params![self.scope,matter,previous])? {
+             AND (run_id=?3 OR run_id IN (SELECT run_id FROM matter_runs WHERE scope=?1 AND matter_id=?2 AND session_id=?3))")?.exists(params![self.scope,matter,previous,f.owner,f.now])? {
             return Err(E::OperationConflict)
         }
         if self.db.execute("UPDATE matters SET active_run_id=?4 WHERE scope=?1 AND matter_id=?2

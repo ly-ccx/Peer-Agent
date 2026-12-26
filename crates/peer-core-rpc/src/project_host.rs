@@ -114,6 +114,20 @@ struct TickFinishSummary {
 }
 
 impl ProjectHostRuntime {
+    pub(crate) fn prepare_claimed_input(
+        self: &Arc<Self>,
+        row: peer_store::matter::v11::WorkerDeliveryRow,
+    ) {
+        let host = Arc::clone(self);
+        self.spawner.spawn_send(async move {
+            // The synchronous host admission performs local I/O. Keep it off
+            // the async driver and release all actor/turn guards first.
+            let _ = tokio::task::spawn_blocking(move || host.finish_claimed_input(row)).await;
+        });
+    }
+}
+
+impl ProjectHostRuntime {
     async fn run_single_tick_post_guard(
         self: &Arc<Self>,
         workspace_id: &str,
@@ -2304,7 +2318,6 @@ impl ProjectHostRuntime {
                     conv_id,
                     disposition: Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                         code: code.to_owned(),
-                        pause_queue: true,
                     }),
                     turn_still_active: false,
                 };
@@ -2347,7 +2360,6 @@ impl ProjectHostRuntime {
                             conv_id,
                             disposition: Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                                 code: "MODEL_PREPARATION_TIMEOUT".to_owned(),
-                                pause_queue: true,
                             }),
                             turn_still_active: false,
                         };
@@ -2476,14 +2488,12 @@ impl ProjectHostRuntime {
                 // Delivery-only failures use the delivery ledger's bounded backoff.
                 let delivery_retry_scheduled = report.wake_turns_run > 0
                     && (inbox_advanced || !self.host.inbox().has_pending(workspace_id));
-                let mut paused_on_failure = false;
                 if ended_in_failure
                     && self.host.inputs().has_pending(workspace_id)
                     && !held
                     && !delivery_retry_scheduled
                     && !report.continue_user_inputs
                 {
-                    paused_on_failure = true;
                     if let Ok(mut paused) = self.heartbeat_paused_inputs.lock() {
                         paused.insert(workspace_id.to_owned());
                     }
@@ -2540,17 +2550,13 @@ impl ProjectHostRuntime {
                 } else if let Some(peer_project_agent::TurnEndKind::Failed { code }) =
                     report.last_turn.as_ref().map(|t| &t.end)
                 {
-                    peer_store::matter::v11::FinalizeTurnDisposition::Failed {
-                        code: code.clone(),
-                        pause_queue: held || paused_on_failure,
-                    }
+                    peer_store::matter::v11::FinalizeTurnDisposition::Failed { code: code.clone() }
                 } else if matches!(
                     report.last_turn.as_ref().map(|t| &t.end),
                     Some(peer_project_agent::TurnEndKind::CircuitOpen)
                 ) {
                     peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                         code: "CIRCUIT_OPEN".to_owned(),
-                        pause_queue: true,
                     }
                 } else {
                     peer_store::matter::v11::FinalizeTurnDisposition::Completed
@@ -2592,7 +2598,6 @@ impl ProjectHostRuntime {
                     return (
                         Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                             code: err.code.to_owned(),
-                            pause_queue: true,
                         }),
                         turn_still_active,
                     );
@@ -2607,7 +2612,6 @@ impl ProjectHostRuntime {
                 } else {
                     peer_store::matter::v11::FinalizeTurnDisposition::Failed {
                         code: err.code.to_owned(),
-                        pause_queue: false,
                     }
                 };
                 (Some(disposition), turn_still_active)

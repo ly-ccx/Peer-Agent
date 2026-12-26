@@ -14,8 +14,7 @@ use crate::matter::v10::{Error, Result};
 use crate::matter::v11::{
     DeliveryEngineKind, DeliveryHeadState, DeliveryTargetKind, SettleOrContinueCmd,
     SettleOrContinueOutcome, SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow, get_delivery_head,
-    has_active_foreground_attempt, list_queued_deliveries, sync_delivery_head,
-    try_settle_or_continue,
+    has_active_foreground_attempt, sync_delivery_head, try_settle_or_continue,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -185,7 +184,7 @@ pub struct ProjectedSlotSnapshot {
 pub enum FinalizeTurnDisposition {
     Completed,
     StoppedByUser,
-    Failed { code: String, pause_queue: bool },
+    Failed { code: String },
     EffectUnknown { code: String },
 }
 
@@ -360,7 +359,7 @@ pub fn read_projected_slot_snapshot(
 ) -> Result<ProjectedSlotSnapshot> {
     let head = get_delivery_head(db, scope, target_kind, target_id)?;
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
-    let items = list_queued_deliveries(db, scope, target_kind, target_id)?;
+    let items = super::delivery::projected_deliveries(db, scope, target_kind, target_id)?;
     let background = read_background_coord_summary(db, scope)?;
     Ok(ProjectedSlotSnapshot {
         slot,
@@ -501,6 +500,11 @@ pub fn set_slot_phase(
         return Err(Error::Invalid);
     }
     let existing = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    if existing.slot_phase == ExecutionSlotPhase::RecoveryBlocked
+        && phase != ExecutionSlotPhase::RecoveryBlocked
+    {
+        return Err(Error::Conflict);
+    }
     let next_rev = existing.state_revision.saturating_add(1).max(1);
     let next_visible = has_visible_text.unwrap_or(match phase {
         ExecutionSlotPhase::Idle | ExecutionSlotPhase::Preparing => false,
@@ -565,7 +569,7 @@ pub fn set_slot_phase(
                 .or_else(|| {
                     (target_kind == DeliveryTargetKind::MainChat).then(|| target_id.to_owned())
                 });
-            let _ = sync_delivery_head(
+            sync_delivery_head(
                 db,
                 &SyncHeadCmd {
                     scope: scope.to_owned(),
@@ -582,7 +586,7 @@ pub fn set_slot_phase(
                     superseded_by_run_id: None,
                     now_ms,
                 },
-            );
+            )?;
         }
     }
 
@@ -695,6 +699,51 @@ pub fn reset_drain_policy_if_empty(
     read_scheduler_slot(db, scope, target_kind, target_id)
 }
 
+/// Called only in the transaction that recorded an exact attempt proof or
+/// owner decision. No queue admission, replay or implicit continuation.
+pub(crate) fn settle_attempt_blocker(
+    db: &Connection,
+    scope: &str,
+    logical: &str,
+    attempt: &str,
+    now: i64,
+) -> Result<()> {
+    if !super::has_scheduler_slots_table(db)? {
+        return Ok(());
+    }
+    let kind = DeliveryTargetKind::MainChat;
+    let slot = read_scheduler_slot(db, scope, kind, logical)?;
+    if slot.slot_phase!=ExecutionSlotPhase::RecoveryBlocked ||
+        slot.pause_reason.as_deref()!=Some(&format!("effect_unknown:{attempt}")) ||
+        db.prepare("SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?1 AND state='effect_unknown'
+            UNION ALL SELECT 1 FROM worker_deliveries WHERE scope=?2 AND target_kind='main_chat' AND target_id=?1 AND delivery_status='claimed'")?.exists(params![logical,scope])? {
+        return Ok(());
+    }
+    let head = get_delivery_head(db, scope, kind, logical)?.ok_or(Error::Conflict)?;
+    if db.execute("UPDATE worker_scheduler_slots SET slot_phase='idle' WHERE scope=?1 AND target_kind='main_chat' AND target_id=?2 AND state_revision=?3 AND slot_phase='recovery_blocked'",params![scope,logical,slot.state_revision])?!=1 {return Err(Error::Conflict);}
+    let empty = count_queued_for_target(db, scope, kind, logical)? == 0;
+    set_slot_phase(
+        db,
+        scope,
+        kind,
+        logical,
+        ExecutionSlotPhase::Idle,
+        None,
+        Some(false),
+        Some(if empty {
+            QueueDrainPolicy::Auto
+        } else {
+            QueueDrainPolicy::PausedAfterFailure
+        }),
+        Some((!empty).then_some("reviewed")),
+        slot.owner_epoch.as_deref(),
+        head.engine_kind,
+        head.supports_mid_turn_steer,
+        now,
+    )?;
+    Ok(())
+}
+
 /// Explicitly resumes a paused queue (`QueueActionKind::ResumeQueue`).
 pub fn resume_queue_policy(
     db: &Connection,
@@ -707,21 +756,12 @@ pub fn resume_queue_policy(
         return read_scheduler_slot(db, scope, target_kind, target_id);
     }
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
-    let next_phase = if slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked {
-        ExecutionSlotPhase::RecoveryBlocked
-    } else {
-        slot.slot_phase
-    };
-    let next_policy = if next_phase == ExecutionSlotPhase::RecoveryBlocked {
-        QueueDrainPolicy::PausedAfterFailure
-    } else {
-        QueueDrainPolicy::Auto
-    };
-    let next_pause = if next_policy == QueueDrainPolicy::Auto {
-        None
-    } else {
-        slot.pause_reason.clone()
-    };
+    if slot.slot_phase != ExecutionSlotPhase::Idle || slot.drain_policy == QueueDrainPolicy::Auto {
+        return Err(Error::Conflict);
+    }
+    let next_phase = slot.slot_phase;
+    let next_policy = QueueDrainPolicy::Auto;
+    let next_pause: Option<String> = None;
     let next_rev = slot.state_revision.saturating_add(1).max(1);
     db.execute(
         "INSERT INTO worker_scheduler_slots(
@@ -768,8 +808,45 @@ pub fn finalize_and_advance(
         return Err(Error::Invalid);
     }
     let existing = read_scheduler_slot(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
+    if existing.slot_phase == ExecutionSlotPhase::RecoveryBlocked {
+        return Ok(FinalizeAndAdvanceOutcome::Idle {
+            slot: existing,
+            head: get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?,
+        });
+    }
+    if cmd.target_kind==DeliveryTargetKind::MainChat && db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_kind='main_chat' AND target_id=? AND delivery_status='claimed'")?.exists(params![cmd.scope,cmd.target_id])? {
+        // Duplicate completion while the selected input is still probing must
+        // never select another item. Stop revokes this local claim atomically.
+        if matches!(cmd.disposition,FinalizeTurnDisposition::StoppedByUser) {
+            db.execute("UPDATE worker_deliveries SET delivery_status='queued',claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE scope=? AND target_kind='main_chat' AND target_id=? AND delivery_status='claimed' AND claim_owner=? AND ack_unknown_risk=0",params![cmd.now_ms,cmd.scope,cmd.target_id,cmd.claim_owner])?;
+        } else if !matches!(cmd.disposition,FinalizeTurnDisposition::EffectUnknown{..}){
+            return Err(Error::Conflict);
+        }
+    }
     let queued_count = count_queued_for_target(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
-
+    // Content integrity cannot be cleared by an ordinary resume command.
+    if matches!(&cmd.disposition, FinalizeTurnDisposition::Failed{code} if matches!(code.as_str(),"HistoricalSourceUnavailable"|"TimelineFailed"|"TIMELINE_FAILED"|"timeline_failed"))
+    {
+        let slot = set_slot_phase(
+            db,
+            &cmd.scope,
+            cmd.target_kind,
+            &cmd.target_id,
+            ExecutionSlotPhase::RecoveryBlocked,
+            None,
+            Some(false),
+            Some(QueueDrainPolicy::PausedAfterFailure),
+            Some(Some("HistoricalSourceUnavailable")),
+            Some(&cmd.owner_epoch),
+            cmd.engine_kind,
+            cmd.supports_mid_turn_steer,
+            cmd.now_ms,
+        )?;
+        return Ok(FinalizeAndAdvanceOutcome::Idle {
+            slot,
+            head: get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?,
+        });
+    }
     // EffectUnknown always halts auto-drain behind explicit recovery gate.
     if let FinalizeTurnDisposition::EffectUnknown { code } = &cmd.disposition {
         let slot = set_slot_phase(
@@ -805,8 +882,8 @@ pub fn finalize_and_advance(
         } else {
             (QueueDrainPolicy::Auto, None)
         }
-    } else if let FinalizeTurnDisposition::Failed { code, pause_queue } = &cmd.disposition {
-        if *pause_queue && queued_count > 0 {
+    } else if let FinalizeTurnDisposition::Failed { code } = &cmd.disposition {
+        if queued_count > 0 {
             (QueueDrainPolicy::PausedAfterFailure, Some(code.clone()))
         } else {
             (QueueDrainPolicy::Auto, None)
@@ -913,8 +990,7 @@ pub fn finalize_and_advance(
 }
 
 /// Single-transaction daemon startup reconciliation (ADR 176 §3.2 `E12`):
-/// 1. Reclaims orphaned `claimed` deliveries from previous daemon processes
-///    (except targets in `effect_unknown`).
+/// 1. Quarantines orphaned claims until delivery can be reconciled.
 /// 2. Resets stale `running`/`stopping` MainChat heads & scheduler slots whose
 ///    `owner_epoch != current_owner_epoch` and which have no live foreground attempt.
 /// 3. Returns all MainChat targets that are `(Idle, Auto, Queue > 0)` so the host
@@ -929,42 +1005,8 @@ pub fn reconcile_startup_slots(
         return Ok(Vec::new());
     }
     let expected_claim_prefix = format!("main_chat:{current_owner_epoch}");
-    // 1. Reclaim stale claimed deliveries for non-effect_unknown targets.
-    if let Some(scope) = scope_filter {
-        db.execute(
-            "UPDATE worker_deliveries
-             SET delivery_status='queued', claim_owner=NULL, claim_lease_until=NULL,
-                 version=version+1, updated_at=?2
-             WHERE scope=?1
-               AND target_kind='main_chat'
-               AND delivery_status='claimed'
-               AND (claim_lease_until <= ?2 OR COALESCE(claim_owner, '') != ?3)
-               AND COALESCE((
-                   SELECT h.state FROM worker_delivery_heads h
-                   WHERE h.scope=worker_deliveries.scope
-                     AND h.target_kind=worker_deliveries.target_kind
-                     AND h.target_id=worker_deliveries.target_id
-               ), 'idle') != 'effect_unknown'",
-            params![scope, now_ms, expected_claim_prefix],
-        )?;
-    } else {
-        db.execute(
-            "UPDATE worker_deliveries
-             SET delivery_status='queued', claim_owner=NULL, claim_lease_until=NULL,
-                 version=version+1, updated_at=?1
-             WHERE target_kind='main_chat'
-               AND delivery_status='claimed'
-               AND (claim_lease_until <= ?1 OR COALESCE(claim_owner, '') != ?2)
-               AND COALESCE((
-                   SELECT h.state FROM worker_delivery_heads h
-                   WHERE h.scope=worker_deliveries.scope
-                     AND h.target_kind=worker_deliveries.target_kind
-                     AND h.target_id=worker_deliveries.target_id
-               ), 'idle') != 'effect_unknown'",
-            params![now_ms, expected_claim_prefix],
-        )?;
-    }
-
+    // Lease loss does not prove non-delivery. Preserve the original row
+    // until independently reconciled. A legacy claim has no negative proof.
     // 2. Collect all MainChat targets with stale heads, stale slots, or queued rows.
     let mut candidates: std::collections::BTreeSet<(String, String)> =
         std::collections::BTreeSet::new();
@@ -984,7 +1026,7 @@ pub fn reconcile_startup_slots(
         let mut stmt = db.prepare(
             "SELECT DISTINCT scope, target_id FROM worker_deliveries
              WHERE target_kind='main_chat' AND (?1 IS NULL OR scope=?1)
-               AND delivery_status='queued'",
+               AND delivery_status IN ('queued','claimed')",
         )?;
         for row in stmt.query_map([scope_filter], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -1015,9 +1057,13 @@ pub fn reconcile_startup_slots(
             .map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
         let supports_steer = head.as_ref().is_some_and(|h| h.supports_mid_turn_steer);
 
-        if head
-            .as_ref()
-            .is_some_and(|h| h.state == DeliveryHeadState::EffectUnknown)
+        let stale_claim=db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='main_chat' AND target_id=?2 AND delivery_status='claimed' AND (claim_owner!=?3 OR claim_lease_until<=?4 OR ack_unknown_risk=1)")?.exists(params![scope,target_id,expected_claim_prefix,now_ms])?;
+        let uncertain=db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id) WHERE l.workspace_id=?1 AND l.logical_conversation_id=?2 AND a.state='effect_unknown' AND a.superseded_by_attempt_id IS NULL AND a.attempt_kind='foreground'")?.exists(params![scope,target_id])?;
+        if stale_claim
+            || uncertain
+            || head
+                .as_ref()
+                .is_some_and(|h| h.state == DeliveryHeadState::EffectUnknown)
             || slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked
         {
             let _ = set_slot_phase(
@@ -1050,6 +1096,7 @@ pub fn reconcile_startup_slots(
                     | DeliveryHeadState::WaitingQuestion
             )
         });
+        if owned_by_current && slot.slot_phase==ExecutionSlotPhase::Preparing && db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_kind='main_chat' AND target_id=? AND delivery_status='claimed'")?.exists(params![scope,target_id])? {continue;}
         let updated_slot = if !active_fg && (!owned_by_current || head_stuck) {
             set_slot_phase(
                 db,
@@ -1256,6 +1303,19 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].delivery_id, "q-2");
         assert!(claimed[0].priority_rank >= 1000);
+        let preparing = actor
+            .read_projected_slot_snapshot("ws-r46", DeliveryTargetKind::MainChat, &logical)
+            .unwrap();
+        assert_eq!(preparing.items.len(), 2);
+        assert_eq!(
+            preparing
+                .items
+                .iter()
+                .filter(|r| r.delivery_id == "q-2" && r.delivery_status.as_str() == "claimed")
+                .count(),
+            1
+        );
+        assert!(preparing.slot.state_revision > snap.slot.state_revision);
 
         // 4. Mark q-2 delivered; finish turn with Completed -> automatically claims q-1 (FIFO)!
         actor
@@ -1388,5 +1448,71 @@ mod tests {
         assert_eq!(targets[0].queued_count, 1);
         assert_eq!(targets[0].slot_phase, ExecutionSlotPhase::Idle);
         assert_eq!(targets[0].drain_policy, QueueDrainPolicy::Auto);
+        let settle = |disposition, now_ms| {
+            actor.finalize_and_advance(FinalizeAndAdvanceCmd {
+                scope: "ws-heal".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                owner_epoch: "host-new-boot".into(),
+                claim_owner: "main_chat:host-new-boot".into(),
+                claim_ttl_ms: 60000,
+                now_ms,
+                max_batch: 1,
+                disposition,
+            })
+        };
+        let resume = |now_ms| {
+            actor.apply_queue_action(QueueActionCmd {
+                scope: "ws-heal".into(),
+                target_kind: DeliveryTargetKind::MainChat,
+                target_id: logical.clone(),
+                claim_owner: "main_chat:host-new-boot".into(),
+                claim_ttl_ms: 60000,
+                now_ms,
+                action: QueueActionKind::ResumeQueue,
+            })
+        };
+        let read = || {
+            actor
+                .read_projected_slot_snapshot("ws-heal", DeliveryTargetKind::MainChat, &logical)
+                .unwrap()
+        };
+        settle(
+            FinalizeTurnDisposition::Failed {
+                code: "PROCESS_EXITED".into(),
+            },
+            5010,
+        )
+        .unwrap();
+        assert_eq!(
+            read().slot.drain_policy,
+            QueueDrainPolicy::PausedAfterFailure
+        );
+        assert!(
+            actor
+                .reconcile_startup_slots(Some("ws-heal".into()), "next-boot".into(), 5020)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            read().slot.drain_policy,
+            QueueDrainPolicy::PausedAfterFailure
+        );
+        resume(5030).unwrap();
+        settle(FinalizeTurnDisposition::Completed, 5040).unwrap();
+        assert_eq!(read().items[0].delivery_status.as_str(), "claimed");
+        assert!(
+            actor
+                .reconcile_startup_slots(Some("ws-heal".into()), "third-boot".into(), 5050)
+                .unwrap()
+                .is_empty()
+        );
+        let blocked = read();
+        assert_eq!(blocked.slot.slot_phase, ExecutionSlotPhase::RecoveryBlocked);
+        assert_eq!(blocked.items[0].delivery_status.as_str(), "claimed");
+        assert!(resume(5060).is_err());
+        assert_eq!(read().slot.slot_phase, ExecutionSlotPhase::RecoveryBlocked);
     }
 }

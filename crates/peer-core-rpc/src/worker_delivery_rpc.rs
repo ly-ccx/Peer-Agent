@@ -20,8 +20,7 @@ use peer_store::matter::v10::actor_for;
 use peer_store::matter::v11::{
     DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
     DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, ExecutionSlotPhase,
-    FinalizeAndAdvanceCmd, FinalizeAndAdvanceOutcome, FinalizeTurnDisposition, QueueDrainPolicy,
-    SyncHeadCmd,
+    FinalizeAndAdvanceCmd, FinalizeAndAdvanceOutcome, FinalizeTurnDisposition, SyncHeadCmd,
 };
 use serde_json::{Value, json};
 use std::sync::{
@@ -309,7 +308,12 @@ pub(crate) fn clear_aborted_preparing_slot(
     else {
         return;
     };
-    if snap.slot.slot_phase == ExecutionSlotPhase::Preparing {
+    if snap.slot.slot_phase == ExecutionSlotPhase::Preparing
+        && !snap
+            .items
+            .iter()
+            .any(|row| row.delivery_status.as_str() == "claimed")
+    {
         sync_main_chat_slot(
             host,
             workspace_id,
@@ -349,128 +353,116 @@ pub(crate) fn finalize_and_advance_main_chat(
     let now_ms = chrono::Utc::now().timestamp_millis();
     let claim_owner = format!("main_chat:{}", host.owner_epoch());
 
-    let mut candidate_targets = vec![conv_id.clone()];
-    if conv_id != workspace_id {
-        candidate_targets.push(workspace_id.to_owned());
-    }
-
-    for (idx, target_id) in candidate_targets.iter().enumerate() {
-        // Only run secondary workspace-keyed target if it actually has rows or a head.
-        if idx > 0 {
-            let has_legacy = actor
-                .read_projected_slot_snapshot(workspace_id, DeliveryTargetKind::MainChat, target_id)
-                .is_ok_and(|s| !s.items.is_empty() || s.head.is_some());
-            if !has_legacy {
-                continue;
+    // A legacy workspace key must never cause a second advance. Only the
+    // registered logical target owns admission and the queue.
+    let target_id = &conv_id;
+    let Ok(outcome) = actor.finalize_and_advance(FinalizeAndAdvanceCmd {
+        scope: workspace_id.to_owned(),
+        target_kind: DeliveryTargetKind::MainChat,
+        target_id: target_id.clone(),
+        engine_kind,
+        supports_mid_turn_steer,
+        owner_epoch: host.owner_epoch().to_owned(),
+        claim_owner,
+        claim_ttl_ms: 120_000,
+        now_ms,
+        max_batch: 1,
+        disposition,
+    }) else {
+        return;
+    };
+    match outcome {
+        FinalizeAndAdvanceOutcome::ClaimedNextUser { claimed, .. } => {
+            emit_queue_delta(
+                host,
+                workspace_id,
+                WorkerDeliveryTargetKind::MainChat,
+                target_id,
+            );
+            if let Some(first) = claimed.into_iter().next() {
+                host.prepare_claimed_input(first);
             }
         }
-        let Ok(outcome) = actor.finalize_and_advance(FinalizeAndAdvanceCmd {
-            scope: workspace_id.to_owned(),
-            target_kind: DeliveryTargetKind::MainChat,
-            target_id: target_id.clone(),
-            engine_kind,
-            supports_mid_turn_steer,
-            owner_epoch: host.owner_epoch().to_owned(),
-            claim_owner: claim_owner.clone(),
-            claim_ttl_ms: 120_000,
-            now_ms,
-            max_batch: 1,
-            disposition: disposition.clone(),
-        }) else {
-            continue;
+        FinalizeAndAdvanceOutcome::ReadyParentWake { .. } => {
+            emit_queue_delta(
+                host,
+                workspace_id,
+                WorkerDeliveryTargetKind::MainChat,
+                target_id,
+            );
+            // Priority 3: only reached when user queue is empty & policy is Auto.
+            host.notify_due_work_and_wake(workspace_id);
+        }
+        FinalizeAndAdvanceOutcome::Idle { .. } => {
+            emit_queue_delta(
+                host,
+                workspace_id,
+                WorkerDeliveryTargetKind::MainChat,
+                target_id,
+            );
+        }
+    }
+}
+
+impl ProjectHostRuntime {
+    fn prepare_claimed_input_inner(
+        self: &Arc<Self>,
+        first: &peer_store::matter::v11::WorkerDeliveryRow,
+    ) -> Result<(), &'static str> {
+        let metas: Vec<peer_contract::worker_delivery::QueuedAttachmentMeta> =
+            serde_json::from_str(&first.attachments_json)
+                .map_err(|_| "INVALID_QUEUED_ATTACHMENTS")?;
+        let req = SubmitInputRequest {
+            workspace_id: &first.scope,
+            input_id: &first.delivery_id,
+            surface: "desktop",
+            text: &first.body_text,
+            anchor_refs: Vec::new(),
+            quote_refs: Vec::new(),
+            task_refs: Vec::new(),
+            attachment_refs: Vec::new(),
+            attachments: metas.iter().map(queued_meta_to_submit_attachment).collect(),
+            answer_to: None,
+            history_ref: None,
+            history_snapshot_id: None,
+            history_confirmed: None,
         };
-        match outcome {
-            FinalizeAndAdvanceOutcome::ClaimedNextUser { claimed, .. } => {
-                if let Some(first) = claimed.first() {
-                    let parsed_metas: Vec<peer_contract::worker_delivery::QueuedAttachmentMeta> =
-                        serde_json::from_str(&first.attachments_json).unwrap_or_default();
-                    let attachments: Vec<Value> = parsed_metas
-                        .iter()
-                        .map(queued_meta_to_submit_attachment)
-                        .collect();
-                    let req = SubmitInputRequest {
-                        workspace_id,
-                        input_id: &first.delivery_id,
-                        surface: "desktop",
-                        text: &first.body_text,
-                        anchor_refs: Vec::new(),
-                        quote_refs: Vec::new(),
-                        task_refs: Vec::new(),
-                        attachment_refs: Vec::new(),
-                        attachments,
-                        answer_to: None,
-                        history_ref: None,
-                        history_snapshot_id: None,
-                        history_confirmed: None,
-                    };
-                    if host
-                        .host()
-                        .submit_conversation_input(&req, Some(&conv_id), None)
-                        .is_ok()
-                    {
-                        let _ = actor.mark_deliveries_delivered(
-                            vec![first.delivery_id.clone()],
-                            DeliveryMode::QueuedForNextTurn,
-                            None,
-                            now_ms,
-                        );
-                        host.commit_pending_foreground_timeline(workspace_id);
-                        host.emit_conversation_changed(workspace_id, Some(&conv_id));
-                        host.emit_changed(vec![workspace_id.to_owned()]);
-                        emit_queue_delta(
-                            host,
-                            workspace_id,
-                            WorkerDeliveryTargetKind::MainChat,
-                            target_id,
-                        );
-                        host.wake_workspace_for_user_input(workspace_id);
-                        return;
-                    } else {
-                        // Roll back claimed item to queued and pause on submission failure.
-                        let _ = actor.fallback_steer_to_resume(first.delivery_id.clone(), now_ms);
-                        let _ = actor.set_slot_phase(
-                            workspace_id.to_owned(),
-                            DeliveryTargetKind::MainChat,
-                            target_id.clone(),
-                            ExecutionSlotPhase::Idle,
-                            None,
-                            Some(false),
-                            Some(QueueDrainPolicy::PausedAfterFailure),
-                            Some(Some("submit_claimed_failed".to_owned())),
-                            Some(host.owner_epoch().to_owned()),
-                            engine_kind,
-                            supports_mid_turn_steer,
-                            now_ms,
-                        );
-                    }
-                }
-                emit_queue_delta(
-                    host,
-                    workspace_id,
-                    WorkerDeliveryTargetKind::MainChat,
-                    target_id,
-                );
-                return;
+        self.host()
+            .submit_claimed_input(&req, first)
+            .map_err(|e| e.code)?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_claimed_input(
+        self: &Arc<Self>,
+        first: peer_store::matter::v11::WorkerDeliveryRow,
+    ) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.prepare_claimed_input_inner(&first)
+        }))
+        .unwrap_or(Err("runtime_probe_failed"));
+        let ws = &first.scope;
+        if let Err(reason) = result {
+            if let Ok(actor) = actor_for(self.host().data_home()) {
+                // The CAS also rejects lost commit replies: a delivery already
+                // admitted into the timeline can never be enqueued again.
+                let _ = actor.with_kernel(true, |k| {
+                    k.reject_delivery_claim(&first, reason, chrono::Utc::now().timestamp_millis())
+                });
             }
-            FinalizeAndAdvanceOutcome::ReadyParentWake { .. } => {
-                emit_queue_delta(
-                    host,
-                    workspace_id,
-                    WorkerDeliveryTargetKind::MainChat,
-                    target_id,
-                );
-                // Priority 3: only reached when user queue is empty & policy is Auto.
-                host.notify_due_work_and_wake(workspace_id);
-                return;
-            }
-            FinalizeAndAdvanceOutcome::Idle { .. } => {
-                emit_queue_delta(
-                    host,
-                    workspace_id,
-                    WorkerDeliveryTargetKind::MainChat,
-                    target_id,
-                );
-            }
+        } else {
+            self.commit_pending_foreground_timeline(ws);
+            self.emit_conversation_changed(ws, Some(&first.target_id));
+            self.emit_changed(vec![ws.clone()]);
+        }
+        emit_queue_delta(
+            self,
+            ws,
+            WorkerDeliveryTargetKind::MainChat,
+            &first.target_id,
+        );
+        if result.is_ok() {
+            self.wake_workspace_for_user_input(ws);
         }
     }
 }
@@ -865,19 +857,8 @@ pub(crate) fn handle_action(ctx: &ServerContext, params: Value) -> Result<Value,
                         .project_host
                         .is_main_chat_turn_active(&req.workspace_id, Some(&req.target_id))
                 {
-                    // Clicking `立即发送` while `Idle + PausedAfterStop`: resume & advance
-                    // the promoted message immediately!
-                    if let Ok(actor) = actor_for(ctx.project_host.host().data_home()) {
-                        let _ = actor.apply_queue_action(peer_store::matter::v11::QueueActionCmd {
-                            scope: req.workspace_id.clone(),
-                            target_kind: DeliveryTargetKind::MainChat,
-                            target_id: req.target_id.clone(),
-                            claim_owner: format!("main_chat:{}", ctx.project_host.owner_epoch()),
-                            claim_ttl_ms: 120_000,
-                            now_ms: chrono::Utc::now().timestamp_millis(),
-                            action: peer_store::matter::v11::QueueActionKind::ResumeQueue,
-                        });
-                    }
+                    // Promotion only changes rank. A pause must be cleared
+                    // through an explicit ResumeQueue command.
                     finalize_and_advance_main_chat(
                         &ctx.project_host,
                         &req.workspace_id,

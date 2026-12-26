@@ -290,6 +290,9 @@ impl MatterKernelV10 {
             ])?)
     }
 
+    pub fn foreground_effect_unknown(&self, logical: &str, id: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT state='effect_unknown' FROM turn_attempts WHERE logical_conversation_id=? AND attempt_id=? AND attempt_kind='foreground'",params![logical,id],|r|r.get(0))?)
+    }
     /// A stale confirmation may observe an already closed turn, never a different owner.
     pub fn foreground_closed(
         &self,
@@ -302,14 +305,11 @@ impl MatterKernelV10 {
           a.attempt_kind='foreground' AND (a.state IN ('answered','cancelled','failed') OR a.superseded_by_attempt_id IS NOT NULL)
           FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id) WHERE attempt_id=?",[attempt],
           |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?))).optional()?;
-        Ok(
-            row.is_none_or(|(w, b, l, closed)| {
-                w == workspace && b == bot && l == logical && closed
-            }),
-        )
+        Ok(row
+            .is_some_and(|(w, b, l, closed)| w == workspace && b == bot && l == logical && closed))
     }
 
-    /// Preserve the unknown outcome. Only an explicit retry can enqueue a new attempt.
+    /// Preserve the unknown outcome. Confirmation cannot authorize another dispatch.
     pub fn skip_unknown_foreground(
         &mut self,
         op: Operation,
@@ -319,6 +319,9 @@ impl MatterKernelV10 {
         retry: Option<impl FnOnce(&InputAdmission) -> bool>,
         reason: &str,
     ) -> Result<String> {
+        if retry.is_some() || reason != "execution_not_proven" {
+            return Err(Error::Invalid);
+        }
         let id = &attempt.attempt_id;
         let version = attempt.version;
         let f = op.fence;
@@ -335,16 +338,7 @@ impl MatterKernelV10 {
                     WHERE c.logical_conversation_id=turn_attempts.logical_conversation_id
                     AND c.workspace_id=? AND c.bot_id=?)",
                 params![audit.to_string(), f.now, id, version, logical, f.workspace, bot])?)?;
-            if let Some(authorize)=retry {
-                let binding:Option<String>=db.query_row("SELECT i.binding_json FROM input_admissions i
-                    JOIN turn_attempts a USING(logical_conversation_id,input_id) WHERE a.attempt_id=?",[id],|r|r.get(0)).optional()?.flatten();
-                if binding.as_deref().is_none_or(|raw|serde_json::from_str(raw).map_or(true, |a| !authorize(&a))) {
-                    return Err(Error::Invalid);
-                }
-                one(db.execute("INSERT INTO turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at,parent_attempt_id)
-                    SELECT ?,logical_conversation_id,input_id,input_ref,?,fingerprint,'queued',?,?,attempt_id FROM turn_attempts WHERE attempt_id=?",
-                    params![super::id(),op.scoped(),f.now,f.now,id])?)?;
-            }
+            super::super::v11::scheduler::settle_attempt_blocker(db,f.workspace,logical,id,f.now)?;
             Ok(id.clone())
         })
     }
@@ -479,6 +473,9 @@ impl MatterKernelV10 {
                         state
                     ],
                 )?)?;
+                if state=="effect_unknown" && proof.is_some() && to!="effect_unknown" {
+                    super::super::v11::scheduler::settle_attempt_blocker(db,op.fence.workspace,&l,attempt,op.fence.now)?;
+                }
                 if let Some(parent) = parent
                     && matches!(to, "running" | "answered" | "cancelled")
                 {

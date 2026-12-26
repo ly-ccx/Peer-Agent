@@ -57,6 +57,7 @@ mod routine_tools;
 pub mod routines;
 pub mod runner;
 mod runtime_binding;
+mod runtime_probe;
 pub mod scheduler;
 mod search_cache;
 pub mod search_index;

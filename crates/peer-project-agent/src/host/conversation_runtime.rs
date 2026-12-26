@@ -123,7 +123,6 @@ impl NativeProjectHost {
     ) -> Result<Value, ProjectError> {
         binding.validate().map_err(ProjectError::code)?;
         let (profile, id, _) = self.direct_scope(workspace, conversation)?;
-        let mut fg = Foreground::open(self, &profile)?;
         let workspace_path = self.direct_workspace_path(workspace)?;
         let mut selection =
             DirectRuntimeSelection::resolve_or_discovered(&self.data_home, binding)?;
@@ -148,6 +147,7 @@ impl NativeProjectHost {
             selection.binding.fast_mode = Some(supported);
         }
         self.check_direct_target(&profile, &selection)?;
+        let mut fg = Foreground::open(self, &profile)?;
         if !fg.head.runtime.as_ref().is_some_and(|r| {
             r.binding == selection.exact_binding()
                 && r.locked.account_scope_fingerprint
@@ -196,15 +196,37 @@ impl NativeProjectHost {
         requested: Option<&RuntimeBinding>,
         probe_external: bool,
     ) -> Result<ProjectInput, ProjectError> {
+        self.submit_prepared_input(req, conversation, requested, probe_external, None)
+    }
+
+    /// The scheduler is the only caller that can present a durable claim.
+    pub fn submit_claimed_input(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        claim: &peer_store::matter::v11::WorkerDeliveryRow,
+    ) -> Result<ProjectInput, ProjectError> {
+        self.submit_prepared_input(req, Some(&claim.target_id), None, true, Some(claim))
+    }
+
+    fn submit_prepared_input(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        conversation: Option<&str>,
+        requested: Option<&RuntimeBinding>,
+        probe_external: bool,
+        claim: Option<&peer_store::matter::v11::WorkerDeliveryRow>,
+    ) -> Result<ProjectInput, ProjectError> {
         let w = req.workspace_id;
         let (profile, _, _) = self.direct_scope(w, conversation)?;
-        let mut fg = Foreground::open(self, &profile)?;
+        let fg = Foreground::open(self, &profile)?;
+        let bot = fg.bot.clone();
+        let logical = fg.logical.clone();
         crate::verifier::delegated_access(&self.data_home, w)?;
         let (_, policy_revision) = self
             .input_principal(w, &fg.bot)
             .map_err(|_| ProjectError::code("ADMISSION_DENIED"))?;
         let load = |k: &db::MatterKernelV10| -> Result<Option<ProjectInput>, ProjectError> {
-            k.foreground_submission(w, &fg.bot, &fg.logical, req.input_id.trim())
+            k.foreground_submission(w, &bot, &logical, req.input_id.trim())
                 .map_err(|e| match e {
                     db::Error::OperationConflict => ProjectError::code("INPUT_THREAD_CONFLICT"),
                     _ => super::foreground::error(e),
@@ -215,6 +237,9 @@ impl NativeProjectHost {
                 .transpose()
         };
         if let Some(row) = load(&fg.kernel)? {
+            if claim.is_some() {
+                return Err(ProjectError::code("INPUT_THREAD_CONFLICT"));
+            }
             if requested.is_some_and(|r| row.runtime_override.as_ref() != Some(r)) {
                 return Err(ProjectError::code("input_runtime_conflict"));
             }
@@ -284,8 +309,30 @@ impl NativeProjectHost {
         let need_external_probe = probe_external
             && (!same_locked_runtime
                 || (has_images && cached_image_input_support(&selection.instance).is_none()));
+        let generation = fg.head.generation;
+        let previous = fg.head.runtime.as_ref().map(|r| r.binding.clone());
+        drop(fg);
         self.check_direct_input(&profile, &selection, &row, need_external_probe)?;
-        if current.is_some_and(|r| r.binding != selection.exact_binding()) {
+        let (fresh, _, _) = self.direct_scope(w, conversation)?;
+        let fg = Foreground::open(self, &fresh)?;
+        if fg.bot != bot
+            || fg.logical != logical
+            || fg.head.generation != generation
+            || fg.head.runtime.as_ref().map(|r| &r.binding) != previous.as_ref()
+            || self
+                .input_principal(w, &bot)
+                .map_err(|_| ProjectError::code("ADMISSION_DENIED"))?
+                .1
+                != policy_revision
+        {
+            return Err(ProjectError::code("CONVERSATION_RUNTIME_CONFLICT"));
+        }
+        if fg
+            .head
+            .runtime
+            .as_ref()
+            .is_some_and(|r| r.binding != selection.exact_binding())
+        {
             return Err(ProjectError::code("CONVERSATION_RUNTIME_CONFLICT"));
         }
         let selection = selection.persist_discovered(&self.data_home)?;
@@ -311,21 +358,22 @@ impl NativeProjectHost {
         }
         let mut message = row.conversation_message(row.attachments.as_deref())?;
         message.as_object_mut().unwrap().remove("lockedRuntime");
-        fg.kernel
-            .admit_foreground_message(
-                db::ForegroundSubmission {
-                    workspace: w,
-                    bot: &fg.bot,
-                    logical: &fg.logical,
-                    generation: fg.head.generation,
-                    input: &row.input_id,
-                    text: row.conversation_text(),
-                    question,
-                    admission: Some(&admission),
-                    now: chrono::Utc::now().timestamp_millis(),
-                },
-                Some(&message),
-            )
+        let submission = db::ForegroundSubmission {
+            workspace: w,
+            bot: &fg.bot,
+            logical: &fg.logical,
+            generation: fg.head.generation,
+            input: &row.input_id,
+            text: row.conversation_text(),
+            question,
+            admission: Some(&admission),
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        db::actor_for(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
+            .with_kernel(true, |kernel| {
+                kernel.admit_delivery(submission, Some(&message), claim)
+            })
             .map_err(|e| match e {
                 db::Error::Conflict if question.is_some() => ProjectError::code("QUESTION_CLOSED"),
                 db::Error::OperationConflict => ProjectError::code("INPUT_THREAD_CONFLICT"),
@@ -549,10 +597,9 @@ impl NativeProjectHost {
         profile: &BotProfile,
         runtime: &DirectRuntimeSelection,
     ) -> Result<(), ProjectError> {
-        let executor = tokio::runtime::Handle::try_current()
-            .map_err(|_| ProjectError::code("runtime_admission_unavailable"))?;
-        executor
-            .block_on(admit_direct_instance(&runtime.instance, &runtime.binding))
+        let instance = runtime.instance.clone();
+        let binding = runtime.binding.clone();
+        crate::runtime_probe::run(async move { admit_direct_instance(&instance, &binding).await })?
             .map_err(|denied| ProjectError::new("HANDOFF_TARGET_UNAVAILABLE", denied.code))?;
         if runtime.instance.kind() != RuntimeKind::Peer {
             let access = crate::verifier::delegated_access(&self.data_home, &profile.workspace_id)?;
@@ -568,14 +615,12 @@ impl NativeProjectHost {
         profile: &BotProfile,
         runtime: &DirectRuntimeSelection,
     ) -> Result<peer_protocol::runtime_manifest::RuntimeInstanceProbeResult, ProjectError> {
-        let executor = tokio::runtime::Handle::try_current()
-            .map_err(|_| ProjectError::code("runtime_admission_unavailable"))?;
-        let probe = executor
-            .block_on(admit_direct_instance_with_probe(
-                &runtime.instance,
-                &runtime.binding,
-            ))
-            .map_err(|denied| ProjectError::new("HANDOFF_TARGET_UNAVAILABLE", denied.code))?;
+        let instance = runtime.instance.clone();
+        let binding = runtime.binding.clone();
+        let probe = crate::runtime_probe::run(async move {
+            admit_direct_instance_with_probe(&instance, &binding).await
+        })?
+        .map_err(|denied| ProjectError::new("HANDOFF_TARGET_UNAVAILABLE", denied.code))?;
         if runtime.instance.kind() != RuntimeKind::Peer {
             let access = crate::verifier::delegated_access(&self.data_home, &profile.workspace_id)?;
             access

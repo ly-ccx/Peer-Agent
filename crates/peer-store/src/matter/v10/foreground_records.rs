@@ -220,6 +220,7 @@ impl MatterKernelV10 {
                  AND o.state='committed' AND o.receipt_json->>'messageId'=t.deterministic_message_id AND o.receipt_json->>'digest'=t.payload_digest
                  AND t.target_logical_conversation_id=? AND t.entity_kind='attempt' AND t.entity_id=turn_attempts.attempt_id AND t.purpose='answer')",
                 params![c.fence.now,c.attempt,c.lease_generation,c.turn,c.fence.workspace,c.bot,c.logical])?)?;
+            autonomous::finish_parent_wake(&tx, c, false)?;
         }
         tx.commit()?;
         Ok(n == 1)
@@ -299,7 +300,11 @@ impl MatterKernelV10 {
         let message = v10_timeline::enqueue(
             &tx, c.fence, c.logical, "attempt", c.attempt, "answer", &body,
         )?;
-        let digest = hash(body.to_string().as_bytes());
+        let digest: String = tx.query_row(
+            "SELECT payload_digest FROM timeline_outbox WHERE deterministic_message_id=?",
+            [&message],
+            |r| r.get(0),
+        )?;
         tx.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
           VALUES(?,?,?,'turn_answer',?,'committed',?,?,?)",params![c.fence.workspace,c.bot,key,digest,c.attempt,json!({"messageId":message,"digest":digest}).to_string(),c.fence.now])?;
         one(tx.execute("UPDATE turn_attempts SET timeline_message_id=?,updated_at=?,version=version+1 WHERE attempt_id=? AND timeline_message_id IS NULL AND state='running' AND lease_generation=?",

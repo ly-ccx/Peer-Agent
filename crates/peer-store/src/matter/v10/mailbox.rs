@@ -193,7 +193,15 @@ impl MatterKernelV10 {
             Ok(db
                 .execute("UPDATE worker_mailbox SET
                   state='pending',lease_generation=lease_generation+1,version=version+1,lease_owner=NULL,lease_until=NULL
-                  WHERE state='leased' AND lease_until<=? AND run_id=? AND epoch=?", params![op.fence.now, r.run, r.epoch])?
+                  WHERE state='leased' AND lease_until<=? AND run_id=? AND epoch=?
+                    AND (kind!='settled' OR NOT EXISTS(
+                      SELECT 1 FROM turn_attempts a JOIN timeline_outbox t
+                      ON t.deterministic_message_id=a.input_ref AND t.target_logical_conversation_id=a.logical_conversation_id
+                      WHERE t.payload_json->>'surface'='autonomous_wake'
+                        AND t.payload_json->>'sourceMailboxRunId'=worker_mailbox.run_id
+                        AND t.payload_json->>'sourceMailboxEpoch'=worker_mailbox.epoch
+                        AND t.payload_json->>'sourceMailboxSeq'=worker_mailbox.seq
+                        AND t.payload_json->>'sourceLeaseGeneration'=worker_mailbox.lease_generation))", params![op.fence.now, r.run, r.epoch])?
                 .to_string())
         })
     }

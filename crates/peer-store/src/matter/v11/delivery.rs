@@ -1462,6 +1462,30 @@ pub fn list_queued_deliveries(
     Ok(rows)
 }
 
+pub(super) fn projected_deliveries(
+    db: &Connection,
+    scope: &str,
+    target_kind: DeliveryTargetKind,
+    target_id: &str,
+) -> Result<Vec<WorkerDeliveryRow>> {
+    if !super::has_v11_schema(db)? {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {DELIVERY_COLS} FROM worker_deliveries
+         WHERE scope=?1 AND target_kind=?2 AND target_id=?3 AND delivery_status IN ('claimed','queued')
+         ORDER BY (delivery_status='claimed') DESC, priority_rank DESC, seq ASC"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![scope, target_kind.as_str(), target_id],
+            read_delivery,
+        )?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 pub fn list_all_queued_for_scope(db: &Connection, scope: &str) -> Result<Vec<WorkerDeliveryRow>> {
     if !super::has_v11_schema(db)? {
         return Ok(Vec::new());
@@ -1913,7 +1937,7 @@ pub fn reclaim_expired_claimed_deliveries(
          FROM worker_deliveries d
          LEFT JOIN worker_delivery_heads h
            ON h.scope=d.scope AND h.target_kind=d.target_kind AND h.target_id=d.target_id
-         WHERE d.delivery_status='claimed'
+         WHERE d.delivery_status='claimed' AND d.target_kind!='main_chat' AND d.ack_unknown_risk=0
            AND d.claim_lease_until <= ?1
            AND COALESCE(h.state, 'idle') != 'effect_unknown'",
     )?;

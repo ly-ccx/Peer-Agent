@@ -1,6 +1,9 @@
 //! ADR 85 permits a trusted surface to queue an ordinary user input while
 //! another host owns execution. This transaction cannot claim or execute it.
 use super::*;
+use crate::matter::v11::{
+    self, DeliveryTargetKind, ExecutionSlotPhase, QueueDrainPolicy, WorkerDeliveryRow,
+};
 
 pub struct ForegroundSubmission<'a> {
     pub workspace: &'a str,
@@ -99,6 +102,15 @@ impl MatterKernelV10 {
         request: ForegroundSubmission<'_>,
         message: Option<&Value>,
     ) -> Result<String> {
+        self.admit_delivery(request, message, None)
+    }
+
+    pub fn admit_delivery(
+        &mut self,
+        request: ForegroundSubmission<'_>,
+        message: Option<&Value>,
+        claim: Option<&WorkerDeliveryRow>,
+    ) -> Result<String> {
         let ForegroundSubmission {
             workspace,
             bot,
@@ -164,6 +176,23 @@ impl MatterKernelV10 {
                 || current.locked.instance_id != a.locked.instance_id)
         {
             return Err(Error::Conflict);
+        }
+        if let Some(row) = claim {
+            if row.delivery_id != input
+                || row.scope != workspace
+                || row.target_id != logical
+                || row.body_text != text
+                || row.target_kind != DeliveryTargetKind::MainChat
+                || row.ack_unknown_risk
+                || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
+                || v11::get_delivery_by_id(&tx, input)?.as_ref() != Some(row)
+            {
+                return Err(Error::Conflict);
+            }
+            one(tx.execute("UPDATE worker_deliveries SET delivery_status='delivered',delivery_mode='queued_for_next_turn',claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=?1
+                WHERE delivery_id=?2 AND delivery_status='claimed' AND claim_lease_until>?1 AND EXISTS(SELECT 1 FROM worker_scheduler_slots s WHERE s.scope=?3 AND s.target_kind='main_chat' AND s.target_id=?4 AND s.slot_phase='preparing' AND s.drain_policy='auto' AND 'main_chat:'||s.owner_epoch=worker_deliveries.claim_owner)",
+                params![now,input,workspace,logical])?)?;
+            v11::bump_slot_revision(&tx, workspace, DeliveryTargetKind::MainChat, logical, now)?;
         }
         let attempt = id();
         let at = crate::lease::stamp(now).map_err(|_| Error::Invalid)?;
@@ -351,6 +380,54 @@ impl MatterKernelV10 {
                 &json!({"createdAt":at,"replyTo":[anchor]}),
             )?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl MatterKernelV10 {
+    /// A rejected preparation may only return its own still-unadmitted claim.
+    /// Preserve seq, priority, body and attachments, including after a lost CAS.
+    pub fn reject_delivery_claim(
+        &mut self,
+        row: &WorkerDeliveryRow,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        version(&tx)?;
+        let kind = DeliveryTargetKind::MainChat;
+        let slot = v11::read_scheduler_slot(&tx, &row.scope, kind, &row.target_id)?;
+        let head = v11::get_delivery_head(&tx, &row.scope, kind, &row.target_id)?
+            .ok_or(Error::Conflict)?;
+        if slot.slot_phase != ExecutionSlotPhase::Preparing
+            || row.claim_owner.as_deref()
+                != slot
+                    .owner_epoch
+                    .as_ref()
+                    .map(|e| format!("main_chat:{e}"))
+                    .as_deref()
+        {
+            return Err(Error::Fenced);
+        }
+        one(tx.execute("UPDATE worker_deliveries SET delivery_status='queued',claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=?1 WHERE delivery_id=?2 AND scope=?3 AND target_kind='main_chat' AND target_id=?4 AND claim_owner=?5 AND delivery_status='claimed' AND version=?6 AND claim_lease_until>?1 AND ack_unknown_risk=0 AND NOT EXISTS(SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?4 AND input_id=?2)",params![now,row.delivery_id,row.scope,row.target_id,row.claim_owner,row.version])?)?;
+        v11::set_slot_phase(
+            &tx,
+            &row.scope,
+            kind,
+            &row.target_id,
+            ExecutionSlotPhase::Idle,
+            None,
+            Some(false),
+            Some(QueueDrainPolicy::PausedAfterFailure),
+            Some(Some(reason)),
+            slot.owner_epoch.as_deref(),
+            head.engine_kind,
+            head.supports_mid_turn_steer,
+            now,
+        )?;
         tx.commit()?;
         Ok(())
     }

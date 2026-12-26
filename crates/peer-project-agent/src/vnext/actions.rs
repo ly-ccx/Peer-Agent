@@ -76,7 +76,10 @@ pub fn execute(
             .as_deref()
             .filter(|id| !id.is_empty())
             .ok_or(Error::Incompatible)?;
-        if q.confirmed != Some(true) || q.action_id != format!("confirm_skip_unknown-{id}") {
+        if q.retry_input == Some(true)
+            || q.confirmed != Some(true)
+            || q.action_id != format!("confirm_skip_unknown-{id}")
+        {
             return Err(Error::Incompatible);
         }
         if k.foreground_closed(main.workspace, main.bot, main.logical, id)?
@@ -280,23 +283,15 @@ pub fn execute(
                             effect_confirmed: true,
                         },
                     )?,
-                unproven if skip => {
-                    let reason = if unproven.is_none() {
-                        "execution_not_proven"
-                    } else {
-                        "segment_integrity_unverified"
-                    };
-                    k.skip_unknown_foreground(
+                None if skip && k.verify_all_segments(fence, main.logical).is_ok() => k
+                    .skip_unknown_foreground(
                         op,
                         main.bot,
                         main.logical,
                         a,
-                        (q.retry_input == Some(true)).then_some(|input: &db::InputAdmission| {
-                            host.revalidate_input(main.workspace, input).is_ok()
-                        }),
-                        reason,
-                    )?
-                }
+                        None::<fn(&db::InputAdmission) -> bool>,
+                        "execution_not_proven",
+                    )?,
                 _ => return Ok(pending("segment_integrity_unverified")),
             }
         }

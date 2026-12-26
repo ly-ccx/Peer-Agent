@@ -1066,9 +1066,13 @@ impl MatterActor {
         target_id: &str,
     ) -> std::result::Result<crate::matter::v11::ProjectedSlotSnapshot, ActorError> {
         let conn = self.ro_pool.acquire()?;
-        let res =
-            crate::matter::v11::read_projected_slot_snapshot(&conn, scope, target_kind, target_id)
-                .map_err(ActorError::from_kernel);
+        let res = conn
+            .unchecked_transaction()
+            .map_err(ActorError::from_sql)
+            .and_then(|tx| {
+                crate::matter::v11::read_projected_slot_snapshot(&tx, scope, target_kind, target_id)
+                    .map_err(ActorError::from_kernel)
+            });
         self.ro_pool.release(conn);
         res
     }

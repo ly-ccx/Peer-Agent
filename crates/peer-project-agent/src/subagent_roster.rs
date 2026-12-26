@@ -68,18 +68,9 @@ pub(crate) fn inspect(
         return Err(ProjectError::code("ROSTER_RESTRICTED"));
     }
     let bridge = f.manifest().capabilities.approval_bridge;
-    let (probe, failure) = std::thread::Builder::new()
-        .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .ok()?;
-            Some(rt.block_on(peer_runtime::harness::RuntimeCatalog::probe_configured(&f)))
-        })
-        .ok()
-        .and_then(|t| t.join().ok())
-        .flatten()
-        .ok_or_else(invalid)?;
+    let (probe, failure) = crate::runtime_probe::run(async move {
+        peer_runtime::harness::RuntimeCatalog::probe_configured(&f).await
+    })?;
     let caps = probe.observed.capabilities.as_ref();
     let descriptor = probe.routing_models.iter().find(|m| m.id == i.model_id);
     if (b.model.is_none() && b.kind != RuntimeKind::Acp)

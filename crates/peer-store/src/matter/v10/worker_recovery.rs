@@ -376,7 +376,15 @@ pub(super) fn recover_unstarted_finalizers(
         "SELECT b.run_id,b.epoch,b.seq,b.lease_generation,b.attempts FROM worker_mailbox b
         JOIN matter_results t USING(run_id,epoch,matter_id)
         WHERE b.state='leased' AND b.kind='settled' AND b.lease_until<=? AND t.workspace_id=?
-          AND t.finalization_status='running' ORDER BY b.lease_until,b.run_id LIMIT ?",
+          AND t.finalization_status='running'
+          AND NOT EXISTS (SELECT 1 FROM turn_attempts a JOIN timeline_outbox o
+             ON o.deterministic_message_id=a.input_ref AND o.target_logical_conversation_id=a.logical_conversation_id
+             WHERE o.payload_json->>'surface'='autonomous_wake'
+               AND o.payload_json->>'sourceMailboxRunId'=b.run_id
+               AND o.payload_json->>'sourceMailboxEpoch'=b.epoch
+               AND o.payload_json->>'sourceMailboxSeq'=b.seq
+               AND o.payload_json->>'sourceLeaseGeneration'=b.lease_generation)
+          ORDER BY b.lease_until,b.run_id LIMIT ?",
     )?;
     let rows = query
         .query_map(params![f.now, f.workspace, limit], |row| {
