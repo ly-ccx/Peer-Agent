@@ -37,7 +37,11 @@ impl OfflineMutationV2 {
     }
 
     fn from_body(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_value(Self::decode_answers(bytes)?).map_err(|_| Error::Invalid)
+        let value = Self::decode_answers(bytes)?;
+        // Option permits an absent field on generic deserialization, but a V2
+        // writer always emits the member, even when the answer is null.
+        value.get("answers").ok_or(Error::Invalid)?;
+        serde_json::from_value(value).map_err(|_| Error::Invalid)
     }
 }
 
@@ -268,6 +272,21 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(read(), (1, body.clone()));
+        let empty = OfflineMutationV2 {
+            answers: None,
+            ..m.clone()
+        };
+        let mut missing = serde_json::to_value(&empty).unwrap();
+        missing.as_object_mut().unwrap().remove("answers");
+        db.db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE logical_operations SET body=?",
+                [bounded(&missing).unwrap()],
+            )
+            .unwrap();
+        assert!(matches!(submit(&empty), Err(Error::Conflict)));
         let text = String::from_utf8(body).unwrap();
         for corrupt in [
             b"{".to_vec(),
