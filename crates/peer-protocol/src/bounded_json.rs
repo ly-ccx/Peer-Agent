@@ -56,7 +56,7 @@ pub fn decode_unique_json(
 /// serde_json promotes an overflowing integer token to f64, so the decoded
 /// Value alone cannot distinguish it from an allowed floating-point literal.
 pub fn decode_operation_json(bytes: &[u8], max_bytes: usize) -> Result<Value, JsonDecodeError> {
-    let decoded = decode_unique_json(
+    decode_operation_bounded(
         bytes,
         JsonLimits {
             bytes: max_bytes,
@@ -64,7 +64,16 @@ pub fn decode_operation_json(bytes: &[u8], max_bytes: usize) -> Result<Value, Js
             nodes: 65_536,
             string_bytes: max_bytes,
         },
-    )?;
+    )
+    .map(|decoded| decoded.value)
+}
+
+/// Preserve the caller's original resource budget at raw identity boundaries.
+pub fn decode_operation_bounded(
+    bytes: &[u8],
+    limits: JsonLimits,
+) -> Result<DecodedJson, JsonDecodeError> {
+    let decoded = decode_unique_json(bytes, limits)?;
     // The bounded parser already checked JSON syntax, UTF-8 and escaping.
     let mut i = 0;
     while i < bytes.len() {
@@ -97,7 +106,7 @@ pub fn decode_operation_json(bytes: &[u8], max_bytes: usize) -> Result<Value, Js
             _ => i += 1,
         }
     }
-    Ok(decoded.value)
+    Ok(decoded)
 }
 
 fn decode(bytes: &[u8], limits: JsonLimits, strict: bool) -> Result<DecodedJson, JsonDecodeError> {

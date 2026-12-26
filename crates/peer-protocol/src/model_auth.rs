@@ -64,7 +64,14 @@ pub fn same_model_config(
             .and_then(serde_json::Value::as_object)
     }
     Ok(match (headers(&left), headers(&right)) {
-        (Some(a), Some(b)) => a.iter().eq(b.iter()),
+        // Numbers are rendered as HTTP strings. Unlike ordinary metadata,
+        // a header containing -0.0 has different wire bytes from 0.0.
+        (Some(a), Some(b)) => {
+            a.iter().eq(b.iter())
+                && a.values().zip(b.values()).all(|(x, y)| {
+                    !x.is_f64() || x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
+                })
+        }
         _ => true,
     })
 }
@@ -161,4 +168,21 @@ mod tests {
             data["accountStates"]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn semantic_header_numbers_keep_the_effective_wire_value() {
+    use serde_json::json;
+    let positive = json!({"customHeaders":{"X-Number":0.0}});
+    let negative = json!({"customHeaders":{"X-Number":-0.0}});
+    assert_ne!(
+        positive["customHeaders"]["X-Number"].to_string(),
+        negative["customHeaders"]["X-Number"].to_string()
+    );
+    assert_eq!(same_model_config(&positive, &negative), Ok(false));
+    assert_eq!(
+        same_model_config(&json!({"extra":0.0}), &json!({"extra":-0.0})),
+        Ok(true)
+    );
 }
