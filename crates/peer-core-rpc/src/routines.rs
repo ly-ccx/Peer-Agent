@@ -901,13 +901,8 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
             if params.get("operationId").is_none_or(Value::is_null) {
                 params["operationId"] = json!(Uuid::new_v4().to_string());
             }
-            let mut result = service.request_cancel(&params);
-            if let Ok(receipt) = &mut result
-                && receipt["cancelLive"] == true
-                && let Some(id) = receipt["run"]["id"].as_str()
-            {
-                ctx.project_host.cancel_routine(id);
-            }
+            let mut result = service
+                .request_cancel_and_notify(&params, |id| ctx.project_host.cancel_routine(id));
             if let Ok(receipt) = &mut result
                 && let Some(object) = receipt.as_object_mut()
             {

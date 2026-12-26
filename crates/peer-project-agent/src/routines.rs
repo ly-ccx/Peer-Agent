@@ -15,7 +15,8 @@ use peer_store::{
     StoreError,
     routine::{RoutineEntry, RoutineStore, RoutineTransaction},
 };
-use serde::Serialize;
+mod operation;
+use operation::Operation;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -473,9 +474,19 @@ impl RoutineService {
     }
 
     pub fn request_cancel(&self, request: &Value) -> Result<Value> {
+        self.request_cancel_and_notify(request, |_| {})
+    }
+
+    /// Notify a live host only after a fresh cancellation transaction commits.
+    pub fn request_cancel_and_notify(
+        &self,
+        request: &Value,
+        notify: impl FnOnce(&str),
+    ) -> Result<Value> {
+        let mut notify_live = false;
         let id = string(request, "runId")?;
         let operation = Operation::new("cancel", id, string(request, "operationId")?, request)?;
-        self.write(&operation, |tx| {
+        let receipt = self.write(&operation, |tx| {
             let mut run = tx.run(id)?.ok_or(StoreError::NotFound)?;
             let mut cancel_live = false;
             match run.status {
@@ -491,8 +502,13 @@ impl RoutineService {
                 }
                 _ => {}
             }
+            notify_live = cancel_live;
             Ok(json!({"ok":true,"run":run,"cancelLive":cancel_live}))
-        })
+        })?;
+        if notify_live {
+            notify(id);
+        }
+        Ok(receipt)
     }
 
     pub fn run_now(&self, request: &Value, now: DateTime<Utc>) -> Result<Value> {
@@ -842,15 +858,13 @@ impl RoutineService {
         self.store.transaction(|tx| {
             guard(tx)?;
             if let Some(replay) = tx.operation(&operation.key)? {
-                if replay["fingerprint"] == operation.fingerprint {
-                    return Ok(replay["receipt"].clone());
-                }
-                return Err(ProjectError::code("OPERATION_ID_CONFLICT"));
+                return operation.replay(replay);
             }
+            let fingerprint = operation.fingerprint()?;
             let receipt = action(tx)?;
             tx.save_operation(
                 &operation.key,
-                &json!({"fingerprint":operation.fingerprint,"receipt":receipt}),
+                &json!({"fingerprint":fingerprint,"receipt":receipt}),
             )?;
             Ok(receipt)
         })
@@ -1105,22 +1119,5 @@ impl RoutineActor {
             return Err(denied());
         }
         Ok(())
-    }
-}
-
-struct Operation {
-    key: String,
-    fingerprint: String,
-}
-
-impl Operation {
-    fn new(method: &str, target: &str, id: &str, payload: &impl Serialize) -> Result<Self> {
-        if !is_valid_input_id(id) {
-            return Err(invalid());
-        }
-        Ok(Self {
-            key: sha256_json(&json!([method, target, id])),
-            fingerprint: sha256_json(&json!(payload)),
-        })
     }
 }
