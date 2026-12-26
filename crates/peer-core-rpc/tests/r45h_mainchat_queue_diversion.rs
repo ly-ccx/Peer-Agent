@@ -277,8 +277,10 @@ async fn r45h_submit_input_and_edit_resend_during_active_turn_diverts_to_queue_t
         );
     }
 
-    // 5. Mark the foreground turn `answered` -> `has_active_foreground_attempt` becomes false,
-    //    and a new `project.bot.submitInput` proceeds directly into the timeline!
+    // 5. Mark the foreground turn `answered` -> `has_active_foreground_attempt` becomes false.
+    //    Under ADR 176 strict FIFO ordering, while earlier items remain queued in `worker_deliveries`,
+    //    a new `submitInput` still appends to the queue instead of leapfrogging them. Once queued
+    //    items are cleared and the slot is Idle, a fresh `submitInput` submits directly!
     actor
         .write(peer_store::matter::v10::Durability::Strong, move |conn| {
             conn.execute(
@@ -297,6 +299,70 @@ async fn r45h_submit_input_and_edit_resend_during_active_turn_diverts_to_queue_t
             .has_active_foreground_attempt(&ws, Some(&conv_id))
             .unwrap()
     );
+    let fifo_while_queued = client
+        .call(
+            "project.bot.submitInput",
+            json!({
+                "workspaceId": ws,
+                "inputId": "inp-r45h-fifo-behind-queue",
+                "surface": "desktop",
+                "text": "队列非空时按 FIFO 排在后面"
+            }),
+        )
+        .await;
+    assert_eq!(
+        fifo_while_queued["result"]["ok"], true,
+        "{fifo_while_queued}"
+    );
+    assert_eq!(
+        fifo_while_queued["result"]["status"], "queued_for_next_turn",
+        "must not leapfrog existing queued items: {fifo_while_queued}"
+    );
+
+    // Clear all queued items and transition the execution slot to Idle.
+    let list_all = client
+        .call(
+            "worker.queue.list",
+            json!({
+                "workspaceId": ws,
+                "targetKind": "main_chat",
+                "targetId": conv_id
+            }),
+        )
+        .await;
+    for item in list_all["result"]["items"].as_array().unwrap() {
+        let del = client
+            .call(
+                "worker.queue.action",
+                json!({
+                    "workspaceId": ws,
+                    "targetKind": "main_chat",
+                    "targetId": conv_id,
+                    "action": "cancel",
+                    "queueId": item["queueId"],
+                    "expectedVersion": item["version"]
+                }),
+            )
+            .await;
+        assert_eq!(del["result"]["ok"], true, "{del}");
+    }
+    actor
+        .set_slot_phase(
+            ws.clone(),
+            peer_store::matter::v11::DeliveryTargetKind::MainChat,
+            conv_id.clone(),
+            peer_store::matter::v11::ExecutionSlotPhase::Idle,
+            None,
+            Some(false),
+            Some(peer_store::matter::v11::QueueDrainPolicy::Auto),
+            Some(None),
+            None,
+            peer_store::matter::v11::DeliveryEngineKind::Acp,
+            false,
+            now_ms + 2000,
+        )
+        .unwrap();
+
     let after_settle = client
         .call(
             "project.bot.submitInput",
@@ -311,7 +377,7 @@ async fn r45h_submit_input_and_edit_resend_during_active_turn_diverts_to_queue_t
     assert_eq!(after_settle["result"]["ok"], true, "{after_settle}");
     assert_ne!(
         after_settle["result"]["status"], "queued_for_next_turn",
-        "idle MainChat should submit directly: {after_settle}"
+        "idle MainChat with empty queue should submit directly: {after_settle}"
     );
 
     drop(client);
