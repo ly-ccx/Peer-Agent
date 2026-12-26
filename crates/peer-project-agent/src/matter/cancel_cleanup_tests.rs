@@ -290,7 +290,7 @@ fn matter_cancel_reconciles_legacy_settled_scope_failure_without_active_run() {
         let doc = fixture
             .service
             .store
-            .read(&fixture.scope, |r| r.unwrap().get(matter))
+            .require(&fixture.scope, peer_store::matter::MatterQuery::get(matter))
             .unwrap();
         assert_eq!(doc["status"], "cancelled");
         assert_eq!(doc["cancelSettling"], false);
@@ -603,9 +603,10 @@ fn matter_cancel_force_reconciles_an_interrupted_plan_with_durable_stop_proof() 
         fixture
             .service
             .store
-            .read(&fixture.scope, |r| r
-                .unwrap()
-                .get(matter_id(&opened).unwrap()))
+            .require(
+                &fixture.scope,
+                peer_store::matter::MatterQuery::get(matter_id(&opened).unwrap())
+            )
             .unwrap()["status"],
         "cancelled"
     );
@@ -951,7 +952,10 @@ fn owner_legacy_fenced_checkout() {
         let fence = f
             .service
             .store
-            .read(&f.scope, |r| r.unwrap().worker_fence(&key))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::worker_fence(&key),
+            )
             .unwrap()
             .unwrap();
         assert!(!fence.fenced);
@@ -1080,7 +1084,7 @@ fn r20_owner_reconciles_legacy_checkout_without_reopening_worker_admission() {
             assert!(
                 f.service
                     .store
-                    .read(&f.scope, |r| r.unwrap().open_matters())
+                    .require(&f.scope, peer_store::matter::MatterQuery::open_matters())
                     .unwrap()
                     .is_empty()
             );

@@ -1968,12 +1968,11 @@ mod tests {
         assert_eq!(pending.receipt["run"]["state"], "blocked");
         // Simulate the second finisher after recovery won the commit race.
         let intent = service
-            .read(scope, |read| {
-                let read = read.unwrap();
-                let confirmed = read.recent_activities(cancel_id, 1)?.pop().unwrap();
-                let activity = confirmed.payload["reservationActivityId"].as_str().unwrap();
-                Ok(read.dispatch_intent(cancel_id, activity)?.unwrap())
-            })
+            .require_query(
+                scope,
+                peer_store::matter::MatterQuery::latest_dispatch_intent(cancel_id),
+            )
+            .map(Option::unwrap)
             .unwrap();
         let plan = host
             .supervisor()

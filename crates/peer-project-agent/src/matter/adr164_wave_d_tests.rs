@@ -1103,7 +1103,10 @@ fn r08_v2_4_six_legacy_incomplete_classes_zero_remigration_and_quarantine_guard(
     let resumed_run = resumed["runId"].as_str().unwrap();
     let resumed_contract: contract::ExecutionContract = serde_json::from_value(
         MatterStore::new(&home)
-            .read(scope, |r| r.unwrap().execution_contract(resumed_run))
+            .require(
+                scope,
+                peer_store::matter::MatterQuery::execution_contract(resumed_run),
+            )
             .unwrap()
             .unwrap(),
     )

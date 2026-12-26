@@ -71,7 +71,7 @@ fn idle_matter_scale() {
         // and used for the handoff probe. Full pump timings include this cost.
         let mut pass = MatterService::new(home.path());
         pass.store.begin_read_request().unwrap();
-        pass.read(scope, |read| Ok(read.unwrap().pending_handoffs()?))
+        pass.require_query(scope, peer_store::matter::MatterQuery::pending_handoffs())
             .unwrap();
         let start = Instant::now();
         assert!(!pass.has_work(scope));

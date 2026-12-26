@@ -802,7 +802,10 @@ mod tests {
         let store = crate::supervisor::checkpoint::worker_store(home.path());
         // Before reconciliation, #87 has a blocking dispatch intent!
         let blocked_before = store
-            .read(&ws_id, |r| r.unwrap().has_dispatch_intent(&m87))
+            .require(
+                &ws_id,
+                peer_store::matter::MatterQuery::has_dispatch_intent(&m87),
+            )
             .unwrap();
         assert!(
             blocked_before,
@@ -823,7 +826,10 @@ mod tests {
         );
 
         let blocked_after = store
-            .read(&ws_id, |r| r.unwrap().has_dispatch_intent(&m87))
+            .require(
+                &ws_id,
+                peer_store::matter::MatterQuery::has_dispatch_intent(&m87),
+            )
             .unwrap();
         assert!(
             !blocked_after,

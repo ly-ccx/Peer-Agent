@@ -730,7 +730,7 @@ mod fair_delivery_tests {
                 .unwrap();
             let doc_before = service
                 .store
-                .read(scope, |r| r.unwrap().get(&matter_id))
+                .require(scope, peer_store::matter::MatterQuery::get(&matter_id))
                 .unwrap();
 
             let mut zombie_plan = json!({
@@ -822,7 +822,7 @@ mod fair_delivery_tests {
             assert!(worktree_dir.join("keep.txt").is_file());
             let doc_after = service
                 .store
-                .read(scope, |r| r.unwrap().get(&matter_id))
+                .require(scope, peer_store::matter::MatterQuery::get(&matter_id))
                 .unwrap();
             assert_eq!(doc_after, doc_before);
 
@@ -937,18 +937,19 @@ mod fair_delivery_tests {
             std::fs::read(fenced_source).unwrap(),
             serde_json::to_vec(&fenced_plan).unwrap()
         );
-        service
-            .store
-            .read(scope, |r| -> Result<()> {
-                let r = r.unwrap();
-                assert_eq!(
-                    r.run(&matter_id, "sess-reg", 1)?["runId"],
-                    "registered-epoch"
-                );
-                assert!(r.has_unreconciled_fence("sess-fenced")?);
-                Ok(())
-            })
-            .unwrap();
+        {
+            let (run, fenced) = service
+                .store
+                .require(
+                    scope,
+                    peer_store::matter::MatterQuery::run(&matter_id, "sess-reg", 1).and(
+                        peer_store::matter::MatterQuery::has_unreconciled_fence("sess-fenced"),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(run["runId"], "registered-epoch");
+            assert!(fenced);
+        }
     }
 }
 

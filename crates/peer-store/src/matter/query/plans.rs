@@ -198,3 +198,23 @@ impl MatterQuery<Vec<String>> {
         })
     }
 }
+
+impl MatterQuery<Vec<Value>> {
+    pub fn first_page(group: MatterGroup, limit: u32) -> Self {
+        Self::new(move |r| r.list(group, None, limit))
+    }
+}
+impl MatterQuery<Option<OutboxIntent>> {
+    pub fn latest_dispatch_intent(id: &str) -> Self {
+        let id = id.to_owned();
+        Self::new(move |r| {
+            let last = r.recent_activities(&id, 1)?.pop().ok_or(E::NotFound)?;
+            r.dispatch_intent(
+                &id,
+                last.payload["reservationActivityId"]
+                    .as_str()
+                    .ok_or(E::Invalid)?,
+            )
+        })
+    }
+}

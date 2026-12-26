@@ -227,7 +227,10 @@ impl Fixture {
     fn document(&self) -> Value {
         self.service
             .store
-            .read(&self.scope, |read| read.unwrap().get(&self.matter))
+            .require(
+                &self.scope,
+                peer_store::matter::MatterQuery::get(&self.matter),
+            )
             .unwrap()
     }
 
@@ -240,9 +243,10 @@ impl Fixture {
     fn open(&self) -> Vec<Value> {
         self.service
             .store
-            .read(&self.scope, |read| {
-                read.unwrap().open_collaboration_events(&self.matter)
-            })
+            .require(
+                &self.scope,
+                peer_store::matter::MatterQuery::open_collaboration_events(&self.matter),
+            )
             .unwrap()
     }
 
@@ -744,28 +748,34 @@ fn handoff_supervised_settles_parked_or_unstarted_runs_and_admits_promotion() {
 
         // Without calling pump(), all prior epochs of the old run must already be settled in SQLite.
         let expected_prior_epochs: &[u64] = &[0];
-        fixture
-            .service
-            .read(&fixture.scope, |read| {
-                let read = read.unwrap();
-                for &epoch in expected_prior_epochs {
-                    let prior = read.run(&fixture.matter, &fixture.run, epoch)?;
-                    assert_eq!(prior["state"], "settled", "{mode} epoch={epoch}: {prior}");
-                    assert_eq!(
-                        prior["hostStatus"], "cancelled",
-                        "{mode} epoch={epoch}: {prior}"
-                    );
-                    assert!(
-                        prior["endedAt"].is_string(),
-                        "{mode} epoch={epoch}: {prior}"
-                    );
-                }
-                let live = read.runs(&fixture.matter, 0, 100, true)?;
-                assert_eq!(live.len(), 1, "{mode}: {live:?}");
-                assert_eq!(live[0]["sessionId"], next_run, "{mode}: {live:?}");
-                Ok(())
-            })
-            .unwrap();
+        {
+            let (prior, live) = fixture
+                .service
+                .require_query(
+                    &fixture.scope,
+                    peer_store::matter::MatterQuery::run(&fixture.matter, &fixture.run, 0).and(
+                        peer_store::matter::MatterQuery::runs(&fixture.matter, 0, 100, true),
+                    ),
+                )
+                .unwrap();
+            for &epoch in expected_prior_epochs {
+                assert_eq!(epoch, 0);
+
+                assert_eq!(prior["state"], "settled", "{mode} epoch={epoch}: {prior}");
+                assert_eq!(
+                    prior["hostStatus"], "cancelled",
+                    "{mode} epoch={epoch}: {prior}"
+                );
+                assert!(
+                    prior["endedAt"].is_string(),
+                    "{mode} epoch={epoch}: {prior}"
+                );
+            }
+
+            assert_eq!(live.len(), 1, "{mode}: {live:?}");
+            assert_eq!(live[0]["sessionId"], next_run, "{mode}: {live:?}");
+        }
+
         assert_eq!(
             run_lease_state(fixture.home.path(), &fixture.matter, &fixture.run, 0).as_deref(),
             (mode == "waiting").then_some("released"),
@@ -890,9 +900,10 @@ fn handoff_supervised_rejects_unknown_sqlite_run_without_cancelling() {
         if mode == "sqlite_unknown" {
             let row = fixture
                 .service
-                .read(&fixture.scope, |read| {
-                    Ok(read.unwrap().run(&fixture.matter, &fixture.run, 0)?)
-                })
+                .require_query(
+                    &fixture.scope,
+                    peer_store::matter::MatterQuery::run(&fixture.matter, &fixture.run, 0),
+                )
                 .unwrap();
             assert_eq!(row["state"], "unknown", "{row}");
         }
@@ -930,22 +941,36 @@ fn deliver_run_message_requires_settlement_then_admits_successor() {
         assert_eq!(fixture.document()["activeRunId"], updated["checkpointRun"]);
         assert_eq!(updated["delegationOrigin"]["phase"], "queued");
 
-        fixture
-            .service
-            .read(&fixture.scope, |read| {
-                let read = read.unwrap();
-                let prior = read.run(&fixture.matter, &fixture.run, 0)?;
-                assert_eq!(prior["state"], "settled", "{prior}");
-                assert_eq!(prior["executionOutcome"], "completed", "{prior}");
-                assert!(prior["endedAt"].is_string(), "{prior}");
-                let next = read.run(&fixture.matter, &fixture.run, 1)?;
-                assert_eq!(next["state"], "queued", "{next}");
-                let live = read.runs(&fixture.matter, 0, 100, true)?;
-                assert_eq!(live.len(), 1, "{live:?}");
-                assert_eq!(live[0]["followUpEpoch"], 1, "{live:?}");
-                Ok(())
-            })
-            .unwrap();
+        {
+            let ((prior, next), live) = fixture
+                .service
+                .require_query(
+                    &fixture.scope,
+                    peer_store::matter::MatterQuery::run(&fixture.matter, &fixture.run, 0)
+                        .and(peer_store::matter::MatterQuery::run(
+                            &fixture.matter,
+                            &fixture.run,
+                            1,
+                        ))
+                        .and(peer_store::matter::MatterQuery::runs(
+                            &fixture.matter,
+                            0,
+                            100,
+                            true,
+                        )),
+                )
+                .unwrap();
+
+            assert_eq!(prior["state"], "settled", "{prior}");
+            assert_eq!(prior["executionOutcome"], "completed", "{prior}");
+            assert!(prior["endedAt"].is_string(), "{prior}");
+
+            assert_eq!(next["state"], "queued", "{next}");
+
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(live[0]["followUpEpoch"], 1, "{live:?}");
+        }
+
         assert_eq!(
             run_lease_state(fixture.home.path(), &fixture.matter, &fixture.run, 0).as_deref(),
             Some("released")
@@ -991,19 +1016,24 @@ fn deliver_run_message_requires_settlement_then_admits_successor() {
         assert_ne!(updated["checkpointRun"], fixture.run);
         assert_eq!(fixture.document()["activeRunId"], updated["checkpointRun"]);
         assert_eq!(updated["delegationOrigin"]["phase"], "queued");
-        fixture
-            .service
-            .read(&fixture.scope, |read| {
-                let read = read.unwrap();
-                let prior = read.run(&fixture.matter, &fixture.run, 0)?;
-                assert_eq!(prior["state"], "settled", "{prior}");
-                assert!(prior["endedAt"].is_string(), "{prior}");
-                let live = read.runs(&fixture.matter, 0, 100, true)?;
-                assert_eq!(live.len(), 1, "{live:?}");
-                assert_eq!(live[0]["followUpEpoch"], 1, "{live:?}");
-                Ok(())
-            })
-            .unwrap();
+        {
+            let (prior, live) = fixture
+                .service
+                .require_query(
+                    &fixture.scope,
+                    peer_store::matter::MatterQuery::run(&fixture.matter, &fixture.run, 0).and(
+                        peer_store::matter::MatterQuery::runs(&fixture.matter, 0, 100, true),
+                    ),
+                )
+                .unwrap();
+
+            assert_eq!(prior["state"], "settled", "{prior}");
+            assert!(prior["endedAt"].is_string(), "{prior}");
+
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(live[0]["followUpEpoch"], 1, "{live:?}");
+        }
+
         assert_eq!(
             run_lease_state(fixture.home.path(), &fixture.matter, &fixture.run, 0).as_deref(),
             Some("released")
@@ -1042,19 +1072,24 @@ fn deliver_run_message_requires_settlement_then_admits_successor() {
             .unwrap()
             .to_owned();
         assert_ne!(next_run, fixture.run);
-        fixture
-            .service
-            .read(&fixture.scope, |read| {
-                let read = read.unwrap();
-                let prior = read.run(&fixture.matter, &fixture.run, 0)?;
-                assert_eq!(prior["state"], "settled", "{prior}");
-                assert!(prior["endedAt"].is_string(), "{prior}");
-                let live = read.runs(&fixture.matter, 0, 100, true)?;
-                assert_eq!(live.len(), 1, "{live:?}");
-                assert_eq!(live[0]["sessionId"], next_run, "{live:?}");
-                Ok(())
-            })
-            .unwrap();
+        {
+            let (prior, live) = fixture
+                .service
+                .require_query(
+                    &fixture.scope,
+                    peer_store::matter::MatterQuery::run(&fixture.matter, &fixture.run, 0).and(
+                        peer_store::matter::MatterQuery::runs(&fixture.matter, 0, 100, true),
+                    ),
+                )
+                .unwrap();
+
+            assert_eq!(prior["state"], "settled", "{prior}");
+            assert!(prior["endedAt"].is_string(), "{prior}");
+
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(live[0]["sessionId"], next_run, "{live:?}");
+        }
+
         assert_eq!(
             run_lease_state(fixture.home.path(), &fixture.matter, &fixture.run, 0).as_deref(),
             Some("released")
@@ -1095,9 +1130,10 @@ fn deliver_run_message_requires_settlement_then_admits_successor() {
         );
         let prior = fixture
             .service
-            .read(&fixture.scope, |read| {
-                Ok(read.unwrap().run(&fixture.matter, &fixture.run, 0)?)
-            })
+            .require_query(
+                &fixture.scope,
+                peer_store::matter::MatterQuery::run(&fixture.matter, &fixture.run, 0),
+            )
             .unwrap();
         assert_eq!(prior["state"], "unknown", "{prior}");
         assert_eq!(
@@ -1212,7 +1248,10 @@ fn restart_single_successor_at_every_boundary() {
         assert_eq!(replay["deduped"], true);
         let runs = service
             .store
-            .read(&f.scope, |r| r.unwrap().runs(&f.matter, 0, 100, true))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::runs(&f.matter, 0, 100, true),
+            )
             .unwrap();
         assert_eq!(runs.len(), 1, "{phase}: {runs:?}");
         assert_eq!(runs[0]["sessionId"], next);
@@ -1316,7 +1355,10 @@ fn upgrade_requires_owner_fresh_diff_and_new_root() {
     let contract = |run: &str| {
         f.service
             .store
-            .read(&f.scope, |r| r.unwrap().execution_contract(run))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::execution_contract(run),
+            )
             .unwrap()
             .unwrap()
     };
@@ -1815,7 +1857,10 @@ fn delegated_upgrade_uses_live_policy_and_creates_an_isolated_root() {
         let contract = f
             .service
             .store
-            .read(&f.scope, |r| r.unwrap().execution_contract(new))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::execution_contract(new),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(contract["deliveryContract"], expected);
@@ -1934,7 +1979,10 @@ fn reconcile_runs_keeps_prior_settlement_across_auto_gc_while_successor_waits() 
     let read = |id: &str| {
         f.service
             .store
-            .read(&f.scope, |r| r.unwrap().run(&f.matter, id, 0))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::run(&f.matter, id, 0),
+            )
             .unwrap()
     };
     let before = f.detail();
@@ -2186,7 +2234,7 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
             let doc = f
                 .service
                 .store
-                .read(&f.scope, |r| r.unwrap().get(&matter_id))
+                .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
                 .unwrap();
             let written = crate::matter::spec_files::publish_spec(
                 f.home.path(),
@@ -2224,7 +2272,10 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
         let contract = f
             .service
             .store
-            .read(&f.scope, |r| r.unwrap().execution_contract(&next_run))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::execution_contract(&next_run),
+            )
             .unwrap()
             .expect("resumed run must persist a valid v10 ExecutionContract");
         assert_eq!(contract["execution_mode"], "write");
@@ -2325,7 +2376,10 @@ fn migrated_legacy_settled_run_without_contract_or_plan_resumes_with_v10_contrac
         let ro_contract = f
             .service
             .store
-            .read(&f.scope, |r| r.unwrap().execution_contract(ro_run))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::execution_contract(ro_run),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(ro_contract["read_only"], true);
@@ -2560,7 +2614,10 @@ fn t3_handoff_preserves_worktree_lineage_when_main_head_advances_and_rejects_dir
     let contract2 = f
         .service
         .store
-        .read(&f.scope, |r| r.unwrap().execution_contract(run2))
+        .require(
+            &f.scope,
+            peer_store::matter::MatterQuery::execution_contract(run2),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(contract2["base_ref"], c_old);

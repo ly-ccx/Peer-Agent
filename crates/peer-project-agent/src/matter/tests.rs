@@ -313,12 +313,18 @@ fn verified_delivery_submits_only_the_governed_channel_b_candidate() {
     let id = opened["matterId"].as_str().unwrap();
     let session = opened["runId"].as_str().unwrap();
     let mut plan = supervisor.find_plan_by_session(scope, session).unwrap();
-    let doc = || service.store.read(scope, |r| r.unwrap().get(id)).unwrap();
-    let version = || current_versions(&doc());
-    assert!(matches!(
+    let doc = || {
         service
             .store
-            .read(scope, |tx| tx.unwrap().require_never_dispatched(id)),
+            .require(scope, peer_store::matter::MatterQuery::get(id))
+            .unwrap()
+    };
+    let version = || current_versions(&doc());
+    assert!(matches!(
+        service.store.require(
+            scope,
+            peer_store::matter::MatterQuery::require_never_dispatched(id)
+        ),
         Err(MatterStoreError::OperationConflict)
     ));
     let legacy = || {
@@ -627,9 +633,10 @@ fn legacy_session_is_claimed_explicitly_and_retains_one_owner() {
         "HISTORICAL_SESSION_READ_ONLY"
     );
     assert!(matches!(
-        service
-            .store
-            .read(scope, |tx| tx.unwrap().require_never_dispatched(id)),
+        service.store.require(
+            scope,
+            peer_store::matter::MatterQuery::require_never_dispatched(id)
+        ),
         Err(MatterStoreError::OperationConflict)
     ));
     let old_request=parse(json!({"status":"delivered","delivery":{"sessionId":"historic-run","followUpEpoch":2,"summary":"Attempt historical delivery"}})).unwrap();
@@ -1384,7 +1391,10 @@ fn frozen_result_projects_verification_failed_then_reverified_without_plan_write
     let read = || {
         service
             .store
-            .read(scope, |r| r.unwrap().run(failed_id, session, 0))
+            .require(
+                scope,
+                peer_store::matter::MatterQuery::run(failed_id, session, 0),
+            )
             .unwrap()
     };
     let before = read();
@@ -1513,7 +1523,10 @@ pub(crate) fn frozen_review(
             .unwrap(),
         ..Default::default()
     };
-    let doc = service.store.read(scope, |r| r.unwrap().get(id)).unwrap();
+    let doc = service
+        .store
+        .require(scope, peer_store::matter::MatterQuery::get(id))
+        .unwrap();
     let result=service.dispatch_run(host.supervisor(),&mut state,&Operation{scope,id:"original",actor:Actor::MainBot("input"),memory_refs:&[]},id,current_versions(&doc),parse(json!({"executionMode":"read_only_review","instruction":"Review baseline","reviewCommit":commit})).unwrap()).unwrap();
     let session = result.receipt["run"]["sessionId"].as_str().unwrap();
     (id.into(), session.into())

@@ -261,7 +261,10 @@ fn r07v2_s1_non_git_empty_and_over_4096_files_five_engines_in_place_zero_discove
             assert!(plan["deliveryBinding"]["worktreePath"].is_null());
 
             let contract_json = peer_store::matter::MatterStore::new(&home)
-                .read(scope, |r| r.unwrap().execution_contract(run_id))
+                .require(
+                    scope,
+                    peer_store::matter::MatterQuery::execution_contract(run_id),
+                )
                 .unwrap()
                 .unwrap();
             let contract: contract::ExecutionContract =
@@ -1374,7 +1377,10 @@ fn r07v2_s8_restricted_local_blocks_and_full_session_upgrade_and_legacy_non_git_
     assert_eq!(resumed["ok"], true);
     let resumed_run = resumed["runId"].as_str().unwrap();
     let resumed_contract_json = peer_store::matter::MatterStore::new(&home)
-        .read(scope, |r| r.unwrap().execution_contract(resumed_run))
+        .require(
+            scope,
+            peer_store::matter::MatterQuery::execution_contract(resumed_run),
+        )
         .unwrap()
         .unwrap();
     let resumed_contract: contract::ExecutionContract =

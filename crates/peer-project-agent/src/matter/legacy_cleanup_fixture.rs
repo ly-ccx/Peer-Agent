@@ -25,7 +25,7 @@ fn install_case(
     let mut doc = f
         .service
         .store
-        .read(&f.scope, |r| r.unwrap().get(matter))
+        .require(&f.scope, peer_store::matter::MatterQuery::get(matter))
         .unwrap();
     for key in [
         "activeRunId",

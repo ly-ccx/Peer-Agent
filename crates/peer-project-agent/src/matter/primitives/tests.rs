@@ -1243,16 +1243,17 @@ fn external_stub_is_quarantined_and_submission_waits_for_protocol_success() {
     let plan = host.supervisor().find_plan_by_session(scope, run).unwrap();
     let launch = service
         .store
-        .read(scope, |r| {
-            r.unwrap().preflight_worker(
+        .require(
+            scope,
+            peer_store::matter::MatterQuery::preflight_worker(
                 profile.registration_id.as_deref().unwrap(),
                 id,
                 plan["planId"].as_str().unwrap(),
                 run,
                 0,
                 1,
-            )
-        })
+            ),
+        )
         .unwrap();
     let token = admit_external_run(
         home.path(),

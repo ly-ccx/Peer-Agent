@@ -355,16 +355,17 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             let bot = profile.registration_id.as_deref().unwrap();
             let proof = service
                 .store
-                .read(scope, |r| {
-                    r.unwrap().preflight_worker(
+                .require(
+                    scope,
+                    peer_store::matter::MatterQuery::preflight_worker(
                         bot,
                         matter,
                         plan["planId"].as_str().unwrap(),
                         session,
                         0,
                         1,
-                    )
-                })
+                    ),
+                )
                 .unwrap();
             let barrier = std::sync::Barrier::new(2);
             let now = chrono::Utc::now().timestamp_millis();

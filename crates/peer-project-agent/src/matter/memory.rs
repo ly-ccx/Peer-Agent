@@ -365,7 +365,7 @@ mod request_read_tests {
         let home = tempfile::tempdir().unwrap();
         MatterService::fixture(home.path(), "empty");
         let mut service = MatterService::fixture(home.path(), "protected");
-        let governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
+        let _governance = crate::memory::migration::open_memory_governance(home.path()).unwrap();
         let scope = "protected";
         let reference = MemoryRef {
             scope_key: MemoryScopeKey::project(scope).unwrap(),
@@ -388,18 +388,27 @@ mod request_read_tests {
         service.begin_page_read().unwrap();
         assert!(service.page_dossiers("empty", None).unwrap().is_empty());
         assert_eq!(service.page_dossiers(scope, None).unwrap().len(), 1);
-        let read = service.read(scope, |view| {
-            let private = view.unwrap().list(MatterGroup::Active, None, 10)?;
-            governance
-                .revoke(
-                    &reference,
-                    peer_protocol::memory::MemoryErrorCode::Revoked,
-                    "mid-read",
-                    &|| false,
-                )
-                .unwrap();
-            Ok(private)
-        });
+        fn revoke_before_second_check(home: &Path, refs: &[MemoryRef]) -> Result<()> {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static CHECKS: AtomicUsize = AtomicUsize::new(0);
+            if CHECKS.fetch_add(1, Ordering::SeqCst) == 1 {
+                let governance = crate::memory::migration::open_memory_governance(home).unwrap();
+                governance
+                    .revoke(
+                        &refs[0],
+                        peer_protocol::memory::MemoryErrorCode::Revoked,
+                        "mid-read",
+                        &|| false,
+                    )
+                    .unwrap();
+            }
+            MatterService::check_memory(home, refs)
+        }
+        let read = service.store.query_with_memory(
+            scope,
+            peer_store::matter::MatterQuery::first_page(MatterGroup::Active, 10),
+            revoke_before_second_check,
+        );
         assert!(matches!(
             read,
             Err(MatterError::Rejected("MEMORY_REFERENCE_UNAVAILABLE"))

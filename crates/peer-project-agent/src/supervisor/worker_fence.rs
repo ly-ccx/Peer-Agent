@@ -846,7 +846,7 @@ fn transition_worker_tolerates_unregistered_epoch_for_terminal_and_active_matter
         let store = super::checkpoint::worker_store(&sup.data_home);
         service.cancel_supervised(sup,&f.scope,true,&json!({"matterId":matter_id,"operationId":"close","reason":"terminal fixture","scope":"matter"})).unwrap();
         let doc_before = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap();
 
         let key = WorkerKey {
@@ -872,7 +872,10 @@ fn transition_worker_tolerates_unregistered_epoch_for_terminal_and_active_matter
         assert_eq!(abandoned.version, 3);
 
         let persisted = store
-            .read(&f.scope, |r| r.unwrap().worker_fence(&key))
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::worker_fence(&key),
+            )
             .unwrap()
             .expect("fence must be persisted");
         assert_eq!(persisted.disposition, "abandoned");
@@ -880,7 +883,7 @@ fn transition_worker_tolerates_unregistered_epoch_for_terminal_and_active_matter
         assert_eq!(persisted.version, 3);
 
         let doc_after = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap();
         assert_eq!(
             doc_after, doc_before,
@@ -919,7 +922,7 @@ fn transition_worker_tolerates_unregistered_epoch_for_terminal_and_active_matter
             .unwrap();
         assert!(stopping.fenced);
         let mid_doc = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap();
         assert_eq!(
             mid_doc["activeRunId"], session,
@@ -932,7 +935,7 @@ fn transition_worker_tolerates_unregistered_epoch_for_terminal_and_active_matter
         assert!(!reaped.fenced);
         assert_eq!(reaped.disposition, "stopped");
         let final_doc = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap();
         assert_eq!(
             final_doc, mid_doc,
@@ -965,7 +968,7 @@ fn stop_worker_handles_orphaned_unregistered_queued_and_stopping_attempt_without
         let store = super::checkpoint::worker_store(&sup.data_home);
         service.cancel_supervised(sup,&f.scope,true,&json!({"matterId":matter_id,"operationId":"close","reason":"terminal fixture","scope":"matter"})).unwrap();
         let doc_before = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap();
 
         let mut plan = sup.find_plan_by_session(&f.scope, &session).unwrap();
@@ -1000,11 +1003,14 @@ fn stop_worker_handles_orphaned_unregistered_queued_and_stopping_attempt_without
         assert_eq!(frozen["delegationOrigin"]["followUpEpoch"], 0);
         assert!(
             store
-                .read(&f.scope, |r| r.unwrap().run(&matter_id, &session, 1))
+                .require(
+                    &f.scope,
+                    peer_store::matter::MatterQuery::run(&matter_id, &session, 1)
+                )
                 .is_err()
         );
         let doc_after = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap();
         assert_eq!(
             doc_after, doc_before,
@@ -1079,7 +1085,10 @@ fn registered_run_exit_proof_reconciles_without_git_and_cancel_is_independent() 
         sup.recover_worker_fences(ws);
         assert!(
             store
-                .read(ws, |r| r.unwrap().has_unreconciled_fence(&matter))
+                .require(
+                    ws,
+                    peer_store::matter::MatterQuery::has_unreconciled_fence(&matter)
+                )
                 .unwrap()
         );
         let reply=svc.cancel_supervised(sup,ws,true,&json!({"operationId":format!("cancel-{op}"),"scope":"matter","matterId":matter,"reason":"cancel","cleanupWorktree":true})).unwrap();
@@ -1107,12 +1116,15 @@ fn registered_run_exit_proof_reconciles_without_git_and_cancel_is_independent() 
             .unwrap();
         sup.recover_worker_fences(ws);
         let fence = store
-            .read(ws, |r| r.unwrap().worker_fence(&k))
+            .require(ws, peer_store::matter::MatterQuery::worker_fence(&k))
             .unwrap()
             .unwrap();
         assert!(!fence.fenced, "{fence:?}");
         let run = store
-            .read(ws, |r| r.unwrap().run(&matter, &session, 0))
+            .require(
+                ws,
+                peer_store::matter::MatterQuery::run(&matter, &session, 0),
+            )
             .unwrap();
         assert_eq!(run["state"], "settled");
         assert_eq!(run["hostStatus"], "cancelled");

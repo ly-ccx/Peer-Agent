@@ -757,11 +757,14 @@ mod tests {
         );
         assert_eq!(
             s.store
-                .read("ws", |tx| tx.unwrap().cited_gate_reply(
-                    &id,
-                    gate["gateId"].as_str().unwrap(),
-                    result["activityId"].as_str().unwrap()
-                ))
+                .require(
+                    "ws",
+                    peer_store::matter::MatterQuery::cited_gate_reply(
+                        &id,
+                        gate["gateId"].as_str().unwrap(),
+                        result["activityId"].as_str().unwrap()
+                    )
+                )
                 .unwrap()
                 .as_deref(),
             Some("主人在对话中回复：#1 选中文")

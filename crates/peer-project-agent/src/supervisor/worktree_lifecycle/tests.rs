@@ -2090,7 +2090,7 @@ fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or
         let supervisor = f.host.supervisor();
         let store = peer_store::matter::MatterStore::new(&supervisor.data_home);
         let revision_before = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap()["revision"]
             .as_u64()
             .unwrap();
@@ -2159,7 +2159,7 @@ fn handoff_resolve_conflict_rejected_on_terminal_matter_without_mutating_plan_or
         assert!(after_reject["handoffRepair"].is_null());
         assert!(after_reject["handoffOperations"]["reject-terminal-repair"].is_null());
         let revision_after = store
-            .read(&f.scope, |r| r.unwrap().get(&matter_id))
+            .require(&f.scope, peer_store::matter::MatterQuery::get(&matter_id))
             .unwrap()["revision"]
             .as_u64()
             .unwrap();
@@ -2231,27 +2231,36 @@ fn handoff_resolve_conflict_on_settled_matter_atomically_promotes_once() {
     assert_eq!(prior_snapshot, frozen());
     let matter_service = crate::matter::MatterService::new(&supervisor.data_home);
     assert!(matter_service.execution_admitted(&f.scope, &updated));
-    store
-        .read(&f.scope, |r| -> peer_store::matter::MatterStoreResult<()> {
-            let r = r.unwrap();
-            let prior = r.run(&matter_id, &summary.session_id, 0)?;
-            assert_eq!(
-                prior["state"], "settled",
-                "prior epoch must be settled: {prior}"
-            );
-            assert!(prior["endedAt"].is_string());
-            let next = r.run(&matter_id, &summary.session_id, 1)?;
-            assert_eq!(next["state"], "queued", "{next}");
-            assert_eq!(next["executionMode"], "write", "{next}");
-            assert_eq!(next["briefRevision"], 1, "{next}");
-            assert_eq!(next["git"]["isolation"], "worktree", "{next}");
-            let doc = r.get(&matter_id)?;
-            assert_ne!(next["runId"], summary.session_id);
-            assert_eq!(doc["activeRunId"], next["runId"]);
-            assert_eq!(doc["status"], "in_progress");
-            Ok(())
-        })
-        .unwrap();
+    {
+        let ((prior, next), doc) = store
+            .require(
+                &f.scope,
+                peer_store::matter::MatterQuery::run(&matter_id, &summary.session_id, 0)
+                    .and(peer_store::matter::MatterQuery::run(
+                        &matter_id,
+                        &summary.session_id,
+                        1,
+                    ))
+                    .and(peer_store::matter::MatterQuery::get(&matter_id)),
+            )
+            .unwrap();
+
+        assert_eq!(
+            prior["state"], "settled",
+            "prior epoch must be settled: {prior}"
+        );
+        assert!(prior["endedAt"].is_string());
+
+        assert_eq!(next["state"], "queued", "{next}");
+        assert_eq!(next["executionMode"], "write", "{next}");
+        assert_eq!(next["briefRevision"], 1, "{next}");
+        assert_eq!(next["git"]["isolation"], "worktree", "{next}");
+
+        assert_ne!(next["runId"], summary.session_id);
+        assert_eq!(doc["activeRunId"], next["runId"]);
+        assert_eq!(doc["status"], "in_progress");
+    }
+
     // Acquiring the worker run lease for epoch 1 succeeds because epoch 0's lease was released.
     store
         .acquire_worker_run_lease(
