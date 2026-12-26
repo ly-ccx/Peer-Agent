@@ -125,6 +125,7 @@ pub fn virtualized_message_list(
     let row_callbacks = wrapped_callbacks;
 
     let state = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let viewport = use_context::<super::scrubber::viewport::Viewport>();
     let virtual_feed = list(
         move || messages.with(crate::state::History::len),
         move |at: Position| {
@@ -231,6 +232,9 @@ pub fn virtualized_message_list(
                 (msg_opt, is_hl, placeholder, live_width)
             });
             view()
+                .when_some(viewport, move |v, tracker| {
+                    v.element_ref(&tracker.track(at))
+                })
                 .w_full()
                 .items_center()
                 .pl(px(20.0))

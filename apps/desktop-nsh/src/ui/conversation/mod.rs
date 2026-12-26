@@ -99,6 +99,8 @@ pub fn bot_conversation_view(
     let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let editor = element_ref();
     let messages_sig = signal(thread.display_rows());
+    let conversation = signal(thread.logical_conversation_id.clone());
+    provide_context(scrubber::ConversationScope(conversation));
     let has_older_sig = signal(thread.has_older);
     let placeholder_sig = signal(
         thread
@@ -220,6 +222,9 @@ pub fn bot_conversation_view(
             conv_sig.with(|opt| {
                 if let Some(t) = opt {
                     batch(|| {
+                        if conversation.with_untracked(|id| id != &t.logical_conversation_id) {
+                            conversation.set(t.logical_conversation_id.clone());
+                        }
                         let display = t.display_rows();
                         if messages_sig.with_untracked(|rows| rows != &display) {
                             messages_sig.set(display);
@@ -382,6 +387,7 @@ pub fn bot_conversation_view(
         && !thread.has_older;
     let dock_height = signal(140_f32);
     provide_context(message_list::DockHeight(dock_height));
+    scrubber::viewport::Viewport::install(list_ref);
     let bottom_dock = super::composer::dock_frame()
         .when(!empty, |v| v.absolute().bottom(px(0.)))
         .pt(px(if empty {

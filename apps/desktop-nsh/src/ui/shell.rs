@@ -1770,8 +1770,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     capabilities_open.set(false);
                 } else if bot_drawer_open.get_untracked() {
                     bot_drawer_open.set(false);
-                } else if scrubber_lens.open.get_untracked() {
-                    scrubber_lens.open.set(false);
+                } else if scrubber_lens.active() {
+                    scrubber_lens.dismiss();
                 } else if notice_bus.current().with_untracked(Option::is_some) {
                     notice_bus.clear();
                 } else if wide.get_untracked() {
@@ -1782,11 +1782,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             }
         })
         .on_mouse_up(move |_: &nsh_core::MouseEvent| {
-            if scrubber_lens.inside_press.get_untracked() {
-                scrubber_lens.inside_press.set(false);
-            } else if scrubber_lens.open.get_untracked() {
-                scrubber_lens.open.set(false);
-            }
+            scrubber_lens.mouse_up();
         })
         // Lifetime-persistent steady-state three-pane shell: once `boot.ready` flips
         // true, the outer three-pane skeleton, left roster glass column, center paper
