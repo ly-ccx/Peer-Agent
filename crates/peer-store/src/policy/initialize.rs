@@ -1,4 +1,4 @@
-use super::{PolicyStore, append_policy, current_optional, finish_write};
+use super::{PolicyStore, append_policy, current_optional, finish_policy_write};
 use crate::{StoreError, valid_id};
 use peer_protocol::{BotAccessPolicy, LocalAccessLevel};
 use rusqlite::{OptionalExtension, TransactionBehavior};
@@ -282,7 +282,7 @@ impl PolicyStore {
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        finish_write(&connection);
+        finish_policy_write(&connection);
         source.check_current()?;
         let _ = super::vault_store::migrate_vault_if_legacy_present(&self.home);
         Ok(result)
@@ -334,7 +334,7 @@ impl PolicyStore {
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        finish_write(&connection);
+        finish_policy_write(&connection);
         source.check_current()?;
         profile.check()?;
         Ok(policy)

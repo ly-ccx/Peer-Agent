@@ -312,7 +312,7 @@ impl PolicyStore {
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        finish_write(&connection);
+        finish_policy_write(&connection);
         if changed {
             crate::authority_events::policy_committed(&self.home, workspace_id);
         }
@@ -345,12 +345,21 @@ fn append_policy(
 
 /// Only after a confirmed commit. Restoring checkpoint-on-close is connection
 /// housekeeping. Its failure cannot undo the commit or suppress invalidation.
-fn finish_write(connection: &Connection) {
-    let result = connection.set_db_config(
+fn restore_checkpoint(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         false,
-    );
-    if let Err(error) = result {
+    )
+}
+
+// Vault has separate receipt semantics. Preserve its existing error channel.
+fn finish_write(connection: &Connection) -> Result<(), StoreError> {
+    restore_checkpoint(connection).map_err(|_| StoreError::PolicyUnavailable)?;
+    Ok(())
+}
+
+fn finish_policy_write(connection: &Connection) {
+    if let Err(error) = restore_checkpoint(connection) {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),
