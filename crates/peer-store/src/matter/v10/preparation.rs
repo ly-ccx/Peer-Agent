@@ -515,23 +515,25 @@ const WORKER_KEYS:&str="WHERE p.scope=?1 AND m.owner_bot_id=(SELECT bot FROM cal
 impl crate::matter::MatterStore {
     // Keep the same head and registration predicates as WORKER_INVENTORY.
     // The two-column wake lookup never touches checkpoint or document bodies.
-    fn worker_keys<T: Default>(
+    fn worker_keys<T: Default + Send + 'static>(
         &self,
         scope: &str,
-        query: impl FnOnce(&rusqlite::Connection) -> Stored<T>,
+        query: impl FnOnce(&rusqlite::Connection, &str) -> Stored<T> + Send + 'static,
     ) -> Stored<T> {
         if self.registration.is_none() {
             return Err(E::Invalid);
         }
-        self.read(scope, |read| match read {
-            Some(r) => query(r.db),
-            None => Ok(T::default()),
-        })
+        Ok(self
+            .query(
+                scope,
+                crate::matter::MatterQuery::new(move |r| query(r.db, r.scope)),
+            )?
+            .unwrap_or_default())
     }
 
     /// Current registered heads only. No compatibility document, contract or tool payload.
     pub fn has_queued_worker(&self, scope: &str) -> Stored<bool> {
-        self.worker_keys(scope,|db|Ok(db.query_row("SELECT EXISTS(
+        self.worker_keys(scope,move |db,scope|Ok(db.query_row("SELECT EXISTS(
             SELECT 1 FROM matter_runs r JOIN worker_plan_heads h USING(run_id)
             JOIN worker_checkpoints c USING(run_id) JOIN matters m USING(scope,matter_id)
             JOIN dispatch_preparations p ON p.run_id=r.run_id
@@ -542,7 +544,7 @@ impl crate::matter::MatterStore {
     }
 
     pub fn worker_presence(&self, scope: &str) -> Stored<Vec<WorkerPresence>> {
-        self.worker_keys(scope,|db|{
+        self.worker_keys(scope,move |db,scope|{
             let mut q=db.prepare(&format!("SELECT p.session_id,p.epoch,p.matter_id,coalesce(c.plan_id,p.plan_id),p.state,
                 r.state,t.execution_outcome,c.progress_json->>'phase',c.progress_json->>'$.runner.status',
                 coalesce(c.progress_json->>'$.runner.blockedReason',p.diagnostic_json->>'reasonCode'),
@@ -568,7 +570,7 @@ impl crate::matter::MatterStore {
     }
 
     pub fn workspace_workers(&self, scope: &str) -> Stored<Vec<Value>> {
-        self.worker_keys(scope, |db| {
+        self.worker_keys(scope, move |db, scope| {
             let mut stmt = db.prepare(&format!(
                 "{WORKER_INVENTORY} AND p.scope=?2 AND m.owner_bot_id=(SELECT bot FROM caller)"
             ))?;
@@ -610,7 +612,7 @@ impl crate::matter::MatterStore {
     }
 
     pub fn worker_targets(&self, scope: &str) -> Stored<std::collections::HashMap<String, String>> {
-        self.worker_keys(scope, |db|{
+        self.worker_keys(scope,move |db,scope|{
             let mut stmt=db.prepare(&format!("SELECT p.session_id,p.matter_id FROM dispatch_preparations p JOIN matters m USING(scope,matter_id) {WORKER_KEYS}"))?;
             Ok(stmt.query_map(params![scope],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
         })
@@ -620,7 +622,7 @@ impl crate::matter::MatterStore {
         &self,
         scope: &str,
     ) -> Stored<std::collections::HashMap<String, (String, String)>> {
-        self.worker_keys(scope, |db|{
+        self.worker_keys(scope,move |db,scope|{
             let mut stmt=db.prepare(&format!("SELECT p.operation_id,p.matter_id,coalesce(c.plan_id,p.plan_id) FROM dispatch_preparations p JOIN matters m USING(scope,matter_id) LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id {WORKER_KEYS}"))?;
             Ok(stmt.query_map(params![scope],|r|Ok((r.get(0)?,(r.get(1)?,r.get(2)?))))?.collect::<rusqlite::Result<_>>()?)
         })
@@ -633,7 +635,10 @@ impl crate::matter::MatterStore {
         input: &str,
         previous: &str,
     ) -> Stored<Option<String>> {
-        self.worker_keys(scope,|db|{
+        let input = input.to_owned();
+        let previous = previous.to_owned();
+        let matter = matter.to_owned();
+        self.worker_keys(scope,move |db,scope|{
             let sql=format!("SELECT coalesce(c.plan_id,p.plan_id) FROM dispatch_preparations p JOIN matters m USING(scope,matter_id)
             LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id {WORKER_KEYS}
             AND p.matter_id=?2 AND p.session_id<>?3 AND coalesce(c.resume_json,p.selection_json)->>'inputId'=?4 LIMIT 1");
@@ -642,7 +647,8 @@ impl crate::matter::MatterStore {
     }
 
     pub fn worker_session_plans(&self, scope: &str, session: &str) -> Stored<Vec<String>> {
-        self.worker_keys(scope, |db|{
+        let session = session.to_owned();
+        self.worker_keys(scope,move |db,scope|{
             let mut stmt=db.prepare(&format!("SELECT coalesce(c.plan_id,p.plan_id) FROM dispatch_preparations p JOIN matters m USING(scope,matter_id) LEFT JOIN worker_checkpoints c ON c.run_id=p.run_id {WORKER_KEYS} AND p.session_id=?2 ORDER BY p.epoch DESC,p.attempt_no DESC"))?;
             Ok(stmt.query_map(params![scope,session],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?)
         })

@@ -25,7 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod directory;
 pub use directory::{DirectoryEntry, DirectoryReader};
 mod readers;
-pub(super) use readers::RoPool;
+pub(in crate::matter) use readers::RoPool;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},

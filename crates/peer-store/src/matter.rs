@@ -17,10 +17,13 @@ mod artifact;
 mod collaboration;
 mod erasure;
 mod execution;
+mod query;
 pub use artifact::{MatterArtifact, matter_directory_identity, read_matter_artifact};
 pub use collaboration::{
     LeaseBeatStatus, MatterArtifactRecord, MatterEventDraft, MatterEventRow, MatterRunLease,
 };
+use query::ReadRequest;
+pub use query::{MatterQuery, MemoryObservation};
 
 #[derive(Default)]
 pub struct MatterListBatchEntry {
@@ -133,11 +136,6 @@ impl std::ops::DerefMut for LegacyConnection {
 }
 
 type DatabaseIdentity = (u64, u64);
-struct ReadRequest {
-    identity: Option<DatabaseIdentity>,
-    connection: Option<std::sync::Mutex<v10::MatterKernelV10>>,
-}
-
 fn database_identity(path: &Path) -> MatterStoreResult<Option<DatabaseIdentity>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {
@@ -235,21 +233,6 @@ impl MatterStore {
     pub fn with_revision_hook(mut self, hook: RevisionHook) -> Self {
         self.hook = Some(hook);
         self
-    }
-
-    /// Opt in on a service owned by one page-list request. No read transaction
-    /// remains active between scopes. Missing databases retain lazy discovery.
-    pub fn begin_read_request(&mut self) -> MatterStoreResult<()> {
-        let before = database_identity(&self.path)?;
-        let db = before.map(|_| self.kernel()).transpose()?;
-        if database_identity(&self.path)? != before {
-            return Err(MatterStoreError::Unavailable);
-        }
-        self.read_request = Some(ReadRequest {
-            identity: before,
-            connection: db.map(std::sync::Mutex::new),
-        });
-        Ok(())
     }
 
     fn admitted_path(&self) -> MatterStoreResult<PathBuf> {
@@ -363,32 +346,15 @@ impl MatterStore {
         scope: &str,
         query: impl FnOnce(Option<&MatterRead<'_>>) -> Result<T, E>,
     ) -> Result<T, E> {
-        if let Some(request) = &self.read_request {
-            let check_file = || {
-                if database_identity(&self.path)? != request.identity {
-                    return Err(MatterStoreError::Unavailable);
-                }
-                if request.identity.is_some() {
-                    self.admitted_path()?;
-                }
-                Ok(())
-            };
-            check_file()?;
-            let value = if let Some(connection) = &request.connection {
-                let mut conn = connection
-                    .try_lock()
-                    .map_err(|_| MatterStoreError::Unavailable)?;
-                self.read_kernel(&mut conn, scope, query)?
-            } else {
-                query(None)?
-            };
-            check_file()?;
-            return Ok(value);
-        }
-        if database_identity(&self.path)?.is_none() {
-            return query(None);
-        }
-        self.read_ro_pool(scope, query)
+        let request = self.read_source()?;
+        let _limit = crate::ReadDeadline::enter(request.deadline);
+        let value = if request.pool.is_some() {
+            self.read_ro_pool(scope, query)?
+        } else {
+            query(None)?
+        };
+        request.check(self)?;
+        Ok(value)
     }
 
     /// Use SQLite's cross-process writer lock for sequence allocation, CAS,

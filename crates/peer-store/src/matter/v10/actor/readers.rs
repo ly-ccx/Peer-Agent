@@ -56,7 +56,7 @@ struct Reader {
     compat: bool,
 }
 
-pub(in crate::matter::v10) struct RoPool {
+pub(in crate::matter) struct RoPool {
     pub(super) path: PathBuf,
     pub(super) source: Source,
     slots: Arc<Pool<Reader>>,
@@ -67,7 +67,7 @@ type Pools = HashMap<(u64, u64), Weak<RoPool>>;
 static POOLS: LazyLock<Mutex<Pools>> = LazyLock::new(Default::default);
 
 impl RoPool {
-    pub(in crate::matter::v10) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
+    pub(in crate::matter) fn existing(home: &Path) -> Result<Arc<Self>, ActorError> {
         let path = home.join(super::super::super::MATTER_DATABASE);
         let source = Source::capture(&path)?;
         let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
@@ -112,7 +112,7 @@ impl RoPool {
         Ok(())
     }
 
-    pub(super) fn verify(&self) -> Result<(), ActorError> {
+    pub(in crate::matter) fn verify(&self) -> Result<(), ActorError> {
         self.verify_source()?;
         self.slots.check().map_err(unavailable)
     }
@@ -225,6 +225,32 @@ impl From<ActorError> for Error {
 }
 
 impl RoPool {
+    // Bind the temporary caller inside the same read transaction and always
+    // roll it back. A failed cleanup quarantines the physical connection.
+    pub(in crate::matter) fn scoped<T: Send + 'static>(
+        self: &Arc<Self>,
+        deadline: Instant,
+        bot: Option<String>,
+        query: impl FnOnce(&Connection) -> T + Send + 'static,
+    ) -> Result<T, ActorError> {
+        let wait = deadline.min(Instant::now() + Duration::from_millis(50));
+        self.run_with(deadline, wait, true, move |kernel| {
+            let tx = kernel
+                .db
+                .unchecked_transaction()
+                .map_err(ActorError::from_sql)?;
+            super::super::version(&tx).map_err(ActorError::from_kernel)?;
+            if let Some(id) = bot {
+                tx.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
+                    .and_then(|mut s| s.execute([id]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            let value = query(&tx);
+            tx.rollback().map_err(ActorError::from_sql)?;
+            Ok(value)
+        })
+    }
+
     pub(super) fn compat<T>(
         &self,
         bot: Option<&str>,

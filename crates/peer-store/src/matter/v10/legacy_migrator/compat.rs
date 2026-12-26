@@ -267,6 +267,7 @@ impl MatterStore {
         let actor_res = super::actor::read_compat_existing(home, bot.as_deref(), |conn| {
             let res: std::result::Result<T, X> = (|| {
                 let tx = conn.unchecked_transaction().map_err(E::from)?;
+                super::version(&tx).map_err(local)?;
                 erasure::check_pending(&tx)?;
                 query(Some(&MatterRead {
                     scope,
@@ -287,33 +288,6 @@ impl MatterStore {
             .into());
         }
         out.ok_or(E::Unavailable)?
-    }
-    pub(in crate::matter) fn read_kernel<T, X: From<E>>(
-        &self,
-        k: &mut MatterKernelV10,
-        scope: &str,
-        query: impl FnOnce(Option<&MatterRead<'_>>) -> std::result::Result<T, X>,
-    ) -> std::result::Result<T, X> {
-        let bot = match self.registration {
-            Some(lookup) => match lookup(self.home()?, scope) {
-                Some(id) => Some(id),
-                None => {
-                    let tx = k.db.transaction().map_err(E::from)?;
-                    erasure::check_pending(&tx)?;
-                    drop(tx);
-                    return query(None);
-                }
-            },
-            None => None,
-        };
-        k.admit(bot.as_deref())?;
-        let tx = k.db.transaction().map_err(E::from)?;
-        erasure::check_pending(&tx)?;
-        query(Some(&MatterRead {
-            scope,
-            version: 10,
-            db: &tx,
-        }))
     }
 }
 impl MatterKernelV10 {

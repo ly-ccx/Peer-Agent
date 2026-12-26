@@ -468,10 +468,7 @@ impl PolicyStore {
             .filter(|s| !s.is_empty())
             .ok_or(StoreError::OutOfScope)?;
         let l = crate::matter::MatterStore::new(&self.home)
-            .read(w, |r| {
-                r.ok_or(crate::matter::MatterStoreError::NotFound)?
-                    .registered_logical(bot)
-            })
+            .require(w, crate::matter::MatterQuery::registered_logical(bot))
             .map_err(|_| StoreError::OutOfScope)?;
         let registry = root.join("registry.json");
         let id = files::identity(&registry)?.ok_or(StoreError::NotFound)?;

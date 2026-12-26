@@ -1,6 +1,8 @@
 //! Matter collaboration events, artifact pointers, and run leases (schema v3).
 
-use super::{MatterRead, MatterStore, MatterStoreError, MatterStoreResult, MatterWrite};
+use super::{
+    MatterQuery, MatterRead, MatterStore, MatterStoreError, MatterStoreResult, MatterWrite,
+};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -211,10 +213,11 @@ impl MatterStore {
         after_seq: i64,
         limit: u32,
     ) -> MatterStoreResult<Vec<MatterEventRow>> {
-        self.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .list_matter_events(matter_id, after_seq, limit)
-        })
+        let matter_id = matter_id.to_owned();
+        self.require(
+            scope,
+            MatterQuery::new(move |r| r.list_matter_events(&matter_id, after_seq, limit)),
+        )
     }
 
     pub fn register_matter_artifact(
@@ -230,17 +233,19 @@ impl MatterStore {
         scope: &str,
         matter_id: &str,
     ) -> MatterStoreResult<Vec<MatterArtifactRecord>> {
-        self.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .latest_matter_artifacts(matter_id)
-        })
+        let matter_id = matter_id.to_owned();
+        self.require(
+            scope,
+            MatterQuery::new(move |r| r.latest_matter_artifacts(&matter_id)),
+        )
     }
 
     pub fn latest_matter_event_seq(&self, scope: &str, matter_id: &str) -> MatterStoreResult<i64> {
-        self.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .latest_matter_event_seq(matter_id)
-        })
+        let matter_id = matter_id.to_owned();
+        self.require(
+            scope,
+            MatterQuery::new(move |r| r.latest_matter_event_seq(&matter_id)),
+        )
     }
 
     pub fn has_matter_submission(
@@ -249,10 +254,12 @@ impl MatterStore {
         matter_id: &str,
         run_id: &str,
     ) -> MatterStoreResult<bool> {
-        self.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .has_matter_submission(matter_id, run_id)
-        })
+        let matter_id = matter_id.to_owned();
+        let run_id = run_id.to_owned();
+        self.require(
+            scope,
+            MatterQuery::new(move |r| r.has_matter_submission(&matter_id, &run_id)),
+        )
     }
 
     pub fn max_artifact_version(
@@ -262,10 +269,13 @@ impl MatterStore {
         kind: &str,
         run_id: &str,
     ) -> MatterStoreResult<i64> {
-        self.read(scope, |read| {
-            read.ok_or(MatterStoreError::NotFound)?
-                .max_artifact_version(matter_id, kind, run_id)
-        })
+        let matter_id = matter_id.to_owned();
+        let kind = kind.to_owned();
+        let run_id = run_id.to_owned();
+        self.require(
+            scope,
+            MatterQuery::new(move |r| r.max_artifact_version(&matter_id, &kind, &run_id)),
+        )
     }
 
     pub fn acquire_run_lease(
@@ -512,11 +522,10 @@ impl MatterStore {
 
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn reclaim_expired_run_leases(&self, now_ms: i64) -> MatterStoreResult<u64> {
-        let scopes=self.read("",|read|->MatterStoreResult<Vec<String>>{
-            let Some(r)=read else{return Ok(Vec::new())};
+        let scopes=self.query("",MatterQuery::new(move|r|->MatterStoreResult<Vec<String>>{
             let mut query=r.db.prepare("SELECT DISTINCT m.scope FROM matter_run_leases l JOIN matters m USING(matter_id) WHERE l.state='active' AND l.heartbeat_at_ms+l.ttl_ms<=?")?;
             Ok(query.query_map([now_ms],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
+        }))?.unwrap_or_default();
         let mut expired = 0;
         for workspace in scopes {
             expired += self.write(&workspace, |tx| -> MatterStoreResult<usize> {

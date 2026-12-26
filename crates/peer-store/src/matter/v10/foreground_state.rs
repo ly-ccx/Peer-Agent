@@ -721,7 +721,7 @@ pub struct SettledForegroundProcess {
 /// Presence observes the last terminal record for the registered Bot. Never
 /// expose a private turn body, and never reuse stale success after a failure.
 pub type BotTurnPresence = (bool, bool, Option<(String, i64)>);
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct TurnPresenceMemo {
     verified: Option<(String, String, String, String, String, bool)>,
 }
@@ -733,20 +733,42 @@ impl crate::matter::MatterStore {
         memo: &mut TurnPresenceMemo,
     ) -> crate::matter::MatterStoreResult<(crate::matter::MatterPresenceFacts, BotTurnPresence)>
     {
+        let deadline = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
+        let _guard = crate::ReadDeadline::enter(deadline);
         let stamp = self.observation_stamp();
-        let result = self.read(scope, |read| {
-            let Some(read) = read else {
-                return Ok(Default::default());
-            };
-            let turn = bot
-                .and_then(|b| read.cached_turn_presence(b, memo, stamp.as_deref()).ok())
-                .unwrap_or_default();
-            Ok((read.presence_facts()?, turn))
-        });
-        if result.is_err() || stamp != self.observation_stamp() {
-            memo.verified = None;
+        let prior = stamp.clone();
+        let mut next = memo.clone();
+        let bot = bot.map(str::to_owned);
+        let result = self.query(
+            scope,
+            crate::matter::MatterQuery::new(move |read| {
+                let turn = match bot.as_deref() {
+                    None => Default::default(),
+                    Some(bot) => {
+                        match read.cached_turn_presence(bot, &mut next, prior.as_deref()) {
+                            Ok(turn) => turn,
+                            // A corrupt completion is not a successful terminal event.
+                            Err(Error::DigestConflict) => Default::default(),
+                            Err(e) if e.is_busy() => {
+                                return Err(crate::matter::MatterStoreError::Busy);
+                            }
+                            Err(_) => return Err(crate::matter::MatterStoreError::Unavailable),
+                        }
+                    }
+                };
+                Ok(((read.presence_facts()?, turn), next))
+            }),
+        );
+        memo.verified = None;
+        let (facts, next) = result?.unwrap_or_default();
+        let current = self.observation_stamp();
+        if crate::ReadDeadline::expired() {
+            return Err(crate::matter::MatterStoreError::Busy);
         }
-        result
+        if stamp == current {
+            *memo = next;
+        }
+        Ok(facts)
     }
 }
 impl super::super::MatterRead<'_> {
