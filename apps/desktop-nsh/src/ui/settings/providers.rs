@@ -685,7 +685,7 @@ pub fn providers_settings_view(
             })
             ;
 
-        let summary_grid = view()
+        view()
             .w_full()
             .flex_row()
             .items_stretch()
@@ -716,9 +716,7 @@ pub fn providers_settings_view(
                 if zh { "月度预算上限" } else { "Monthly budget" },
                 budget_value,
                 budget_sub,
-            ));
-
-        summary_grid
+            ))
         });
         let overview=view().w_full().flex_col().gap(px(18.)).child(header).child(summary);
 
