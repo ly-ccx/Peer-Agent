@@ -1786,7 +1786,15 @@ async fn check_backfill_event(home: &std::path::Path) {
     let mut events = rpc.subscribe_events();
     let before = rpc.llm_providers_groups().await.unwrap();
     assert_eq!(before[0].supports_reasoning, None);
-    b.update_snapshot(|s| s.providers = crate::rpc::decode_providers_list(&before));
+    // Exercise the same connected reader fence as the settings worker.
+    let peer_core_rpc::ConnectionState::Connected { generation, .. } = rpc.state() else {
+        panic!("backfill requires a connected Core")
+    };
+    b.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = generation;
+        s.providers = crate::rpc::decode_providers_list(&before);
+    });
     // Control the instant of the real Core backfill. No timer or online directory
     // determines which side of the metadata transition this assertion sees.
     let receipt = rpc
