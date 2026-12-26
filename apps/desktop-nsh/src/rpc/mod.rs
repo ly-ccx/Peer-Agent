@@ -176,6 +176,9 @@ impl PeerRpcClient {
     }
 
     /// Current connection lifecycle state (including reconnect `generation`).
+    pub fn instance(&self) -> u64 {
+        self.inner.instance()
+    }
     pub fn state(&self) -> ConnectionState {
         self.inner.state()
     }
@@ -217,49 +220,6 @@ impl PeerRpcClient {
     ) -> Result<peer_contract::responses::UserSettings, LocalCoreError> {
         self.call::<peer_contract::registry::SettingsGet>(&peer_contract::wire::Empty {})
             .await
-    }
-
-    /// Persists the selected Frost v2 appearance mode (`settings.update`).
-    pub async fn update_appearance_mode(
-        &self,
-        mode: SettingsAppearanceMode,
-    ) -> Result<SettingsSnapshot, LocalCoreError> {
-        let appearance = self.appearance_patch(mode, None).await?;
-        let raw = self
-            .update_settings_patch(json!({ "appearance": appearance }))
-            .await?;
-        Ok(SettingsSnapshot::from(raw))
-    }
-    // Core merges only top-level keys. Preserve other clients' appearance preferences.
-    pub(crate) async fn appearance_patch(
-        &self,
-        mode: SettingsAppearanceMode,
-        opacity: Option<u8>,
-    ) -> Result<Value, LocalCoreError> {
-        let raw = self.get_settings_raw().await?;
-        let mut appearance = match raw.appearance {
-            Some(peer_contract::responses::AppearanceSetting::Options(values)) => values,
-            _ => Default::default(),
-        };
-        use peer_contract::params::AppearancePreference;
-        appearance.insert(
-            "mode".into(),
-            AppearancePreference::Text(
-                match mode {
-                    SettingsAppearanceMode::Light => "light",
-                    SettingsAppearanceMode::Dark => "dark",
-                    SettingsAppearanceMode::System => "system",
-                }
-                .into(),
-            ),
-        );
-        if let Some(opacity) = opacity {
-            appearance.insert(
-                "glassOpacity".into(),
-                AppearancePreference::Number(opacity.clamp(40, 100).into()),
-            );
-        }
-        Ok(json!(appearance))
     }
 
     /// Keep the owner RPC scoped to the requested registration and operation.
@@ -668,9 +628,7 @@ impl PeerRpcClient {
                 &peer_contract::wire::Empty {}
             ),
             self.call::<peer_contract::registry::ClassicLlmCatalog>(&peer_contract::wire::Empty {}),
-            self.call::<peer_contract::registry::ClassicLlmProvidersGroups>(
-                &peer_contract::wire::Empty {}
-            ),
+            crate::state_wave4::edits::directory(self),
             self.call::<peer_contract::registry::RuntimeInstancesProbe>(
                 &peer_contract::params::RuntimeInstancesProbeParams {
                     all: Some(true),
@@ -678,6 +636,7 @@ impl PeerRpcClient {
                 },
             ),
         );
+        let providers = llm_groups_res?.providers;
         let mut probes = Vec::new();
         if let Ok(all_p) = all_probes_res {
             probes.extend(
@@ -687,6 +646,11 @@ impl PeerRpcClient {
                     .map(peer_contract::responses::ProbeResult::from),
             );
         } else {
+            if let Err(e) = all_probes_res
+                && !crate::state_wave4::edits::unsupported(&e)
+            {
+                return Err(e);
+            }
             let probe = async |kind: &str| {
                 self.call::<peer_contract::registry::RuntimeProbe>(
                     &peer_contract::params::RuntimeProbeParams {
@@ -710,7 +674,7 @@ impl PeerRpcClient {
             manifests_res.ok().as_ref(),
             &probes,
             llm_catalog_res.ok().as_deref(),
-            llm_groups_res.ok().as_deref(),
+            Some(&providers),
         ))
     }
 
@@ -2908,7 +2872,7 @@ impl PeerRpcClient {
 
     // Dynamic patches still originate in state reducers. Reject a partial decode before
     // dispatch: losing nulls, unknown fields or a revision would change the operation.
-    async fn checked_request<E: peer_contract::RpcEndpoint>(
+    pub(crate) async fn checked_request<E: peer_contract::RpcEndpoint>(
         &self,
         patch: Value,
     ) -> Result<E::Response, LocalCoreError> {

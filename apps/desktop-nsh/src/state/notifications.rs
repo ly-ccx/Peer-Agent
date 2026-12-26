@@ -220,6 +220,7 @@ pub(super) async fn dispatch(
             match method {
                 SETTINGS_CHANGED => {
                     decode_notification::<SettingsChangedSpec>(method, params)?;
+                    crate::state_wave4::edits::refresh(rpc, bridge).await;
                 }
                 WORKSPACES_CHANGED => {
                     decode_notification::<WorkspacesChangedSpec>(method, params)?;

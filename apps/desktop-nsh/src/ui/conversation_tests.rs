@@ -1299,6 +1299,7 @@ fn bot_drawer_keeps_brain_during_refresh_and_applies_runtime_before_save() {
         Some("Legacy")
     );
     b.send_worker_command(AppCommand::SwitchConversationRuntime {
+        selection: None,
         workspace_id: ws.clone(),
         conversation_id: None,
         binding: RuntimeBinding {

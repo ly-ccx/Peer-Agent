@@ -603,7 +603,18 @@ pub fn decode_runtime_catalog_with_llm(
         let Some(entry_id) = model.entry_id.as_ref().filter(|id| !id.trim().is_empty()) else {
             continue;
         };
-        let provider = providers.iter().find(|p| &p.id == entry_id);
+        // Independent catalog reads must never resurrect a deleted/replaced entry.
+        let provider = providers.iter().find(|p| {
+            &p.id == entry_id
+                && p.enabled != Some(false)
+                && p.group_id
+                    .as_deref()
+                    .is_none_or(|group| group == model.provider_id)
+                && p.model.as_deref().is_none_or(|slug| slug == model.model_id)
+        });
+        if llm_providers_val.is_some() && provider.is_none() {
+            continue;
+        }
         let model_slug = (!looks_like_uuid(&model.model_id) && !model.model_id.trim().is_empty())
             .then(|| model.model_id.clone());
         let id = model_slug
@@ -653,6 +664,9 @@ pub fn decode_runtime_catalog_with_llm(
     }
     if peer_models_from_catalog.is_empty() {
         for p in providers {
+            if p.enabled == Some(false) {
+                continue;
+            }
             let Some(slug) = p
                 .model
                 .as_deref()

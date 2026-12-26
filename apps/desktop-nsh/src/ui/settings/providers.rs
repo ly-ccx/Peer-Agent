@@ -69,17 +69,18 @@ pub fn resolve_billing_calibration_state(
 /// Callback bundle for the Model Providers (`providers`) settings section.
 #[derive(Clone)]
 pub struct ProvidersCallbacks {
-    pub on_save_provider: Rc<dyn Fn(LlmProviderRecord)>,
+    pub on_save_provider:
+        Rc<dyn Fn(LlmProviderRecord, Option<crate::state_wave4::edits::ProviderBaseline>)>,
     pub on_remove_provider: Rc<dyn Fn(String)>,
     pub on_test_provider: Rc<dyn Fn(String)>,
     pub on_add_model: Rc<dyn Fn(String, String, Option<String>)>,
     pub on_remove_model: Rc<dyn Fn(String, String)>,
-    pub on_set_default_model: Rc<dyn Fn(String, String)>,
+    pub on_set_default_model: Rc<dyn Fn(String, String, String)>,
     pub on_fetch_models: Rc<dyn Fn(String, String)>,
     pub on_start_oauth: Rc<dyn Fn(String, String)>,
     pub on_submit_oauth_code: Rc<dyn Fn(String, String)>,
     pub on_cancel_oauth: Rc<dyn Fn(Option<String>)>,
-    pub on_save_budget: Rc<dyn Fn(String, String, String, Option<String>)>,
+    pub on_save_budget: super::BudgetCallback,
 }
 
 fn provider_directory_subtitle(prov: &LlmProviderRecord, zh: bool) -> (String, StatusTone) {
@@ -149,7 +150,12 @@ pub fn providers_settings_view(
     callbacks: ProvidersCallbacks,
 ) -> View {
     use super::session::ChannelDraft;
+    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let conditions = fields
+        .map(|f| f.live.with_untracked(|s| s.edits.conditions.clone()))
+        .unwrap_or_default();
     let ChannelDraft {
+        original,
         selected_group_id,
         editing_name,
         editing_url,
@@ -159,18 +165,19 @@ pub fn providers_settings_view(
         adding,
     } = use_context::<ChannelDraft>().unwrap_or_else(ChannelDraft::new);
     if adding.get_untracked().is_none()
-        && !providers
-            .iter()
-            .any(|p| p.group_id == selected_group_id.get_untracked())
+        && selected_group_id.get_untracked().is_empty()
         && let Some(p) = providers.first()
     {
+        original.set(Some(crate::state_wave4::edits::ProviderBaseline::from(
+            p,
+            conditions.get(&p.id).cloned(),
+        )));
         selected_group_id.set(p.group_id.clone());
         editing_name.set(p.name.clone());
         editing_url.set(p.base_url.clone());
         editing_key.set(String::new());
         budget_draft.set(p.monthly_budget_limit.clone().unwrap_or_default());
     }
-    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let feedback = computed(move || {
         fields
             .map(|f| f.live.with(|s| s.model_feedback.clone()))
@@ -181,6 +188,21 @@ pub fn providers_settings_view(
             && let Some(saved) = feedback.get().get(&new.id)
             && let Some(gid) = saved["savedGroup"].as_str()
         {
+            if let Some(f) = fields
+                && let Some(start) = f.live.with_untracked(|s| {
+                    s.providers
+                        .iter()
+                        .find(|row| row.group_id == gid)
+                        .map(|row| {
+                            crate::state_wave4::edits::ProviderBaseline::from(
+                                row,
+                                s.edits.conditions.get(&row.id).cloned(),
+                            )
+                        })
+                })
+            {
+                original.set(Some(start));
+            }
             selected_group_id.set(gid.to_owned());
             editing_key.set(String::new());
             new_model_draft.set(String::new());
@@ -205,6 +227,10 @@ pub fn providers_settings_view(
     for prov in &providers {
         let gid = prov.group_id.clone();
         let prov_clone = prov.clone();
+        let source = crate::state_wave4::edits::ProviderBaseline::from(
+            prov,
+            conditions.get(&prov.id).cloned(),
+        );
         let _hover_bg = p.paper_hover;
         let (subtitle_text, tone) = provider_directory_subtitle(prov, zh);
 
@@ -212,6 +238,7 @@ pub fn providers_settings_view(
             let pal = theme.get().palette();
             let dark = theme.get().is_dark();
             let is_sel = selected_group_id.get() == gid;
+            let source = source.clone();
             let snap = prov_clone.clone();
             let sub = subtitle_text.clone();
 
@@ -224,6 +251,7 @@ pub fn providers_settings_view(
             .radius(RADIUS_ROW)
             .on_press(move || {
                 adding.set(None);
+                original.set(Some(source.clone()));
                 selected_group_id.set(snap.group_id.clone());
                 editing_name.set(snap.name.clone());
                 editing_url.set(snap.base_url.clone());
@@ -410,7 +438,7 @@ pub fn providers_settings_view(
         let draft=adding.get();
         let Some(prov) = draft.as_ref().into_iter().chain(detail_providers.iter())
             .find(|pr| pr.group_id == cur_gid || pr.id == cur_gid)
-            .or_else(|| detail_providers.first())
+
         else {
             if providers_load_failed {
                 let detail_msg = match providers_load_error.as_deref() {
@@ -632,7 +660,7 @@ pub fn providers_settings_view(
                                 next.api_key_configured = true;
                             }
                             dirty.set(false);
-                            save_cb(next);
+                            save_cb(next,original.get_untracked());
                         },
                     ))
                     .when(draft.is_none(), |v|v.child(crate::ui::native_menu::overflow(
@@ -871,6 +899,7 @@ pub fn providers_settings_view(
                 let mid_test = entry.id.clone();
                 let mid_remove = entry.id.clone();
                 let gid_remove = prov.group_id.clone();
+                let expected=conditions.get(&entry.id).map(|c|c.complete.clone()).unwrap_or_default();
                 let set_def_cb = Rc::clone(&detail_cbs.on_set_default_model);
                 let test_model_cb = Rc::clone(&detail_cbs.on_test_provider);
                 let rm_model_cb = Rc::clone(&detail_cbs.on_remove_model);
@@ -967,7 +996,7 @@ pub fn providers_settings_view(
                                         if zh { "设为默认" } else { "Set default" },
                                         None,
                                         move || {
-                                            set_def_cb(mid_default.clone(), gid_default.clone());
+                                            set_def_cb(mid_default.clone(), gid_default.clone(),expected.clone());
                                         },
                                     ).test_id(&format!("default-model-{}",entry.id)))
                                 })
@@ -1194,6 +1223,7 @@ pub fn providers_settings_view(
 
         // Core accepts USD limits for API-key groups only.
         let budget_gid = prov.group_id.clone();
+        let budget_revision=prov.budget_revision.clone();
         let budget_save_cb = Rc::clone(&detail_cbs.on_save_budget);
         let editable=prov.auth_method=="api_key" && (prov.monthly_budget_limit.is_none() || prov.budget_currency=="USD");
         let budget_card = settings_section_card(
@@ -1218,7 +1248,7 @@ pub fn providers_settings_view(
                     move || budget_draft.get(),
                     "100.00",
                     "budget-limit",
-                    move |v| budget_draft.set(v.to_owned()),
+                    move |v| {if let Some(mut prior)=original.get_untracked() && prior.budget.is_empty(){prior.budget=budget_revision.clone();original.set(Some(prior));}budget_draft.set(v.to_owned());},
                 )))
                 .child(secondary_button(
                     theme,
@@ -1229,7 +1259,7 @@ pub fn providers_settings_view(
                             budget_gid.clone(),
                             budget_draft.get_untracked(),
                             "USD".into(),
-                            None,
+                            None,original.get_untracked().map(|b|b.budget).unwrap_or_default(),
                         );
                     },
                 )),

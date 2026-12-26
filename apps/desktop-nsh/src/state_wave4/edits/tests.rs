@@ -1,0 +1,172 @@
+use super::*;
+use peer_core_rpc::{
+    CoreEngine, CoreServerConfig, LocalCoreClient, LocalCoreClientConfig, serve_connection,
+};
+
+async fn connect(home: &std::path::Path) -> PeerRpcClient {
+    let engine = CoreEngine::new(
+        CoreServerConfig::new(env!("CARGO_PKG_VERSION"), home.into()),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let (a, b) = tokio::io::duplex(1024 * 1024);
+    let (r, w) = tokio::io::split(a);
+    tokio::spawn(serve_connection(engine, r, w));
+    let (r, w) = tokio::io::split(b);
+    PeerRpcClient::from_client(
+        LocalCoreClient::connect_io(
+            r,
+            w,
+            LocalCoreClientConfig::new(home).with_heartbeat_interval(None),
+        )
+        .await
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn same_generation_different_client_and_reverse_reads_cannot_publish() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let (a, b) = (connect(a.path()).await, connect(b.path()).await);
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+    });
+    let old = Read::issue(&a, &bridge, true, true);
+    assert!(old.directory(&a, &bridge.snapshot()));
+    let later = Read::issue(&a, &bridge, true, false);
+    assert!(!old.directory(&a, &bridge.snapshot()));
+    assert!(old.preferences(&a, &bridge.snapshot()));
+    assert!(later.directory(&a, &bridge.snapshot()));
+    bridge.update_snapshot(|s| s.edits.directory += 1);
+    assert!(!later.directory(&a, &bridge.snapshot()));
+    let other = Read::issue(&b, &bridge, true, true);
+    assert_eq!(old.source.connection, other.source.connection);
+    assert_ne!(old.source.client, other.source.client);
+    assert!(!old.preferences(&a, &bridge.snapshot()));
+    assert!(other.directory(&b, &bridge.snapshot()));
+    let back = Read::issue(&a, &bridge, true, true);
+    assert!(!old.preferences(&a, &bridge.snapshot()));
+    assert!(back.preferences(&a, &bridge.snapshot()));
+    bridge.update_snapshot(|s| s.connected = false);
+    assert!(!back.directory(&a, &bridge.snapshot()));
+}
+
+#[tokio::test]
+async fn stale_desktop_default_action_cannot_replace_a_real_entry_with_the_same_group_id() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("llm-providers.json");
+    let config = |id: &str| {
+        json!({"version":2,
+        "channels":(["N","X"].map(|k|json!({"id":k,"provider":"openai","channelId":"openai-compatible","name":k,"baseUrl":"https://example.invalid/v1","authMethod":"api_key"}))),
+        "models":[{"id":"N","groupId":"N","model":"n","isDefault":true,"enabled":true},
+        {"id":id,"groupId":"X","model":"x","isDefault":false,"enabled":true}]})
+    };
+    std::fs::write(&file, config("X").to_string()).unwrap();
+    let rpc = connect(home.path()).await;
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+    });
+    refresh_providers_and_catalog(&rpc, &bridge).await;
+    let command = |id: &str| AppCommand::SetDefaultProviderModel {
+        provider_id: id.into(),
+        group_id: "X".into(),
+        expected: bridge.snapshot().edits.conditions[id].complete.clone(),
+    };
+    let stale = command("X");
+    rpc.llm_provider_remove("X").await.unwrap();
+    let added = rpc
+        .llm_provider_add_model("X", json!({"model":"y"}))
+        .await
+        .unwrap();
+    let y = added
+        .iter()
+        .find(|m| m.model.as_deref() == Some("y"))
+        .unwrap()
+        .id
+        .clone();
+    assert_ne!(y, "X");
+    let before = std::fs::read(&file).unwrap();
+    handle_wave4_worker_command(&rpc, &bridge, stale).await;
+    let current = bridge.snapshot();
+    assert!(current.command_error.is_some());
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert!(
+        current
+            .providers
+            .iter()
+            .any(|p| p.group_id == "N" && p.is_default)
+    );
+    handle_wave4_worker_command(&rpc, &bridge, command(&y)).await;
+    let current = bridge.snapshot();
+    assert!(
+        current.command_error.is_none(),
+        "{:?}",
+        current.command_error
+    );
+    assert_eq!(
+        current
+            .providers
+            .iter()
+            .flat_map(|p| &p.model_entries)
+            .filter(|m| m.is_default)
+            .map(|m| &m.id)
+            .collect::<Vec<_>>(),
+        vec![&y]
+    );
+}
+
+#[test]
+fn only_changed_values_are_sent_and_unrelated_success_cannot_erase_rejection() {
+    let mut draft = FullSettingsState {
+        git_branch_prefix: "prefix".into(),
+        ..Default::default()
+    };
+    draft.modified.insert("git.branchPrefix".into());
+    let rev = BTreeMap::from([("git.branchPrefix".into(), "old".into())]);
+    let a = Intent::capture(&draft, Source::default(), &rev, &Default::default());
+    assert_eq!(a.keys(), ["git.branchPrefix"]);
+    assert_eq!(json!(a.changes[0])["change"]["value"], "prefix");
+    let mut edits = Publication::default();
+    edits.settle(a.operation, a.keys(), false);
+    edits.settle(a.operation + 1, vec!["appearance.mode".into()], true);
+    assert_eq!(edits.failed.get("git.branchPrefix"), Some(&a.operation));
+    edits.settle(a.operation + 2, a.keys(), true);
+    assert!(edits.failed.is_empty());
+}
+#[test]
+fn provider_patch_does_not_resend_unedited_sibling() {
+    let mut row = LlmProviderRecord {
+        id: "X".into(),
+        group_id: "G".into(),
+        name: "N".into(),
+        base_url: "https://old.invalid".into(),
+        ..Default::default()
+    };
+    let frozen = ProviderBaseline::from(
+        &row,
+        Some(ProviderConditions {
+            rename: "n".into(),
+            address: "a".into(),
+            complete: "c".into(),
+        }),
+    );
+    row.name = "New".into();
+    assert_eq!(
+        frozen.patch(&row),
+        Some(json!({"selection":{"expected":"n","id":"X","groupId":"G"},"name":"New"}))
+    );
+    row.name = "N".into();
+    row.base_url = "https://new.invalid".into();
+    assert_eq!(
+        frozen.patch(&row),
+        Some(json!({"selection":{"expected":"a","id":"X","groupId":"G"},"baseUrl":row.base_url}))
+    );
+    row.id = "Y".into();
+    assert_eq!(frozen.patch(&row), None);
+}

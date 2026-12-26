@@ -1090,6 +1090,46 @@ pub fn unified_runtime_popover_overlay(
         .into_element()
 }
 
+pub type DirectCommit =
+    Rc<dyn Fn(RuntimeBinding, Option<peer_contract::params::ProviderSelection>)>;
+
+/// The menu can stay open across a directory refresh. Bind the initial entry,
+/// never a newer entry with the same display name, slug, or id.
+pub fn direct_commit(cb: DirectCommit) -> Rc<dyn Fn(RuntimeBinding)> {
+    let origin = use_context::<crate::ui::runtime_fields::RuntimeFields>()
+        .map(|fields| {
+            fields.live.with_untracked(|s| {
+                let mut entries = Vec::new();
+                for group in &s.providers {
+                    for row in &group.model_entries {
+                        if let Some(stamp) = s.edits.conditions.get(&row.id) {
+                            entries.push((
+                                format!("{}::{}", group.group_id, row.model),
+                                peer_contract::params::ProviderSelection {
+                                    group_id: group.group_id.clone(),
+                                    id: row.id.clone(),
+                                    expected: stamp.complete.clone(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                entries
+            })
+        })
+        .unwrap_or_default();
+    Rc::new(move |binding| {
+        let selection = binding.model.as_ref().and_then(|key| {
+            let mut rows = origin
+                .iter()
+                .filter(|(canonical, sel)| canonical == key || &sel.id == key);
+            let (_, first) = rows.next()?;
+            rows.next().is_none().then(|| first.clone())
+        });
+        cb(binding, selection);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1549,7 +1589,7 @@ mod tests {
                         on_send: Rc::new(|_, _, _| {}),
                         on_stop: Rc::new(|| {}),
                         on_locate_quote: Rc::new(|_| {}),
-                        on_switch_runtime: Rc::new(move |b| picked.set(Some(b))),
+                        on_switch_runtime: Rc::new(move |b, _| picked.set(Some(b))),
                         on_set_access: Rc::new(|_| {}),
                         on_set_git_base: Rc::new(|_, _| {}),
                         on_request_prediction: Rc::new(|_| {}),

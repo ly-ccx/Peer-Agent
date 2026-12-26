@@ -35,6 +35,7 @@ impl EngineDraft {
 }
 #[derive(Clone, Copy)]
 pub(super) struct ChannelDraft {
+    pub original: Signal<Option<crate::state_wave4::edits::ProviderBaseline>>,
     pub selected_group_id: Signal<String>,
     pub editing_name: Signal<String>,
     pub editing_url: Signal<String>,
@@ -46,6 +47,7 @@ pub(super) struct ChannelDraft {
 impl ChannelDraft {
     pub fn new() -> Self {
         Self {
+            original: signal(None),
             selected_group_id: signal(String::new()),
             editing_name: signal(String::new()),
             editing_url: signal(String::new()),

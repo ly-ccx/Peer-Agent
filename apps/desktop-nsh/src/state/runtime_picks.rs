@@ -53,7 +53,21 @@ pub(super) fn preview(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
         | AppCommand::SetDefaultProviderModel {
             provider_id,
             group_id,
+            ..
         } => {
+            if let AppCommand::SetDefaultProviderModel { expected, .. } = cmd
+                && (s
+                    .edits
+                    .conditions
+                    .get(provider_id)
+                    .is_none_or(|c| &c.complete != expected)
+                    || !s.providers.iter().any(|group| {
+                        group.group_id == *group_id
+                            && group.model_entries.iter().any(|row| row.id == *provider_id)
+                    }))
+            {
+                return;
+            }
             let remove = matches!(cmd, AppCommand::RemoveProviderModel { .. });
             for p in &mut s.providers {
                 if remove {
@@ -90,13 +104,16 @@ pub(super) fn preview(s: &mut RuntimeSnapshot, cmd: &AppCommand) {
             workspace_id,
             conversation_id,
             binding,
+            ..
         } => bind(
             s,
             workspace_id,
             conversation_id.as_deref(),
             &binding.sanitized_for_rpc(),
         ),
-        AppCommand::UpdateModelRouting { slot_id, binding } => match slot_id.as_str() {
+        AppCommand::UpdateModelRouting {
+            slot_id, binding, ..
+        } => match slot_id.as_str() {
             "primary" => s.model_routing.primary = binding.clone(),
             "fallback" => s.model_routing.fallback = Some(binding.clone()),
             _ => {

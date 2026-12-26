@@ -237,6 +237,8 @@ pub fn default_shortcut_bindings() -> Vec<ShortcutBinding> {
 /// Complete client-editable settings state hydrated from `settings.get` + `vault.global_rules.get`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FullSettingsState {
+    /// Only populated by controls on the active draft. Never hydrated from JSON.
+    pub modified: std::collections::BTreeSet<String>,
     pub locale: String,
     pub reply_language: String,
     pub appearance_mode: SettingsAppearanceMode,
@@ -264,6 +266,7 @@ pub struct FullSettingsState {
 impl Default for FullSettingsState {
     fn default() -> Self {
         Self {
+            modified: Default::default(),
             locale: "zh-CN".to_owned(),
             reply_language: "auto".to_owned(),
             appearance_mode: SettingsAppearanceMode::System,

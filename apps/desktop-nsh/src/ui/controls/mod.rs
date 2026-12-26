@@ -1174,12 +1174,12 @@ pub fn settings_section_card(
     description: Option<String>,
 ) -> View {
     let heading = title.into();
-    let p = theme.get().palette();
+
     let mut header = view().w_full().flex_col().gap(px(3.0)).child(
         text(heading)
             .text_size(px(FONT_SIZE_TITLE))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.graphite_base),
+            .text_color(move || theme.get().palette().graphite_base),
     );
     if let Some(desc) = description
         && !desc.trim().is_empty()
@@ -1187,7 +1187,7 @@ pub fn settings_section_card(
         header = header.child(
             text(desc)
                 .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_soft),
+                .text_color(move || theme.get().palette().graphite_soft),
         );
     }
 
@@ -1207,12 +1207,11 @@ pub fn settings_row(
     subtitle: Option<String>,
     control: View,
 ) -> View {
-    let p = theme.get().palette();
     let mut copy = view().flex_1().min_w_0().flex_col().gap(px(2.0)).child(
         text(label_text.into())
             .text_size(px(FONT_SIZE_BODY))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(p.graphite_base),
+            .text_color(move || theme.get().palette().graphite_base),
     );
     if let Some(sub) = subtitle
         && !sub.trim().is_empty()
@@ -1220,7 +1219,7 @@ pub fn settings_row(
         copy = copy.child(
             text(sub)
                 .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_soft),
+                .text_color(move || theme.get().palette().graphite_soft),
         );
     }
     view()

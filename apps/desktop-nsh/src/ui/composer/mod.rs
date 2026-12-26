@@ -74,7 +74,7 @@ pub struct ComposerCallbacks {
     pub on_send: SendMessageCallback,
     pub on_stop: Rc<dyn Fn()>,
     pub on_locate_quote: Rc<dyn Fn(String)>,
-    pub on_switch_runtime: Rc<dyn Fn(RuntimeBinding)>,
+    pub on_switch_runtime: crate::ui::composer::runtime_capsule::DirectCommit,
     pub on_set_access: Rc<dyn Fn(WorkspaceAccessLevel)>,
     pub on_set_git_base: Rc<dyn Fn(String, String)>,
     pub on_request_prediction: Rc<dyn Fn(InputPredictionRequest)>,
@@ -946,7 +946,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     runtime_anchor,
                     runtime_popover_open,
                     airspace,
-                    Rc::clone(&cb),
+                    runtime_capsule::direct_commit(Rc::clone(&cb)),
                 )
             },
         )

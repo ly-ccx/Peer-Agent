@@ -21,8 +21,8 @@ use nsh_core::{
 
 use crate::{
     rpc::{
-        BotAvatarModel, BotListItem, BotMemoryState, ProjectionSnapshot, RuntimeBinding,
-        RuntimeCatalogState, VaultApprovalRuleItem,
+        BotAvatarModel, BotListItem, BotMemoryState, ProjectionSnapshot, RuntimeCatalogState,
+        VaultApprovalRuleItem,
     },
     ui::{
         airspace::OverlayAirspaceCoordinator,
@@ -87,7 +87,7 @@ pub struct BotDrawerCallbacks {
     pub on_save_profile: SaveProfile,
     pub on_instructions: Rc<dyn Fn()>,
     pub on_tools: Rc<dyn Fn(bool)>,
-    pub on_switch_runtime: Rc<dyn Fn(RuntimeBinding)>,
+    pub on_switch_runtime: crate::ui::composer::runtime_capsule::DirectCommit,
     pub on_set_memory_switches: Rc<dyn Fn(bool, bool)>,
     pub on_resolve_candidate: Rc<dyn Fn(String, bool)>,
     pub on_revoke_rule: Rc<dyn Fn(String)>,
@@ -698,7 +698,7 @@ runtime_anchor,
                 runtime_anchor,
                 runtime_pop_open,
                 airspace,
-                Rc::clone(&rt_commit),
+                crate::ui::composer::runtime_capsule::direct_commit(Rc::clone(&rt_commit)),
             )
         },
     );

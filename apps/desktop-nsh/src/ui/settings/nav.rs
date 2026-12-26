@@ -134,7 +134,7 @@ pub fn settings_nav_sidebar(
     on_select: Rc<dyn Fn(SettingsSection)>,
     on_back: Rc<dyn Fn()>,
 ) -> View {
-    let p = crate::ui::surface_effects::sidebar(theme.get());
+    let p = crate::ui::surface_effects::sidebar(theme.get_untracked());
     let _hover_bg = p.chrome_glass_hover;
     let _ring = p.focus_ring;
     let back_cb = Rc::clone(&on_back);
@@ -166,12 +166,20 @@ pub fn settings_nav_sidebar(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(peer_icon(PeerIconName::Back, 15.0, p.graphite_soft))
+                    .child(dynamic(move || {
+                        peer_icon(
+                            PeerIconName::Back,
+                            15.0,
+                            crate::ui::surface_effects::sidebar(theme.get()).graphite_soft,
+                        )
+                    }))
                     .child(
                         text(if zh { "设置" } else { "Settings" })
                             .text_size(px(FONT_SIZE_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.graphite_base),
+                            .text_color(move || {
+                                crate::ui::surface_effects::sidebar(theme.get()).graphite_base
+                            }),
                     ),
                 ),
         )
@@ -183,25 +191,37 @@ pub fn settings_nav_sidebar(
                     .h(px(32.0))
                     .px(px(9.0))
                     .rounded(px(RADIUS_CONTROL))
-                    .bg(p.control_fill)
+                    .bg(move || crate::ui::surface_effects::sidebar(theme.get()).control_fill)
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(peer_icon(PeerIconName::Search, 14.0, p.graphite_soft))
+                    .child(dynamic(move || {
+                        peer_icon(
+                            PeerIconName::Search,
+                            14.0,
+                            crate::ui::surface_effects::sidebar(theme.get()).graphite_soft,
+                        )
+                    }))
                     .child(
                         input()
                             .flex_1()
                             .min_w_0()
                             .h(px(28.0))
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_base)
+                            .text_color(move || {
+                                crate::ui::surface_effects::sidebar(theme.get()).graphite_base
+                            })
                             .placeholder(if zh {
                                 "搜索设置项…"
                             } else {
                                 "Search settings…"
                             })
-                            .placeholder_color(p.input_placeholder)
-                            .caret_color(p.graphite_base)
+                            .placeholder_color(move || {
+                                crate::ui::surface_effects::sidebar(theme.get()).input_placeholder
+                            })
+                            .caret_color(move || {
+                                crate::ui::surface_effects::sidebar(theme.get()).graphite_base
+                            })
                             .value(move || search_query.get())
                             .on_change(move |v: &str| search_query.set(v.to_owned()))
                             .label(if zh {

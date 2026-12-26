@@ -96,6 +96,19 @@ pub(super) fn changed(old: &RuntimeSnapshot, s: &mut RuntimeSnapshot) {
     if (old.ready || old.connected)
         && (old.generation != s.generation || old.connected != s.connected)
     {
+        // An attachment can be replaced even if the transport reports the
+        // same generation. Never revive pre-disconnect reads or editor tokens.
+        s.edits.source.attachment += 1;
+        s.edits.source.connection = 0;
+        s.edits.preferences += 1;
+        s.edits.directory += 1;
+        s.edits.probe += 1;
+        s.edits.conditions.clear();
+        s.edits.routing_revision.clear();
+        s.edits.revisions.clear();
+        s.model_feedback.clear();
+        s.probing_instance = None;
+        s.settings_saved = None;
         s.projection_reads.clear();
         for c in s.conversations.values_mut() {
             c.read.invalidate(s.connected)

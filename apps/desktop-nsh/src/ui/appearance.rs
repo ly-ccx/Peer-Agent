@@ -42,11 +42,28 @@ pub(crate) fn mount(theme: Signal<FrostTheme>, snapshot: Signal<RuntimeSnapshot>
         pending: None,
     }));
     provide_context(selection);
+    let origin = signal(snapshot.with_untracked(|s| s.edits.source.client));
     let saved = computed(move || {
-        snapshot.with(|s| (s.ready, s.settings_state.appearance_mode, s.appearance_seq))
+        snapshot.with(|s| {
+            (
+                s.ready,
+                s.settings_state.appearance_mode,
+                s.appearance_seq,
+                s.edits.source.client,
+            )
+        })
     });
     effect(move || {
-        let (ready, mode, ack) = saved.get();
+        let (ready, mode, ack, client) = saved.get();
+        if client != 0 && client != origin.get_untracked() {
+            if origin.get_untracked() != 0 {
+                selection.0.set(Choice {
+                    seq: ack,
+                    pending: None,
+                });
+            }
+            origin.set(client);
+        }
         let choice = selection.0.get();
         if !(live && ready) && choice.pending.is_none() {
             set_color_scheme(if theme.get().is_dark() {
