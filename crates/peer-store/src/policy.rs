@@ -18,7 +18,6 @@ struct ProfileSource {
     path: PathBuf,
     identity: files::FileIdentity,
     conversation: String,
-    #[cfg(windows)]
     bytes: Vec<u8>,
 }
 impl ProfileSource {
@@ -26,8 +25,11 @@ impl ProfileSource {
         if files::raw_identity(&self.path)?.as_ref() != Some(&self.identity) {
             return Err(StoreError::VersionChanged);
         }
-        #[cfg(windows)]
-        if files::read(&self.path, 1_048_576)?.as_ref() != Some(&self.bytes) {
+        if (!cfg!(unix)
+            || (self.identity.modified_ns % 1_000_000_000 == 0
+                && self.identity.changed_ns % 1_000_000_000 == 0))
+            && files::read(&self.path, 1_048_576)?.as_ref() != Some(&self.bytes)
+        {
             return Err(StoreError::VersionChanged);
         }
         Ok(())
@@ -134,6 +136,13 @@ impl PolicyStore {
     }
 
     fn profile_source(&self, workspace_id: &str) -> Result<ProfileSource, StoreError> {
+        self.profile_document(workspace_id, None)
+    }
+    fn profile_document(
+        &self,
+        workspace_id: &str,
+        prior: Option<&ProfileSource>,
+    ) -> Result<ProfileSource, StoreError> {
         if !valid_id(workspace_id, true) {
             return Err(StoreError::InvalidInput);
         }
@@ -152,6 +161,20 @@ impl PolicyStore {
             || files::raw_identity(&path)?.as_ref() != Some(&identity)
         {
             return Err(StoreError::VersionChanged);
+        }
+        // The full bytes, physical identity and path must match. This skips
+        // parsing only, never opening the file or reading the policy row.
+        if let Some(old) = prior
+            && old.identity == identity
+            && old.path == path
+            && old.bytes == bytes
+        {
+            return Ok(ProfileSource {
+                path,
+                identity,
+                bytes,
+                conversation: old.conversation.clone(),
+            });
         }
         let profile = decode_json_bounded(
             &bytes,
@@ -182,7 +205,6 @@ impl PolicyStore {
             path,
             identity,
             conversation,
-            #[cfg(windows)]
             bytes,
         })
     }

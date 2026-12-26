@@ -700,3 +700,81 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap().len(), boundary);
     }
 }
+
+#[cfg(test)]
+mod policy_observation {
+    use super::*;
+
+    #[test]
+    fn eligibility_and_bound_group_recheck_never_register() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path();
+        let host = crate::NativeProjectHost::new(path, "0.1.0-test", Some(1)).unwrap();
+        let ws = "ws-observer";
+        let profiles = BotProfileStore::new(path);
+        profiles
+            .create(&crate::CreateBotProfile {
+                workspace_id: ws,
+                display_name: "observer",
+                managed: false,
+                agent_conversation_id: "conversation",
+                avatar_salt: "salt",
+            })
+            .unwrap();
+        let db = path.join("project-runtime/bot-access.sqlite");
+        let wake = || host.allows_autonomous_wake(ws);
+        let store = peer_store::PolicyStore::new(path);
+        assert!(!wake());
+        assert!(!db.exists());
+        let service = GroupChatOrchestrator::new(path);
+        let bound = GroupAccess::bind(path, ws, "input", Arc::new(Mutex::new(None))).unwrap();
+        assert!(bound.profile(&service).is_ok());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let count = || {
+            conn.query_row(
+                "SELECT count(*) FROM access_policy WHERE workspaceId=?1",
+                [ws],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count(), 1);
+        assert!(wake());
+        // Hold the only writer slot. Both positive reads must still succeed.
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(wake());
+        assert!(bound.profile(&service).is_ok());
+        conn.execute_batch("ROLLBACK").unwrap();
+        let profile = profiles.profile_file(ws);
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(&profile).unwrap()).unwrap();
+        raw["agentConversationId"] = json!("different");
+        std::fs::write(&profile, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert!(!wake());
+        assert!(bound.profile(&service).is_err());
+        assert_eq!(count(), 1);
+        raw["agentConversationId"] = json!("conversation");
+        std::fs::write(&profile, serde_json::to_vec(&raw).unwrap()).unwrap();
+        store
+            .update_existing(ws, 1, LocalAccessLevel::RestrictedLocal, &crate::now_iso())
+            .unwrap();
+        assert!(!wake());
+        assert!(bound.profile(&service).is_err());
+        conn.execute("DELETE FROM access_policy WHERE workspaceId=?1", [ws])
+            .unwrap();
+        assert!(!wake());
+        assert!(bound.profile(&service).is_err());
+        assert_eq!(count(), 0);
+        assert_eq!(
+            store.read_existing(ws).unwrap_err(),
+            peer_store::StoreError::PolicyUnavailable
+        );
+        std::fs::rename(&profile, path.join("saved-profile")).unwrap();
+        assert_eq!(
+            store.read_existing(ws).unwrap_err(),
+            peer_store::StoreError::NotFound
+        );
+        assert!(!wake());
+        assert_eq!(count(), 0);
+        host.close();
+    }
+}

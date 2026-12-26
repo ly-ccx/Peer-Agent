@@ -424,7 +424,10 @@ impl NativeProjectHost {
     }
 
     pub fn allows_autonomous_wake(&self, workspace: &str) -> bool {
-        let Ok(access) = crate::verifier::delegated_access(self.data_home(), workspace) else {
+        let Ok(access) = peer_runtime::conversation_host::ConversationAccess::for_bot(
+            self.data_home(),
+            workspace,
+        ) else {
             return false;
         };
         access

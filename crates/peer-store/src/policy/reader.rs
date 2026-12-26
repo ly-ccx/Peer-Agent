@@ -1,4 +1,4 @@
-//! Only connections and validated statement/schema state survive a request.
+//! Reuse only connections, prepared statements and byte-verified profile parses.
 //! The profile brackets the SQLite snapshot. A changed source cannot authorize.
 use super::*;
 use crate::sqlite_file::{database_identity, main_file_stamp, read_pool::Pool};
@@ -13,6 +13,7 @@ struct Reader {
     db: Connection,
     stamp: (u64, u128),
     schema: Option<i64>,
+    profiles: HashMap<String, ProfileSource>,
 }
 type Readers = Arc<Pool<Reader>>;
 static READERS: LazyLock<Mutex<HashMap<(PathBuf, Key), Readers>>> = LazyLock::new(Default::default);
@@ -93,14 +94,20 @@ impl Reader {
 impl PolicyStore {
     pub(super) fn observe(&self, workspace: &str) -> Result<BotAccessPolicy, StoreError> {
         let deadline = Instant::now() + Duration::from_millis(50);
-        let profile = self.profile_source(workspace)?;
         let path = self.home.join("project-runtime/bot-access.sqlite");
-        let id = database_identity(&path).ok_or(StoreError::PolicyUnavailable)?;
+        let Some(id) = database_identity(&path) else {
+            self.profile_source(workspace)?;
+            return Err(StoreError::PolicyUnavailable);
+        };
         let pool = readers(&path, id)?;
         let mut slot = pool
             .request(deadline)
             .and_then(|r| r.wait())
             .map_err(|_| StoreError::LockBusy)?;
+        let profile = self.profile_document(
+            workspace,
+            slot.reader.as_ref().and_then(|r| r.profiles.get(workspace)),
+        )?;
         let stamp = main_file_stamp(&path).ok_or(StoreError::PolicyUnavailable)?;
         if slot.reader.as_ref().is_none_or(|r| r.stamp != stamp) {
             drop(slot.reader.take());
@@ -115,6 +122,7 @@ impl PolicyStore {
                 db,
                 stamp,
                 schema: None,
+                profiles: HashMap::new(),
             });
         }
         pool.check().map_err(|_| StoreError::PolicyUnavailable)?;
@@ -142,7 +150,81 @@ impl PolicyStore {
         if Instant::now() >= deadline {
             return Err(StoreError::LockBusy);
         }
+        if profile.bytes.len() <= 4096 {
+            if reader.profiles.len() >= 32 && !reader.profiles.contains_key(workspace) {
+                reader.profiles.clear();
+            }
+            reader.profiles.insert(workspace.to_owned(), profile);
+        }
         slot.recycle().map_err(|_| StoreError::PolicyUnavailable)?;
         Ok(policy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn seed(home: &Path, level: LocalAccessLevel) {
+        let dir = home.join("projects/ws");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("profile.json"),br#"{"workspaceId":"ws","displayName":"Test","agentConversationId":"conv","avatar":{}}"#).unwrap();
+        PolicyStore::new(home)
+            .initialize(level, "2026-12-25T00:00:00Z", None)
+            .unwrap();
+    }
+
+    #[test]
+    fn profile_bytes_metadata_and_database_epoch_are_all_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("live");
+        let next = root.path().join("next");
+        seed(&home, LocalAccessLevel::FullLocal);
+        seed(&next, LocalAccessLevel::RestrictedLocal);
+        let store = PolicyStore::new(&home);
+        assert_eq!(
+            store.read_existing("ws").unwrap().access_level,
+            LocalAccessLevel::FullLocal
+        );
+        let profile = home.join("projects/ws/profile.json");
+        let bytes = fs::read_to_string(&profile).unwrap();
+        fs::write(&profile, bytes.replace("conv", "next")).unwrap();
+        assert_eq!(store.read_existing("ws"), Err(StoreError::OutOfScope));
+        fs::write(&profile, bytes).unwrap();
+        assert_eq!(store.read_existing("ws").unwrap().revision, 1);
+        fs::rename(&home, root.path().join("old")).unwrap();
+        fs::rename(next, &home).unwrap();
+        let policy = store.read_existing("ws").unwrap();
+        assert_eq!(
+            (policy.access_level, policy.revision),
+            (LocalAccessLevel::RestrictedLocal, 1)
+        );
+        let c = Connection::open(home.join("project-runtime/bot-access.sqlite")).unwrap();
+        c.execute("UPDATE access_meta SET value='0' WHERE key='migrated'", [])
+            .unwrap();
+        assert_eq!(
+            store.read_existing("ws"),
+            Err(StoreError::PolicyUnavailable)
+        );
+    }
+
+    #[test]
+    fn exclusive_source_lock_is_bounded_and_cannot_seed_a_result() {
+        let root = tempfile::tempdir().unwrap();
+        seed(root.path(), LocalAccessLevel::FullLocal);
+        let store = PolicyStore::new(root.path());
+        let writer =
+            Connection::open(root.path().join("project-runtime/bot-access.sqlite")).unwrap();
+        writer
+            .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        let start = Instant::now();
+        let error = store.read_existing("ws").unwrap_err();
+        assert_eq!(error, StoreError::LockBusy);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        assert_eq!(store.read_existing("ws").unwrap().revision, 1);
     }
 }
