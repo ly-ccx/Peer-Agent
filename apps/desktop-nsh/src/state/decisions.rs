@@ -370,7 +370,7 @@ pub(super) async fn submit(rpc: &PeerRpcClient, b: &RuntimeBridge, req: AnswerDe
     } else {
         b.decision_rpc_hops
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        hydrate_matter_detail(rpc, b, ws, &req.matter_id).await;
+        hydrate_matter_detail(rpc, b, ws, &req.matter_id, HydrationOrigin::BackgroundSync).await;
     }
     b.decision_rpc_hops
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

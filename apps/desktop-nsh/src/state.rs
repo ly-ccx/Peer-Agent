@@ -196,6 +196,9 @@ pub struct ConversationThreadState {
     pub next_before: Option<String>,
     pub messages: History<ConversationMessage>,
     pub live_turn: Option<LiveTurnStreamState>,
+    /// True while Core projection reports a Preparing/Running attempt without a
+    /// committed assistant reply yet (replaces synthetic `processing:{input}` rows, ADR 176).
+    pub has_preparing_attempt: bool,
     pub active_runtime: Option<RuntimeBinding>,
     pub decisions: Vec<DecisionGateCardModel>,
     pub decision_stamp: Option<(u64, u64, u64)>,
@@ -271,6 +274,9 @@ pub struct RuntimeSnapshot {
     pub input_predictions: HashMap<String, InputPredictionCandidate>,
     pub custom_avatars: Shard<String>,
     pub matter_details: Shard<MatterDetailSnapshot>,
+    /// Per-matter user-open load errors scoped strictly to right-panel `MatterDetailView`
+    /// (never leaks into MainChat's global `command_error`, ADR 176 Domain 3).
+    pub matter_detail_errors: HashMap<String, String>,
     pub workbench_workspaces: Shard<WorkbenchWorkspaceState>,
     pub resource_windows: ResourceWindowManager,
     // ── Wave 4 domain states ──
@@ -422,6 +428,7 @@ impl Default for RuntimeSnapshot {
             input_predictions: HashMap::new(),
             custom_avatars: Default::default(),
             matter_details: Default::default(),
+            matter_detail_errors: HashMap::new(),
             workbench_workspaces: Default::default(),
             resource_windows: ResourceWindowManager::default(),
             settings_state: FullSettingsState::default(),
@@ -2586,14 +2593,14 @@ impl RuntimeBridge {
                                             Err(_) => false,
                                         };
                                         if !ok {failed("未能重新核验，请刷新任务书核对结果及核验状态。","Review not confirmed. Refresh the task to check its result.");}
-                                        hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id).await;
+                                        hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id,HydrationOrigin::BackgroundSync).await;
                                     }
                                     Some(AppCommand::StopMatterSession(ws,id,session))=>{
                                         let valid=bridge.snapshot().matter_details.get(&id).is_some_and(|d|d.workspace_id==ws && !session.is_empty() && d.runs.iter().any(|r|r.session_id==session && r.is_active()));
                                         if valid {
                                             delivery::check(&bridge, rpc.call::<peer_contract::registry::ProjectBotCancelSession>(&peer_contract::params::ProjectBotCancelSessionParams { workspace_id: Some(ws.clone()), session_id: Some(session), reason: None }).await);
                                         }else{failed("执行状态已变化，已请求刷新","Run state changed. Refresh requested.");}
-                                        hydrate_matter_detail(&rpc,&bridge,&ws,&id).await;
+                                        hydrate_matter_detail(&rpc,&bridge,&ws,&id,HydrationOrigin::BackgroundSync).await;
                                     }
                                     Some(AppCommand::LoadMatterDetail {
                                         workspace_id,
@@ -2602,7 +2609,7 @@ impl RuntimeBridge {
                                         let rpc_c = rpc.clone();
                                         let bridge_c = Arc::clone(&bridge);
                                         tokio::spawn(async move {
-                                            hydrate_matter_detail(&rpc_c, &bridge_c, &workspace_id, &matter_id).await;
+                                            hydrate_matter_detail(&rpc_c, &bridge_c, &workspace_id, &matter_id, HydrationOrigin::UserOpen).await;
                                         });
                                     }
                                     Some(AppCommand::CloseMatter {
@@ -2613,7 +2620,7 @@ impl RuntimeBridge {
                                     }) => {
                                         let preview = match rpc.matter_close_preview(&workspace_id, &matter_id).await{Ok(v)=>Some(v),Err(e)=>{delivery::check::<serde_json::Value>(&bridge,Err(e));continue}};
                                         if !preview.as_ref().is_some_and(|p|p.ok && p.revision==expected_revision && p.closing_blockers.is_empty()) {
-                                            hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id).await;
+                                            hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id,HydrationOrigin::BackgroundSync).await;
                                             if let Some(code)=preview.and_then(|p|p.code){bridge.update_snapshot(|s|s.command_error=Some(delivery::safe_message(&code)))}else{failed("任务仍有未完成的结案条件","Outstanding requirements prevent closing this task")};
                                             continue;
                                         }
@@ -2631,7 +2638,7 @@ impl RuntimeBridge {
                                                 summary: None,
                                             })
                                             .await);
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
                                     Some(AppCommand::RequestCheckouts(ws))=>{
@@ -2672,7 +2679,7 @@ impl RuntimeBridge {
                                         // update immediately after review (r45 Chain F).
                                         refresh_checkouts(&rpc, &bridge, &ws).await;
                                         if !id.is_empty() {
-                                            hydrate_matter_detail(&rpc, &bridge, &ws, &id).await;
+                                            hydrate_matter_detail(&rpc, &bridge, &ws, &id, HydrationOrigin::BackgroundSync).await;
                                         }
                                         hydrate_single_projection(&rpc, &bridge, &ws).await;
                                         let seq = REVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2756,7 +2763,7 @@ impl RuntimeBridge {
                                     }) => {
                                         let preview = match rpc.matter_close_preview(&workspace_id, &matter_id).await{Ok(v)=>Some(v),Err(e)=>{delivery::check::<serde_json::Value>(&bridge,Err(e));continue}};
                                         if !preview.as_ref().is_some_and(|p|p.ok && p.revision>0 && p.revision==expected_revision && !p.closing_blockers.is_empty() && bridge.snapshot().matter_details.get(&matter_id).is_some_and(|d|d.workspace_id==workspace_id && d.revision==expected_revision && d.closing_blockers==p.closing_blockers)) {
-                                            hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id).await;
+                                            hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id,HydrationOrigin::BackgroundSync).await;
                                             if let Some(code)=preview.and_then(|p|p.code){bridge.update_snapshot(|s|s.command_error=Some(delivery::safe_message(&code)))}else{failed("任务仍有未完成的结案条件","Outstanding requirements prevent closing this task")};
                                             continue;
                                         }
@@ -2775,7 +2782,7 @@ impl RuntimeBridge {
                                                 reconcile_unknown: false,
                                             })
                                             .await);
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
                                     Some(AppCommand::ReopenMatter {
@@ -2793,7 +2800,7 @@ impl RuntimeBridge {
                                         let _ = rpc
                                             .matter_reopen(&workspace_id, &matter_id, rev, brief_rev, &operation_id, &reason)
                                             .await;
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                     }
                                     Some(AppCommand::HandoffMatterRuntime {
                                         workspace_id,
@@ -2812,7 +2819,7 @@ impl RuntimeBridge {
                                                 preview_token: None,
                                                 revision:bridge.snapshot().matter_details.get(&matter_id).filter(|m|m.workspace_id==workspace_id).map(|m|m.revision),
                                             }).await);
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                     }
                                     Some(AppCommand::ResolveWorktreeHandoff {
                                         workspace_id,
@@ -2829,7 +2836,7 @@ impl RuntimeBridge {
                                                 cleanup_worktree: action == "merge",
                                             })
                                             .await);
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                         hydrate_single_projection(&rpc, &bridge, &workspace_id).await;
                                     }
                                     Some(AppCommand::RetryMatterFinalization {
@@ -2846,7 +2853,7 @@ impl RuntimeBridge {
  }else{false};
  if !ok {bridge.update_snapshot(|s|s.command_error=Some("收尾操作未确认，请刷新任务书核对。".into()));}
  hydrate_single_projection(&rpc,&bridge,&workspace_id).await;
-                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id).await;
+                                        hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                     }
                                     Some(AppCommand::LoadDirectory(ws,path))=>{
                                         let rpc_c = rpc.clone();
@@ -3311,7 +3318,14 @@ async fn resync_open_conversations(
         }
     }
     for detail in current.matter_details.values().filter(|d| !d.decision_only) {
-        hydrate_matter_detail(rpc, bridge, &detail.workspace_id, &detail.matter_id).await;
+        hydrate_matter_detail(
+            rpc,
+            bridge,
+            &detail.workspace_id,
+            &detail.matter_id,
+            HydrationOrigin::BackgroundSync,
+        )
+        .await;
     }
     hydrate_sidecars(rpc, bridge, bots, false).await;
 }
@@ -3749,6 +3763,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
 
     if act.finished {
         receipts::end_steps(&mut act.steps);
+        conv.has_preparing_attempt = false;
     }
     let mut details = act.telemetry.clone().unwrap_or_default();
     details.timing = act.timing;
@@ -3774,6 +3789,23 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
     conv.messages.retain_mut(|m| {
         if m.id.starts_with("processing:") {
             return false;
+        }
+        if act.finished
+            && m.role == ConversationRole::User
+            && m.delivery_state == DeliveryReceiptState::Responding
+            && (act.reply_to.contains(&m.id)
+                || m.input_id
+                    .as_ref()
+                    .is_some_and(|id| act.reply_to.contains(id)))
+        {
+            m.delivery_state = if act.phase.eq_ignore_ascii_case("cancelled")
+                || act.phase.eq_ignore_ascii_case("canceled")
+                || act.phase.eq_ignore_ascii_case("stopped")
+            {
+                DeliveryReceiptState::Stopped
+            } else {
+                DeliveryReceiptState::Replied
+            };
         }
         if !act.finished
             && m.role == ConversationRole::Assistant
@@ -3815,7 +3847,6 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
         existing.details.timing.update(&details.timing);
         details.timing = std::mem::take(&mut existing.details.timing);
         existing.details = details;
-        receipts::dedup_processing_rows(&mut conv.messages);
         if !reposition {
             return;
         }
@@ -3848,7 +3879,6 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
             reply_to: act.reply_to,
         });
     }
-    receipts::dedup_processing_rows(&mut conv.messages);
     position_replies(conv.messages.edit());
     prune_history(&mut conv.messages);
 }
@@ -4196,7 +4226,6 @@ pub fn merge_conversation_page(
         }
     }
     receipts::reconcile_terminal(conv, None);
-    receipts::dedup_processing_rows(&mut conv.messages);
     position_replies(conv.messages.edit());
     prune_history(&mut conv.messages);
     conv.loaded = true;
@@ -5192,6 +5221,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     let global_conversation = ConversationThreadState {
         delivery: None,
         delivery_blocker: None,
+        has_preparing_attempt: false,
         logical_conversation_id: format!("bot:{global_ws}"),
         source_version: Some("v2-0942".to_owned()),
         delta_cursor: None,
@@ -5490,27 +5520,42 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     );
 }
 
+/// Controls whether a matter hydration failure is user-visible inside right-panel
+/// `MatterDetailView` (`UserOpen`) or silently logged without polluting MainChat's
+/// global `command_error` banner (`BackgroundSync`, ADR 176 Domain 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HydrationOrigin {
+    UserOpen,
+    BackgroundSync,
+}
+
 async fn hydrate_matter_detail(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
     workspace_id: &str,
     matter_id: &str,
+    origin: HydrationOrigin,
 ) {
+    let trimmed_ref = matter_id.trim();
+    if trimmed_ref.is_empty() {
+        return;
+    }
     let generation = bridge.snapshot().generation;
     refresh_checkouts(rpc, bridge, workspace_id).await;
     let req = MatterGetRequest {
         workspace_id: workspace_id.to_owned(),
-        matter_id: matter_id.to_owned(),
+        matter_id: trimmed_ref.to_owned(),
         after_seq: None,
         activity_limit: 50,
         run_limit: 100,
     };
     if let Ok(Some(mut detail)) = rpc.matter_get(&req).await {
+        let canonical_id = detail.matter_id.clone();
         if let Some(ref spec_art) = detail.spec_artifact
             && let Ok(spec_text) = rpc
                 .matter_read_artifact(&MatterReadArtifactRequest {
                     workspace_id: workspace_id.to_owned(),
-                    matter_id: matter_id.to_owned(),
+                    matter_id: canonical_id.clone(),
                     relative_path: spec_art.relative_path.clone(),
                     offset: 0,
                     max_bytes: 65_536,
@@ -5524,7 +5569,7 @@ async fn hydrate_matter_detail(
             && let Ok(rep_text) = rpc
                 .matter_read_artifact(&MatterReadArtifactRequest {
                     workspace_id: workspace_id.to_owned(),
-                    matter_id: matter_id.to_owned(),
+                    matter_id: canonical_id.clone(),
                     relative_path: rep_art.relative_path.clone(),
                     offset: 0,
                     max_bytes: 65_536,
@@ -5534,32 +5579,38 @@ async fn hydrate_matter_detail(
         {
             detail.report_markdown = rep_text;
         }
-        if let Ok(preview) = rpc.matter_close_preview(workspace_id, matter_id).await
+        if let Ok(preview) = rpc.matter_close_preview(workspace_id, &canonical_id).await
             && preview.ok
             && preview.revision == detail.revision
         {
             detail.close_preview_verified = true;
             detail.closing_blockers = preview.closing_blockers;
         }
+        let matches_ref = canonical_id == trimmed_ref
+            || format!("#{}", detail.number) == trimmed_ref
+            || detail.number.to_string() == trimmed_ref;
         bridge.update_snapshot(|s| {
-            if s.generation != generation || detail.matter_id != matter_id {
+            if s.generation != generation || !matches_ref {
                 return;
             }
+            s.matter_detail_errors.remove(trimmed_ref);
+            s.matter_detail_errors.remove(&canonical_id);
             detail.finalization_retryable =
-                decisions::finalization(s, workspace_id, matter_id, "check").is_some();
+                decisions::finalization(s, workspace_id, &canonical_id, "check").is_some();
             decisions::index::accept(s, detail);
         });
         approvals::refresh(rpc, bridge, workspace_id).await;
-    } else {
+    } else if origin == HydrationOrigin::UserOpen {
+        // Scope user-initiated matter read errors strictly to right-panel `MatterDetailView`
+        // so MainChat's top banner never shows an unrelated error (ADR 176 Domain 3).
+        let target_key = trimmed_ref.to_owned();
         bridge.update_snapshot(|s| {
-            s.command_error = Some(
-                if s.locale.starts_with("zh") {
-                    "无法读取任务书，请重新打开。"
-                } else {
-                    "Could not read this matter. Reopen it to retry."
-                }
-                .into(),
-            )
+            let msg = if s.locale.starts_with("zh") {
+                "无法读取该任务书，请点击重试或返回列表。"
+            } else {
+                "Could not read this matter. Retry or return to the list."
+            };
+            s.matter_detail_errors.insert(target_key, msg.into());
         });
     }
 }

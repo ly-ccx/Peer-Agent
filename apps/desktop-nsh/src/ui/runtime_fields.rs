@@ -51,6 +51,7 @@ pub(super) struct RuntimeFields {
     pub last_error: Signal<Option<String>>,
     pub column_widths: Signal<Option<[u16; 2]>>,
     matter_details: Stored<HashMap<String, Signal<Option<MatterDetailSnapshot>>>>,
+    matter_detail_errors: Stored<HashMap<String, Signal<Option<String>>>>,
     matter_elapsed: Stored<HashMap<String, Signal<String>>>,
     bot_active_workers:
         Stored<HashMap<String, Signal<Vec<peer_contract::common::ActiveWorkerRow>>>>,
@@ -145,7 +146,8 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
     for bot in &mut bots {
         use super::theme::StatusTone;
         let foreground = s.conversations.get(&bot.workspace_id).is_some_and(|c| {
-            c.live_turn.as_ref().is_some_and(|t| !t.finished)
+            c.has_preparing_attempt
+                || c.live_turn.as_ref().is_some_and(|t| !t.finished)
                 || c.messages.iter().any(|m| {
                     m.streaming || m.delivery_state == crate::rpc::DeliveryReceiptState::Responding
                 })
@@ -276,6 +278,10 @@ impl RuntimeFields {
         for (mid, d) in s.matter_details.iter() {
             detail_map.insert(mid.clone(), owned_signal(owner, Some(d.clone())));
         }
+        let mut detail_err_map = HashMap::new();
+        for (mid, err) in &s.matter_detail_errors {
+            detail_err_map.insert(mid.clone(), owned_signal(owner, Some(err.clone())));
+        }
         let mut elapsed_map = HashMap::new();
         let mut matter_map = HashMap::new();
         let mut proj_map = HashMap::new();
@@ -343,6 +349,7 @@ impl RuntimeFields {
             last_error: owned_signal(owner, s.last_error.clone()),
             column_widths: owned_signal(owner, s.column_widths),
             matter_details: stored(detail_map),
+            matter_detail_errors: stored(detail_err_map),
             matter_elapsed: stored(elapsed_map),
             bot_active_workers: stored(active_workers_map),
             worker_elapsed: stored(worker_elapsed_map),
@@ -363,6 +370,17 @@ impl RuntimeFields {
                 let init = self
                     .live
                     .with_untracked(|s| s.matter_details.get(matter_id).cloned());
+                owned_signal(owner, init)
+            })
+        })
+    }
+    pub fn matter_detail_error(self, matter_id: &str) -> Signal<Option<String>> {
+        let owner = self.owner;
+        self.matter_detail_errors.with(|map| {
+            *map.entry(matter_id.to_owned()).or_insert_with(|| {
+                let init = self
+                    .live
+                    .with_untracked(|s| s.matter_detail_errors.get(matter_id).cloned());
                 owned_signal(owner, init)
             })
         })
@@ -677,6 +695,24 @@ impl RuntimeFields {
             }
             for (mid, sig) in map.iter() {
                 if !latest.matter_details.contains_key(mid) && sig.with_untracked(Option::is_some) {
+                    sig.set(None);
+                }
+            }
+        });
+        self.matter_detail_errors.with(|map| {
+            for (mid, err) in &latest.matter_detail_errors {
+                if let Some(sig) = map.get(mid) {
+                    if sig.with_untracked(|old| old.as_deref() != Some(err.as_str())) {
+                        sig.set(Some(err.clone()));
+                    }
+                } else {
+                    map.insert(mid.clone(), owned_signal(owner, Some(err.clone())));
+                }
+            }
+            for (mid, sig) in map.iter() {
+                if !latest.matter_detail_errors.contains_key(mid)
+                    && sig.with_untracked(Option::is_some)
+                {
                     sig.set(None);
                 }
             }

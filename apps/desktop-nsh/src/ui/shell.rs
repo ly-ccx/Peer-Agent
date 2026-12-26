@@ -3956,6 +3956,8 @@ pub(super) fn right_panel_host(
         RightPanelRoute::MatterDetail(ref matter_id) => {
             if let Some(fields) = fields {
                 let detail_sig = fields.matter_detail(matter_id);
+                let detail_err_sig = fields.matter_detail_error(matter_id);
+                let mid_owned = matter_id.clone();
                 let ws_owned = active_ws_id.to_owned();
                 let b_owned = bridge.clone();
                 let proj_fallback = active_projection.clone();
@@ -3984,6 +3986,89 @@ pub(super) fn right_panel_host(
                                 strings,
                             );
                             return matter_detail_card(theme, locale, &detail, airspace, cbs);
+                        }
+                        if let Some(err_msg) = detail_err_sig.get() {
+                            let pal = theme.get().palette();
+                            let zh = locale.is_zh();
+                            let b_retry = b_owned.clone();
+                            let ws_retry = ws_owned.clone();
+                            let mid_retry = mid_owned.clone();
+                            return crate::ui::surface_effects::inspector(theme)
+                                .test_id("matter-detail-inline-error")
+                                .flex_1()
+                                .min_h_0()
+                                .flex_col()
+                                .p(px(16.0))
+                                .gap(px(14.0))
+                                .child(
+                                    view().flex_row().items_center().justify_between().child(
+                                        crate::ui::controls::peer_pressable(
+                                            theme,
+                                            if zh {
+                                                "返回工作现场"
+                                            } else {
+                                                "Back to workspace"
+                                            },
+                                            move || {
+                                                right_route.set(RightPanelRoute::Overview);
+                                            },
+                                        )
+                                        .test_id("matter-detail-error-back")
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .px(px(8.0))
+                                        .h(px(28.0))
+                                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                                        .hover(move |s| s.bg(pal.control_hover))
+                                        .child(peer_icon(
+                                            PeerIconName::ChevronLeft,
+                                            14.0,
+                                            pal.graphite_soft,
+                                        ))
+                                        .child(
+                                            text(if zh { "工作现场" } else { "Work panel" })
+                                                .text_size(px(FONT_SIZE_META))
+                                                .text_color(pal.graphite_soft),
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(12.0))
+                                        .px(px(12.0))
+                                        .child(peer_icon(
+                                            PeerIconName::Warning,
+                                            22.0,
+                                            pal.graphite_mute,
+                                        ))
+                                        .child(
+                                            text(err_msg)
+                                                .text_size(px(crate::ui::theme::FONT_SIZE_BODY))
+                                                .text_color(pal.graphite_base)
+                                                .text_center(),
+                                        )
+                                        .child(
+                                            crate::ui::controls::secondary_button(
+                                                theme,
+                                                if zh { "重新加载" } else { "Retry" },
+                                                Some(PeerIconName::Refresh),
+                                                move || {
+                                                    b_retry.send_worker_command(
+                                                        AppCommand::LoadMatterDetail {
+                                                            workspace_id: ws_retry.clone(),
+                                                            matter_id: mid_retry.clone(),
+                                                        },
+                                                    );
+                                                },
+                                            )
+                                            .test_id("matter-detail-retry"),
+                                        ),
+                                );
                         }
                         let b_open_m = b_owned.clone();
                         let ws_open_m = ws_owned.clone();
@@ -5205,6 +5290,7 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
             supports_mid_turn_steer: true,
             can_steer_live: false,
             revision: 99,
+            ..Default::default()
         });
     bridge.update_snapshot(|s| {
         if let Some(c) = s.conversations.get_mut(&ws) {
@@ -5735,6 +5821,418 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
         );
     }
 
+    assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue() {
+    use peer_contract::worker_delivery::{
+        ExecutionSlotPhaseWire, QueueDeltaNotification, QueueDrainPolicyWire, QueuedMessageItem,
+        WorkerDeliveryEngineKind, WorkerDeliveryTargetKind,
+    };
+    use std::sync::atomic::Ordering;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r46-paused".to_owned();
+    let conv = "conv-r46-paused".to_owned();
+    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r46".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "u-1".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "第一轮任务".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    bridge.worker_queues.apply_delta(QueueDeltaNotification {
+        workspace_id: ws.clone(),
+        target_kind: WorkerDeliveryTargetKind::MainChat,
+        target_id: conv.clone(),
+        engine_kind: WorkerDeliveryEngineKind::Acp,
+        supports_mid_turn_steer: false,
+        can_steer_live: false,
+        head_state: "idle".into(),
+        current_epoch: 1,
+        revision: 1,
+        items: vec![QueuedMessageItem {
+            queue_id: "q-paused-1".into(),
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: conv.clone(),
+            seq: 1,
+            priority_rank: 0,
+            preview_text: "等我确认后再发的追问".into(),
+            full_text: "等我确认后再发的追问".into(),
+            attachment_count: 0,
+            attachments: Vec::new(),
+            created_at_ms: 1_700_000_000_000,
+            can_steer_live: false,
+            supports_mid_turn_steer: false,
+            engine_kind: WorkerDeliveryEngineKind::Acp,
+            status: "queued".into(),
+            version: 1,
+        }],
+        slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+        active_turn_id: None,
+        has_visible_text: Some(false),
+        drain_policy: Some(QueueDrainPolicyWire::PausedAfterStop),
+        drain_pause_reason: Some("user_stop".into()),
+        state_revision: Some(10),
+        background: None,
+    });
+
+    static TEST_BRIDGE_R46_PAUSED: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    static TEST_PROBE_R46_PAUSED: std::sync::Mutex<Option<crate::ui::runtime_fields::MountProbe>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_R46_PAUSED.lock().unwrap() = Some(bridge.clone());
+    *TEST_PROBE_R46_PAUSED.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn PausedQueueHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_R46_PAUSED.lock().unwrap().clone().unwrap();
+        let probe = TEST_PROBE_R46_PAUSED.lock().unwrap().clone().unwrap();
+        provide_context(probe);
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<PausedQueueHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    let has_id =
+        |app: &nsh_testing::Headless, sel: &str| app.screen().layout(sel).ok().flatten().is_some();
+    app.wait_for("已停止 · 排队消息已暂停").unwrap();
+    app.wait_for("继续发送").unwrap();
+    assert!(has_id(&app, "id:queued-messages-resume"));
+    assert!(has_id(&app, "id:composer-send"));
+    assert!(!has_id(&app, "id:composer-stop"));
+
+    app.press("id:queued-messages-resume").unwrap();
+    app.wait_for("智能体完成工作后发送").unwrap();
+    assert!(!has_id(&app, "id:queued-messages-resume"));
+    assert_eq!(
+        bridge.worker_queues.get(&qkey).drain_policy,
+        QueueDrainPolicyWire::Auto
+    );
+
+    bridge.worker_queues.apply_delta(QueueDeltaNotification {
+        workspace_id: ws.clone(),
+        target_kind: WorkerDeliveryTargetKind::MainChat,
+        target_id: conv.clone(),
+        engine_kind: WorkerDeliveryEngineKind::Acp,
+        supports_mid_turn_steer: false,
+        can_steer_live: false,
+        head_state: "idle".into(),
+        current_epoch: 1,
+        revision: 2,
+        items: bridge.worker_queues.get(&qkey).items,
+        slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+        active_turn_id: None,
+        has_visible_text: Some(false),
+        drain_policy: Some(QueueDrainPolicyWire::PausedAfterFailure),
+        drain_pause_reason: Some("provider_error".into()),
+        state_revision: Some(11),
+        background: None,
+    });
+    app.wait_for("上次回复异常 · 排队消息已暂停").unwrap();
+    assert!(has_id(&app, "id:queued-messages-resume"));
+    app.press("id:queued-row-0-delete").unwrap();
+    app.wait(std::time::Duration::from_millis(40)).unwrap();
+    let after_del = bridge.worker_queues.get(&qkey);
+    assert!(after_del.items.is_empty());
+    assert_eq!(after_del.drain_policy, QueueDrainPolicyWire::Auto);
+
+    assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn r46_background_empty_matter_changed_never_sets_global_command_error_and_user_open_shows_inline_retry()
+ {
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r46-matter-err".to_owned();
+    let conv = "conv-r46-matter-err".to_owned();
+    let missing_mid = "matter-missing-999".to_owned();
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r46-m".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "u-m1".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "打开任务书测试".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    snap.matter_detail_errors.insert(
+        missing_mid.clone(),
+        "无法读取该任务书，请点击重试或返回列表。".into(),
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_R46_MERR: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_R46_MERR.lock().unwrap() = Some(bridge.clone());
+
+    #[component]
+    fn MatterInlineErrorHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_R46_MERR.lock().unwrap().clone().unwrap();
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: true,
+            initial_right_route: RightPanelRoute::MatterDetail("matter-missing-999".into()),
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<MatterInlineErrorHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1280.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    let has_id =
+        |app: &nsh_testing::Headless, sel: &str| app.screen().layout(sel).ok().flatten().is_some();
+    app.wait_for("无法读取该任务书，请点击重试或返回列表。")
+        .unwrap();
+    assert!(has_id(&app, "id:matter-detail-inline-error"));
+    assert!(has_id(&app, "id:matter-detail-retry"));
+    assert!(
+        bridge.snapshot().command_error.is_none(),
+        "MainChat global command_error must remain None"
+    );
+    assert!(!app.shows("无法读取任务书，请重新打开。"));
+}
+
+#[test]
+fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() {
+    use peer_contract::worker_delivery::{
+        ExecutionSlotPhaseWire, QueueDeltaNotification, QueueDrainPolicyWire,
+        WorkerDeliveryEngineKind, WorkerDeliveryTargetKind,
+    };
+    use std::sync::atomic::Ordering;
+
+    let probe = crate::ui::runtime_fields::MountProbe::default();
+    let bridge = RuntimeBridge::new_isolated();
+    let ws = "ws-r46-rev".to_owned();
+    let conv = "conv-r46-rev".to_owned();
+    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
+
+    let mut snap = RuntimeSnapshot {
+        ready: true,
+        connected: true,
+        locale: "zh-CN".into(),
+        ..Default::default()
+    };
+    snap.bots.push(BotListItem {
+        workspace_id: ws.clone(),
+        bot_id: "bot-r46-rev".into(),
+        name: Some("大皮".into()),
+        path: "/tmp/Peer-Agent".into(),
+        logical_conversation_id: conv.clone(),
+        ..Default::default()
+    });
+    snap.conversations.insert(
+        ws.clone(),
+        crate::state::ConversationThreadState {
+            logical_conversation_id: conv.clone(),
+            loaded: true,
+            messages: vec![crate::rpc::ConversationMessage {
+                id: "u-rev-1".into(),
+                role: crate::rpc::ConversationRole::User,
+                content: "校验版本号单调性与唯一处理中插槽".into(),
+                ..Default::default()
+            }]
+            .into(),
+            ..Default::default()
+        },
+    );
+    bridge.update_snapshot(|s| *s = snap.clone());
+
+    static TEST_BRIDGE_R46_REV: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
+        std::sync::Mutex::new(None);
+    static TEST_PROBE_R46_REV: std::sync::Mutex<Option<crate::ui::runtime_fields::MountProbe>> =
+        std::sync::Mutex::new(None);
+    *TEST_BRIDGE_R46_REV.lock().unwrap() = Some(bridge.clone());
+    *TEST_PROBE_R46_REV.lock().unwrap() = Some(probe.clone());
+
+    #[component]
+    fn RevisionProjectionHarness() -> impl IntoElement {
+        let bridge = TEST_BRIDGE_R46_REV.lock().unwrap().clone().unwrap();
+        let probe = TEST_PROBE_R46_REV.lock().unwrap().clone().unwrap();
+        provide_context(probe);
+        let snap = bridge.snapshot();
+        let theme = signal(FrostTheme::Paper);
+        provide_context(bridge.clone());
+        let props = ShellProps {
+            initial_snapshot: Some(snap),
+            initial_work_panel_open: false,
+            shared_theme: Some(theme),
+            subscribe_bridge: true,
+            ..Default::default()
+        };
+        peer_shell_with_bridge(props, bridge)
+    }
+
+    let mut cfg =
+        nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<RevisionProjectionHarness>());
+    cfg.environment.os = nsh_core::platform::Os::MacOs;
+    cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.first_render().unwrap();
+    let has_id =
+        |app: &nsh_testing::Headless, sel: &str| app.screen().layout(sel).ok().flatten().is_some();
+    app.wait_for("校验版本号单调性与唯一处理中插槽").unwrap();
+
+    let count_processing = |app: &nsh_testing::Headless| -> usize {
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .filter(|n| {
+                !n.hidden
+                    && n.text
+                        .as_ref()
+                        .is_some_and(|t| t.text.text.contains("正在处理"))
+            })
+            .count()
+    };
+
+    bridge.worker_queues.apply_delta(QueueDeltaNotification {
+        workspace_id: ws.clone(),
+        target_kind: WorkerDeliveryTargetKind::MainChat,
+        target_id: conv.clone(),
+        engine_kind: WorkerDeliveryEngineKind::Acp,
+        head_state: "running".into(),
+        revision: 5,
+        slot_phase: Some(ExecutionSlotPhaseWire::StreamingOrTools),
+        active_turn_id: Some("turn-rev-5".into()),
+        has_visible_text: Some(false),
+        drain_policy: Some(QueueDrainPolicyWire::Auto),
+        state_revision: Some(5),
+        ..Default::default()
+    });
+    app.wait_for("正在处理…").unwrap();
+    assert_eq!(count_processing(&app), 1);
+    assert!(has_id(&app, "id:conversation-processing-slot"));
+    assert!(has_id(&app, "id:composer-stop"));
+
+    bridge.worker_queues.apply_delta(QueueDeltaNotification {
+        workspace_id: ws.clone(),
+        target_kind: WorkerDeliveryTargetKind::MainChat,
+        target_id: conv.clone(),
+        engine_kind: WorkerDeliveryEngineKind::Acp,
+        head_state: "idle".into(),
+        revision: 3,
+        slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+        active_turn_id: None,
+        has_visible_text: Some(false),
+        drain_policy: Some(QueueDrainPolicyWire::Auto),
+        state_revision: Some(3),
+        ..Default::default()
+    });
+    app.wait(std::time::Duration::from_millis(40)).unwrap();
+    assert_eq!(bridge.worker_queues.get(&qkey).state_revision, 5);
+    assert_eq!(count_processing(&app), 1);
+    assert!(has_id(&app, "id:composer-stop"));
+
+    bridge.worker_queues.apply_delta(QueueDeltaNotification {
+        workspace_id: ws.clone(),
+        target_kind: WorkerDeliveryTargetKind::MainChat,
+        target_id: conv.clone(),
+        engine_kind: WorkerDeliveryEngineKind::Acp,
+        head_state: "running".into(),
+        revision: 6,
+        slot_phase: Some(ExecutionSlotPhaseWire::StreamingOrTools),
+        active_turn_id: Some("turn-rev-5".into()),
+        has_visible_text: Some(true),
+        drain_policy: Some(QueueDrainPolicyWire::Auto),
+        state_revision: Some(6),
+        ..Default::default()
+    });
+    app.wait_for_gone("正在处理…", std::time::Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(count_processing(&app), 0);
+    assert!(has_id(&app, "id:composer-stop"));
+
+    bridge.worker_queues.apply_delta(QueueDeltaNotification {
+        workspace_id: ws.clone(),
+        target_kind: WorkerDeliveryTargetKind::MainChat,
+        target_id: conv.clone(),
+        engine_kind: WorkerDeliveryEngineKind::Acp,
+        head_state: "idle".into(),
+        revision: 7,
+        slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+        active_turn_id: None,
+        has_visible_text: Some(false),
+        drain_policy: Some(QueueDrainPolicyWire::Auto),
+        state_revision: Some(7),
+        ..Default::default()
+    });
+    app.wait_for("id:composer-send").unwrap();
+    assert!(!has_id(&app, "id:composer-stop"));
+    assert_eq!(count_processing(&app), 0);
     assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
     assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
 }

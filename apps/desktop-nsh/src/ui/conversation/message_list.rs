@@ -42,6 +42,8 @@ pub fn virtualized_message_list(
     bot_name: String,
     messages: Signal<crate::state::History<ConversationMessage>>,
     busy: Signal<bool>,
+    show_processing: Memo<bool>,
+    processing_brand: Memo<(Option<String>, Option<String>)>,
     has_older: Signal<bool>,
     live_placeholder_chars: Signal<Option<usize>>,
     highlighted_id: Signal<Option<String>>,
@@ -401,6 +403,33 @@ pub fn virtualized_message_list(
                         .on_press(move || cb())
                         .build(),
                 )
+                .into_element()
+        },
+    ))
+    .footer(when(
+        move || show_processing.get(),
+        move || {
+            let (kind, manifest) = processing_brand.get();
+            view()
+                .w_full()
+                .items_center()
+                .pl(px(20.0))
+                .style_with(move |s| {
+                    let right = if scrubber_visible.is_some_and(|v| v.0.get()) {
+                        super::scrubber::SCRUBBER_CONTENT_RIGHT_INSET
+                    } else {
+                        20.0
+                    };
+                    s.pr(px(right))
+                })
+                .child(view().w_full().max_w(px(760.0)).py(px(ROW_INSET)).child(
+                    crate::ui::conversation::reply_bubble::preparing_reply_indicator(
+                        theme,
+                        strings,
+                        kind.as_deref(),
+                        manifest.as_deref(),
+                    ),
+                ))
                 .into_element()
         },
     ))

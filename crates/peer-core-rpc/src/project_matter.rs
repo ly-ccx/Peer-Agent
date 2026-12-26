@@ -129,11 +129,16 @@ pub(crate) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
                 ctx.project_host
                     .wake_after_answered_decision(workspace, receipt);
             }
-            ctx.project_host.emit_matter_changed(
-                workspace,
-                receipt["matterId"].as_str().unwrap_or_default(),
-                receipt["revision"].as_u64().unwrap_or_default(),
-            );
+            if let Some(mid) = receipt["matterId"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                ctx.project_host.emit_matter_changed(
+                    workspace,
+                    mid,
+                    receipt["revision"].as_u64().unwrap_or_default(),
+                );
+            }
             ctx.project_host.emit_changed(vec![workspace.to_owned()]);
             ctx.project_host.wake_workspace(workspace);
         },
@@ -216,7 +221,20 @@ fn dispatch(
             } else {
                 parse(&params["page"])?
             };
-            service.get(workspace, string(&params, "matterId")?, &page)
+            let id_owned;
+            let matter_ref = if let Some(raw) = params["matterId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                raw
+            } else if let Some(num) = params["matterNumber"].as_u64().filter(|&n| n > 0) {
+                id_owned = format!("#{num}");
+                &id_owned
+            } else {
+                return Err(MatterError::Rejected("INVALID_INPUT"));
+            };
+            service.get(workspace, matter_ref, &page)
         }
         "resolve_deliverable" => service.resolve_deliverable(
             workspace,
@@ -797,5 +815,91 @@ mod collaboration_rpc {
         std::fs::write(path.join(name), body).unwrap();
         run(&["add", name]);
         run(&["commit", "-m", "base"]);
+    }
+
+    #[test]
+    fn r46_matter_get_resolves_150_archived_matters_in_o1_by_hash_bare_number_and_matter_number() {
+        let home = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let host = NativeProjectHost::new(home.path(), "rpc-o1", Some(1)).unwrap();
+        let (entry, _) = host.bind_workspace(checkout.path(), None).unwrap();
+        let workspace = entry.workspace_id;
+        host.ensure_lease(&workspace).unwrap();
+        let service = MatterService::new(home.path());
+
+        let mut ids = Vec::with_capacity(150);
+        for n in 1..=150u64 {
+            let created = service
+                .matter_dispatch(
+                    &workspace,
+                    &json!({
+                        "operationId": format!("op-arch-{n}"),
+                        "title": format!("Archived Matter #{n}"),
+                        "goal": format!("Goal #{n}"),
+                        "doneMeans": ["Done"],
+                        "deliveryContract": "research_report",
+                        "specBody": format!("Spec body for #{n}\n"),
+                    }),
+                )
+                .unwrap();
+            let mid = created["matterId"].as_str().unwrap().to_owned();
+            let rev = created["revision"].as_u64().unwrap_or(1);
+            let brief_rev = created["briefRevision"].as_u64();
+            // Cancel/archive every matter so all 150 sit in historical archive beyond 100-row list limits.
+            service
+                .cancel(
+                    &workspace,
+                    &format!("op-cancel-{n}"),
+                    &mid,
+                    peer_store::matter::MatterVersions {
+                        revision: rev,
+                        brief_revision: brief_rev,
+                    },
+                    "archive for O(1) test",
+                )
+                .unwrap();
+            ids.push(mid);
+        }
+
+        // Direct O(1) lookup by `#1`, bare `"86"`, `matterNumber: 92`, `#150`, and canonical UUID.
+        for (query, expected_num) in [
+            (
+                json!({"workspaceId": workspace, "matterId": "#1", "version": 1}),
+                1u64,
+            ),
+            (
+                json!({"workspaceId": workspace, "matterId": "86", "version": 1}),
+                86u64,
+            ),
+            (
+                json!({"workspaceId": workspace, "matterNumber": 92, "version": 1}),
+                92u64,
+            ),
+            (
+                json!({"workspaceId": workspace, "matterId": "#150", "version": 1}),
+                150u64,
+            ),
+            (
+                json!({"workspaceId": workspace, "matterId": ids[85], "version": 1}),
+                86u64,
+            ),
+        ] {
+            let res = request_local_project_matter(
+                &host,
+                peer_contract::registry::PROJECT_MATTER_GET,
+                query.clone(),
+            );
+            assert_eq!(res["ok"], true, "query failed: {query} -> {res}");
+            assert_eq!(
+                res["matter"]["number"].as_u64(),
+                Some(expected_num),
+                "{res}"
+            );
+            assert_eq!(
+                res["matter"]["matterId"].as_str(),
+                Some(ids[(expected_num - 1) as usize].as_str()),
+                "{res}"
+            );
+        }
     }
 }

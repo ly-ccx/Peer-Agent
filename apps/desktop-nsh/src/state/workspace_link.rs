@@ -386,6 +386,9 @@ async fn embed(rpc: &PeerRpcClient, scope: &Scope, path: &str, mut html: String)
     html
 }
 impl RuntimeBridge {
+    /// ADR 176 §5: O(1) direct `project.matter.get("#<number>")` resolution
+    /// across ALL statuses (active, waiting, delivered, cancelled, 100+ archived)
+    /// without scanning `project.matter.list`.
     pub(crate) async fn resolve_matter_id_by_number(
         &self,
         ws: String,
@@ -393,32 +396,30 @@ impl RuntimeBridge {
     ) -> Option<String> {
         let (rpc, worker) = self.read_client.get()?;
         let rpc = rpc.clone();
-        worker
+        let ws_req = ws.clone();
+        let detail = worker
             .spawn(async move {
-                let res = rpc
-                    .call::<peer_contract::registry::ProjectMatterList>(
-                        &peer_contract::params::ProjectMatterListParams {
-                            version: Some(1),
-                            workspace_id: Some(ws),
-                            page: Some(peer_contract::params::MatterListPageParams {
-                                limit: Some(200),
-                                delivered_limit: Some(200),
-                                needs_you_cursor: None,
-                            }),
-                        },
-                    )
-                    .await
-                    .ok()?;
-                [res.needs_you, res.active, res.delivered, res.cancelled]
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .find(|m| m.number == Some(number))
-                    .map(|m| m.matter_id)
+                rpc.matter_get(&crate::rpc::MatterGetRequest {
+                    workspace_id: ws_req,
+                    matter_id: format!("#{number}"),
+                    after_seq: None,
+                    activity_limit: 50,
+                    run_limit: 100,
+                })
+                .await
+                .ok()
+                .flatten()
             })
             .await
             .ok()
-            .flatten()
+            .flatten()?;
+        let canonical_id = detail.matter_id.clone();
+        self.update_snapshot(|s| {
+            s.matter_detail_errors.remove(&canonical_id);
+            s.matter_detail_errors.remove(&format!("#{number}"));
+            crate::state::decisions::index::accept(s, detail);
+        });
+        Some(canonical_id)
     }
 
     pub(crate) async fn open_link_file(

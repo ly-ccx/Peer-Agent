@@ -101,7 +101,16 @@ pub(super) async fn dispatch(
         PROJECT_MATTER_CHANGED => {
             let change = decode_notification::<ProjectMatterChanged>(method, params)?;
             let ws = &change.workspace_id;
-            hydrate_matter_detail(rpc, bridge, ws, &change.matter_id).await;
+            if !change.matter_id.trim().is_empty() {
+                hydrate_matter_detail(
+                    rpc,
+                    bridge,
+                    ws,
+                    &change.matter_id,
+                    HydrationOrigin::BackgroundSync,
+                )
+                .await;
+            }
             let needs_projection_sync = !bridge.subscribed(ws) || {
                 let snap = bridge.snapshot();
                 let proj_item = snap

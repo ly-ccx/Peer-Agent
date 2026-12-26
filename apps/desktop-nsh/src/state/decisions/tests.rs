@@ -195,7 +195,7 @@ async fn r35_real_core_cold_gate_and_legacy_without_opening_right_panel() {
         observer.attach_reader(&other);
         apply_bootstrap(&observer, other.bootstrap().await.unwrap());
         hydrate_single_projection(&other, &observer, &ws).await;
-        hydrate_matter_detail(&other, &observer, &ws, mid).await;
+        hydrate_matter_detail(&other, &observer, &ws, mid, HydrationOrigin::BackgroundSync).await;
         assert!(!observer.snapshot().matter_details[mid].decision_only);
         assert!(observer.snapshot().matter_details[mid].open_gate.is_some());
         submit(&rpc, &bridge, req.clone()).await;

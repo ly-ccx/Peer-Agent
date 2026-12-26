@@ -153,7 +153,18 @@ pub(super) fn composer(
                 current.op.clone()
             };
             let text_to_send = current.text.clone();
-            if is_running && let Some(ref qkey) = send_queue_key {
+            let should_enqueue = send_queue_key
+                .as_ref()
+                .map(|qkey| {
+                    let st = b.worker_queues.get(qkey);
+                    if st.has_authoritative_projection() {
+                        st.composer_should_enqueue()
+                    } else {
+                        is_running || !st.items.is_empty()
+                    }
+                })
+                .unwrap_or(is_running);
+            if should_enqueue && let Some(ref qkey) = send_queue_key {
                 b.worker_queues.optimistic_enqueue(
                     qkey,
                     op_id.clone(),
@@ -167,7 +178,7 @@ pub(super) fn composer(
             let mut cleared = current.clone();
             cleared.pending = false;
             cleared.edit(String::new());
-            cleared.status = if is_running {
+            cleared.status = if should_enqueue {
                 "已加入排队 · 本轮完成后发送".into()
             } else {
                 "正在原地续聊…".into()
@@ -779,7 +790,13 @@ pub(super) fn standalone_worker_composer(
                 return;
             }
             let op_id = crate::ui::shell::next_op_id("sw-send");
-            if is_active {
+            let q_state = b.worker_queues.get(&qkey_send);
+            let should_enqueue = if q_state.has_authoritative_projection() {
+                q_state.composer_should_enqueue()
+            } else {
+                is_active || !q_state.items.is_empty()
+            };
+            if should_enqueue {
                 b.worker_queues.optimistic_enqueue(
                     &qkey_send,
                     op_id.clone(),
@@ -792,7 +809,7 @@ pub(super) fn standalone_worker_composer(
             }
             draft.set(String::new());
             status.set(
-                if is_active {
+                if should_enqueue {
                     if zh {
                         "已加入排队 · 本轮完成后发送"
                     } else {

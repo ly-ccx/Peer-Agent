@@ -927,6 +927,9 @@ impl ProjectHostRuntime {
     }
 
     pub fn emit_matter_changed(&self, workspace: &str, matter: &str, revision: u64) {
+        if workspace.trim().is_empty() || matter.trim().is_empty() {
+            return;
+        }
         let _ = self.orphan_changes.send(OrphanSignal::Changed(
             workspace.to_owned(),
             matter.to_owned(),

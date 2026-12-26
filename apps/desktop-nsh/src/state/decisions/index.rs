@@ -1,10 +1,11 @@
 use super::*;
 
 impl ConversationThreadState {
-    /// Single authoritative active-turn predicate shared by the stop button `[⏹]`
-    /// and the anti-reordering `排队消息` composer routing.
+    /// Fallback active-turn predicate used when `WorkerQueueStore` has not yet
+    /// received a versioned `ProjectedTurnState` (`state_revision == 0`).
     pub(crate) fn is_turn_active(&self) -> bool {
-        self.live_turn.as_ref().is_some_and(|lt| !lt.finished)
+        self.has_preparing_attempt
+            || self.live_turn.as_ref().is_some_and(|lt| !lt.finished)
             || self.messages.iter().any(|m| {
                 (m.role == ConversationRole::Assistant && m.streaming)
                     || (m.role == ConversationRole::User
@@ -12,9 +13,36 @@ impl ConversationThreadState {
             })
     }
 
+    /// True once the currently streaming turn has already emitted visible prose.
+    pub(crate) fn has_visible_streaming_text(&self) -> bool {
+        self.live_turn
+            .as_ref()
+            .is_some_and(|lt| !lt.finished && !lt.reply_text.trim().is_empty())
+            || self.messages.iter().any(|m| {
+                m.role == ConversationRole::Assistant && m.streaming && !m.content.trim().is_empty()
+            })
+    }
+
+    /// Reported engine `(runtime_kind, runtime_manifest_id)` of the active streaming
+    /// assistant row, if any.
+    pub(crate) fn active_streaming_brand(&self) -> Option<(Option<String>, Option<String>)> {
+        self.messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == ConversationRole::Assistant
+                    && m.streaming
+                    && !m.id.starts_with("processing:")
+                    && m.runtime_kind.is_some()
+            })
+            .map(|m| (m.runtime_kind.clone(), m.runtime_manifest_id.clone()))
+    }
+
     pub(crate) fn display_rows(&self) -> History<ConversationMessage> {
         let mut rows = self.messages.clone();
-        super::receipts::dedup_processing_rows(&mut rows);
+        // ADR 176 Domain 1: never display synthetic `processing:*` rows inside the
+        // virtualized timeline; the single footer slot renders `正在处理…` exclusively.
+        rows.retain(|m| !m.id.starts_with("processing:"));
         if !self.dismissed_failed_inputs.is_empty() {
             rows.retain(|m| {
                 if self.dismissed_failed_inputs.contains(&m.id)

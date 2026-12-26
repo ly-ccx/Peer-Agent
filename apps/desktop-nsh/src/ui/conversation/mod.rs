@@ -130,18 +130,90 @@ pub fn bot_conversation_view(
         attachments,
         editor,
     );
-    let generating = thread.is_turn_active();
-    let active_turn_id = thread
-        .live_turn
-        .as_ref()
-        .filter(|lt| !lt.finished)
-        .map(|lt| lt.turn_id.clone());
+    let bridge_q = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
+        .unwrap_or_else(crate::state::RuntimeBridge::global);
+    let queue_tick = use_context::<crate::state::worker_queue::WorkerQueueTick>()
+        .map(|t| t.0)
+        .unwrap_or_else(|| signal(0));
+    let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(
+        bot.workspace_id.clone(),
+        bot.effective_conversation_id(),
+    );
+    let queue_state = computed(move || {
+        let _ = queue_tick.get();
+        bridge_q.worker_queues.get(&qkey)
+    });
 
-    let active = signal(active_turn_id);
+    let conv_active = signal(thread.is_turn_active());
+    let conv_has_text = signal(thread.has_visible_streaming_text());
+    let conv_brand = signal(thread.active_streaming_brand());
+    let conv_active_turn = signal(
+        thread
+            .live_turn
+            .as_ref()
+            .filter(|lt| !lt.finished)
+            .map(|lt| lt.turn_id.clone()),
+    );
+
+    let initial_q = queue_state.get_untracked();
+    let generating = if initial_q.has_authoritative_projection() {
+        initial_q.show_stop_button()
+    } else {
+        conv_active.get_untracked()
+    };
+    let active = signal(if initial_q.has_authoritative_projection() {
+        initial_q
+            .active_turn_id
+            .clone()
+            .or_else(|| conv_active_turn.get_untracked())
+    } else {
+        conv_active_turn.get_untracked()
+    });
     let busy = signal(generating);
     let next_before = signal(thread.next_before.clone());
     let notice = signal(thread.delivery.clone());
     let banner_sig = signal(thread.needs_you_banner.clone());
+
+    // Single authoritative pure derivation (ADR 176 Domain 1): when Core has published
+    // a versioned `ProjectedTurnState` (`state_revision > 0`), `[⏹]`, composer queue
+    // admission, and the single bottom `正在处理…` slot all derive from it without drift.
+    effect(move || {
+        let q = queue_state.get();
+        let fallback_active = conv_active.get();
+        let fallback_turn = conv_active_turn.get();
+        let next_busy = if q.has_authoritative_projection() {
+            q.show_stop_button()
+        } else {
+            fallback_active
+        };
+        let next_active = if q.has_authoritative_projection() {
+            q.active_turn_id.or(fallback_turn)
+        } else {
+            fallback_turn
+        };
+        batch(|| {
+            if busy.get_untracked() != next_busy {
+                busy.set(next_busy);
+            }
+            if active.with_untracked(|old| old != &next_active) {
+                active.set(next_active);
+            }
+        });
+    });
+
+    let show_processing = computed(move || {
+        let q = queue_state.get();
+        let has_text = conv_has_text.get();
+        if q.has_authoritative_projection() {
+            q.show_processing_indicator() && !has_text
+        } else {
+            conv_active.get() && !has_text
+        }
+    });
+    let fallback_badge = crate::ui::runtime_fields::RuntimeFields::badge(bot);
+    let processing_brand =
+        computed(move || conv_brand.get().unwrap_or_else(|| fallback_badge.get()));
+
     if let Some(fields) = live {
         let conv_sig = fields.conversation(&bot.workspace_id);
         effect(move || {
@@ -166,13 +238,21 @@ pub fn bot_conversation_view(
                             placeholder_sig.set(next_ph);
                         }
                         let turn = t.live_turn.as_ref().filter(|lt| !lt.finished);
-                        let next_active = turn.map(|t| t.turn_id.clone());
-                        if active.with_untracked(|old| old != &next_active) {
-                            active.set(next_active);
+                        let next_turn_id = turn.map(|t| t.turn_id.clone());
+                        if conv_active_turn.with_untracked(|old| old != &next_turn_id) {
+                            conv_active_turn.set(next_turn_id);
                         }
-                        let next_busy = t.is_turn_active();
-                        if busy.get_untracked() != next_busy {
-                            busy.set(next_busy);
+                        let next_active = t.is_turn_active();
+                        if conv_active.get_untracked() != next_active {
+                            conv_active.set(next_active);
+                        }
+                        let next_has_text = t.has_visible_streaming_text();
+                        if conv_has_text.get_untracked() != next_has_text {
+                            conv_has_text.set(next_has_text);
+                        }
+                        let next_brand = t.active_streaming_brand();
+                        if conv_brand.with_untracked(|old| old != &next_brand) {
+                            conv_brand.set(next_brand);
                         }
                         if notice.with_untracked(|old| old != &t.delivery) {
                             notice.set(t.delivery.clone());
@@ -645,6 +725,8 @@ pub fn bot_conversation_view(
                 bot.display_name().to_owned(),
                 messages_sig,
                 busy,
+                show_processing,
+                processing_brand,
                 has_older_sig,
                 placeholder_sig,
                 highlighted_msg,

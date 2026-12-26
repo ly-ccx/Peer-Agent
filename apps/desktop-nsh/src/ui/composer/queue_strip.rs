@@ -24,7 +24,8 @@ use nsh_core::{
     prelude::*,
 };
 use peer_contract::worker_delivery::{
-    QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind, WorkerQueueActionKind,
+    QueueDrainPolicyWire, QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind,
+    WorkerQueueActionKind,
 };
 
 use crate::{
@@ -92,19 +93,38 @@ pub fn queue_strip_slot(
             let zh = strings.locale.is_zh();
             let count = st.items.len();
             let is_collapsed = collapsed.get();
+            let is_paused = st.is_paused();
             let header_title = if zh {
                 "排队消息"
             } else {
                 "Queued messages"
             };
-            let header_subtitle = if zh {
-                "智能体完成工作后发送"
-            } else {
-                "Sent after the agent finishes"
+            let header_subtitle = match st.drain_policy {
+                QueueDrainPolicyWire::PausedAfterStop => {
+                    if zh {
+                        "已停止 · 排队消息已暂停"
+                    } else {
+                        "Stopped · queue paused"
+                    }
+                }
+                QueueDrainPolicyWire::PausedAfterFailure => {
+                    if zh {
+                        "上次回复异常 · 排队消息已暂停"
+                    } else {
+                        "Previous turn failed · queue paused"
+                    }
+                }
+                QueueDrainPolicyWire::Auto => {
+                    if zh {
+                        "智能体完成工作后发送"
+                    } else {
+                        "Sent after the agent finishes"
+                    }
+                }
             };
             let count_text = count.to_string();
 
-            let header = peer_pressable(
+            let toggle_btn = peer_pressable(
                 theme,
                 if zh {
                     "展开或收起排队消息"
@@ -114,9 +134,11 @@ pub fn queue_strip_slot(
                 move || collapsed.update(|v| *v = !*v),
             )
             .test_id("queued-messages-header")
-            .w_full()
+            .flex_1()
+            .min_w_0()
             .h(px(32.0))
-            .px(px(12.0))
+            .pl(px(12.0))
+            .pr(px(8.0))
             .rounded(px(RADIUS_ROW))
             .flex_row()
             .items_center()
@@ -171,6 +193,67 @@ pub fn queue_strip_slot(
                 14.0,
                 p.graphite_mute,
             ));
+
+            let mut header = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(toggle_btn);
+
+            if is_paused {
+                let key_resume = target_key.clone();
+                let b_resume = Arc::clone(&bridge);
+                let bus_resume = notice_bus;
+                let resume_label = if zh { "继续发送" } else { "Resume" };
+                header = header.child(
+                    peer_pressable(theme, resume_label, move || {
+                        b_resume.worker_queues.optimistic_resume(&key_resume);
+                        b_resume.dispatch_queue_action(
+                            key_resume.clone(),
+                            WorkerQueueActionKind::ResumeQueue,
+                            None,
+                            None,
+                            None,
+                            move |resp| {
+                                if let Some(bus) = bus_resume
+                                    && let Some(r) = resp
+                                    && !r.ok
+                                {
+                                    bus.warning(
+                                        if zh {
+                                            "暂未能恢复发送，请稍后重试"
+                                        } else {
+                                            "Could not resume queued messages"
+                                        },
+                                        None,
+                                    );
+                                }
+                            },
+                        );
+                    })
+                    .test_id("queued-messages-resume")
+                    .flex_shrink_0()
+                    .h(px(24.0))
+                    .px(px(9.0))
+                    .mr(px(6.0))
+                    .rounded(px(RADIUS_CHIP))
+                    .bg(p.control_fill)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .hover(move |s| s.bg(p.control_hover))
+                    .active(move |s| s.bg(p.control_active))
+                    .child(peer_icon(PeerIconName::Play, 10.5, p.graphite_base))
+                    .child(
+                        text(resume_label)
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.graphite_base)
+                            .whitespace_nowrap(),
+                    ),
+                );
+            }
 
             let mut card = crate::ui::surface_effects::island(theme.get(), RADIUS_PANEL)
                 .test_id("queued-messages-tray")

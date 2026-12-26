@@ -10,9 +10,10 @@
 
 use crate::rpc::{AttachmentKind, ComposerAttachmentPayload};
 use peer_contract::worker_delivery::{
-    QueueActionRequest, QueueActionResponse, QueueDeltaNotification, QueueListRequest,
-    QueueListResponse, QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind,
-    WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
+    BackgroundCoordSummaryWire, ExecutionSlotPhaseWire, QueueActionRequest, QueueActionResponse,
+    QueueDeltaNotification, QueueDrainPolicyWire, QueueListRequest, QueueListResponse,
+    QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryTargetKind,
+    WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
 };
 use std::{
     collections::HashMap,
@@ -67,6 +68,58 @@ pub struct QueueTargetState {
     pub current_epoch: u64,
     pub revision: u64,
     pub items: Vec<QueuedMessageItem>,
+    pub slot_phase: ExecutionSlotPhaseWire,
+    pub active_turn_id: Option<String>,
+    pub has_visible_text: bool,
+    pub drain_policy: QueueDrainPolicyWire,
+    pub drain_pause_reason: Option<String>,
+    pub state_revision: u64,
+    pub background: BackgroundCoordSummaryWire,
+}
+
+impl QueueTargetState {
+    /// True once Core has published a versioned `ProjectedTurnState` (`state_revision > 0`).
+    pub fn has_authoritative_projection(&self) -> bool {
+        self.state_revision > 0
+    }
+
+    /// Pure derived predicate: whether the foreground execution slot is actively running.
+    pub fn is_turn_active(&self) -> bool {
+        matches!(
+            self.slot_phase,
+            ExecutionSlotPhaseWire::Preparing
+                | ExecutionSlotPhaseWire::StreamingOrTools
+                | ExecutionSlotPhaseWire::AwaitingApproval
+                | ExecutionSlotPhaseWire::Stopping
+        )
+    }
+
+    /// Pure derived predicate: whether `[⏹]` stop CTA should be shown.
+    pub fn show_stop_button(&self) -> bool {
+        self.is_turn_active()
+    }
+
+    /// Pure derived predicate: whether submitting a message must enqueue into the
+    /// persistent `排队消息` tray instead of sending directly into the timeline.
+    pub fn composer_should_enqueue(&self) -> bool {
+        self.is_turn_active() || !self.items.is_empty()
+    }
+
+    /// Pure derived predicate: whether the single bottom `正在处理…` slot should show.
+    pub fn show_processing_indicator(&self) -> bool {
+        matches!(
+            self.slot_phase,
+            ExecutionSlotPhaseWire::Preparing | ExecutionSlotPhaseWire::StreamingOrTools
+        ) && !self.has_visible_text
+    }
+
+    /// Pure derived predicate: whether automatic queue drain is paused after Stop or Failure.
+    pub fn is_paused(&self) -> bool {
+        matches!(
+            self.drain_policy,
+            QueueDrainPolicyWire::PausedAfterStop | QueueDrainPolicyWire::PausedAfterFailure
+        )
+    }
 }
 
 /// Thread-safe store shared by the Tokio RPC worker and the NSH UI thread.
@@ -126,19 +179,56 @@ impl WorkerQueueStore {
             target_kind: delta.target_kind,
             target_id: delta.target_id,
         };
+        let mut applied = false;
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key).or_default();
-            if delta.revision >= entry.revision || entry.revision == 0 {
-                entry.engine_kind = delta.engine_kind;
-                entry.supports_mid_turn_steer = delta.supports_mid_turn_steer;
-                entry.can_steer_live = delta.can_steer_live;
-                entry.head_state = delta.head_state;
-                entry.current_epoch = delta.current_epoch;
-                entry.revision = delta.revision;
-                entry.items = delta.items;
+            let incoming_state_rev = delta.state_revision.unwrap_or(0);
+            if incoming_state_rev > 0
+                && entry.state_revision > 0
+                && incoming_state_rev < entry.state_revision
+            {
+                return;
             }
+            if incoming_state_rev == 0
+                && entry.state_revision == 0
+                && entry.revision > 0
+                && delta.revision < entry.revision
+            {
+                return;
+            }
+            entry.engine_kind = delta.engine_kind;
+            entry.supports_mid_turn_steer = delta.supports_mid_turn_steer;
+            entry.can_steer_live = delta.can_steer_live;
+            entry.head_state = delta.head_state;
+            entry.current_epoch = delta.current_epoch;
+            entry.revision = delta.revision;
+            entry.items = delta.items;
+            if let Some(phase) = delta.slot_phase {
+                entry.slot_phase = phase;
+                entry.active_turn_id = delta.active_turn_id;
+            } else if incoming_state_rev > 0 {
+                entry.active_turn_id = delta.active_turn_id;
+            }
+            if let Some(has_text) = delta.has_visible_text {
+                entry.has_visible_text = has_text;
+            }
+            if let Some(policy) = delta.drain_policy {
+                entry.drain_policy = policy;
+                entry.drain_pause_reason = delta.drain_pause_reason;
+            } else if incoming_state_rev > 0 {
+                entry.drain_pause_reason = delta.drain_pause_reason;
+            }
+            if incoming_state_rev > 0 {
+                entry.state_revision = incoming_state_rev;
+            }
+            if let Some(bg) = delta.background {
+                entry.background = bg;
+            }
+            applied = true;
         }
-        self.bump();
+        if applied {
+            self.bump();
+        }
     }
 
     pub fn apply_list_response(&self, resp: QueueListResponse) {
@@ -150,24 +240,94 @@ impl WorkerQueueStore {
             target_kind: resp.target_kind,
             target_id: resp.target_id,
         };
+        let mut applied = false;
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key).or_default();
+            let incoming_state_rev = resp.state_revision.unwrap_or(0);
+            if incoming_state_rev > 0
+                && entry.state_revision > 0
+                && incoming_state_rev < entry.state_revision
+            {
+                return;
+            }
             entry.engine_kind = resp.engine_kind;
             entry.supports_mid_turn_steer = resp.supports_mid_turn_steer;
             entry.can_steer_live = resp.can_steer_live;
             entry.head_state = resp.head_state;
             entry.current_epoch = resp.current_epoch;
             entry.items = resp.items;
+            if let Some(phase) = resp.slot_phase {
+                entry.slot_phase = phase;
+                entry.active_turn_id = resp.active_turn_id;
+            } else if incoming_state_rev > 0 {
+                entry.active_turn_id = resp.active_turn_id;
+            }
+            if let Some(has_text) = resp.has_visible_text {
+                entry.has_visible_text = has_text;
+            }
+            if let Some(policy) = resp.drain_policy {
+                entry.drain_policy = policy;
+                entry.drain_pause_reason = resp.drain_pause_reason;
+            } else if incoming_state_rev > 0 {
+                entry.drain_pause_reason = resp.drain_pause_reason;
+            }
+            if incoming_state_rev > 0 {
+                entry.state_revision = incoming_state_rev;
+            }
+            if let Some(bg) = resp.background {
+                entry.background = bg;
+            }
+            applied = true;
         }
-        self.bump();
+        if applied {
+            self.bump();
+        }
     }
 
-    pub fn apply_action_items(&self, key: &QueueTargetKey, items: Vec<QueuedMessageItem>) {
+    pub fn apply_action_response(&self, key: &QueueTargetKey, resp: &QueueActionResponse) {
+        let mut applied = false;
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key.clone()).or_default();
-            entry.items = items;
+            let incoming_state_rev = resp.state_revision.unwrap_or(0);
+            if incoming_state_rev > 0
+                && entry.state_revision > 0
+                && incoming_state_rev < entry.state_revision
+            {
+                return;
+            }
+            if !resp.items.is_empty() || resp.remaining_count == 0 {
+                entry.items = resp.items.clone();
+            }
+            if let Some(policy) = resp.drain_policy {
+                entry.drain_policy = policy;
+                if policy == QueueDrainPolicyWire::Auto {
+                    entry.drain_pause_reason = None;
+                }
+            }
+            if incoming_state_rev > 0 {
+                entry.state_revision = incoming_state_rev;
+            }
+            applied = true;
         }
-        self.bump();
+        if applied {
+            self.bump();
+        }
+    }
+
+    /// Frame-0 optimistic resume when the user clicks `继续发送` on a paused queue.
+    pub fn optimistic_resume(&self, key: &QueueTargetKey) {
+        let mut changed = false;
+        if let Ok(mut map) = self.targets.write()
+            && let Some(entry) = map.get_mut(key)
+            && entry.is_paused()
+        {
+            entry.drain_policy = QueueDrainPolicyWire::Auto;
+            entry.drain_pause_reason = None;
+            changed = true;
+        }
+        if changed {
+            self.bump();
+        }
     }
 
     /// Frame-0 optimistic insert while `worker.delivery.send` is in flight.
@@ -221,6 +381,7 @@ impl WorkerQueueStore {
     }
 
     /// Frame-0 optimistic removal (delete / withdraw-to-edit / live steer).
+    /// Auto-resets a paused queue back to `Auto` once its last item is removed (ADR 176 E7).
     pub fn optimistic_remove(
         &self,
         key: &QueueTargetKey,
@@ -232,6 +393,10 @@ impl WorkerQueueStore {
             && let Some(idx) = entry.items.iter().position(|it| it.queue_id == queue_id)
         {
             removed = Some(entry.items.remove(idx));
+            if entry.items.is_empty() && entry.is_paused() {
+                entry.drain_policy = QueueDrainPolicyWire::Auto;
+                entry.drain_pause_reason = None;
+            }
         }
         if removed.is_some() {
             self.bump();
@@ -447,10 +612,8 @@ impl crate::state::RuntimeBridge {
         let bridge = self.clone_handle();
         let _job = nsh_core::prelude::spawn(async move {
             let resp = bridge.worker_queue_action_rpc(req).await;
-            if let Some(ref r) = resp
-                && (!r.items.is_empty() || r.remaining_count == 0)
-            {
-                store.apply_action_items(&key, r.items.clone());
+            if let Some(ref r) = resp {
+                store.apply_action_response(&key, r);
             }
             on_done(resp);
         });

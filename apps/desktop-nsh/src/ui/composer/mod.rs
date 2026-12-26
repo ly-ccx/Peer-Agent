@@ -231,12 +231,17 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             let q = quote.get_untracked();
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
-            // Anti-reordering rule: while the agent is actively responding, route the
-            // message strictly into the persistent `排队消息` tray above the composer
-            // and NEVER push it prematurely into the conversation stream (`display_rows`).
-            // Uses the exact same `generating` signal as the `[⏹]` stop CTA and reads
-            // the live `active_runtime` binding so runtime switches and `✎` edits never drift.
-            if generating.get_untracked() {
+            // Anti-reordering rule (ADR 176 Domain 1): derive tray enqueue strictly
+            // from the unified `ProjectedTurnState` (`composer_should_enqueue`: active
+            // foreground slot OR non-empty queue such as `PausedAfterStop`), falling
+            // back to `generating || !items.is_empty()` before Core sends `state_revision`.
+            let q_state = bridge_send.worker_queues.get(&qkey);
+            let should_enqueue = if q_state.has_authoritative_projection() {
+                q_state.composer_should_enqueue()
+            } else {
+                generating.get_untracked() || !q_state.items.is_empty()
+            };
+            if should_enqueue {
                 let live_engine_kind = active_runtime
                     .with_untracked(|rt| {
                         rt.as_ref().map(|b| {

@@ -44,18 +44,20 @@ pub struct MessageRowCallbacks {
     pub cards: CardCallbacks,
 }
 
-/// Mounted only for an active, empty assistant row. Its reactive owner is
-/// disposed on the first text delta, a terminal update or a conversation switch.
+/// Structurally unique bottom processing slot (`正在处理…`) rendered inside
+/// `virtualized_message_list.footer(...)` for MainChat (ADR 176 Domain 1) and
+/// as a single fallback inside worker transcripts when no steps exist yet.
 ///
 /// Uses `nsh v0.11.0` native `backgroundClip: "text"` (`.bg_clip_text()`, `#7362`) to sweep
 /// a restrained, strictly neutral monochrome shimmer (Paper graphite-silver / Obsidian
 /// platinum soft-white; zero rainbow/neon/blue) across the status glyphs while keeping the
 /// left engine brand SVG untouched. Falls back immediately to static solid monochrome text
 /// with zero timers under Reduce Motion or when the window is hidden/inactive.
-fn preparing_reply(
+pub(crate) fn preparing_reply_indicator(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
-    msg: &ConversationMessage,
+    runtime_kind: Option<&str>,
+    runtime_manifest_id: Option<&str>,
 ) -> View {
     let p = theme.get().palette();
     let label = if strings.locale.is_zh() {
@@ -94,8 +96,8 @@ fn preparing_reply(
             }
         })
         .child(crate::ui::icons::executor_brand_icon(
-            msg.runtime_kind.as_deref().unwrap_or("peer"),
-            msg.runtime_manifest_id.as_deref(),
+            runtime_kind.unwrap_or("peer"),
+            runtime_manifest_id,
             14.,
             theme.get().is_dark(),
         ));
@@ -125,11 +127,25 @@ fn preparing_reply(
             .text_color(p.graphite_soft)
     };
     view()
+        .test_id("conversation-processing-slot")
         .flex_row()
         .items_center()
         .gap(px(6.))
         .child(icon_view)
         .child(label_view)
+}
+
+fn preparing_reply(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    msg: &ConversationMessage,
+) -> View {
+    preparing_reply_indicator(
+        theme,
+        strings,
+        msg.runtime_kind.as_deref(),
+        msg.runtime_manifest_id.as_deref(),
+    )
 }
 
 /// Renders a right-aligned human message bubble with optional clickable quote chip,
@@ -628,9 +644,7 @@ pub(crate) fn reply_content(
             ))
         };
         outer = outer.child(bubble);
-    } else if msg.streaming
-        && msg.cards.is_empty()
-        && (cards.is_some() || msg.quiet_steps.is_empty())
+    } else if msg.streaming && msg.cards.is_empty() && cards.is_none() && msg.quiet_steps.is_empty()
     {
         outer = outer.child(preparing_reply(theme, strings, msg));
     }

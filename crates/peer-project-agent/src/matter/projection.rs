@@ -819,13 +819,15 @@ impl MatterService {
         if !is_valid_workspace_id(scope) {
             return Err(invalid());
         }
-        let number = if let Some(number) = id.strip_prefix('#') {
+        let number = if let Some(raw_num) = id.strip_prefix('#').or_else(|| {
+            (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then_some(id)
+        }) {
             Some(
-                number
+                raw_num
                     .parse::<u64>()
                     .ok()
                     .filter(|value| {
-                        number.bytes().all(|byte| byte.is_ascii_digit())
+                        raw_num.bytes().all(|byte| byte.is_ascii_digit())
                             && (1..=i64::MAX as u64).contains(value)
                     })
                     .ok_or_else(invalid)?,
