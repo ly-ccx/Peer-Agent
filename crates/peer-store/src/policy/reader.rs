@@ -1,7 +1,10 @@
 //! Reuse only connections, prepared statements and byte-verified profile parses.
 //! The profile brackets the SQLite snapshot. A changed source cannot authorize.
 use super::*;
-use crate::sqlite_file::{database_identity, main_file_stamp, read_pool::Pool};
+use crate::sqlite_file::{
+    database_identity, main_file_stamp,
+    read_pool::{Pool, Slot},
+};
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -11,16 +14,17 @@ use std::{
 type Key = (u64, u64);
 struct Reader {
     db: Connection,
+    id: Key,
     stamp: (u64, u128),
     schema: Option<i64>,
     profiles: HashMap<String, ProfileSource>,
 }
 type Readers = Arc<Pool<Reader>>;
-static READERS: LazyLock<Mutex<HashMap<(PathBuf, Key), Readers>>> = LazyLock::new(Default::default);
+static READERS: LazyLock<Mutex<HashMap<PathBuf, Readers>>> = LazyLock::new(Default::default);
 
-fn readers(path: &Path, id: Key) -> Result<Readers, StoreError> {
+fn readers(path: &Path) -> Result<Readers, StoreError> {
     let mut pools = READERS.lock().map_err(|_| StoreError::PolicyUnavailable)?;
-    let key = (path.to_owned(), id);
+    let key = path.to_owned();
     if let Some(pool) = pools.get(&key) {
         return Ok(pool.clone());
     }
@@ -95,15 +99,28 @@ impl PolicyStore {
     pub(super) fn observe(&self, workspace: &str) -> Result<BotAccessPolicy, StoreError> {
         let deadline = Instant::now() + Duration::from_millis(50);
         let path = self.home.join("project-runtime/bot-access.sqlite");
+        let pool = readers(&path)?;
+        let owned = Self::new(&self.home);
+        let workspace = workspace.to_owned();
+        pool.execute(deadline, deadline, move |slot| {
+            owned.observe_slot(slot, &workspace, path, deadline)
+        })
+        .map_err(|_| StoreError::LockBusy)?
+    }
+    fn observe_slot(
+        &self,
+        mut slot: Slot<Reader>,
+        workspace: &str,
+        path: PathBuf,
+        deadline: Instant,
+    ) -> Result<BotAccessPolicy, StoreError> {
         let Some(id) = database_identity(&path) else {
             self.profile_source(workspace)?;
             return Err(StoreError::PolicyUnavailable);
         };
-        let pool = readers(&path, id)?;
-        let mut slot = pool
-            .request(deadline)
-            .and_then(|r| r.wait())
-            .map_err(|_| StoreError::LockBusy)?;
+        if slot.reader.as_ref().is_some_and(|old| old.id != id) {
+            drop(slot.reader.take());
+        }
         let profile = self.profile_document(
             workspace,
             slot.reader.as_ref().and_then(|r| r.profiles.get(workspace)),
@@ -120,18 +137,26 @@ impl PolicyStore {
             }
             slot.reader = Some(Reader {
                 db,
+                id,
                 stamp,
                 schema: None,
                 profiles: HashMap::new(),
             });
         }
-        pool.check().map_err(|_| StoreError::PolicyUnavailable)?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::LockBusy);
+        }
         let reader = slot.reader.as_mut().ok_or(StoreError::PolicyUnavailable)?;
         reader
             .db
             .busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(policy_sql_error)?;
-        let policy = match reader.current(workspace) {
+        reader
+            .db
+            .progress_handler(256, Some(move || Instant::now() >= deadline));
+        let result = reader.current(workspace);
+        reader.db.progress_handler(0, None::<fn() -> bool>);
+        let policy = match result {
             Ok(policy) => policy,
             Err(error) => {
                 if error == StoreError::PolicyUnavailable {
