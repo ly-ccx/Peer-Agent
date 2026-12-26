@@ -815,13 +815,11 @@ pub fn providers_settings_view(
         // Channel Models management card (with Set Default / Test / Delete / Add Model / Fetch)
         let add_model_cb = Rc::clone(&detail_cbs.on_add_model);
 
-
         let mut models_card = settings_section_card(
             theme,
-            if zh {
-                format!("渠道可用模型（{}）", prov.model_count)
-            } else {
-                format!("Channel Models ({})", prov.model_count)
+            move || {
+                let count = current.with(|p| p.model_count);
+                if zh {format!("渠道可用模型（{count}）")} else {format!("Channel Models ({count})")}
             },
             Some(
                 if zh {

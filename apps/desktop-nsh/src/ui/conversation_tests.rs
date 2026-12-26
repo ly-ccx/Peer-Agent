@@ -1940,6 +1940,9 @@ fn r19_real_model_actions() {
         if action == "add" {
             assert!(raw.contains("local-extra"));
             app.wait_for("local-extra").unwrap();
+            app.wait_for("渠道可用模型（3）").unwrap();
+        } else if action == "remove" {
+            app.wait_for("渠道可用模型（2）").unwrap();
         }
     }
     // No vault or credentials are present. Both network actions must report the failure.

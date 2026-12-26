@@ -1170,13 +1170,11 @@ pub struct OverflowMenuAction {
 /// (`raised_section_card`, generous breathing padding, zero horizontal divider rules).
 pub fn settings_section_card(
     theme: Signal<FrostTheme>,
-    title: impl Into<String>,
+    title: impl IntoReactive<SharedString>,
     description: Option<String>,
 ) -> View {
-    let heading = title.into();
-
     let mut header = view().w_full().flex_col().gap(px(3.0)).child(
-        text(heading)
+        text(title)
             .text_size(px(FONT_SIZE_TITLE))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme.get().palette().graphite_base),
