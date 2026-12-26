@@ -5,6 +5,7 @@ use std::{cell::Cell, fs, sync::mpsc};
 thread_local! {
     pub(super) static AFTER_COMMIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     pub(super) static FAIL_CLOSE: Cell<bool> = const { Cell::new(false) };
+    pub(super) static FAIL_VAULT_CLOSE: Cell<bool> = const { Cell::new(false) };
     pub(super) static ABORT_COMMIT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -192,4 +193,267 @@ fn append_requires_one_decodable_matching_row_before_commit() {
         drop(tx);
         assert_eq!(current_optional(&db, "ws").unwrap(), None);
     }
+}
+
+#[test]
+fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
+    use crate::vault_rules::{ApprovalIntent, ApprovalReplay, RuleError};
+    use crate::{
+        ApprovalDecision, ApprovalState, ApprovalStore, HostApproval, ProjectTurnApproval,
+    };
+    use peer_protocol::vault::{
+        VaultBotScope, VaultRuleDecision, VaultRuleDraft, VaultScopeConstraint,
+    };
+    use serde_json::json;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let ws_file = fs::canonicalize(ws_dir.path()).unwrap().join("doc.txt");
+    fs::write(&ws_file, "data").unwrap();
+    let store = PolicyStore::new(home);
+    let at = "2026-12-26T00:00:00Z";
+    store.initialize(Ask, at, None).unwrap();
+    profile(home, "conv");
+    let policy = store.read_or_register("ws", at).unwrap();
+    let stamp = format!("bot:ws:{}:{}", policy.conversation_id, policy.revision);
+    let approvals = ApprovalStore::new(home);
+    let scope = VaultScopeConstraint::ExactPath {
+        path: ws_file.to_string_lossy().into_owned(),
+    };
+    let open_row = |id: &str| {
+        approvals
+            .open_project_turn(
+                &HostApproval {
+                    approval_id: id,
+                    workspace_id: Some("ws"),
+                    conversation_id: "conv",
+                    stream_id: "turn",
+                    plan_id: None,
+                    session_id: None,
+                    capability_id: "local.file.read",
+                    args_digest: &"a".repeat(64),
+                    policy_revision: &stamp,
+                    created_at: at,
+                    deadline_at: Some("2099-01-01T00:00:00Z"),
+                },
+                ProjectTurnApproval {
+                    tool_call_id: "call",
+                    operation_digest: &"c".repeat(64),
+                    scope: &json!({"file":"doc.txt"}),
+                    suggested_rule_scope: Some(&scope),
+                    review: Some("fixture"),
+                    runtime_worker: None,
+                },
+            )
+            .unwrap()
+    };
+    let vault_counts = || -> (i64, i64, i64, i64) {
+        let path = home.join("project-runtime/vault.sqlite");
+        if !path.exists() {
+            return (0, 0, 0, 0);
+        }
+        let db =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let c = |t: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        (
+            c("vault_approval_intents"),
+            c("vault_rule_operations"),
+            c("vault_rules"),
+            c("vault_rule_events"),
+        )
+    };
+
+    let row_choice = open_row("ap-choice");
+    let req_choice = json!({
+        "operationId": "op-choice",
+        "approvalId": "ap-choice",
+        "workspaceId": "ws",
+        "decision": "allow_once",
+        "expectedPolicyRevision": stamp,
+    });
+    let row_always = open_row("ap-always");
+    let req_always = json!({
+        "operationId": "op-always",
+        "approvalId": "ap-always",
+        "workspaceId": "ws",
+        "decision": "allow_always",
+        "expectedPolicyRevision": stamp,
+    });
+
+    // Phase 1: Pre-commit unentered under 4-slot policy reader pool saturation ->
+    // safe refusal LockBusy, zero writes (no bypass direct connection).
+    let policy_db_path = home.join("project-runtime/bot-access.sqlite");
+    {
+        let _loans = super::reader::hold_all_slots(&policy_db_path);
+        assert_eq!(
+            store.prepare_vault_choice("op-choice", &req_choice, &row_choice, policy.revision),
+            Err(RuleError::Store(StoreError::LockBusy))
+        );
+        assert_eq!(
+            store.prepare_vault_approval(
+                ApprovalIntent {
+                    operation_id: "op-always".into(),
+                    approval_id: "ap-always".into(),
+                    workspace: "ws".into(),
+                    policy_revision: policy.revision,
+                    observed: scope.clone(),
+                    override_scope: None,
+                },
+                &row_always,
+                &req_always,
+                ws_dir.path(),
+                at,
+            ),
+            Err(RuleError::Store(StoreError::LockBusy))
+        );
+        assert_eq!(vault_counts(), (0, 0, 0, 0));
+    }
+
+    // Prepare both intents cleanly while reader pool is free.
+    store
+        .prepare_vault_choice("op-choice", &req_choice, &row_choice, policy.revision)
+        .unwrap();
+    store
+        .prepare_vault_approval(
+            ApprovalIntent {
+                operation_id: "op-always".into(),
+                approval_id: "ap-always".into(),
+                workspace: "ws".into(),
+                policy_revision: policy.revision,
+                observed: scope.clone(),
+                override_scope: None,
+            },
+            &row_always,
+            &req_always,
+            ws_dir.path(),
+            at,
+        )
+        .unwrap();
+    assert_eq!(vault_counts(), (2, 0, 0, 0));
+
+    let decided_always = approvals
+        .decide(
+            &row_always,
+            ApprovalState::Approved,
+            ApprovalDecision::LocalUser,
+            at,
+            Some("local_user_allowed_always"),
+            None,
+        )
+        .unwrap();
+
+    // Phase 2: Started vault_write (`activate_vault_approval`) when 4-slot policy pool is saturated ->
+    // safe refusal LockBusy, rollback cleanly (intents still 2, rules 0, events 0, ops 0).
+    {
+        let _loans = super::reader::hold_all_slots(&policy_db_path);
+        assert_eq!(
+            store.activate_vault_approval(&row_always, &decided_always, &scope, at),
+            Err(RuleError::Store(StoreError::LockBusy))
+        );
+        assert_eq!(vault_counts(), (2, 0, 0, 0));
+    }
+
+    // Activate cleanly, and remember choice result.
+    let activated = store
+        .activate_vault_approval(&row_always, &decided_always, &scope, at)
+        .unwrap();
+    assert_eq!(activated.decision, VaultRuleDecision::AllowAlways);
+    let decided_choice = approvals
+        .decide(
+            &row_choice,
+            ApprovalState::Approved,
+            ApprovalDecision::LocalUser,
+            at,
+            None,
+            None,
+        )
+        .unwrap();
+    let choice_reply = json!({"ok": true, "approval": decided_choice});
+    assert_eq!(
+        store
+            .remember_approval_result("op-choice", &req_choice, &choice_reply)
+            .unwrap(),
+        choice_reply
+    );
+    assert_eq!(vault_counts(), (0, 2, 1, 1));
+
+    // Phase 3: Post-commit receipt delivery & original-key read-only checks under 4-slot saturation ->
+    // MUST succeed without borrowing a policy reader slot and without mutating Vault tables.
+    {
+        let _loans = super::reader::hold_all_slots(&policy_db_path);
+        assert!(matches!(
+            store.approval_replay("op-choice", &req_choice).unwrap(),
+            ApprovalReplay::Completed(v) if v == choice_reply
+        ));
+        assert!(
+            store
+                .vault_approval_receipt("op-always", &req_always)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .vault_approval_pending("op-always", &req_always)
+                .unwrap(),
+            false
+        );
+        assert_eq!(vault_counts(), (0, 2, 1, 1));
+    }
+
+    // Phase 4: Post-commit Vault config close fault keeps independent Vault error channel intact
+    // while committed rows remain visible on independent read-only cold read.
+    let make_upsert = || peer_protocol::vault::UpsertVaultRule {
+        operation_id: "op-close-fault".into(),
+        expected_revision: None,
+        rule: VaultRuleDraft {
+            id: None,
+            bot_scope: VaultBotScope::Global,
+            capability: "local.file.read".into(),
+            scope_constraint: scope.clone(),
+            decision: VaultRuleDecision::Deny,
+        },
+    };
+    FAIL_VAULT_CLOSE.set(true);
+    let close_err = store.upsert_vault_rule(make_upsert(), Some(ws_dir.path()), at);
+    assert_eq!(
+        close_err,
+        Err(RuleError::Store(StoreError::PolicyUnavailable)),
+        "Vault finish_write must keep independent error channel intact"
+    );
+    assert!(!FAIL_VAULT_CLOSE.get());
+    assert_eq!(vault_counts(), (0, 3, 2, 2));
+    // Replaying exact same key returns committed rule with broadcast=false and zero extra rows.
+    let (replayed, broadcast) = store
+        .upsert_vault_rule(make_upsert(), Some(ws_dir.path()), at)
+        .unwrap();
+    assert!(!broadcast);
+    assert_eq!(replayed.decision, VaultRuleDecision::Deny);
+    assert_eq!(vault_counts(), (0, 3, 2, 2));
+
+    // Phase 5: external_directory distinguishes genuine inapplicable vs transient observation failure.
+    // Under AskBeforeLocal on /tmp -> genuinely inapplicable Ok(None).
+    assert_eq!(
+        crate::vault_rules::external_directory(home, "ws", ws_dir.path(), ws_dir.path()),
+        Ok(None)
+    );
+    // Under 4-slot policy reader saturation -> Err(StoreError::LockBusy), never Ok(None).
+    {
+        let _loans = super::reader::hold_all_slots(&policy_db_path);
+        assert_eq!(
+            crate::vault_rules::external_directory(home, "ws", ws_dir.path(), ws_dir.path()),
+            Err(StoreError::LockBusy)
+        );
+    }
+    // Under FullLocal -> genuinely inapplicable Ok(None).
+    store
+        .update_existing("ws", policy.revision, LocalAccessLevel::FullLocal, at)
+        .unwrap();
+    assert_eq!(
+        crate::vault_rules::external_directory(home, "ws", ws_dir.path(), ws_dir.path()),
+        Ok(None)
+    );
 }

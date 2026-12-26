@@ -54,45 +54,38 @@ impl Host<'_> {
         workspace: &str,
         capability: &str,
         args: &Value,
-    ) -> Option<vault_rules::ObservedRuleTarget> {
+    ) -> Result<Option<vault_rules::ObservedRuleTarget>, HostError> {
         if let Some(cap) = peer_protocol::browser::BrowserCapability::from_id(capability) {
-            let mut target = vault_rules::observe_browser_target(
-                cap,
-                args,
-                self.browser_target_kind(workspace, args)?,
-            )?;
+            let Some(kind) = self.browser_target_kind(workspace, args) else {
+                return Ok(None);
+            };
+            let Some(mut target) = vault_rules::observe_browser_target(cap, args, kind) else {
+                return Ok(None);
+            };
             if vault_rules::browser::is_classic_owner(workspace) {
                 target.persistent_eligible = false;
             }
-            return Some(target);
+            return Ok(Some(target));
         }
         if vault_rules::ordinary_write(capability) {
-            let raw = args["path"].as_str()?;
-            let path = crate::providers::local_access::literal(&self.workspace, raw).ok()?;
-            if !Path::new(raw).is_absolute()
-                || path.starts_with(&self.workspace)
-                || crate::providers::local_access::private(&path, &self.home)
-            {
-                return None;
-            }
-            let scope = vault_rules::external_directory(
-                &self.home,
-                workspace,
-                &self.workspace,
-                path.parent()?,
-            )?;
-            return Some(vault_rules::ObservedRuleTarget {
-                scope,
-                persistent_eligible: true,
-            });
+            return external_write_target(&self.home, &self.workspace, workspace, args);
         }
         let root = if capability == vault_rules::TASK_COMMIT_CAPABILITY {
-            self.providers.write_scope()?.task_repository.as_deref()?
+            let Some(root) = self
+                .providers
+                .write_scope()
+                .and_then(|scope| scope.task_repository.as_deref())
+            else {
+                return Ok(None);
+            };
+            root
         } else {
             &self.workspace
         };
         let read = args["path"].as_str().map(Path::new);
-        vault_rules::observe_target(&self.home, workspace, root, capability, args, read)
+        Ok(vault_rules::observe_target(
+            &self.home, workspace, root, capability, args, read,
+        ))
     }
 
     pub(super) fn bind_vault(
@@ -115,7 +108,7 @@ impl Host<'_> {
         } else {
             return Ok(None);
         };
-        let Some(target) = self.vault_target(&workspace, capability, args) else {
+        let Some(target) = self.vault_target(&workspace, capability, args)? else {
             if capability == vault_rules::TASK_COMMIT_CAPABILITY {
                 return Err(HostError("worktree_identity_mismatch"));
             }
@@ -145,6 +138,7 @@ impl Host<'_> {
         let unavailable = || HostError("permission_policy_changed");
         if self
             .vault_target(&binding.workspace, capability, args)
+            .map_err(|_| unavailable())?
             .is_none_or(|observed| {
                 observed.scope != binding.target
                     || observed.persistent_eligible != binding.persistent_eligible
@@ -201,5 +195,163 @@ impl Host<'_> {
             && self.direct_reissue.is_none()
             && binding.decision() != Some(VaultRuleDecision::AskFirst))
         .then(|| binding.target.clone())
+    }
+}
+
+fn external_write_target(
+    home: &Path,
+    workspace_root: &Path,
+    workspace: &str,
+    args: &Value,
+) -> Result<Option<vault_rules::ObservedRuleTarget>, HostError> {
+    let Some(raw) = args["path"].as_str() else {
+        return Ok(None);
+    };
+    let Ok(path) = crate::providers::local_access::literal(workspace_root, raw) else {
+        return Ok(None);
+    };
+    if !Path::new(raw).is_absolute()
+        || path.starts_with(workspace_root)
+        || crate::providers::local_access::private(&path, home)
+    {
+        return Ok(None);
+    }
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let Some(scope) = vault_rules::external_directory(home, workspace, workspace_root, parent)
+        .map_err(|error| HostError(error.code()))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(vault_rules::ObservedRuleTarget {
+        scope,
+        persistent_eligible: true,
+    }))
+}
+
+#[cfg(test)]
+mod stage2_tests {
+    use super::*;
+    use peer_protocol::vault::{VaultBotScope, VaultRuleDraft};
+
+    #[test]
+    fn stage2_external_write_target_fails_closed_on_policy_busy_and_preserves_deny() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let ws_root = root.path().join("workspace");
+        let ext_dir = root.path().join("external");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws_root).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let ws_root = std::fs::canonicalize(&ws_root).unwrap();
+        let ext_dir = std::fs::canonicalize(&ext_dir).unwrap();
+        let ws_file = ws_root.join("inside.txt");
+        std::fs::write(&ws_file, "ok").unwrap();
+        let ext_file = ext_dir.join("outside.txt");
+
+        let ws = "ws-ext";
+        let prof_dir = home.join("projects").join(ws);
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::write(
+            prof_dir.join("profile.json"),
+            json!({
+                "workspaceId": ws,
+                "displayName": "Ext",
+                "agentConversationId": "conv-1",
+                "avatar": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = PolicyStore::new(&home);
+        let at = "2026-12-26T00:00:00Z";
+        store
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, at, None)
+            .unwrap();
+        store.read_or_register(ws, at).unwrap();
+
+        // Seed an existing Deny rule inside workspace to confirm Deny matching stays intact.
+        let deny_scope = VaultScopeConstraint::ExactPath {
+            path: ws_file.to_string_lossy().into_owned(),
+        };
+        store
+            .upsert_vault_rule(
+                peer_protocol::vault::UpsertVaultRule {
+                    operation_id: "op-deny-1".into(),
+                    expected_revision: None,
+                    rule: VaultRuleDraft {
+                        id: None,
+                        bot_scope: VaultBotScope::Bot { bot_id: ws.into() },
+                        capability: "local.file.read".into(),
+                        scope_constraint: deny_scope.clone(),
+                        decision: VaultRuleDecision::Deny,
+                    },
+                },
+                Some(&ws_root),
+                at,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .match_vault_rule(ws, "local.file.read", &deny_scope)
+                .unwrap()
+                .map(|r| r.decision),
+            Some(VaultRuleDecision::Deny)
+        );
+
+        // 1. In-workspace write -> Ok(None) (unrelated normal control, never calls external_directory).
+        assert!(
+            external_write_target(
+                &home,
+                &ws_root,
+                ws,
+                &json!({"path": ws_file.to_string_lossy()})
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // 2. External write while policy DB is busy -> MUST fail closed (Err(STORE_LOCK_BUSY)), never Ok(None).
+        peer_store::shrink_policy_reader_memory();
+        {
+            let lock_conn =
+                rusqlite::Connection::open(home.join("project-runtime/bot-access.sqlite")).unwrap();
+            lock_conn
+                .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+                .unwrap();
+
+            let err = external_write_target(
+                &home,
+                &ws_root,
+                ws,
+                &json!({"path": ext_file.to_string_lossy()}),
+            )
+            .err()
+            .expect("policy observation failure must fail closed");
+            assert_eq!(err.0, "STORE_LOCK_BUSY");
+
+            // Existing Deny rule lookup in vault.sqlite still returns Deny independently of policy lock.
+            assert_eq!(
+                store
+                    .match_vault_rule(ws, "local.file.read", &deny_scope)
+                    .unwrap()
+                    .map(|r| r.decision),
+                Some(VaultRuleDecision::Deny)
+            );
+            lock_conn.execute_batch("ROLLBACK;").unwrap();
+        }
+
+        // 3. Unlocked genuine inapplicable (/tmp path) -> Ok(None).
+        assert!(
+            external_write_target(
+                &home,
+                &ws_root,
+                ws,
+                &json!({"path": ext_file.to_string_lossy()})
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

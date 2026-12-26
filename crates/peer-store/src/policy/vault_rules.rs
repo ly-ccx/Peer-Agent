@@ -79,21 +79,34 @@ pub fn external_directory(
     workspace: &str,
     root: &Path,
     parent: &Path,
-) -> Option<VaultScopeConstraint> {
+) -> std::result::Result<Option<VaultScopeConstraint>, StoreError> {
     use std::os::unix::fs::MetadataExt;
-    let policy = PolicyStore::new(home).read_existing(workspace).ok()?;
+    let policy = PolicyStore::new(home).read_existing(workspace)?;
     if !matches!(
         policy.access_level,
         peer_protocol::LocalAccessLevel::AskBeforeLocal
             | peer_protocol::LocalAccessLevel::SessionLocal
     ) {
-        return None;
+        return Ok(None);
     }
-    let path = fs::canonicalize(parent).ok()?;
-    let root = fs::canonicalize(root).ok()?;
-    let m = fs::symlink_metadata(&path).ok()?;
-    let work = fs::symlink_metadata(&root).ok()?;
-    let upper = path.parent()?;
+    let Ok(path) = fs::canonicalize(parent) else {
+        return Ok(None);
+    };
+    let Ok(root) = fs::canonicalize(root) else {
+        return Ok(None);
+    };
+    let Ok(m) = fs::symlink_metadata(&path) else {
+        return Ok(None);
+    };
+    let Ok(work) = fs::symlink_metadata(&root) else {
+        return Ok(None);
+    };
+    let Some(upper) = path.parent() else {
+        return Ok(None);
+    };
+    let Ok(upper_meta) = fs::metadata(upper) else {
+        return Ok(None);
+    };
     if path != parent
         || !m.is_dir()
         || path.starts_with(&root)
@@ -101,7 +114,7 @@ pub fn external_directory(
         || sensitive_path(&path)
         || path.components().count() < 3
         || std::env::home_dir().as_deref() == Some(parent)
-        || m.dev() != fs::metadata(upper).ok()?.dev()
+        || m.dev() != upper_meta.dev()
         || m.mode() & 0o002 != 0
         || [
             "/tmp",
@@ -118,20 +131,28 @@ pub fn external_directory(
         .iter()
         .any(|p| path.starts_with(p))
     {
-        return None;
+        return Ok(None);
     }
-    Some(VaultScopeConstraint::ExternalDirectoryV1 {
-        path: path.to_str()?.into(),
+    let Some(path_str) = path.to_str() else {
+        return Ok(None);
+    };
+    Ok(Some(VaultScopeConstraint::ExternalDirectoryV1 {
+        path: path_str.into(),
         volume: m.dev().to_string(),
         directory_id: m.ino().to_string(),
         parent_conversation_id: policy.conversation_id,
         policy_revision: policy.revision,
         workspace_identity: format!("{}:{}", work.dev(), work.ino()),
-    })
+    }))
 }
 #[cfg(not(unix))]
-pub fn external_directory(_: &Path, _: &str, _: &Path, _: &Path) -> Option<VaultScopeConstraint> {
-    None
+pub fn external_directory(
+    _: &Path,
+    _: &str,
+    _: &Path,
+    _: &Path,
+) -> std::result::Result<Option<VaultScopeConstraint>, StoreError> {
+    Ok(None)
 }
 
 pub fn persistent_capability(capability: &str) -> bool {
@@ -955,7 +976,8 @@ impl PolicyStore {
                 || plan["directory"] != *path
                 || request["reviewDigest"] != plan["digest"]
                 || plan["digest"].as_str().is_none()
-                || external_directory(&self.home, &intent.workspace, root, Path::new(path)).as_ref()
+                || external_directory(&self.home, &intent.workspace, root, Path::new(path))?
+                    .as_ref()
                     != Some(&intent.observed)
             {
                 return Err(RuleError::Scope);

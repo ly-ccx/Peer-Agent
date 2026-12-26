@@ -2670,28 +2670,28 @@ where
         };
 
         // The ordinary compatibility decoder permits duplicate members. Check
-        // command material against the original bytes before using its Value.
+        // command material against the original bytes before choosing any
+        // decision or operation branch.
+        let raw_limits = JsonLimits {
+            bytes: MAX_FRAME_BYTES,
+            nodes: 32_768,
+            depth: 64,
+            string_bytes: MAX_INBOUND_STRING_BYTES,
+        };
+        let decision_command = method == peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL;
         let explicit = operation_command(method, &decoded["params"]);
-        if (projection_command(method) || explicit)
-            && (if explicit {
-                peer_protocol::decode_operation_bounded
-            } else {
-                peer_protocol::decode_unique_json
-            })(
-                &frame,
-                JsonLimits {
-                    bytes: MAX_FRAME_BYTES,
-                    nodes: 32_768,
-                    depth: 64,
-                    string_bytes: MAX_INBOUND_STRING_BYTES,
-                },
-            )
-            .is_err()
-        {
+        let ambiguous = if explicit {
+            peer_protocol::decode_operation_bounded(&frame, raw_limits).is_err()
+        } else if projection_command(method) || decision_command {
+            peer_protocol::decode_unique_json(&frame, raw_limits).is_err()
+        } else {
+            false
+        };
+        if ambiguous {
             let id = reply_id.flatten().unwrap_or(Value::Null);
             if let Err(err) = client_writer
                 .send_value(
-                    &RpcError::invalid_params(if explicit {
+                    &RpcError::invalid_params(if explicit || decision_command {
                         "Ambiguous operation"
                     } else {
                         "Ambiguous projection command"
@@ -3320,4 +3320,87 @@ async fn semantic_operation_frames_reject_duplicates_before_dispatch() {
         serve.await.unwrap().unwrap();
         engine.shutdown_and_drain().await;
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stage2_decide_approval_duplicate_keys_never_bypass_raw_gate() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let home = tempfile::tempdir().unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (reader, writer) = tokio::io::split(server);
+    let engine = CoreEngine::new(
+        CoreServerConfig::new("fixture", home.path().into()),
+        CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let serve = tokio::spawn(serve_connection(engine.clone(), reader, writer));
+    let mut client = tokio::io::BufReader::new(client);
+    async fn call(
+        client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+        frame: &str,
+        id: u64,
+    ) -> Value {
+        client
+            .get_mut()
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        for _ in 0..16 {
+            let mut line = String::new();
+            assert!(client.read_line(&mut line).await.unwrap() > 0);
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        }
+        panic!("request did not return");
+    }
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"core.initialize","params":{"protocolVersion":crate::PROTOCOL_VERSION,"client":{"name":"fixture","version":"0.0.0"}}});
+    let initialized = call(&mut client, &init.to_string(), 1).await;
+    assert!(initialized["result"].is_object(), "{initialized}");
+
+    // Duplicate decision key (allow_always masked by trailing approve) and duplicate params key
+    // MUST be rejected at raw frame gate BEFORE branching into legacy decide_approval_legacy.
+    let method = peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL;
+    for (id, frame) in [
+        (
+            2,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"{method}","params":{{"workspaceId":"ws","approvalId":"ap","operationId":"op","decision":"allow_always","decision":"approve"}}}}"#
+            ),
+        ),
+        (
+            3,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"{method}","params":{{"workspaceId":"ws","approvalId":"ap","operationId":"op","decision":"allow_always"}},"params":{{"workspaceId":"ws","approvalId":"ap","decision":"approve","duration":"once"}}}}"#
+            ),
+        ),
+        (
+            4,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"{method}","params":{{"workspaceId":"ws","approvalId":"ap","decision":"approve","\u0064ecision":"approve"}}}}"#
+            ),
+        ),
+    ] {
+        let v = call(&mut client, &frame, id).await;
+        assert_eq!(v["error"]["code"], -32602, "id={id} frame={frame} got={v}");
+        assert_eq!(
+            v["error"]["message"], "Ambiguous operation",
+            "id={id} got={v}"
+        );
+    }
+
+    // Positive control: clean legacy decideApproval (unique keys) passes raw gate and reaches handler.
+    let clean_legacy = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"{method}","params":{{"workspaceId":"no-such-ws","approvalId":"ap","decision":"approve","duration":"once"}}}}"#
+    );
+    let legacy_res = call(&mut client, &clean_legacy, 5).await;
+    assert!(legacy_res.get("error").is_none(), "{legacy_res}");
+    assert_eq!(legacy_res["result"]["code"], "NOT_FOUND", "{legacy_res}");
+
+    drop(client);
+    serve.await.unwrap().unwrap();
+    engine.shutdown_and_drain().await;
 }

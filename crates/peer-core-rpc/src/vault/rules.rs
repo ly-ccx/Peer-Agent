@@ -244,49 +244,51 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
         } else {
             parameters(params)?
         };
-        let mut rules = match list(host, query.include_revoked) {
+        let rules = match list(host, query.include_revoked) {
             Ok(rules) => rules,
             Err(error) => return Ok(failure(error)),
         };
-        rules.retain(|rule| {
+        let mut visible = Vec::with_capacity(rules.len());
+        for rule in rules {
             if let VaultScopeConstraint::ExternalDirectoryV1 { path, .. } = &rule.scope_constraint {
                 let VaultBotScope::Bot { bot_id } = &rule.bot_scope else {
-                    return false;
+                    continue;
                 };
                 if query.bot_scope.as_ref() != Some(&rule.bot_scope) {
-                    return false;
+                    continue;
                 }
-                if !query.include_revoked
-                    && host
-                        .registry()
-                        .get(bot_id)
-                        .ok()
-                        .flatten()
-                        .and_then(|p| {
-                            peer_store::vault_rules::external_directory(
-                                host.data_home(),
-                                bot_id,
-                                Path::new(&p.real_path),
-                                Path::new(path),
-                            )
-                        })
-                        .as_ref()
-                        != Some(&rule.scope_constraint)
-                {
-                    return false;
+                if !query.include_revoked {
+                    let project = match host.registry().get(bot_id) {
+                        Ok(Some(project)) => project,
+                        Ok(None) => continue,
+                        Err(_) => return Ok(failure(StoreError::ReadFailed.into())),
+                    };
+                    match peer_store::vault_rules::external_directory(
+                        host.data_home(),
+                        bot_id,
+                        Path::new(&project.real_path),
+                        Path::new(path),
+                    ) {
+                        Ok(Some(current)) if current == rule.scope_constraint => {}
+                        Ok(_) | Err(StoreError::NotFound | StoreError::OutOfScope) => continue,
+                        Err(error) => return Ok(failure(error.into())),
+                    }
                 }
             }
-            query
+            if query
                 .bot_scope
                 .as_ref()
                 .is_none_or(|scope| scope == &rule.bot_scope)
                 && query
                     .decision
                     .is_none_or(|decision| decision == rule.decision)
-        });
+            {
+                visible.push(rule);
+            }
+        }
         return Ok(
             match window(
-                rules,
+                visible,
                 &(&query.bot_scope, query.decision, query.include_revoked),
                 &query.page,
             ) {
@@ -328,4 +330,154 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, params: Value) -> Result
         }
         Err(error) => failure(error),
     })
+}
+
+#[cfg(test)]
+mod stage2_tests {
+    use super::*;
+    use crate::{CoreEngine, CoreServerConfig};
+    use peer_runtime::CancellationToken;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn stage2_vault_rules_list_never_hides_external_dir_rules_on_policy_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let cancel = CancellationToken::new();
+        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
+        let ctx = engine.context_for_client(1);
+        let created = crate::project_bot_live::handle_create(
+            &ctx,
+            json!({"path": workspace.path(), "displayName": "VaultListTest"}),
+        )
+        .await
+        .unwrap();
+        let ws = created["workspaceId"].as_str().unwrap();
+        let store = PolicyStore::new(home.path());
+        let at = now_iso();
+        store
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, &at, None)
+            .unwrap();
+        let policy = store.read_or_register(ws, &at).unwrap();
+
+        // Seed one normal ExactPath Deny rule via normal API so vault.sqlite exists cleanly.
+        let ws_file = std::fs::canonicalize(workspace.path())
+            .unwrap()
+            .join("secret.txt");
+        std::fs::write(&ws_file, "x").unwrap();
+        let deny_req = UpsertVaultRule {
+            operation_id: "op-seed-deny".into(),
+            expected_revision: None,
+            rule: peer_protocol::vault::VaultRuleDraft {
+                id: None,
+                bot_scope: VaultBotScope::Bot { bot_id: ws.into() },
+                capability: "local.file.read".into(),
+                scope_constraint: VaultScopeConstraint::ExactPath {
+                    path: ws_file.to_string_lossy().into_owned(),
+                },
+                decision: VaultRuleDecision::Deny,
+            },
+        };
+        let (deny_rule, _) = store
+            .upsert_vault_rule(deny_req, Some(workspace.path()), &at)
+            .unwrap();
+
+        // Inject a synthetic ExternalDirectoryV1 rule row directly into isolated test vault.sqlite.
+        let ext_rule = VaultApprovalRule {
+            id: "ext-rule-1".into(),
+            bot_scope: VaultBotScope::Bot { bot_id: ws.into() },
+            capability: "local.file.write".into(),
+            scope_constraint: VaultScopeConstraint::ExternalDirectoryV1 {
+                path: "/private/tmp/synthetic-ext".into(),
+                volume: "1".into(),
+                directory_id: "2".into(),
+                parent_conversation_id: policy.conversation_id.clone(),
+                policy_revision: policy.revision,
+                workspace_identity: "1:1".into(),
+            },
+            decision: VaultRuleDecision::AllowAlways,
+            created_at: at.clone(),
+            last_matched_at: None,
+            match_count: 0,
+            revision: 1,
+            revoked_at: None,
+            source: VaultRuleSource::Approval {
+                approval_id: "ap-ext-1".into(),
+            },
+        };
+        {
+            let vdb = rusqlite::Connection::open(home.path().join("project-runtime/vault.sqlite"))
+                .unwrap();
+            vdb.execute(
+                "INSERT INTO vault_rules(id,bot_id,capability,revision,revoked,document) VALUES (?1,?2,?3,1,0,?4)",
+                rusqlite::params![
+                    ext_rule.id,
+                    ws,
+                    ext_rule.capability,
+                    serde_json::to_string(&ext_rule).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+
+        let query = json!({"botScope": {"kind": "bot", "botId": ws}});
+
+        // 1. Policy DB busy (BEGIN EXCLUSIVE before any reader caches a shared lock on this fresh DB):
+        //    ExternalDirectoryV1 validity is UNCERTAIN, so vault.rules.list MUST fail instead of
+        //    silently hiding it and returning ok:true!
+        {
+            let lock_conn =
+                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
+                    .unwrap();
+            lock_conn
+                .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+                .unwrap();
+
+            let busy = handle(
+                &ctx,
+                peer_contract::registry::VAULT_RULES_LIST,
+                query.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                busy["ok"], false,
+                "policy observation failure must not produce ok:true hiding ExternalDirectoryV1: {busy}"
+            );
+            assert_eq!(busy["code"], "STORE_LOCK_BUSY", "{busy}");
+
+            lock_conn.execute_batch("ROLLBACK;").unwrap();
+        }
+
+        // 2. Unlocked: inapplicable synthetic ExternalDirectoryV1 path is genuinely filtered out,
+        //    while unrelated active ExactPath Deny rule remains visible!
+        let normal = handle(
+            &ctx,
+            peer_contract::registry::VAULT_RULES_LIST,
+            query.clone(),
+        )
+        .unwrap();
+        assert_eq!(normal["ok"], true, "{normal}");
+        let items = normal["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{normal}");
+        assert_eq!(items[0]["id"], deny_rule.id);
+
+        // 3. Out-of-scope policy (profile conversation != policy conversation -> OutOfScope)
+        //    genuinely filters ExternalDirectoryV1 while keeping the admitted bot's Deny rule.
+        let profile_path = home.path().join("projects").join(ws).join("profile.json");
+        let orig_profile = std::fs::read_to_string(&profile_path).unwrap();
+        std::fs::write(
+            &profile_path,
+            orig_profile.replace(&policy.conversation_id, "other-conv-id"),
+        )
+        .unwrap();
+        let out_of_scope = handle(&ctx, peer_contract::registry::VAULT_RULES_LIST, query).unwrap();
+        assert_eq!(out_of_scope["ok"], true, "{out_of_scope}");
+        let items = out_of_scope["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{out_of_scope}");
+        assert_eq!(items[0]["id"], deny_rule.id);
+        std::fs::write(&profile_path, orig_profile).unwrap();
+
+        engine.shutdown_and_drain().await;
+    }
 }

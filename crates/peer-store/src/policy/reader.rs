@@ -188,6 +188,23 @@ impl PolicyStore {
 }
 
 #[cfg(test)]
+pub(super) struct HeldSlots(#[allow(dead_code)] Vec<Slot<Reader>>);
+
+#[cfg(test)]
+pub(super) fn hold_all_slots(path: &Path) -> HeldSlots {
+    let pool = readers(path).unwrap();
+    let slots = (0..4)
+        .map(|_| {
+            pool.request(Instant::now() + Duration::from_secs(1))
+                .unwrap()
+                .wait()
+                .unwrap()
+        })
+        .collect();
+    HeldSlots(slots)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

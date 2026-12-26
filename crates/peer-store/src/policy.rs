@@ -360,6 +360,10 @@ fn restore_checkpoint(connection: &Connection) -> rusqlite::Result<bool> {
 
 // Vault has separate receipt semantics. Preserve its existing error channel.
 fn finish_write(connection: &Connection) -> Result<(), StoreError> {
+    #[cfg(test)]
+    if receipt_tests::FAIL_VAULT_CLOSE.replace(false) {
+        return Err(StoreError::PolicyUnavailable);
+    }
     restore_checkpoint(connection).map_err(|_| StoreError::PolicyUnavailable)?;
     Ok(())
 }

@@ -86,28 +86,22 @@ fn promote_and_spawn_workers(ctx: &ServerContext, workspace_id: &str) {
     }
 }
 
-fn check_policy_stamp_for_approval(data_home: &Path, record: &Value) -> Result<(), ()> {
+fn check_policy_stamp_for_approval(data_home: &Path, record: &Value) -> Result<bool, StoreError> {
     let Some(stored_rev) = record.get("policyRevision").and_then(Value::as_str) else {
-        return Ok(());
+        return Ok(true);
     };
     if !stored_rev.starts_with("bot:") && stored_rev != "legacy" {
-        return Ok(());
+        return Ok(true);
     }
     let Some(ws_id) = record.get("workspaceId").and_then(Value::as_str) else {
-        return Ok(());
+        return Ok(true);
     };
-    let Ok(policy) = PolicyStore::new(data_home).read_existing(ws_id) else {
-        return Err(());
-    };
+    let policy = PolicyStore::new(data_home).read_existing(ws_id)?;
     let expected = format!(
         "bot:{}:{}:{}",
         policy.workspace_id, policy.conversation_id, policy.revision
     );
-    if stored_rev == expected {
-        Ok(())
-    } else {
-        Err(())
-    }
+    Ok(stored_rev == expected)
 }
 
 // The scope is stored on the request; the grant principal may instead be the
@@ -1962,39 +1956,45 @@ async fn decide_approval_legacy(
     }
 
     let is_plan = is_plan_approval(&current);
-    if !is_plan
-        && matches!(current["state"].as_str(), Some("open" | "stale"))
-        && check_policy_stamp_for_approval(data_home, &current).is_err()
-    {
-        let saved = if current["state"].as_str() == Some("open")
-            && ctx.project_host.is_live_approval_mirrored(approval_id) == Some(false)
-        {
-            let _ = ctx
-                .project_host
-                .settle_live_approval(approval_id, LocalPermissionDecision::Deny);
-            let mut settled = None;
-            for _ in 0..50 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                if let Some(row) = find_approval(data_home, workspace_id, approval_id)
-                    && approval_terminal_state(row["state"].as_str().unwrap_or(""))
-                {
-                    settled = Some(row);
-                    break;
-                }
+    if !is_plan && matches!(current["state"].as_str(), Some("open" | "stale")) {
+        match check_policy_stamp_for_approval(data_home, &current) {
+            Ok(true) => {}
+            Err(StoreError::NotFound | StoreError::OutOfScope | StoreError::InvalidInput) => {
+                return Ok(ok_fail("NOT_FOUND"));
             }
-            settled.or_else(|| expire_drifted_approval(&store, &current))
-        } else {
-            let saved = expire_drifted_approval(&store, &current);
-            let _ = ctx
-                .project_host
-                .settle_live_approval(approval_id, LocalPermissionDecision::Deny);
-            saved
-        };
-        ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
-        let Some(saved) = saved else {
-            return Ok(ok_fail("APPROVAL_STALE_REVISION"));
-        };
-        return Ok(json!({ "ok": true, "approval": saved }));
+            Err(_) => return Ok(ok_fail("POLICY_UNAVAILABLE")),
+            Ok(false) => {
+                let saved = if current["state"].as_str() == Some("open")
+                    && ctx.project_host.is_live_approval_mirrored(approval_id) == Some(false)
+                {
+                    let _ = ctx
+                        .project_host
+                        .settle_live_approval(approval_id, LocalPermissionDecision::Deny);
+                    let mut settled = None;
+                    for _ in 0..50 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        if let Some(row) = find_approval(data_home, workspace_id, approval_id)
+                            && approval_terminal_state(row["state"].as_str().unwrap_or(""))
+                        {
+                            settled = Some(row);
+                            break;
+                        }
+                    }
+                    settled.or_else(|| expire_drifted_approval(&store, &current))
+                } else {
+                    let saved = expire_drifted_approval(&store, &current);
+                    let _ = ctx
+                        .project_host
+                        .settle_live_approval(approval_id, LocalPermissionDecision::Deny);
+                    saved
+                };
+                ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
+                let Some(saved) = saved else {
+                    return Ok(ok_fail("APPROVAL_STALE_REVISION"));
+                };
+                return Ok(json!({ "ok": true, "approval": saved }));
+            }
+        }
     }
 
     let host = ctx.project_host.host();
@@ -2151,7 +2151,7 @@ async fn decide_approval_legacy(
                 .unwrap_or_else(|| current.clone());
             let remember_failed = image_conversation.is_some_and(|conversation| {
                 final_row["state"] == "approved"
-                    && (check_policy_stamp_for_approval(data_home, &final_row).is_err()
+                    && (check_policy_stamp_for_approval(data_home, &final_row) != Ok(true)
                         || store
                             .remember_live_image_read(&current, &final_row, &conversation)
                             .is_err())

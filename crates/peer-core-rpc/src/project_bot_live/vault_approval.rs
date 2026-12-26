@@ -22,6 +22,29 @@ pub(crate) fn explicit_vault_choice(params: &Value) -> bool {
         && (params.get("operationId").is_some() || params.get("expectedPolicyRevision").is_some())
 }
 
+fn policy_read_error_code(error: StoreError) -> &'static str {
+    match error {
+        // Keep out-of-scope targets indistinguishable from missing ones on this RPC.
+        StoreError::NotFound | StoreError::OutOfScope | StoreError::InvalidInput => "NOT_FOUND",
+        _ => "POLICY_UNAVAILABLE",
+    }
+}
+
+fn approval_rule_error_code(error: peer_store::vault_rules::RuleError) -> &'static str {
+    match error {
+        peer_store::vault_rules::RuleError::Store(
+            StoreError::NotFound | StoreError::OutOfScope | StoreError::InvalidInput,
+        ) => "NOT_FOUND",
+        peer_store::vault_rules::RuleError::Store(
+            StoreError::LockBusy
+            | StoreError::VersionChanged
+            | StoreError::ReadFailed
+            | StoreError::PolicyUnavailable,
+        ) => "POLICY_UNAVAILABLE",
+        other => other.code(),
+    }
+}
+
 async fn decide_inner(
     ctx: &ServerContext,
     mut params: Value,
@@ -88,8 +111,9 @@ async fn decide_inner(
     }
     let home = &ctx.config.data_home;
     let policy_store = PolicyStore::new(home);
-    let Ok(policy) = policy_store.read_existing(workspace) else {
-        return Ok(ok_fail("NOT_FOUND"));
+    let policy = match policy_store.read_existing(workspace) {
+        Ok(policy) => policy,
+        Err(error) => return Ok(ok_fail(policy_read_error_code(error))),
     };
     let remote_row = if let Some(authorize) = authorize {
         let Some(row) = find_approval(home, workspace, approval) else {
@@ -109,7 +133,7 @@ async fn decide_inner(
         Ok(ApprovalReplay::Completed(reply)) => return Ok(reply),
         Ok(ApprovalReplay::Pending) => true,
         Ok(ApprovalReplay::Vacant) => false,
-        Err(error) => return Ok(ok_fail(error.code())),
+        Err(error) => return Ok(ok_fail(approval_rule_error_code(error))),
     };
     let Some(row) = remote_row.or_else(|| find_approval(home, workspace, approval)) else {
         return Ok(ok_fail("NOT_FOUND"));
@@ -149,7 +173,7 @@ async fn decide_inner(
                     match policy_store.vault_approval_receipt(operation, &params) {
                         Ok(Some(result)) => result,
                         Ok(None) => ok_fail("VAULT_APPROVAL_NOT_COMMITTED"),
-                        Err(error) => ok_fail(error.code()),
+                        Err(error) => ok_fail(approval_rule_error_code(error)),
                     },
                 );
             }
@@ -160,7 +184,7 @@ async fn decide_inner(
         }
         return Ok(policy_store
             .remember_approval_result(operation, &params, &outcome)
-            .unwrap_or_else(|error| ok_fail(error.code())));
+            .unwrap_or_else(|error| ok_fail(approval_rule_error_code(error))));
     }
     let stamp = format!(
         "bot:{}:{}:{}",
@@ -179,8 +203,12 @@ async fn decide_inner(
         {
             return Ok(ok_fail("PERSISTENT_RULE_NOT_ALLOWED"));
         }
+        match check_policy_stamp_for_approval(home, &row) {
+            Ok(true) => {}
+            Ok(false) => return Ok(ok_fail("APPROVAL_NOT_LIVE")),
+            Err(error) => return Ok(ok_fail(policy_read_error_code(error))),
+        }
         if row["state"] != "open"
-            || check_policy_stamp_for_approval(home, &row).is_err()
             || row["deadlineAt"]
                 .as_str()
                 .and_then(parse_iso_ms)
@@ -227,7 +255,7 @@ async fn decide_inner(
             Path::new(&project.real_path),
             &now_iso(),
         ) {
-            return Ok(ok_fail(error.code()));
+            return Ok(ok_fail(approval_rule_error_code(error)));
         }
         if ctx
             .project_host
@@ -237,7 +265,7 @@ async fn decide_inner(
             let reply = ok_fail("APPROVAL_NOT_LIVE");
             return Ok(policy_store
                 .remember_approval_result(operation, &params, &reply)
-                .unwrap_or_else(|error| ok_fail(error.code())));
+                .unwrap_or_else(|error| ok_fail(approval_rule_error_code(error))));
         }
         for _ in 0..100 {
             match policy_store.vault_approval_receipt(operation, &params) {
@@ -262,7 +290,7 @@ async fn decide_inner(
                     }
                     return Ok(reply);
                 }
-                Err(error) => return Ok(ok_fail(error.code())),
+                Err(error) => return Ok(ok_fail(approval_rule_error_code(error))),
                 Ok(None) => (),
             }
             if find_approval(home, workspace, approval).is_some_and(|row| {
@@ -274,7 +302,7 @@ async fn decide_inner(
                 let reply = ok_fail("APPROVAL_NOT_LIVE");
                 return Ok(policy_store
                     .remember_approval_result(operation, &params, &reply)
-                    .unwrap_or_else(|error| ok_fail(error.code())));
+                    .unwrap_or_else(|error| ok_fail(approval_rule_error_code(error))));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -285,7 +313,7 @@ async fn decide_inner(
     }
     if let Err(error) = policy_store.prepare_vault_choice(operation, &params, &row, policy.revision)
     {
-        return Ok(ok_fail(error.code()));
+        return Ok(ok_fail(approval_rule_error_code(error)));
     }
     let legacy = if decision == "allow_once" {
         json!({"workspaceId":workspace,"approvalId":approval,"decision":"approve","duration":"once"})
@@ -301,7 +329,7 @@ async fn decide_inner(
     }
     Ok(policy_store
         .remember_approval_result(operation, &params, &result)
-        .unwrap_or_else(|error| ok_fail(error.code())))
+        .unwrap_or_else(|error| ok_fail(approval_rule_error_code(error))))
 }
 
 #[cfg(test)]
@@ -452,5 +480,267 @@ mod tests {
             );
         }
         cancel.cancel();
+    }
+
+    fn readonly_vault_counts(home: &Path) -> (i64, i64, i64, i64) {
+        let path = home.join("project-runtime/vault.sqlite");
+        if !path.exists() {
+            return (0, 0, 0, 0);
+        }
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let count = |table: &str| -> i64 {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        (
+            count("vault_approval_intents"),
+            count("vault_rule_operations"),
+            count("vault_rules"),
+            count("vault_rule_events"),
+        )
+    }
+
+    #[tokio::test]
+    async fn stage2_vault_approval_read_errors_scope_and_receipts() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let cancel = CancellationToken::new();
+        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
+        let ctx = engine.context_for_client(1);
+        let created = handle_create(
+            &ctx,
+            json!({"path":workspace.path(),"displayName":"ScopeAudit"}),
+        )
+        .await
+        .unwrap();
+        let ws = created["workspaceId"].as_str().unwrap();
+        let store = PolicyStore::new(home.path());
+        let at = now_iso();
+        store
+            .initialize(peer_protocol::LocalAccessLevel::AskBeforeLocal, &at, None)
+            .unwrap();
+        let policy = store.read_or_register(ws, &at).unwrap();
+        let stamp = format!("bot:{ws}:{}:{}", policy.conversation_id, policy.revision);
+        let approvals = ApprovalStore::new(home.path());
+        let root = std::fs::canonicalize(workspace.path()).unwrap();
+        let target = root.join("note.txt");
+        std::fs::write(&target, "hi").unwrap();
+        let scope = VaultScopeConstraint::ExactPath {
+            path: target.to_string_lossy().into_owned(),
+        };
+        let opened = approvals
+            .open_project_turn(
+                &HostApproval {
+                    approval_id: "ap-busy",
+                    workspace_id: Some(ws),
+                    conversation_id: &policy.conversation_id,
+                    stream_id: "turn-1",
+                    plan_id: None,
+                    session_id: None,
+                    capability_id: "local.file.read",
+                    args_digest: &"a".repeat(64),
+                    policy_revision: &stamp,
+                    created_at: &at,
+                    deadline_at: Some("2099-01-01T00:00:00Z"),
+                },
+                ProjectTurnApproval {
+                    tool_call_id: "call-1",
+                    operation_digest: &"a".repeat(64),
+                    scope: &json!({"file":"note.txt"}),
+                    suggested_rule_scope: Some(&scope),
+                    review: Some("fixture"),
+                    runtime_worker: None,
+                },
+            )
+            .unwrap();
+        let req = json!({
+            "operationId": "op-busy-1",
+            "approvalId": "ap-busy",
+            "workspaceId": ws,
+            "decision": "allow_once",
+            "expectedPolicyRevision": stamp,
+        });
+
+        // 1. Unrecognized workspace -> NOT_FOUND (zero existence leak).
+        let missing = handle_decide_approval(
+            &ctx,
+            json!({
+                "operationId": "op-missing",
+                "approvalId": "ap-busy",
+                "workspaceId": "no-such-workspace",
+                "decision": "allow_once",
+                "expectedPolicyRevision": 1,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing["code"], "NOT_FOUND", "{missing}");
+
+        // 2. Out-of-scope workspace (profile conversation != policy conversation) -> NOT_FOUND
+        //    Preserves original visibility hiding; zero new object-existence oracle.
+        let profile_path = home.path().join("projects").join(ws).join("profile.json");
+        let orig_profile = std::fs::read_to_string(&profile_path).unwrap();
+        std::fs::write(
+            &profile_path,
+            orig_profile.replace(&policy.conversation_id, "other-conv-id"),
+        )
+        .unwrap();
+        let out_of_scope = handle_decide_approval(&ctx, req.clone()).await.unwrap();
+        assert_eq!(out_of_scope["code"], "NOT_FOUND", "{out_of_scope}");
+        assert_eq!(readonly_vault_counts(home.path()), (0, 0, 0, 0));
+        std::fs::write(&profile_path, &orig_profile).unwrap();
+
+        // 3. Transient policy DB busy lock (pre-commit unentered):
+        //    Explicit decision MUST return POLICY_UNAVAILABLE (not NOT_FOUND),
+        //    and legacy decision MUST return POLICY_UNAVAILABLE without expiring the open approval.
+        peer_store::shrink_policy_reader_memory();
+        {
+            let lock_conn =
+                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
+                    .unwrap();
+            lock_conn
+                .execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+                .unwrap();
+
+            let busy_explicit = handle_decide_approval(&ctx, req.clone()).await.unwrap();
+            assert_eq!(
+                busy_explicit["code"], "POLICY_UNAVAILABLE",
+                "transient busy must not be masked as NOT_FOUND: {busy_explicit}"
+            );
+            assert_eq!(readonly_vault_counts(home.path()), (0, 0, 0, 0));
+            assert_eq!(
+                approvals.find_project_approval(ws, "ap-busy").unwrap(),
+                Some(opened.clone())
+            );
+
+            let busy_legacy = handle_decide_approval(
+                &ctx,
+                json!({
+                    "workspaceId": ws,
+                    "approvalId": "ap-busy",
+                    "decision": "approve",
+                    "duration": "once",
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                busy_legacy["code"], "POLICY_UNAVAILABLE",
+                "transient busy must not expire open approval as drifted: {busy_legacy}"
+            );
+            assert_eq!(
+                approvals.find_project_approval(ws, "ap-busy").unwrap(),
+                Some(opened.clone()),
+                "open approval must stay untouched after transient read failure"
+            );
+
+            lock_conn.execute_batch("ROLLBACK;").unwrap();
+        }
+
+        // 4. Policy DB unavailable (corrupted migration marker) for verified active workspace -> POLICY_UNAVAILABLE.
+        {
+            let db =
+                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
+                    .unwrap();
+            db.execute("UPDATE access_meta SET value='0' WHERE key='migrated'", [])
+                .unwrap();
+            let unavail = handle_decide_approval(&ctx, req.clone()).await.unwrap();
+            assert_eq!(unavail["code"], "POLICY_UNAVAILABLE", "{unavail}");
+            assert_eq!(readonly_vault_counts(home.path()), (0, 0, 0, 0));
+            db.execute("UPDATE access_meta SET value='1' WHERE key='migrated'", [])
+                .unwrap();
+        }
+
+        // 5. Confirmed version mismatch -> REVISION_CONFLICT (normal control).
+        let mismatch = handle_decide_approval(
+            &ctx,
+            json!({
+                "operationId": "op-rev-mismatch",
+                "approvalId": "ap-busy",
+                "workspaceId": ws,
+                "decision": "allow_once",
+                "expectedPolicyRevision": 999,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mismatch["code"], "REVISION_CONFLICT", "{mismatch}");
+        assert_eq!(mismatch["policyRevision"], policy.revision);
+
+        // 6. Active workspace missing access_policy row -> read_existing returns PolicyUnavailable
+        //    (per policy_initialization contract: read-only does not register); removing profile.json
+        //    makes the workspace genuinely missing -> NOT_FOUND.
+        {
+            let db =
+                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
+                    .unwrap();
+            db.execute("DELETE FROM access_policy WHERE workspaceId=?1", [ws])
+                .unwrap();
+            let missing_row = handle_decide_approval(&ctx, req.clone()).await.unwrap();
+            assert_eq!(missing_row["code"], "POLICY_UNAVAILABLE", "{missing_row}");
+
+            std::fs::remove_file(&profile_path).unwrap();
+            let missing_profile = handle_decide_approval(&ctx, req.clone()).await.unwrap();
+            assert_eq!(missing_profile["code"], "NOT_FOUND", "{missing_profile}");
+            std::fs::write(&profile_path, &orig_profile).unwrap();
+        }
+        // Restore row for post-commit receipt check.
+        store.read_or_register(ws, &at).unwrap();
+        store
+            .prepare_vault_choice("op-busy-1", &req, &opened, policy.revision)
+            .unwrap();
+        let decided = approvals
+            .decide(
+                &opened,
+                ApprovalState::Approved,
+                ApprovalDecision::LocalUser,
+                &at,
+                None,
+                None,
+            )
+            .unwrap();
+        let saved_receipt = store
+            .remember_approval_result("op-busy-1", &req, &json!({"ok": true, "approval": decided}))
+            .unwrap();
+        assert_eq!(saved_receipt, json!({"ok": true, "approval": decided}));
+        let counts_after_commit = readonly_vault_counts(home.path());
+        assert_eq!(counts_after_commit, (0, 1, 0, 0));
+
+        // 7. While policy DB is unavailable post-commit (corrupted migration marker):
+        //    direct original-key read-only receipt check succeeds without touching bot-access.sqlite,
+        //    and RPC pre-check refuses safely without overwriting the committed receipt.
+        {
+            let db =
+                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
+                    .unwrap();
+            db.execute("UPDATE access_meta SET value='0' WHERE key='migrated'", [])
+                .unwrap();
+
+            assert!(matches!(
+                store.approval_replay("op-busy-1", &req).unwrap(),
+                peer_store::vault_rules::ApprovalReplay::Completed(v) if v == saved_receipt
+            ));
+            assert_eq!(
+                store.vault_approval_receipt("op-busy-1", &req).unwrap(),
+                Some(saved_receipt.clone())
+            );
+            let rpc_during_unavail = handle_decide_approval(&ctx, req.clone()).await.unwrap();
+            assert_eq!(rpc_during_unavail["code"], "POLICY_UNAVAILABLE");
+            assert_eq!(readonly_vault_counts(home.path()), counts_after_commit);
+            db.execute("UPDATE access_meta SET value='1' WHERE key='migrated'", [])
+                .unwrap();
+        }
+        // Unlocked replay returns original committed receipt with zero mutations.
+        assert_eq!(
+            handle_decide_approval(&ctx, req).await.unwrap(),
+            saved_receipt
+        );
+        assert_eq!(readonly_vault_counts(home.path()), counts_after_commit);
+        engine.shutdown_and_drain().await;
     }
 }
