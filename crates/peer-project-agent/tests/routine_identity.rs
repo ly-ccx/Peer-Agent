@@ -281,3 +281,106 @@ fn semantic_contradictions_in_well_shaped_legacy_receipts_are_not_success() {
         "OPERATION_ID_CONFLICT"
     );
 }
+
+#[test]
+fn semantic_compatibility_creation_rechecks_archival_target_and_diagnostic_after_reopen() {
+    let home = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let q = json!({"operationId":"t","definition":{"name":"sample","prompt":"test","workspacePath":home.path(),"extra":[1,2]}});
+    let fresh = || RoutineService::new(home.path());
+    let original = fresh().create_compatibility(&q, now).unwrap();
+    assert_eq!(
+        original["definition"]["diagnostic"],
+        "LEGACY_TARGET_UNBOUND"
+    );
+    let db = Connection::open(home.path().join("routines/routines.sqlite")).unwrap();
+    let stored = || {
+        db.query_row("SELECT data FROM operation", [], |r| r.get::<_, String>(0))
+            .unwrap()
+    };
+    let pristine = stored();
+    let mut accepted = Vec::new();
+    for (path, value) in [
+        ("/routine/archived", json!(true)),
+        ("/routine/targetId", json!("other")),
+        (
+            "/definition/diagnostic",
+            json!("LEGACY_GRANT_REVIEW_REQUIRED"),
+        ),
+        ("/routine/enabled", json!(true)),
+        ("/definition/status", json!("draft")),
+        ("/definition/nextRunAt", json!("2030-01-01T00:00:00Z")),
+        ("/routine/lastRunSummary", json!("invented")),
+        ("/routine/revision", json!(2)),
+        ("/definition/automationId", json!("other")),
+        ("/definition/extra", Value::Null),
+    ] {
+        let mut record: Value = serde_json::from_str(&pristine).unwrap();
+        *record["receipt"].pointer_mut(path).unwrap() = value;
+        let changed = record.to_string();
+        db.execute("UPDATE operation SET data=?", [&changed])
+            .unwrap();
+        match fresh().create_compatibility(&q, now) {
+            Ok(_) => accepted.push(path),
+            Err(err) => assert_eq!(err.code, "OPERATION_ID_CONFLICT"),
+        }
+        assert_eq!(stored(), changed);
+    }
+    db.execute("UPDATE operation SET data=?", [&pristine])
+        .unwrap();
+    assert_eq!(
+        fresh().create_compatibility(&reordered(q), now).unwrap(),
+        original
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM routine", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(accepted.is_empty(), "unexpected replay of {accepted:?}");
+}
+
+#[test]
+fn semantic_compatibility_bound_projections_preserve_drafts_active_and_review_cases() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let host = peer_project_agent::NativeProjectHost::new(home.path(), "test", None).unwrap();
+    let (bot, _) = host
+        .bind_workspace(workspace.path(), Some("Owner"))
+        .unwrap();
+    let path = workspace.path().canonicalize().unwrap();
+    let now = Utc::now();
+    for (op, diag) in [
+        ("active", None),
+        ("draft", None),
+        ("grant", Some("LEGACY_GRANT_REVIEW_REQUIRED")),
+        ("trigger", Some("LEGACY_TRIGGER_REVIEW_REQUIRED")),
+    ] {
+        let mut q = json!({"operationId":op,"definition":{"name":"demo","prompt":"task","enable":op!="draft","workspacePath":path,"schedule":{"kind":"once","timezone":"UTC","onceAt":"2035-01-01T00:00:00Z"},"grant":{"preset":"observe","workspacePath":path,"allowedCapabilityIds":[],"askCapabilityIds":[],"blockedCapabilityIds":[]},"budget":{"timeoutMs":20000},"extra":[{"x":1,"y":null}]}});
+        if op == "trigger" {
+            q["definition"]["schedule"] = Value::Null;
+        }
+        if op == "grant" {
+            q["definition"]["grant"] = Value::Null;
+        }
+        let create = |req: &Value| {
+            RoutineService::new(home.path())
+                .create_compatibility(req, now)
+                .unwrap()
+        };
+        let first = create(&q);
+        assert_eq!(first["routine"]["targetId"], bot.workspace_id);
+        assert_eq!(first["definition"]["diagnostic"].as_str(), diag);
+        assert_eq!(first["routine"]["enabled"], op == "active");
+        let update = json!({"operationId":format!("u-{op}"),"routineId":first["routine"]["id"],"expectedRevision":1,"patch":{"name":"edited","prompt":"do"}});
+        let change = |req: &Value| {
+            RoutineService::new(home.path())
+                .update_compatibility(req, now)
+                .unwrap()
+        };
+        let second = change(&update);
+        assert_eq!(change(&reordered(update)), second);
+        q["definition"]["extra"][0] = json!({"y":null,"x":1});
+        assert_eq!(create(&q), first);
+    }
+}

@@ -286,15 +286,7 @@ impl RoutineService {
             return Err(invalid());
         }
         self.write(&operation, |tx| {
-            row["automationId"] = json!(Uuid::new_v4().to_string());
-            row["version"] = json!(1);
-            row["createdAt"] = json!(timestamp(now));
-            row["updatedAt"] = row["createdAt"].clone();
-            row["status"] = json!(if row["enable"] == true {
-                "active"
-            } else {
-                "draft"
-            });
+            initialize_compatibility(&mut row, &Uuid::new_v4().to_string(), now);
             let registry = crate::ProjectRegistry::new(&self.home);
             let entry = crate::routine_migration::legacy_entry(&registry, &row)?;
             tx.put(&entry)?;
@@ -964,6 +956,18 @@ fn check_cutover(tx: &RoutineTransaction<'_>, entry: &RoutineEntry) -> Result<()
 
 fn filter(item: &Value, filters: &Value, key: &str) -> bool {
     filters[key].is_null() || filters[key] == item[key]
+}
+
+fn initialize_compatibility(row: &mut Value, id: &str, now: DateTime<Utc>) {
+    row["automationId"] = json!(id);
+    row["version"] = json!(1);
+    row["createdAt"] = json!(timestamp(now));
+    row["updatedAt"] = row["createdAt"].clone();
+    row["status"] = json!(if row["enable"] == true {
+        "active"
+    } else {
+        "draft"
+    });
 }
 
 fn compatibility_receipt(entry: &RoutineEntry, raw: &Value) -> Value {

@@ -241,18 +241,32 @@ pub(crate) fn legacy_entry(
     registry: &ProjectRegistry,
     row: &Value,
 ) -> Result<RoutineEntry, ProjectError> {
+    let workspace = nonempty(row, "workspacePath")?;
+    let target = registry
+        .find_by_path(workspace)?
+        .map(|target| target.workspace_id);
+    legacy_projection(row, target, Utc::now())
+}
+
+/// Pure projection shared by the writer and receipt verification. A historical
+/// target is a recorded fact, never a lookup against today's workspace registry.
+pub(crate) fn legacy_projection(
+    row: &Value,
+    target: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<RoutineEntry, ProjectError> {
     let id = nonempty(row, "automationId")?;
     let name = nonempty(row, "name")?;
     let prompt = nonempty(row, "prompt")?;
     let created_at = nonempty(row, "createdAt")?;
-    let workspace = nonempty(row, "workspacePath")?;
+    nonempty(row, "workspacePath")?;
     let revision = row["version"]
         .as_u64()
         .filter(|version| *version > 0)
         .ok_or(StoreError::HistoryCorrupt)?;
-    let target = registry.find_by_path(workspace)?;
     let once = legacy_once(&row["schedule"]);
-    let trigger = mapped_cron(&row["schedule"]).or_else(|| once.map(|_| RoutineTrigger::Manual));
+    let trigger =
+        mapped_cron(&row["schedule"], now).or_else(|| once.map(|_| RoutineTrigger::Manual));
     let diagnostic = if target.is_none() {
         Some("LEGACY_TARGET_UNBOUND")
     } else if trigger.is_none() {
@@ -262,7 +276,6 @@ pub(crate) fn legacy_entry(
     } else {
         None
     };
-    let now = Utc::now();
     let next = row["nextRunAt"]
         .as_str()
         .and_then(|value| value.parse::<DateTime<Utc>>().ok())
@@ -281,7 +294,7 @@ pub(crate) fn legacy_entry(
                 prompt: prompt.into(),
                 trigger: trigger.unwrap_or(RoutineTrigger::Manual),
                 target_kind: RoutineTargetKind::Bot,
-                target_id: target.map_or_else(String::new, |target| target.workspace_id),
+                target_id: target.unwrap_or_default(),
                 output_mode: RoutineOutputMode::ChatOnly,
                 target_page_id: None,
                 enabled: diagnostic.is_none() && row["status"] == "active",
@@ -320,7 +333,7 @@ pub fn legacy_once(schedule: &Value) -> Option<DateTime<Utc>> {
     schedule["onceAt"].as_str()?.parse().ok()
 }
 
-fn mapped_cron(schedule: &Value) -> Option<RoutineTrigger> {
+fn mapped_cron(schedule: &Value, now: DateTime<Utc>) -> Option<RoutineTrigger> {
     let timezone = schedule["timezone"].as_str()?;
     let hour = || schedule["hour"].as_u64().filter(|value| *value < 24);
     let minute = || schedule["minute"].as_u64().filter(|value| *value < 60);
@@ -371,7 +384,7 @@ fn mapped_cron(schedule: &Value) -> Option<RoutineTrigger> {
         expression,
         timezone: timezone.into(),
     };
-    RoutineSchedule::compile(&trigger, Utc::now()).ok()?;
+    RoutineSchedule::compile(&trigger, now).ok()?;
     Some(trigger)
 }
 

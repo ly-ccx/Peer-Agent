@@ -105,6 +105,9 @@ impl<'a> Operation<'a> {
                 } else {
                     count == 4
                         && run.routine_id == self.target
+                        && run.snapshot.as_ref().is_none_or(|s| {
+                            s["manual"] == true && s["definitionVersion"] == run.definition_revision
+                        })
                         && run.retry_of.as_deref() == self.payload["retryOf"].as_str()
                         && matches!(
                             run.status,
@@ -139,12 +142,23 @@ impl<'a> Operation<'a> {
                     return false;
                 }
                 if self.method.ends_with("_compatibility") {
-                    return count == 3 && self.valid_compatibility(&row, &r["definition"]);
+                    return count == 3 && self.valid_compatibility(&row, r);
                 }
                 if self.method == "create" {
-                    return count == 2 && !row.archived && json!(row.definition) == self.payload;
+                    return count == 2
+                        && !row.archived
+                        && row.last_run_status.is_none()
+                        && row.last_run_summary.is_none()
+                        && row.consecutive_failures == 0
+                        && json!(row.definition) == self.payload;
+                }
+                if self.method != "delete" && row.archived {
+                    return false;
                 }
                 if self.method == "update" {
+                    if row.consecutive_failures != 0 {
+                        return false;
+                    }
                     let Some(patch) = self.payload["patch"].as_object() else {
                         return false;
                     };
@@ -184,56 +198,64 @@ impl<'a> Operation<'a> {
         }
     }
 
-    fn valid_compatibility(&self, row: &Routine, definition: &Value) -> bool {
-        if definition["automationId"] != row.id
-            || definition["version"] != row.revision
-            || definition["name"] != row.definition.name
-            || definition["prompt"] != row.definition.prompt
-            || definition.get("nextRunAt") != Some(&json!(row.next_run_at))
-            || !definition["workspacePath"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-            || !["createdAt", "updatedAt"]
-                .iter()
-                .all(|k| definition[*k].as_str().is_some_and(|t| instant(t).is_ok()))
-        {
-            return false;
-        }
-        let create = self.method == "create_compatibility";
-        let Some(input) = self.payload[if create { "definition" } else { "patch" }].as_object()
+    fn valid_compatibility(&self, row: &Routine, result: &Value) -> bool {
+        let definition = &result["definition"];
+        let Some(at) = definition["updatedAt"]
+            .as_str()
+            .and_then(|t| instant(t).ok())
         else {
             return false;
         };
-        let paused = definition["status"] == "paused"
-            && !row.definition.enabled
-            && matches!(
-                definition["diagnostic"].as_str(),
-                Some(
-                    "LEGACY_TARGET_UNBOUND"
-                        | "LEGACY_TRIGGER_REVIEW_REQUIRED"
-                        | "LEGACY_GRANT_REVIEW_REQUIRED"
-                )
-            );
-        if create
-            && (definition["createdAt"] != definition["updatedAt"]
-                || (!paused
-                    && definition["status"]
-                        != if input.get("enable") == Some(&Value::Bool(true)) {
-                            "active"
-                        } else {
-                            "draft"
-                        }))
-        {
-            return false;
-        }
-        input.iter().all(|(key, value)| {
-            (create
+        let create = self.method == "create_compatibility";
+        let mut original = if create {
+            let mut input = self.payload["definition"].clone();
+            if !input.is_object() {
+                return false;
+            }
+            initialize_compatibility(&mut input, &row.id, at);
+            input
+        } else {
+            let Some(patch) = self.payload["patch"].as_object() else {
+                return false;
+            };
+            let mut input = definition.clone();
+            if !input.is_object()
+                || !input["status"].is_string()
+                || input["consecutiveFailures"].as_u64().is_none()
+            {
+                return false;
+            }
+            for (key, value) in patch {
+                input[key] = value.clone();
+            }
+            if !(patch.len() == 1 && patch.contains_key("status")) {
+                input["consecutiveFailures"] = json!(0);
+            }
+            input
+        };
+        // The clock used to find the next cron slot and a previous backoff
+        // are not persisted here. Check their two copies, never reschedule.
+        if !create
+            || (original["nextRunAt"].as_str().is_none()
                 && matches!(
-                    key.as_str(),
-                    "automationId" | "version" | "createdAt" | "updatedAt" | "status" | "nextRunAt"
+                    row.definition.trigger,
+                    peer_protocol::routine::RoutineTrigger::Cron { .. }
                 ))
-                || (paused && matches!(key.as_str(), "status" | "diagnostic"))
-                || definition.get(key) == Some(value)
-        })
+        {
+            original["nextRunAt"] = json!(&row.next_run_at);
+        }
+        let target =
+            (!row.definition.target_id.is_empty()).then(|| row.definition.target_id.clone());
+        let Ok(mut expected) = crate::routine_migration::legacy_projection(&original, target, at)
+        else {
+            return false;
+        };
+        if !create {
+            // The updater carries these prior facts forward. They cannot be
+            // inferred from a newer run and neither is present in the patch.
+            expected.routine.last_run_status = row.last_run_status;
+            expected.routine.last_run_summary = row.last_run_summary.clone();
+        }
+        compatibility_receipt(&expected, &original) == *result
     }
 }
