@@ -1,4 +1,4 @@
-use super::{PolicyStore, current, current_optional, finish_write};
+use super::{PolicyStore, append_policy, current_optional, finish_write};
 use crate::{StoreError, valid_id};
 use peer_protocol::{BotAccessPolicy, LocalAccessLevel};
 use rusqlite::{OptionalExtension, TransactionBehavior};
@@ -164,12 +164,17 @@ impl PolicyStore {
         let path = directory.join("bot-access.sqlite");
         let created_authority = crate::platform::create_new_private_file(&path)
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        let preflight = self.open_existing(false)?;
+        let source = self.policy_file()?;
+        let preflight = source
+            .file
+            .open_policy_read(std::time::Duration::from_secs(3))
+            .map_err(super::sqlite_error)?;
         preflight
             .execute_batch("BEGIN DEFERRED")
             .map_err(|_| StoreError::PolicyUnavailable)?;
         let (version, marker) = inspect_schema(&preflight)?;
         if version == 1 && marker.as_deref() == Some("1") {
+            source.check_current()?;
             let _ = super::vault_store::migrate_vault_if_legacy_present(&self.home);
             return Ok(PolicyInitialization {
                 created_authority,
@@ -178,7 +183,10 @@ impl PolicyStore {
             });
         }
         drop(preflight);
-        let mut connection = self.open_existing(true)?;
+        let mut connection = source
+            .file
+            .open(true, std::time::Duration::from_secs(3))
+            .map_err(super::sqlite_error)?;
         inspect_schema(&connection)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
@@ -270,10 +278,12 @@ impl PolicyStore {
             return Err(StoreError::PolicyUnavailable);
         }
         check_cancel(cancelled)?;
+        source.check_current()?;
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        finish_write(&connection)?;
+        finish_write(&connection);
+        source.check_current()?;
         let _ = super::vault_store::migrate_vault_if_legacy_present(&self.home);
         Ok(result)
     }
@@ -291,36 +301,42 @@ impl PolicyStore {
         let profile = self.profile_source(workspace_id)?;
         let conversation = &profile.conversation;
         let source = self.policy_file()?;
-        let mut connection = self.connect(true)?;
-        source.check_current().map_err(super::sqlite_error)?;
+        let mut connection = Self::connect_writer(&source.file)?;
+        source.check_current()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError::PolicyUnavailable)?;
         require_initialized(&transaction)?;
-        if current_optional(&transaction, workspace_id)?.is_none() {
-            if &self.profile(workspace_id)? != conversation {
-                return Err(StoreError::OutOfScope);
+        let policy = match current_optional(&transaction, workspace_id)? {
+            Some(existing) => existing,
+            None => {
+                if &self.profile(workspace_id)? != conversation {
+                    return Err(StoreError::OutOfScope);
+                }
+                append_policy(
+                    &transaction,
+                    BotAccessPolicy {
+                        workspace_id: workspace_id.to_owned(),
+                        conversation_id: conversation.clone(),
+                        revision: 1,
+                        access_level: LocalAccessLevel::AskBeforeLocal,
+                        updated_at: updated_at.to_owned(),
+                        source: "new_bot".to_owned(),
+                    },
+                )?
             }
-            transaction
-                .execute(
-                    "INSERT INTO access_policy VALUES(?1,?2,1,'ask_before_local',?3,'new_bot')",
-                    rusqlite::params![workspace_id, conversation, updated_at],
-                )
-                .map_err(|_| StoreError::PolicyUnavailable)?;
-        }
-        let policy = current(&transaction, workspace_id)?;
+        };
         if &policy.conversation_id != conversation || &self.profile(workspace_id)? != conversation {
             return Err(StoreError::OutOfScope);
         }
         profile.check()?;
-        source.check_current().map_err(super::sqlite_error)?;
+        source.check_current()?;
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        finish_write(&connection)?;
-        let current = self.read_existing(workspace_id)?;
-        source.check_current().map_err(super::sqlite_error)?;
+        finish_write(&connection);
+        source.check_current()?;
         profile.check()?;
-        Ok(current)
+        Ok(policy)
     }
 }

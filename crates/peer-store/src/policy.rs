@@ -1,4 +1,8 @@
-use crate::{StoreError, files, valid_id};
+use crate::{
+    StoreError, files,
+    sqlite_file::{SqliteFile, database_identity},
+    valid_id,
+};
 use peer_protocol::{BotAccessPolicy, JsonLimits, LocalAccessLevel, decode_json_bounded};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::{
@@ -47,6 +51,23 @@ fn sqlite_error(err: crate::sqlite_file::SqliteFileError) -> StoreError {
 
 pub fn shrink_policy_reader_memory() {
     reader::shrink();
+}
+
+// The SQLite opener pins the canonical path. Also fence a retargeted
+// parent of the original logical path before committing or disclosing a row.
+struct PolicyTarget {
+    file: SqliteFile,
+    path: PathBuf,
+    id: (u64, u64),
+}
+impl PolicyTarget {
+    fn check_current(&self) -> Result<(), StoreError> {
+        self.file.check_current().map_err(sqlite_error)?;
+        if database_identity(&self.path) != Some(self.id) {
+            return Err(StoreError::VersionChanged);
+        }
+        Ok(())
+    }
 }
 
 pub struct PolicyStore {
@@ -209,34 +230,28 @@ impl PolicyStore {
         })
     }
 
-    fn policy_file(&self) -> Result<crate::sqlite_file::SqliteFile, StoreError> {
-        crate::sqlite_file::SqliteFile::existing(
-            &self.home.join("project-runtime/bot-access.sqlite"),
-        )
-        .map_err(sqlite_error)
+    fn policy_file(&self) -> Result<PolicyTarget, StoreError> {
+        let path = self.home.join("project-runtime/bot-access.sqlite");
+        let id = database_identity(&path).ok_or(StoreError::PolicyUnavailable)?;
+        let file = SqliteFile::existing(&path).map_err(sqlite_error)?;
+        let target = PolicyTarget { file, path, id };
+        target.check_current()?;
+        Ok(target)
     }
 
-    fn open_existing(&self, write: bool) -> Result<Connection, StoreError> {
-        let file = self.policy_file()?;
-        if write {
-            file.open(true, Duration::from_secs(3))
-        } else {
-            file.open_policy_read(Duration::from_secs(3))
-        }
-        .map_err(sqlite_error)
-    }
-
-    fn connect(&self, write: bool) -> Result<Connection, StoreError> {
-        let preflight = self.open_existing(false)?;
+    fn connect_writer(source: &SqliteFile) -> Result<Connection, StoreError> {
+        // Both opens must be admitted against the original physical file.
+        let preflight = source
+            .open_policy_read(Duration::from_secs(3))
+            .map_err(sqlite_error)?;
         preflight
             .execute_batch("BEGIN DEFERRED")
             .map_err(policy_sql_error)?;
         initialize::require_initialized(&preflight)?;
-        if !write {
-            return Ok(preflight);
-        }
         drop(preflight);
-        let connection = self.open_existing(true)?;
+        let connection = source
+            .open(true, Duration::from_secs(3))
+            .map_err(sqlite_error)?;
         initialize::require_initialized(&connection)?;
         Ok(connection)
     }
@@ -261,8 +276,8 @@ impl PolicyStore {
         let profile = self.profile_source(workspace_id)?;
         let conversation = &profile.conversation;
         let source = self.policy_file()?;
-        let mut connection = self.connect(true)?;
-        source.check_current().map_err(sqlite_error)?;
+        let mut connection = Self::connect_writer(&source.file)?;
+        source.check_current()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| StoreError::PolicyUnavailable)?;
@@ -272,48 +287,77 @@ impl PolicyStore {
             return Err(StoreError::OutOfScope.into());
         }
         if before.revision != expected_revision {
+            profile.check()?;
+            source.check_current()?;
             return Err(PolicyUpdateError::Conflict(before));
         }
-        if before.access_level != level {
-            transaction
-                .execute(
-                    "INSERT INTO access_policy VALUES(?1,?2,?3,?4,?5,'local_ui')",
-                    rusqlite::params![
-                        workspace_id,
-                        conversation,
-                        before.revision + 1,
-                        level.as_str(),
-                        updated_at
-                    ],
-                )
-                .map_err(|_| StoreError::PolicyUnavailable)?;
-        }
+        let changed = before.access_level != level;
+        let receipt = if changed {
+            append_policy(
+                &transaction,
+                BotAccessPolicy {
+                    workspace_id: workspace_id.to_owned(),
+                    conversation_id: conversation.clone(),
+                    revision: before.revision + 1,
+                    access_level: level,
+                    updated_at: updated_at.to_owned(),
+                    source: "local_ui".to_owned(),
+                },
+            )?
+        } else {
+            before
+        };
         profile.check()?;
-        source.check_current().map_err(sqlite_error)?;
+        source.check_current()?;
         transaction
             .commit()
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        finish_write(&connection)?;
-        if before.access_level != level {
+        finish_write(&connection);
+        if changed {
             crate::authority_events::policy_committed(&self.home, workspace_id);
         }
-        let current = self.read_existing(workspace_id)?;
-        source.check_current().map_err(sqlite_error)?;
+        // Recheck delivery identity, never substitute a later writer's head.
+        source.check_current()?;
         profile.check()?;
-        Ok(current)
+        Ok(receipt)
     }
 }
 
-fn finish_write(connection: &Connection) -> Result<(), StoreError> {
-    // A successful admitted transaction keeps the existing WAL-close behavior.
-    // Rejected/rolled-back candidates retain NO_CKPT_ON_CLOSE.
-    connection
-        .set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            false,
-        )
-        .map_err(|_| StoreError::PolicyUnavailable)?;
-    Ok(())
+/// Return only the row actually stored by this transaction. A mismatch must
+/// abort before commit, including a zero-row insert or a different head.
+fn append_policy(
+    transaction: &rusqlite::Transaction<'_>,
+    expected: BotAccessPolicy,
+) -> Result<BotAccessPolicy, StoreError> {
+    let changed = transaction.execute(
+        "INSERT INTO main.access_policy(workspaceId,conversationId,revision,accessLevel,updatedAt,source) VALUES(?1,?2,?3,?4,?5,?6)",
+        rusqlite::params![expected.workspace_id,expected.conversation_id,expected.revision,expected.access_level.as_str(),expected.updated_at,expected.source],
+    ).map_err(|_| StoreError::PolicyUnavailable)?;
+    if changed != 1 {
+        return Err(StoreError::PolicyUnavailable);
+    }
+    let actual = current(transaction, &expected.workspace_id)?;
+    if actual != expected {
+        return Err(StoreError::PolicyUnavailable);
+    }
+    Ok(actual)
+}
+
+/// Only after a confirmed commit. Restoring checkpoint-on-close is connection
+/// housekeeping. Its failure cannot undo the commit or suppress invalidation.
+fn finish_write(connection: &Connection) {
+    let result = connection.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        false,
+    );
+    if let Err(error) = result {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "policy: committed, checkpoint-on-close configuration failed ({:?})",
+            error.sqlite_error_code()
+        );
+    }
 }
 
 pub(super) fn policy_sql_error(err: rusqlite::Error) -> StoreError {
