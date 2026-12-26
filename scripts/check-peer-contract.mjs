@@ -32,7 +32,7 @@ const ui = sources(desktop);
 const server = sources(core);
 const rpcs = entries.filter((m) => m[4].includes("=>"));
 const notices = entries.filter((m) => !m[4].includes("=>"));
-assert.equal(rpcs.length, 191, "unexpected RPC inventory");
+assert.equal(rpcs.length, 197, "unexpected RPC inventory");
 assert.equal(notices.length, 48, "unexpected notification inventory");
 assert(!/\bReceipt\b/.test(source), "generic Receipt response");
 
@@ -83,7 +83,7 @@ function typedSites(files, operation, methods) {
 const calls = typedSites(ui, "call|call_control|checked_request|edit_request", rpcs);
 const emissions = typedSites(server, "emit|emit_caller", notices);
 const decodes = typedSites(ui, "decode_notification", notices);
-console.log("NSH typed RPC " + calls.size + "/191, Receipt 0");
+console.log("NSH typed RPC " + calls.size + "/197, Receipt 0");
 console.log("Core typed emit " + emissions.size + "/48, NSH typed decode " + decodes.size + "/48");
 if (process.argv.includes("--inventory")) {
   console.log("\n| 方法 | 契约 | 关联类型 | 调用或发射 | 接收 |\n|---|---|---|---|---|");

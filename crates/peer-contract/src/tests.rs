@@ -247,6 +247,19 @@ fn example(name: &str) -> Value {
         "FileReadParams" => {
             json!({"senderId":"s","documentReference":{"workspaceId":"w","path":"a","kind":"file"},"previewToken":null})
         }
+        "ProviderDirectory" => {
+            json!({"providers":[],"conditions":{"p":{"complete":"a","rename":"b","address":"c"}},"routingRevision":"r"})
+        }
+        "ProviderSelection" => json!({"id":"p","groupId":"g","expected":"s"}),
+        "ProviderChanges" => json!({"selection":example("ProviderSelection"),"name":"edited"}),
+        "RoutingChanges" => json!({"expected":"s","patch":{}}),
+        "PreferenceView" => json!({"settings":{},"revisions":{"appearance.mode":"r"}}),
+        "ApplyPreferencesParams" => {
+            json!({"operation":"o","changes":[{"field":"appearance.mode","expected":"r","change":{"action":"set","value":"dark"}}]})
+        }
+        "PreferenceReceipt" => {
+            json!({"operation":"o","fields":["appearance.mode"],"confirmed":example("PreferenceView")})
+        }
         "SettingsUpdateParams" => {
             json!({"appearance":{"bodyFontSize":13,"mode":"light","glassOpacity":98},"locale":"zh-CN"})
         }
