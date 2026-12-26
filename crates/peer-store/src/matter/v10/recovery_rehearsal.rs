@@ -44,7 +44,9 @@ fn stage(
         previous = row.end;
         let canonical =
             timeline_bytes::line(row.id, row.conversation, row.seq, row.digest, row.original)?;
-        if stored != canonical {
+        let verified =
+            timeline_bytes::verify(&stored, row.id, row.conversation, row.seq, row.digest).is_ok();
+        if !verified {
             if row.seq != approved_seq || matched {
                 return Err(Error::DigestConflict);
             }
@@ -59,8 +61,9 @@ fn stage(
             }
             matched = true;
         }
-        destination.write_all(&canonical)?;
-        end += canonical.len() as u64;
+        let output = if verified { &stored } else { &canonical };
+        destination.write_all(output)?;
+        end += output.len() as u64;
         offsets.push(end);
     }
     if !matched || source.read(&mut [0])? != 0 {
@@ -98,10 +101,12 @@ fn v10_timeline_19887_offline_copy_preserves_original_and_rejects_ambiguity() ->
         };
         let bytes = timeline_bytes::line(id, l, seq, digest, original)?;
         let bytes = if seq == 17893 {
-            String::from_utf8(bytes)
-                .unwrap()
-                .replace("0.9286332301022401", "0.92863323010224")
-                .into_bytes()
+            let mut old = serde_json::to_vec(
+                &json!({"id":id,"conversation":l,"seq":seq,"digest":digest,
+                "payload":serde_json::from_str::<Value>(&original.replace("0.9286332301022401","0.92863323010224"))?}),
+            )?;
+            old.push(b'\n');
+            old
         } else {
             bytes
         };
@@ -121,7 +126,10 @@ fn v10_timeline_19887_offline_copy_preserves_original_and_rejects_ambiguity() ->
     drop(writer);
     let backup = tmp.path().join("backup");
     std::fs::copy(&source, &backup)?;
+    File::open(&backup)?.sync_all()?;
+    crate::platform::sync_dir(tmp.path())?;
     let original = std::fs::read(&backup)?;
+    assert_eq!(original, std::fs::read(&source)?);
     let mut interrupted = [0; 32];
     assert!(
         stage(
