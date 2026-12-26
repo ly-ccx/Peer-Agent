@@ -183,6 +183,7 @@ pub struct InteractionSnapshot<'a> {
     bot: String,
     logical: String,
     before: i64,
+    root: PathBuf,
 }
 impl MatterKernelV10 {
     pub fn interaction_snapshot(
@@ -201,6 +202,7 @@ impl MatterKernelV10 {
             bot: bot.into(),
             logical: l.into(),
             before: i64::MAX,
+            root: self.root.clone(),
         };
         if let Some(id) = before {
             let row = snap.message(id)?;
@@ -227,7 +229,8 @@ impl InteractionSnapshot<'_> {
     }
 
     pub fn message(&self, id: &str) -> Result<Value> {
-        let mut q=self.tx.prepare_cached("SELECT t.seq,t.entity_kind,t.entity_id,t.purpose,t.payload_json,t.payload_digest,i.payload_digest
+        let mut q=self.tx.prepare_cached("SELECT t.seq,t.entity_kind,t.entity_id,t.purpose,t.payload_json,t.payload_digest,i.payload_digest,s.segment_no,i.end_offset,
+            coalesce((SELECT max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND p.end_offset<i.end_offset),0)
             FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id
             JOIN conversation_segments s ON s.segment_id=i.segment_id AND s.logical_conversation_id=t.target_logical_conversation_id
             WHERE t.deterministic_message_id=? AND t.target_logical_conversation_id=? AND t.state IN ('acked','committed')")?;
@@ -238,7 +241,22 @@ impl InteractionSnapshot<'_> {
         if digest != r.get::<_, String>(5)? || digest != r.get::<_, String>(6)? {
             return Err(Error::DigestConflict);
         }
-        let mut item = json!({"id":id,"seq":r.get::<_,i64>(0)?,"conversation":self.logical,"entityKind":r.get::<_,String>(1)?,"entityId":r.get::<_,String>(2)?,"purpose":r.get::<_,String>(3)?,"payload":serde_json::from_str::<Value>(&raw)?,"digest":digest});
+        let path = self
+            .root
+            .join(hash(self.logical.as_bytes()))
+            .join(format!("{}.jsonl", r.get::<_, i64>(7)?));
+        let mut item = timeline_bytes::read(
+            &mut std::fs::File::open(path)?,
+            r.get(9)?,
+            r.get(8)?,
+            id,
+            &self.logical,
+            r.get(0)?,
+            &digest,
+        )?;
+        item["entityKind"] = json!(r.get::<_, String>(1)?);
+        item["entityId"] = json!(r.get::<_, String>(2)?);
+        item["purpose"] = json!(r.get::<_, String>(3)?);
         super::projection::attach_failure_origin(&self.tx, &self.logical, &mut item)?;
         Ok(item)
     }

@@ -41,6 +41,7 @@ pub(super) fn enqueue_pending(
     purpose: &str,
     payload: &Value,
 ) -> Result<String> {
+    let body = timeline_bytes::encode(payload)?;
     let (bot, seq): (String, i64) = db.query_row(
         "UPDATE logical_conversations SET next_seq=next_seq+1,revision=revision+1 WHERE
       logical_conversation_id=? AND workspace_id=? AND next_seq<9007199254740991 RETURNING
@@ -49,7 +50,6 @@ pub(super) fn enqueue_pending(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let message = deterministic_message_id(workspace, &bot, l, kind, entity, purpose);
-    let body = payload.to_string();
     db.execute(
         "INSERT INTO
           timeline_outbox(deterministic_message_id,entity_kind,entity_id,purpose,target_logical_conversation_id,seq,payload_json,payload_digest,state,next_due_at)
@@ -80,14 +80,7 @@ struct Item {
 }
 impl Item {
     fn line(&self, l: &str) -> Result<Vec<u8>> {
-        if hash(self.payload.as_bytes()) != self.digest {
-            return Err(Error::DigestConflict);
-        }
-        let mut bytes = serde_json::to_vec(
-            &json!({"id":self.message,"conversation":l,"seq":self.seq,"digest":self.digest,"payload":serde_json::from_str::<Value>(&self.payload)?}),
-        )?;
-        bytes.push(b'\n');
-        Ok(bytes)
+        timeline_bytes::line(&self.message, l, self.seq, &self.digest, &self.payload)
     }
 }
 struct Tail {
@@ -214,8 +207,15 @@ fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path, mode: Scan) -> Resul
             let mut bytes = vec![];
             loop {
                 bytes.clear();
-                if reader.read_until(b'\n', &mut bytes)? == 0 {
+                if (&mut reader)
+                    .take(timeline_bytes::MAX_LINE + 1)
+                    .read_until(b'\n', &mut bytes)?
+                    == 0
+                {
                     break;
+                }
+                if bytes.len() as u64 > timeline_bytes::MAX_LINE {
+                    return Err(Error::DigestConflict);
                 }
                 if !bytes.ends_with(b"\n") {
                     if state != "active" || path.with_extension("manifest").try_exists()? {
@@ -231,8 +231,6 @@ fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path, mode: Scan) -> Resul
                     break;
                 }
                 end += bytes.len() as u64;
-                let line: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| Error::DigestConflict)?;
                 let (message, digest, indexed, offset): (
                     String,
                     String,
@@ -244,14 +242,10 @@ fn scan(db: &mut Connection, f: Fence, l: &str, dir: &Path, mode: Scan) -> Resul
                     })
                     .optional()?
                     .ok_or(Error::DigestConflict)?;
-                if line["id"] != message
-                    || line["seq"] != expected
-                    || line["conversation"] != l
-                    || line["digest"] != digest
-                    || hash(line["payload"].to_string().as_bytes()) != digest
-                    || indexed
-                        .as_ref()
-                        .is_some_and(|s| s != &segment || offset != Some(end))
+                timeline_bytes::verify(&bytes, &message, l, expected, &digest)?;
+                if indexed
+                    .as_ref()
+                    .is_some_and(|s| s != &segment || offset != Some(end))
                 {
                     return Err(Error::DigestConflict);
                 }
@@ -467,7 +461,24 @@ impl MatterKernelV10 {
             file.write_all(&bytes)?;
             file.sync_data()?;
             crate::platform::sync_dir(dir)?;
-            tail.end += bytes.len() as u64;
+            let mut physical = File::open(&tail.path)?;
+            let end = tail
+                .end
+                .checked_add(bytes.len() as u64)
+                .ok_or(Error::DigestConflict)?;
+            if physical.metadata()?.len() != end {
+                return Err(Error::DigestConflict);
+            }
+            timeline_bytes::read(
+                &mut physical,
+                tail.end,
+                end,
+                &item.message,
+                l,
+                item.seq,
+                &item.digest,
+            )?;
+            tail.end = end;
         } else if tail.last < item.seq
             || !self
                 .db

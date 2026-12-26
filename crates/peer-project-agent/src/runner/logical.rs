@@ -58,10 +58,13 @@ fn denied() -> ProjectError {
     ProjectError::code("foreground_attempt_fenced")
 }
 fn map_kernel_err(err: db::Error) -> ProjectError {
-    if err.is_busy() {
-        ProjectError::code("store_lock_busy")
-    } else {
-        denied()
+    match err {
+        e if e.is_busy() => ProjectError::code("store_lock_busy"),
+        db::Error::Fenced => denied(),
+        db::Error::DigestConflict | db::Error::Corrupt => {
+            ProjectError::code("HistoricalSourceUnavailable")
+        }
+        _ => ProjectError::code("MATTER_STORE_UNAVAILABLE"),
     }
 }
 fn with_live_kernel<T>(
@@ -82,7 +85,7 @@ fn with_live_kernel<T>(
             Err(err) if err.is_transient_lock() => {
                 last_busy = true;
             }
-            Err(_) => return Err(denied()),
+            Err(_) => return Err(ProjectError::code("MATTER_STORE_UNAVAILABLE")),
         }
         if attempt < 3 {
             std::thread::sleep(std::time::Duration::from_millis(15 * (1u64 << attempt)));
@@ -1226,4 +1229,20 @@ impl crate::NativeProjectHost {
                             .unwrap_or(u64::MAX)
             })
     }
+}
+
+#[test]
+fn history_integrity_is_not_a_foreground_fence() {
+    assert_eq!(
+        map_kernel_err(db::Error::DigestConflict).code,
+        "HistoricalSourceUnavailable"
+    );
+    assert_eq!(
+        map_kernel_err(db::Error::Fenced).code,
+        "foreground_attempt_fenced"
+    );
+    assert_eq!(
+        map_kernel_err(db::Error::Unknown).code,
+        "MATTER_STORE_UNAVAILABLE"
+    );
 }

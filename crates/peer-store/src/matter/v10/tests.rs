@@ -6358,3 +6358,58 @@ fn unstarted_reader_cannot_leave_an_unknown_write_effect() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn v10_timeline_raw_payload_matches_outbox_index_window_and_snapshot() -> Result<()> {
+    let (dir, mut k, l) = fixture()?;
+    for (i, rate) in [0.9286332301022401, 0.25].into_iter().enumerate() {
+        let payload = json!({"message":{"kind":"agent_turn","meta":{"runtimeContextUsage":{"cacheHitRate":rate}},"nested":[null,{"array":[null,9e-26,-0.0,u64::MAX,"汉字\n\""]}]}});
+        let id = v10_timeline::enqueue(
+            &k.db,
+            F,
+            &l,
+            "attempt",
+            &format!("case{i}"),
+            "answer",
+            &payload,
+        )?;
+        assert!(matches!(k.append(F, &l, true), Err(Error::Unknown)));
+        assert_eq!(k.commit_next_timeline_item(F, &l)?, Some(id.clone()));
+        k.verify_all_segments(F, &l)?;
+        let expected = payload.to_string();
+        let (original,digest):(String,String)=k.db.query_row("SELECT payload_json,i.payload_digest FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id WHERE message_id=?",[&id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        assert_eq!(original, expected);
+        assert_eq!(digest, hash(expected.as_bytes()));
+        assert_eq!(
+            k.read_conversation_window("w", "bot", &l, None, 1)?
+                .messages[0]["id"],
+            id
+        );
+        assert_eq!(
+            k.interaction_snapshot("w", "bot", &l, None)?.message(&id)?["digest"],
+            digest
+        );
+    }
+    let path = dir.path().join(hash(l.as_bytes())).join("0.jsonl");
+    let raw = fs::read_to_string(&path)?;
+    assert!(raw.contains("0.9286332301022401"));
+    fs::write(
+        &path,
+        raw.replace("0.9286332301022401", "0.9286332301022402"),
+    )?;
+    assert!(k.read_logical_timeline_page("w", &l, None, 1).is_ok());
+    for limit in [1, 2, 100] {
+        assert!(matches!(
+            k.read_logical_timeline_page("w", &l, Some(2), limit),
+            Err(Error::DigestConflict)
+        ))
+    }
+    assert!(matches!(
+        k.verify_all_segments(F, &l),
+        Err(Error::DigestConflict)
+    ));
+    for body in [r#"{"x":0,"x":1}"#, "1e999", "null null", "[", "NaN"] {
+        assert!(timeline_bytes::line("id", &l, 1, &hash(body.as_bytes()), body).is_err());
+    }
+    Ok(())
+}

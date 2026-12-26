@@ -378,15 +378,18 @@ fn open_readonly_conn(path: &Path) -> std::result::Result<Connection, ActorError
     Ok(conn)
 }
 
-fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connection, ActorError> {
+fn open_writer_conn(
+    data_home: &Path,
+    path: &Path,
+) -> std::result::Result<(Connection, std::fs::File), ActorError> {
     // Run existing live header/schema admission once at actor startup.
     let kernel = MatterKernelV10::open_live(data_home).map_err(ActorError::from_kernel)?;
-    drop(kernel);
-    let _guard = super::acquire_live_guard(path.parent().ok_or_else(|| ActorError {
+    let guard = super::acquire_live_guard(path.parent().ok_or_else(|| ActorError {
         kind: ActorErrorKind::Invalid,
         message: "missing_parent".into(),
     })?)
     .map_err(ActorError::from_kernel)?;
+    drop(kernel);
     let conn = upgrade::connect(path).map_err(ActorError::from_kernel)?;
     conn.execute_batch(
         "PRAGMA journal_mode=WAL;
@@ -408,7 +411,7 @@ fn open_writer_conn(data_home: &Path, path: &Path) -> std::result::Result<Connec
     )
     .map_err(ActorError::from_sql)?;
     super::apply_compat_schema(&conn).map_err(ActorError::from_sql)?;
-    Ok(conn)
+    Ok((conn, guard))
 }
 
 fn load_snapshot_from_conn(
@@ -492,7 +495,7 @@ pub struct MatterActor {
 impl MatterActor {
     pub fn open(data_home: &Path) -> std::result::Result<Arc<Self>, ActorError> {
         let db_path = data_home.join(super::super::MATTER_DATABASE);
-        let conn = open_writer_conn(data_home, &db_path)?;
+        let (conn, guard) = open_writer_conn(data_home, &db_path)?;
         let initial = load_snapshot_from_conn(&conn, 0, 0)?;
         let ro_pool = RoPool::new(db_path.clone(), RO_POOL_SIZE)?;
         let snapshot = Arc::new(SnapshotSlot::new(initial));
@@ -509,6 +512,8 @@ impl MatterActor {
         let thread = std::thread::Builder::new()
             .name("peer-sqlite-actor".into())
             .spawn(move || {
+                // Hold the shared cutover lock even while lending the writer.
+                let _version_guard = guard;
                 run_writer_loop(
                     conn,
                     rx,

@@ -67,6 +67,7 @@ impl TurnContent {
             return;
         };
         let cause = match code {
+            "HistoricalSourceUnavailable" => C::TimelineFailed,
             "runtime_control_http_unavailable" => C::RuntimeControlHttpUnavailable,
             "runtime_control_discovery_timeout" => C::RuntimeControlDiscoveryTimeout,
             "runtime_control_empty"
@@ -85,6 +86,7 @@ impl TurnContent {
         };
         let mut facts = FailureFacts::new(
             match engine {
+                _ if cause == C::TimelineFailed => S::Timeline,
                 "acp" => S::AcpTurn,
                 "codex" => S::CodexTurn,
                 _ => S::ClaudeTurn,

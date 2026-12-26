@@ -69,7 +69,10 @@ mod transport;
 pub use termination::{HostTermination, TerminationKind};
 pub use transport::{GateTransport, InputTransport, TaskTransport, TransportClaim};
 #[cfg(test)]
+mod recovery_rehearsal;
+#[cfg(test)]
 mod tests;
+mod timeline_bytes;
 mod v10_timeline;
 pub use attempts::*;
 pub use mailbox::*;

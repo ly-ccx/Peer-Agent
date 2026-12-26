@@ -884,7 +884,24 @@ impl ProjectAgentRunner {
             check_open_authority(cancel, still_admitted).map_err(ProjectError::code)?;
             Ok(())
         });
-        if kind == RuntimeKind::Codex {
+        // History assembly precedes any vendor-specific transport. Keep the
+        // same typed, non-retryable timeline diagnosis for all three drivers.
+        if run
+            .as_ref()
+            .is_err_and(|e| e.code == "HistoricalSourceUnavailable")
+        {
+            content.record_interruption(
+                opts.conversation_id,
+                match kind {
+                    RuntimeKind::Codex => "codex",
+                    RuntimeKind::Acp => "acp",
+                    _ => "claude",
+                },
+                "HistoricalSourceUnavailable",
+                None,
+                None,
+            );
+        } else if kind == RuntimeKind::Codex {
             if let Err(error) = &run
                 && error.code != "CANCELLED"
                 && let Some(ctx) = super::logical::current(opts.conversation_id)

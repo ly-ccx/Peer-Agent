@@ -3,7 +3,6 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Seek, SeekFrom},
 };
 
 pub const DEFAULT_CLOSED_MATTER_WINDOW: usize = 30;
@@ -1789,7 +1788,7 @@ impl MatterKernelV10 {
                 ORDER BY t.seq DESC LIMIT ?2
              )
              SELECT tail.seq, tail.deterministic_message_id, tail.payload_digest, s.segment_no, i.end_offset,
-                    coalesce((SELECT max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND p.end_offset<i.end_offset), 0)
+                    coalesce((SELECT max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND p.end_offset<i.end_offset), 0),i.payload_digest
              FROM tail
              LEFT JOIN message_index i ON i.message_id=tail.deterministic_message_id
              LEFT JOIN conversation_segments s ON s.segment_id=i.segment_id AND s.logical_conversation_id=?1
@@ -1820,23 +1819,13 @@ impl MatterKernelV10 {
                 out.segments_opened_count += 1;
             }
             let file = &mut current.as_mut().ok_or(Error::Corrupt)?.1;
-            file.seek(SeekFrom::Start(start))?;
-            let mut bytes = Vec::new();
-            file.take(end - start).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != end - start || bytes.last() != Some(&b'\n') {
-                return Err(Error::Corrupt);
-            }
-            out.bytes_read += end - start;
-            let msg: Value = serde_json::from_slice(&bytes)?;
             let digest: String = r.get(2)?;
-            if msg["id"] != r.get::<_, String>(1)?
-                || msg["seq"] != seq
-                || msg["conversation"] != l
-                || msg["digest"] != digest
-                || hash(msg["payload"].to_string().as_bytes()) != digest
-            {
+            if r.get::<_, Option<String>>(6)?.as_ref() != Some(&digest) {
                 return Err(Error::DigestConflict);
             }
+            let msg =
+                timeline_bytes::read(file, start, end, &r.get::<_, String>(1)?, l, seq, &digest)?;
+            out.bytes_read += end - start;
             out.messages.push(msg);
             first = Some(seq);
         }
@@ -1897,7 +1886,7 @@ impl MatterKernelV10 {
         let mut out = LogicalTimelinePage::default();
         let mut q = tx.prepare("SELECT t.seq,t.deterministic_message_id,t.payload_digest,s.segment_no,i.end_offset,coalesce((SELECT
             max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND
-            p.end_offset<i.end_offset),0) FROM timeline_outbox t INDEXED BY timeline_durable LEFT JOIN
+            p.end_offset<i.end_offset),0),i.payload_digest FROM timeline_outbox t INDEXED BY timeline_durable LEFT JOIN
             message_index i ON i.message_id=t.deterministic_message_id LEFT JOIN conversation_segments s ON
             s.segment_id=i.segment_id AND s.logical_conversation_id=t.target_logical_conversation_id WHERE
             target_logical_conversation_id=? AND seq<? AND t.state IN ('acked','committed') ORDER BY seq DESC
@@ -1928,23 +1917,13 @@ impl MatterKernelV10 {
                 out.segments_opened_count += 1;
             }
             let file = &mut current.as_mut().ok_or(Error::Corrupt)?.1;
-            file.seek(SeekFrom::Start(start))?;
-            let mut bytes = Vec::new();
-            file.take(end - start).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != end - start || bytes.last() != Some(&b'\n') {
-                return Err(Error::Corrupt);
-            }
-            out.bytes_read += end - start;
-            let msg: Value = serde_json::from_slice(&bytes)?;
             let digest: String = r.get(2)?;
-            if msg["id"] != r.get::<_, String>(1)?
-                || msg["seq"] != seq
-                || msg["conversation"] != l
-                || msg["digest"] != digest
-                || hash(msg["payload"].to_string().as_bytes()) != digest
-            {
+            if r.get::<_, Option<String>>(6)?.as_ref() != Some(&digest) {
                 return Err(Error::DigestConflict);
             }
+            let msg =
+                timeline_bytes::read(file, start, end, &r.get::<_, String>(1)?, l, seq, &digest)?;
+            out.bytes_read += end - start;
             out.messages.push(msg);
             first = Some(seq);
         }
