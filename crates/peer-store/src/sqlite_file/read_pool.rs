@@ -2,7 +2,7 @@
 //! caller may return its reader for reuse. SQLite and user code run unlocked.
 use std::{
     collections::VecDeque,
-    sync::{Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant},
 };
 
@@ -13,7 +13,11 @@ pub(crate) enum Failure {
     Cancelled,
 }
 
+type Job = Box<dyn FnOnce() + Send>;
+
 pub(crate) struct Pool<T> {
+    send: mpsc::SyncSender<Job>,
+    receive: Arc<Mutex<mpsc::Receiver<Job>>>,
     capacity: usize,
     state: Mutex<State<T>>,
     ready: Condvar,
@@ -26,23 +30,27 @@ struct State<T> {
     closed: bool,
     waiters: VecDeque<usize>,
     next: usize,
+    workers: usize,
 }
 
 pub(crate) struct Request<'a, T> {
-    pool: &'a Pool<T>,
+    pool: &'a Arc<Pool<T>>,
     ticket: usize,
     deadline: Instant,
 }
 
-pub(crate) struct Slot<'a, T> {
-    pool: &'a Pool<T>,
+pub(crate) struct Slot<T> {
+    pool: Arc<Pool<T>>,
     pub(crate) reader: Option<T>,
     returned: bool,
 }
 
 impl<T> Pool<T> {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self {
+    pub(crate) fn new(capacity: usize) -> Arc<Self> {
+        let (send, receive) = mpsc::sync_channel(capacity);
+        Arc::new(Self {
+            send,
+            receive: Arc::new(Mutex::new(receive)),
             capacity,
             state: Mutex::new(State {
                 idle: VecDeque::with_capacity(capacity),
@@ -50,16 +58,17 @@ impl<T> Pool<T> {
                 closed: false,
                 waiters: VecDeque::with_capacity(2 * capacity),
                 next: 0,
+                workers: 0,
             }),
             ready: Condvar::new(),
-        }
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn request(&self, deadline: Instant) -> Result<Request<'_, T>, Failure> {
+    pub(crate) fn request(self: &Arc<Self>, deadline: Instant) -> Result<Request<'_, T>, Failure> {
         let mut s = self.lock();
         if s.closed {
             return Err(Failure::Closed);
@@ -106,7 +115,7 @@ impl<T> Pool<T> {
         self.lock().occupied -= count;
     }
 
-    pub(crate) fn visit_idle(&self, mut visit: impl FnMut(&T)) {
+    pub(crate) fn visit_idle(self: &Arc<Self>, mut visit: impl FnMut(&T)) {
         let mut slots = Vec::new();
         {
             let mut s = self.lock();
@@ -114,7 +123,7 @@ impl<T> Pool<T> {
                 s.occupied += 1;
                 slots.push(Slot {
                     returned: false,
-                    pool: self,
+                    pool: self.clone(),
                     reader: Some(reader),
                 });
             }
@@ -127,7 +136,7 @@ impl<T> Pool<T> {
 }
 
 impl<'a, T> Request<'a, T> {
-    pub(crate) fn wait(&self) -> Result<Slot<'a, T>, Failure> {
+    pub(crate) fn wait(&self) -> Result<Slot<T>, Failure> {
         let mut s = self.pool.lock();
         loop {
             if s.closed {
@@ -144,7 +153,7 @@ impl<'a, T> Request<'a, T> {
                 self.pool.ready.notify_all();
                 return Ok(Slot {
                     returned: false,
-                    pool: self.pool,
+                    pool: self.pool.clone(),
                     reader: s.idle.pop_front(),
                 });
             }
@@ -175,7 +184,7 @@ impl<T> Drop for Request<'_, T> {
     }
 }
 
-impl<T> Slot<'_, T> {
+impl<T> Slot<T> {
     // Linearization point for successful delivery relative to close.
     pub(crate) fn recycle(self) -> Result<(), Failure> {
         self.recycle_until(None)
@@ -198,7 +207,7 @@ impl<T> Slot<'_, T> {
     }
 }
 
-impl<T> Drop for Slot<'_, T> {
+impl<T> Drop for Slot<T> {
     fn drop(&mut self) {
         if self.returned {
             return;
@@ -207,6 +216,89 @@ impl<T> Drop for Slot<'_, T> {
         let mut s = self.pool.lock();
         s.occupied -= 1;
         self.pool.ready.notify_all();
+    }
+}
+
+// The queue above admits exactly one slot per job. The bounded mailbox only
+// transfers those slots. It is never used for admission or a second wait.
+impl<T: Send + 'static> Pool<T> {
+    fn ensure_worker(&self) -> Result<(), Failure> {
+        {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(Failure::Closed);
+            }
+            if state.workers >= state.occupied {
+                return Ok(());
+            }
+            state.workers += 1;
+        }
+        // Keep only the receiver while idle. Dropping the last pool sender
+        // wakes the workers even if no further jobs arrive.
+        let receive = self.receive.clone();
+        let spawn = std::thread::Builder::new()
+            .name("peer-sqlite-reader".into())
+            .spawn(move || {
+                loop {
+                    let next = receive.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(job) = next else { break };
+                    job();
+                }
+            });
+        if spawn.is_err() {
+            self.lock().workers -= 1;
+            return Err(Failure::Busy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execute<R: Send + 'static>(
+        self: &Arc<Self>,
+        deadline: Instant,
+        wait_until: Instant,
+        run: impl FnOnce(Slot<T>) -> R + Send + 'static,
+    ) -> Result<R, Failure> {
+        let slot = self.request(wait_until.min(deadline))?.wait()?;
+        self.ensure_worker()?;
+        let result = Arc::new(Mutex::new(None));
+        let reply = result.clone();
+        let pool = self.clone();
+        self.send
+            .try_send(Box::new(move || {
+                if Instant::now() >= deadline || pool.check().is_err() {
+                    return;
+                }
+                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(slot)));
+                let state = pool.lock();
+                if !state.closed && Instant::now() < deadline {
+                    *reply.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+                    pool.ready.notify_all();
+                }
+            }))
+            .map_err(|_| Failure::Busy)?;
+        let mut state = self.lock();
+        loop {
+            if state.closed {
+                return Err(Failure::Closed);
+            }
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(Failure::Busy);
+            };
+            if let Some(answer) = result.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                drop(state);
+                return Ok(answer.unwrap_or_else(|p| std::panic::resume_unwind(p)));
+            }
+            state = self
+                .ready
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn occupied(&self) -> usize {
+        self.lock().occupied
     }
 }
 

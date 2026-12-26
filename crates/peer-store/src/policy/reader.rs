@@ -35,7 +35,7 @@ fn readers(path: &Path, id: Key) -> Result<Readers, StoreError> {
     } else {
         None
     };
-    let pool = Arc::new(Pool::new(4));
+    let pool = Pool::new(4);
     pools.insert(key, pool.clone());
     drop(pools);
     if let Some(old) = retired {

@@ -39,9 +39,27 @@ impl DirectoryReader {
             Duration::from_millis(1)
         };
         let wait_until = deadline.min(Instant::now() + wait);
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(w, b)| (w.to_string(), b.to_string()))
+            .collect();
+        #[cfg(test)]
+        let hook = AFTER_CHUNK.with(|slot| slot.take());
         self.0
-            .run_with(deadline, wait_until, false, |k| {
-                read(k, keys, details, deadline).map_err(ActorError::from_kernel)
+            .run_with(deadline, wait_until, false, move |k| {
+                let borrowed = keys
+                    .iter()
+                    .map(|(w, b)| (w.as_str(), b.as_str()))
+                    .collect::<Vec<_>>();
+                read(
+                    k,
+                    &borrowed,
+                    details,
+                    deadline,
+                    #[cfg(test)]
+                    hook,
+                )
+                .map_err(ActorError::from_kernel)
             })
             .map_err(Into::into)
     }
@@ -52,6 +70,7 @@ fn read(
     keys: &[(&str, &str)],
     details: bool,
     deadline: Instant,
+    #[cfg(test)] mut hook: Option<Box<dyn FnOnce() + Send>>,
 ) -> StoreResult<Vec<Entry>> {
     let tx = k.db.unchecked_transaction()?;
     version(&tx)?;
@@ -96,11 +115,9 @@ fn read(
             }
         }
         #[cfg(test)]
-        AFTER_CHUNK.with(|slot| {
-            if let Some(f) = slot.take() {
-                f()
-            }
-        });
+        if let Some(f) = hook.take() {
+            f()
+        }
     }
     if details {
         for (&(w, b), entry) in keys.iter().zip(&mut entries) {
@@ -133,7 +150,7 @@ fn read(
 
 #[cfg(test)]
 thread_local! {
-    static AFTER_CHUNK:std::cell::Cell<Option<Box<dyn FnOnce()>>>=const {std::cell::Cell::new(None)};
+    static AFTER_CHUNK:std::cell::Cell<Option<Box<dyn FnOnce() + Send>>>=const {std::cell::Cell::new(None)};
 }
 
 #[cfg(test)]
@@ -241,5 +258,62 @@ mod tests {
                 .0,
             l
         );
+    }
+
+    #[test]
+    fn deadline_returns_while_real_directory_transaction_still_owns_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let mut k = MatterKernelV10::open_live(root.path()).unwrap();
+        let key = ("ws", "11111111-1111-4111-8111-111111111111");
+        let id = k.register_bot(key.0, key.1).unwrap();
+        let reader = DirectoryReader::open(root.path()).unwrap();
+        reader.lookup(&[key], true).unwrap();
+        let actor = actor_for(root.path()).unwrap();
+        let seq = actor.current_seq();
+        let (entered, started) = mpsc::sync_channel(1);
+        let (release, hold) = mpsc::sync_channel(1);
+        let (reply, returned) = mpsc::sync_channel(1);
+        let clock = Instant::now();
+        std::thread::scope(|scope| {
+            let view = &reader;
+            scope.spawn(move || {
+                AFTER_CHUNK.with(|hook| {
+                    hook.set(Some(Box::new(move || {
+                        entered.send(clock.elapsed()).unwrap();
+                        hold.recv_timeout(Duration::from_secs(2)).unwrap();
+                    })))
+                });
+                let answer = view.lookup_until(&[key], true, clock + Duration::from_millis(30));
+                reply.send((clock.elapsed(), answer)).unwrap();
+            });
+            let executing = started.recv_timeout(Duration::from_secs(1)).unwrap();
+            let (end, value) = returned.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert!(value.is_err());
+            assert!(end >= Duration::from_millis(30));
+            assert_eq!(reader.0.occupied(), 1);
+            assert_eq!(actor.current_seq(), seq);
+            release.send(()).unwrap();
+            while reader.0.occupied() != 0 {
+                assert!(clock.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            eprintln!(
+                "admitted=0 entered={executing:?} returned={end:?} reclaimed={:?}",
+                clock.elapsed()
+            );
+            assert!(returned.try_recv().is_err());
+        });
+        assert_eq!(
+            reader
+                .lookup(&[key], true)
+                .unwrap()
+                .remove(0)
+                .unwrap()
+                .unwrap()
+                .0,
+            id
+        );
+        assert_eq!(actor.current_seq(), seq);
+        evict_actor(root.path());
     }
 }

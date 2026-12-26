@@ -457,12 +457,12 @@ impl MatterActor {
         self.ro_pool.compat(bot, f)
     }
 
-    fn observe<T>(
+    fn observe<T: Send + 'static>(
         &self,
-        query: impl FnOnce(&MatterKernelV10) -> super::Result<T>,
+        query: impl FnOnce(&MatterKernelV10) -> super::Result<T> + Send + 'static,
     ) -> Result<T, ActorError> {
         self.ro_pool
-            .run(Instant::now() + Duration::from_secs(5), |k| {
+            .run(Instant::now() + Duration::from_secs(5), move |k| {
                 k.read_versioned(query).map_err(ActorError::from_kernel)
             })
     }
@@ -472,14 +472,16 @@ impl MatterActor {
         workspace_id: &str,
         bot_id: &str,
     ) -> Result<Option<String>, ActorError> {
-        self.observe(|k| k.logical_for_bot_in(workspace_id, bot_id))
+        let (workspace_id, bot_id) = (workspace_id.to_owned(), bot_id.to_owned());
+        self.observe(move |k| k.logical_for_bot_in(&workspace_id, &bot_id))
     }
 
     pub fn list_matters_fast(&self, scope: &str) -> Result<Vec<MatterSummary>, ActorError> {
         if scope.trim().is_empty() {
             return Err(ActorError::from_kernel(Error::Invalid));
         }
-        self.observe(|k| {
+        let scope = scope.to_owned();
+        self.observe(move |k| {
             let mut stmt = k.db.prepare_cached(
                 "SELECT matter_id,scope,number,status,revision,active_run_id,changed_at
                  FROM main.matters WHERE scope=? ORDER BY matter_id",
@@ -498,7 +500,8 @@ impl MatterActor {
         if scope.trim().is_empty() || matter_id.trim().is_empty() {
             return Err(ActorError::from_kernel(Error::Invalid));
         }
-        self.observe(|k| {
+        let (scope, matter_id) = (scope.to_owned(), matter_id.to_owned());
+        self.observe(move |k| {
             let mut stmt = k.db.prepare_cached(
                 "SELECT matter_id,scope,number,status,revision,active_run_id,changed_at
                  FROM main.matters WHERE scope=? AND matter_id=?",
@@ -1553,12 +1556,13 @@ type LogicalMap = HashMap<(String, String), String>;
 pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
     let pool = RoPool::existing(home)?;
     let prior = pool.prior.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let observed=pool.run(Instant::now()+Duration::from_secs(5), |k| {
+    let previous = prior.clone();
+    let observed=pool.run(Instant::now()+Duration::from_secs(5), move |k| {
         let tx=k.db.unchecked_transaction().map_err(ActorError::from_sql)?;
         version(&tx).map_err(ActorError::from_kernel)?;
         // The legacy API needs every key. Compare the complete current cursor
         // to the caller-held map before deciding whether to allocate a new one.
-        if let Some(old)=prior.upgrade() {
+        if let Some(old)=previous.upgrade() {
             let mut stmt=tx.prepare_cached("SELECT workspace_id,bot_id,logical_conversation_id FROM main.logical_conversations").map_err(ActorError::from_sql)?;
             let mut rows=stmt.query([]).map_err(ActorError::from_sql)?;
             let mut count=0;

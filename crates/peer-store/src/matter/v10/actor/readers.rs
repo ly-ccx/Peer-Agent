@@ -3,7 +3,7 @@
 use super::*;
 use crate::sqlite_file::{
     database_identity,
-    read_pool::{Failure, Pool},
+    read_pool::{Failure, Pool, Slot},
 };
 use std::time::Instant;
 
@@ -59,7 +59,7 @@ struct Reader {
 pub(super) struct RoPool {
     pub(super) path: PathBuf,
     pub(super) source: Source,
-    slots: Pool<Reader>,
+    slots: Arc<Pool<Reader>>,
     pub(super) prior: Mutex<Weak<LogicalMap>>,
 }
 
@@ -91,6 +91,11 @@ impl RoPool {
         Ok(pool)
     }
 
+    #[cfg(test)]
+    pub(super) fn occupied(&self) -> usize {
+        self.slots.occupied()
+    }
+
     pub(super) fn close(&self) {
         self.slots.close();
     }
@@ -114,10 +119,10 @@ impl RoPool {
         });
     }
 
-    pub(super) fn run<T>(
-        &self,
+    pub(super) fn run<T: Send + 'static>(
+        self: &Arc<Self>,
         deadline: Instant,
-        f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
+        f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError> + Send + 'static,
     ) -> Result<T, ActorError> {
         self.run_with(
             deadline,
@@ -127,18 +132,28 @@ impl RoPool {
         )
     }
 
-    pub(super) fn run_with<T>(
+    pub(super) fn run_with<T: Send + 'static>(
+        self: &Arc<Self>,
+        deadline: Instant,
+        wait_until: Instant,
+        compat: bool,
+        f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError> + Send + 'static,
+    ) -> Result<T, ActorError> {
+        let pool = self.clone();
+        self.slots
+            .execute(deadline, wait_until, move |slot| {
+                pool.read_slot(slot, deadline, wait_until, compat, f)
+            })
+            .map_err(unavailable)?
+    }
+    fn read_slot<T>(
         &self,
+        mut slot: Slot<Reader>,
         deadline: Instant,
         wait_until: Instant,
         compat: bool,
         f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
-        let mut slot = self
-            .slots
-            .request(wait_until.min(deadline))
-            .and_then(|r| r.wait())
-            .map_err(unavailable)?;
         self.verify()?;
         if slot.reader.is_none() {
             let home = self
@@ -212,26 +227,27 @@ impl RoPool {
         f: impl FnOnce(&Connection) -> Result<T, ActorError>,
     ) -> Result<T, ActorError> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        self.run_with(
-            deadline,
-            deadline.min(Instant::now() + Duration::from_millis(50)),
-            true,
-            |k| {
-                let db = &k.db;
-                if let Some(bot) = bot {
-                    db.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
-                        .and_then(|mut s| s.execute([bot]))
-                        .map_err(ActorError::from_sql)?;
-                }
-                let value = f(db)?;
-                if db.is_autocommit() {
-                    db.prepare_cached("DELETE FROM temp.caller")
-                        .and_then(|mut s| s.execute([]))
-                        .map_err(ActorError::from_sql)?;
-                }
-                Ok(value)
-            },
-        )
+        let wait_until = deadline.min(Instant::now() + Duration::from_millis(50));
+        let slot = self
+            .slots
+            .request(wait_until)
+            .and_then(|r| r.wait())
+            .map_err(unavailable)?;
+        self.read_slot(slot, deadline, wait_until, true, |k| {
+            let db = &k.db;
+            if let Some(bot) = bot {
+                db.prepare_cached("INSERT INTO temp.caller VALUES(?1)")
+                    .and_then(|mut s| s.execute([bot]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            let value = f(db)?;
+            if db.is_autocommit() {
+                db.prepare_cached("DELETE FROM temp.caller")
+                    .and_then(|mut s| s.execute([]))
+                    .map_err(ActorError::from_sql)?;
+            }
+            Ok(value)
+        })
     }
 }
 
