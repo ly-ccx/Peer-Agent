@@ -85,7 +85,9 @@ async fn start_gated_mock_server(
                 let idx = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 seen_user_texts.lock().unwrap().push(last_user.clone());
                 if idx == 1 {
-                    turn1_entered.notify_waiters();
+                    // Exactly one waiter. The mock can reach this point before
+                    // submitInput returns, so the handshake needs a stored permit.
+                    turn1_entered.notify_one();
                     let _ = timeout(Duration::from_secs(10), turn1_release.notified()).await;
                 }
                 let sse = sse_text(&format!("Reply #{idx}: {last_user}"));
@@ -351,7 +353,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
 
     // 3. Release Turn 1 -> Turn 2 (`r46-q1`) and Turn 3 (`r46-q2`) MUST auto-drain
     //    in strict FIFO order without any manual click or timer!
-    turn1_release.notify_waiters();
+    turn1_release.notify_one();
     timeout(Duration::from_secs(10), async {
         loop {
             if turns.load(Ordering::SeqCst) >= 3 {
@@ -470,7 +472,7 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
     )
     .await;
     assert_eq!(stopped["result"]["ok"], true, "{stopped}");
-    turn1_release.notify_waiters();
+    turn1_release.notify_one();
 
     timeout(Duration::from_secs(5), async {
         loop {
@@ -811,7 +813,7 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
                     [],
                     |r| r.get(0),
                 )
-                .unwrap_or(0);
+                .expect("read correlated parent acknowledgement");
             if turns.load(Ordering::SeqCst) >= 3 && acked == 1 {
                 break;
             }
