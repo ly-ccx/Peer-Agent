@@ -338,14 +338,36 @@ pub fn window(
     }
     let before = opts.before.as_deref().filter(|id| !id.is_empty());
     let limit = opts.limit.unwrap_or(50).clamp(1, 100);
-    let page =
-        match k.read_conversation_window(main.workspace, main.bot, main.logical, before, limit) {
-            Ok(p) => p,
-            Err(db::Error::Fenced | db::Error::Sql(rusqlite::Error::QueryReturnedNoRows)) => {
-                return json!({"ok":false,"code":"NOT_FOUND"});
-            }
-            Err(_) => return json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
-        };
+    // Explicit kind queries may inspect the internal boundary itself. Default
+    // chat windows count real rows even after a long series of runtime changes.
+    let window = if opts.kinds.is_some() && !opts.presentation_only {
+        k.read_conversation_window(main.workspace, main.bot, main.logical, before, limit)
+    } else {
+        k.read_filtered_conversation_window(
+            main.workspace,
+            main.bot,
+            main.logical,
+            before,
+            limit,
+            |row| {
+                if row["entityKind"] != "boundary" {
+                    return true;
+                }
+                match decode(main.workspace, row.clone()) {
+                    Decoded::Message(m) => crate::is_visible_bot_message(&m),
+                    Decoded::Skip => false,
+                    Decoded::Unsupported => true,
+                }
+            },
+        )
+    };
+    let page = match window {
+        Ok(p) => p,
+        Err(db::Error::Fenced | db::Error::Sql(rusqlite::Error::QueryReturnedNoRows)) => {
+            return json!({"ok":false,"code":"NOT_FOUND"});
+        }
+        Err(_) => return json!({"ok":false,"code":"HistoricalSourceUnavailable"}),
+    };
     match k.quiet_background_turns(main.workspace, main.bot, main.logical) {
         Ok(rows) => quiet.turns.extend(rows),
         Err(_) => quiet.degraded = true,

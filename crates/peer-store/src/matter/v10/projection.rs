@@ -1973,6 +1973,53 @@ impl MatterKernelV10 {
         self.conversation_window_in(&tx, w, bot, l, before, limit)
     }
 
+    /// Keep the cursor and all physical reads in one WAL snapshot. A projection
+    /// can omit verified rows without letting them exhaust its page budget.
+    pub fn read_filtered_conversation_window(
+        &self,
+        w: &str,
+        bot: &str,
+        l: &str,
+        before: Option<&str>,
+        limit: usize,
+        retain: impl Fn(&Value) -> bool,
+    ) -> Result<LogicalTimelinePage> {
+        let tx = self.db.unchecked_transaction()?;
+        let limit = limit.clamp(1, 100);
+        let mut page = LogicalTimelinePage::default();
+        let mut cursor = before.map(str::to_owned);
+        loop {
+            let mut batch = self.conversation_window_in(
+                &tx,
+                w,
+                bot,
+                l,
+                cursor.as_deref(),
+                limit - page.messages.len(),
+            )?;
+            page.bytes_read += batch.bytes_read;
+            page.segments_opened_count += batch.segments_opened_count;
+            page.has_more = batch.has_more;
+            page.next_before_seq = batch.next_before_seq;
+            if batch.has_more {
+                cursor = Some(
+                    batch
+                        .messages
+                        .first()
+                        .and_then(|m| m["id"].as_str())
+                        .ok_or(Error::Corrupt)?
+                        .to_owned(),
+                );
+            }
+            batch.messages.retain(&retain);
+            batch.messages.append(&mut page.messages);
+            page.messages = batch.messages;
+            if !page.has_more || page.messages.len() == limit {
+                return Ok(page);
+            }
+        }
+    }
+
     /// Question lifetime depends only on the last public reply, ordinary input,
     /// targeted answer and context boundary. Seek those rows in this snapshot,
     /// without walking sealed segments or consuming the old input cursor.
