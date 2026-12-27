@@ -177,17 +177,22 @@ pub(super) fn resolve_brief_spec_and_badge(
     let authoritative = ctx
         .map(|c| visible(&c.spec_markdown, ctx))
         .unwrap_or_default();
-    let extra = visible(&parsed_body, ctx);
-    let extra = if let Some(c) = ctx
-        && let Some(first) = extra.lines().next()
-        && super::worker_brief::same_title(first, c)
-    {
-        extra.split_once('\n').map_or("", |(_, body)| body.trim())
-    } else {
-        extra.as_str()
-    };
+    let extra = visible(&parsed_body, None);
+    let extra = ctx.map_or(extra.as_str(), |c| {
+        // Use the envelope only to identify a title. Never take display text
+        // from it, or promote a surviving objective after a filtered title.
+        let plain_title = raw
+            .trim_start()
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("Delegated Task:"))
+            .is_some_and(|name| Some(name.trim()) == extra.lines().next());
+        super::worker_brief::without_title(&extra, c, plain_title)
+    });
     let content = if !authoritative.is_empty() {
-        if !extra.is_empty() && !authoritative.contains(extra) {
+        // Both fragments have passed their display filters. A substring is
+        // not a repeated brief (e.g. "删除" within "禁止删除").
+        if !extra.is_empty() && authoritative != extra {
             format!("{authoritative}\n\n---\n\n{extra}")
         } else {
             authoritative

@@ -7,7 +7,7 @@ fn heading(line: &str) -> Option<&str> {
         .then(|| rest.trim())
 }
 
-pub(super) fn same_title(line: &str, ctx: &DispatchSpecContext) -> bool {
+fn same_title(line: &str, ctx: &DispatchSpecContext) -> bool {
     let title = ctx.title.trim();
     if title.is_empty() {
         return false;
@@ -34,7 +34,7 @@ pub(super) fn same_title(line: &str, ctx: &DispatchSpecContext) -> bool {
 /// elsewhere. Here the goal belongs in the card, and only this view knows its number.
 pub(super) fn visible(raw: &str, ctx: Option<&DispatchSpecContext>) -> String {
     let clean = peer_state_kernel::sanitize_spec_markdown_for_display(raw, "", "");
-    let mut lines = clean
+    let lines = clean
         .lines()
         .filter(|line| {
             let t = line.trim();
@@ -47,26 +47,36 @@ pub(super) fn visible(raw: &str, ctx: Option<&DispatchSpecContext>) -> String {
                 && !t.contains("Continue in this same run and worktree.")
                 && (t.is_empty() || !super::worker_transcript::is_placeholder_brief(t))
         })
-        .skip_while(|s| s.trim().is_empty())
-        .peekable();
-    if let Some(first) = lines.peek().and_then(|line| heading(line.trim()))
-        && let Some(ctx) = ctx
-        && same_title(first, ctx)
-    {
-        lines.next();
+        .collect::<Vec<_>>()
+        .join("\n");
+    let clean = lines.trim();
+    ctx.map_or(clean, |c| without_title(clean, c, false))
+        .to_owned()
+}
+
+/// Only a parsed assignment can have an unmarked Delegated Task title.
+/// Consume at most one title, even when the first body line repeats it.
+pub(super) fn without_title<'a>(
+    clean: &'a str,
+    ctx: &DispatchSpecContext,
+    plain_title: bool,
+) -> &'a str {
+    let (first, rest) = clean.split_once('\n').unwrap_or((clean, ""));
+    let first = first.trim();
+    let candidate = heading(first).or_else(|| plain_title.then_some(first));
+    if candidate.is_some_and(|name| same_title(name, ctx)) {
+        rest.trim()
+    } else {
+        clean
     }
-    lines.collect::<Vec<_>>().join("\n").trim().to_owned()
 }
 
 fn list_text(line: &str) -> &str {
-    let item = ["- ", "* ", "+ "]
+    // Outside a list, a decimal prefix can be a date or an identifier. Only
+    // elide the conventional first-item marker in the two-line synopsis.
+    let item = ["- ", "* ", "+ ", "1. ", "1) "]
         .into_iter()
-        .find_map(|marker| line.strip_prefix(marker))
-        .or_else(|| {
-            let tail = line.trim_start_matches(|c: char| c.is_ascii_digit());
-            (tail.len() < line.len())
-                .then(|| tail.strip_prefix(". ").or_else(|| tail.strip_prefix(") ")))?
-        });
+        .find_map(|marker| line.strip_prefix(marker));
     let Some(item) = item else { return line };
     let item = item.trim_start();
     ["[ ] ", "[x] ", "[X] "]
@@ -81,6 +91,7 @@ pub(super) fn preview(content: &str, goal: &str) -> (String, bool) {
     let mut label = None;
     let mut lines = Vec::new();
     let mut omitted = false;
+    let mut includes_goal = false;
     let mut count = 0;
     for line in content.lines().map(str::trim).filter(|s| !s.is_empty()) {
         count += 1;
@@ -123,13 +134,14 @@ pub(super) fn preview(content: &str, goal: &str) -> (String, bool) {
             omitted = true;
             break;
         }
+        includes_goal |= point == goal;
         lines.push(match label.take() {
             Some(section) if !section.is_empty() => format!("{section}：{point}"),
             _ => point.to_owned(),
         });
     }
     let mut text = lines.join("\n");
-    if label.is_some() && !goal.is_empty() && lines.len() < 2 && !text.contains(goal) {
+    if label.is_some() && !goal.is_empty() && lines.len() < 2 && !includes_goal && text != goal {
         if !text.is_empty() {
             text.push('\n');
         }
