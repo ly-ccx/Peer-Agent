@@ -34,6 +34,20 @@ pub(super) fn key(d: &MatterDetailSnapshot, run: Option<&MatterRunItem>) -> Stri
     ])
     .to_string()
 }
+pub(super) fn worker_key(ws: &str, key: String) -> String {
+    let registration = use_context::<crate::ui::runtime_fields::RuntimeFields>().and_then(|f| {
+        f.live.with_untracked(|s| {
+            s.bots
+                .iter()
+                .find(|b| b.workspace_id == ws)?
+                .profile
+                .registration_id
+                .clone()
+        })
+    });
+    json!([registration, key]).to_string()
+}
+
 pub(super) fn quote(k: String, body: String) -> impl Fn() {
     let target = use_context::<Drafts>();
     move || {
@@ -56,7 +70,10 @@ pub(crate) fn draft_rerun(
     run: Option<&MatterRunItem>,
     strings: UiStrings,
 ) -> impl Fn() + use<> {
-    let k = key(d, run);
+    let mut k = key(d, run);
+    if run.is_some() {
+        k = worker_key(&d.workspace_id, k);
+    }
     let target = use_context::<Drafts>();
     move || {
         if let Some(drafts) = target {
@@ -86,8 +103,14 @@ pub(super) fn composer(
     let drafts = use_context::<Drafts>()
         .unwrap_or_else(|| Drafts(signal(BTreeMap::new())))
         .0;
-    let k = key(d, task.map(|v| v.0));
+    let editor_key = key(d, task.map(|v| v.0));
     let ws = d.workspace_id.clone();
+    let readable = crate::ui::drafts::visible(&ws);
+    let k = if task.is_some() {
+        worker_key(&ws, editor_key.clone())
+    } else {
+        editor_key.clone()
+    };
     let mid = d.matter_id.clone();
     let revision = d.revision;
     let bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
@@ -115,7 +138,6 @@ pub(super) fn composer(
     });
     let ime = signal(ImeCompositionGuard::new());
     let editor_guard = EditorGuard::new();
-    let editor_key = k.clone();
     let receipt_key = k.clone();
     let read = k.clone();
     let draft = computed(move || {
@@ -146,7 +168,8 @@ pub(super) fn composer(
 
     let send = Rc::new(move || {
         let mut current = draft.get_untracked();
-        if current.instance != instance
+        if (session.is_some() && !readable.get_untracked())
+            || current.instance != instance
             || current.pending
             || current.text.trim().is_empty()
             || ime.with_untracked(|g| g.is_composing())
@@ -548,13 +571,22 @@ pub(super) fn composer(
                 } else {
                     "补充备注或说明…"
                 })
-                .value(move || draft.with(|d| d.text.clone()))
+                .value(move || {
+                    if session.is_none() || readable.get() {
+                        draft.with(|d| d.text.clone())
+                    } else {
+                        String::new()
+                    }
+                })
                 .on_composition_change(move |c: &Composition| {
                     editor_guard.changed();
                     worker_editor.composition(c);
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
                 .on_change(move |s: &str| {
+                    if session.is_some() && !readable.get_untracked() {
+                        return;
+                    }
                     let mut v = draft.get_untracked();
                     if !v.pending || matches!(v.mode, Mode::Bot | Mode::Worker) {
                         v.edit(s.into());
@@ -685,7 +717,8 @@ pub(super) fn composer(
                 guard: editor_guard,
                 accept_text: Rc::new(move |text| {
                     let mut current = draft.get_untracked();
-                    if read_only
+                    if !readable.get_untracked()
+                        || read_only
                         || current.instance != instance
                         || !current.originals.is_empty()
                         || current.mode != Mode::Worker
@@ -710,6 +743,13 @@ pub(super) fn composer(
         )
     });
     crate::ui::composer::dock_frame()
+        .style_with(move |s| {
+            if session.is_none() || readable.get() {
+                s
+            } else {
+                s.hidden()
+            }
+        })
         .child(
             crate::ui::composer::dock_column()
                 .when_some(queue_tray_view, |col, tray| col.child(tray))
@@ -752,11 +792,13 @@ pub(super) fn standalone_worker_composer(
         session_id.clone(),
     );
     let drafts = use_context::<Drafts>()
-        .unwrap_or_else(|| Drafts(signal(BTreeMap::new()))).0;
-    let key = json!(["standalone",workspace_id,session_id,follow_up_epoch]).to_string();
+        .unwrap_or_else(|| Drafts(signal(BTreeMap::new())))
+        .0;
+    let editor_key = json!(["standalone", workspace_id, session_id, follow_up_epoch]).to_string();
+    let readable = crate::ui::drafts::visible(&workspace_id);
+    let key = worker_key(&workspace_id, editor_key.clone());
     let read = key.clone();
     let editor_guard = EditorGuard::new();
-    let editor_key = key.clone();
     let worker_editor = WorkerEditor::mount(
         drafts,
         key,
@@ -783,7 +825,11 @@ pub(super) fn standalone_worker_composer(
     };
     let send_action = {
         let submit = worker_editor.clone();
-        Rc::new(move || submit.submit(&target, &bridge, None, ime, zh))
+        Rc::new(move || {
+            if readable.get_untracked() {
+                submit.submit(&target, &bridge, None, ime, zh);
+            }
+        })
     };
     let restore = worker_editor.clone();
     let composition = worker_editor.clone();
@@ -797,7 +843,8 @@ pub(super) fn standalone_worker_composer(
             guard: editor_guard,
             accept_text: Rc::new(move |text| {
                 let row = current.get_untracked();
-                if row.instance != restore.instance
+                if !readable.get_untracked()
+                    || row.instance != restore.instance
                     || !row.text.is_empty()
                     || !row.op.is_empty()
                     || !row.originals.is_empty()
@@ -835,13 +882,23 @@ pub(super) fn standalone_worker_composer(
                 .text_color(p.graphite_base)
                 .test_id("standalone-worker-draft")
                 .placeholder(placeholder_text)
-                .value(move || draft.get())
+                .value(move || {
+                    if readable.get() {
+                        draft.get()
+                    } else {
+                        String::new()
+                    }
+                })
                 .on_composition_change(move |c: &Composition| {
                     editor_guard.changed();
                     composition.composition(c);
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
-                .on_change(move |s: &str| worker_editor.edit(s))
+                .on_change(move |s: &str| {
+                    if readable.get_untracked() {
+                        worker_editor.edit(s);
+                    }
+                })
                 .on_submit(move |_: &str| {
                     if ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms())) {
                         enter_send();
@@ -920,11 +977,13 @@ pub(super) fn standalone_worker_composer(
                 ),
         );
 
-    crate::ui::composer::dock_frame().child(
-        crate::ui::composer::dock_column()
-            .child(queue_tray)
-            .child(body),
-    )
+    crate::ui::composer::dock_frame()
+        .style_with(move |s| if readable.get() { s } else { s.hidden() })
+        .child(
+            crate::ui::composer::dock_column()
+                .child(queue_tray)
+                .child(body),
+        )
 }
 pub(super) fn coordination(
     theme: Signal<FrostTheme>,

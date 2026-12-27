@@ -32,13 +32,13 @@ pub(in crate::state) enum Phase {
     Reserved,
     Submitted,
     Consuming,
-    Queued,
+    Retained,
 }
 
 impl Book {
     pub(crate) fn mount(&mut self, key: &Key) -> Editor {
         self.sequence += 1;
-        self.edited(key);
+        self.revisions.entry(key.clone()).or_default();
         let editor = Editor {
             key: key.clone(),
             instance: self.sequence,
@@ -53,7 +53,6 @@ impl Book {
         if self.owns(editor) {
             self.active = None;
             self.staging.clear();
-            self.edited(&editor.key);
         }
     }
 
@@ -110,7 +109,7 @@ impl Book {
             })
             || (draft.text.trim().is_empty() && draft.files.is_empty())
             || id.is_empty()
-            || self.submissions.contains_key(id)
+            || self.has_binding(id)
             || self.blocked(&editor.key, &draft)
         {
             return None;
@@ -136,6 +135,16 @@ impl Book {
         Some(source)
     }
 
+    fn has_binding(&self, id: &str) -> bool {
+        self.submissions.contains_key(id)
+            || self.accepted.values().any(|a| {
+                a.source
+                    .as_ref()
+                    .and_then(|s| s.binding.as_ref())
+                    .is_some_and(|b| b.operation == id)
+            })
+    }
+
     // Historical local backpressure retries have no editor. They cannot consume
     // an active Book operation even if their message happens to carry its id.
     pub(in crate::state) fn transfer(&mut self, command: &AppCommand, consume: bool) -> bool {
@@ -152,10 +161,7 @@ impl Book {
             return false;
         };
         let Some(source) = source.as_ref().filter(|s| s.binding.is_some()) else {
-            return !self
-                .submissions
-                .get(input_id)
-                .is_some_and(|i| i.handoff.is_some());
+            return !self.has_binding(input_id);
         };
         let Some(item) = self.submissions.get_mut(input_id) else {
             return false;
@@ -207,29 +213,36 @@ impl Book {
         &mut self,
         source: &ClickSource,
         id: &str,
-        queued: bool,
+        retain: bool,
     ) -> Option<bool> {
         if source.binding.is_none() {
-            return (!self.submissions.contains_key(id)).then_some(false);
+            return (!self.has_binding(id)).then_some(false);
         }
         let item = self.submissions.get_mut(id)?;
         let h = item.handoff.as_mut()?;
         if item.refused || h.source != *source || h.phase != Phase::Consuming {
             return None;
         }
-        if queued {
-            // Queue metadata cannot prove transfer of the original material.
-            h.phase = Phase::Queued;
+        if retain || item.draft.quote.is_some() || !item.draft.files.is_empty() {
+            // A queue entry, preview or partial read cannot take custody.
+            h.phase = Phase::Retained;
             return Some(false);
         }
-        Some(self.finish(id, true, Some(source)))
+        let mounted = source
+            .binding
+            .as_ref()
+            .is_some_and(|b| self.owns(&b.editor));
+        // The original revision is still protected after a remount, even
+        // though the old editor no longer has a right to clear its successor.
+        Some(self.finish(id, true, Some(source)) && mounted)
     }
 
     fn clear(&mut self, editor: &Editor, draft: &Draft, source: &ClickSource) -> bool {
         let Some(receipt) = self.accepted.get(&editor.key) else {
             return false;
         };
-        if !self.owns(editor)
+        if self.composing
+            || !self.owns(editor)
             || receipt.source.as_ref() != Some(source)
             || !source
                 .binding
@@ -251,7 +264,19 @@ impl RuntimeBridge {
     // logical conversation inherits the provisional editor.
     pub(crate) fn layout_key(&self, bot: &BotListItem, cid: Option<String>) -> Option<Key> {
         let ws = &bot.workspace_id;
-        let registration = reads::registration(bot);
+        let Some(registration) = bot
+            .profile
+            .registration_id
+            .as_deref()
+            .filter(|r| !r.is_empty())
+        else {
+            // A local preview has no registration. Never alias the registered
+            // key, even when its id happens to be the effective bot id.
+            return Some(Key::Bot(
+                ws.clone(),
+                format!("local:{:?}", (bot.effective_bot_id(), cid)),
+            ));
+        };
         let s = self.snapshot.lock().ok()?;
         let mut book = self.drafts.lock().ok()?;
         // A known layout can be mounted while the reader is connecting.
@@ -408,7 +433,14 @@ impl Book {
         if !self.pending(stage)
             || self.rows.get(key).is_none_or(|d| d.files != files)
             || value.id != stage.original.id
+            || value.kind != stage.original.kind
+            || value.name != stage.original.name
+            || value.mime_type != stage.original.mime_type
             || value.size_bytes != stage.original.size_bytes
+            || value.text != stage.original.text
+            || value.data_url != stage.original.data_url
+            || stage.original.blob_digest.is_some()
+            || !matches!(value.kind, AttachmentKind::Image | AttachmentKind::File)
             || value.local_path.is_some()
             || !digest(value.draft_blob_digest.as_deref())
             || !available(value)
@@ -480,6 +512,37 @@ impl RuntimeBridge {
         }
         book.quotes.insert(key.clone(), point.source);
         true
+    }
+
+    pub(crate) fn selected_quote(&self, point: &EditPoint, quote: &QuoteReference) -> bool {
+        let Ok(s) = self.snapshot.lock() else {
+            return false;
+        };
+        let key = &point.editor.key;
+        point.source.matches(&s, &point.source.origin.workspace)
+            && self.drafts.lock().is_ok_and(|book| {
+                book.owns(&point.editor)
+                    && book.quotes.get(key) == Some(&point.source)
+                    && book.rows.get(key).and_then(|row| row.quote.as_ref()) == Some(quote)
+            })
+    }
+
+    pub(crate) fn selected_image(
+        &self,
+        point: &EditPoint,
+        file: &ComposerAttachmentPayload,
+    ) -> bool {
+        let Ok(s) = self.snapshot.lock() else {
+            return false;
+        };
+        point.source.matches(&s, &point.source.origin.workspace)
+            && self.drafts.lock().is_ok_and(|book| {
+                book.owns(&point.editor)
+                    && book
+                        .rows
+                        .get(&point.editor.key)
+                        .is_some_and(|row| row.files.contains(file))
+            })
     }
 
     pub(crate) fn unchanged(&self, point: &EditPoint, empty: bool) -> bool {

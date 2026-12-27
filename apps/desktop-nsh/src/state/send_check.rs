@@ -73,6 +73,7 @@ pub(super) fn invalidate(old: &RuntimeSnapshot, now: &mut RuntimeSnapshot) {
         let ws = &bot.workspace_id;
         if old.access_revisions.get(ws) != now.access_revisions.get(ws)
             || old.access_policies.get(ws) != now.access_policies.get(ws)
+            || old.connected != now.connected
             || old.reconnecting != now.reconnecting
             || old
                 .conversations
@@ -171,11 +172,25 @@ pub(super) fn same_source(before: &RuntimeSnapshot, now: &RuntimeSnapshot, ws: &
 
 pub(super) fn identity(s: &RuntimeSnapshot, ws: &str, id: &str) -> Option<ReceiptQuery> {
     let bot = s.bots.iter().find(|b| b.workspace_id == ws)?;
+    input_query(
+        ws,
+        bot.profile.registration_id.clone()?,
+        s.main_runtime_conversation_id(ws)?,
+        id,
+    )
+}
+
+fn input_query(
+    ws: &str,
+    registration_id: String,
+    target_id: String,
+    id: &str,
+) -> Option<ReceiptQuery> {
     let q = ReceiptQuery {
         workspace_id: ws.into(),
-        registration_id: bot.profile.registration_id.clone()?,
+        registration_id,
         target_kind: WorkerDeliveryTargetKind::MainChat,
-        target_id: s.main_runtime_conversation_id(ws)?,
+        target_id,
         method: OriginalMethod::Input,
         operation_id: id.into(),
     };
@@ -324,16 +339,56 @@ pub(super) fn accepted(reply: &crate::rpc::SubmitInputResponse, id: &str) -> Opt
     }
 }
 
-pub(super) fn publish(
+// This must be a fresh Core read, never the merged timeline: that timeline
+// also contains the optimistic echo of the very command being checked.
+fn received_text(
+    page: &ReadConversationResponse,
+    source: &ClickSource,
+    id: &str,
+    text: &str,
+) -> bool {
+    if !page.ok || page.logical_conversation_id.as_ref() != Some(&source.logical) {
+        return false;
+    }
+    let mut rows = page.messages.iter().filter(|m| {
+        m.role == ConversationRole::User && (m.input_id.as_deref() == Some(id) || m.id == id)
+    });
+    rows.next().is_some_and(|m| {
+        m.input_id.as_deref() == Some(id)
+            && m.content == text
+            && m.quote.is_none()
+            && m.attachments.is_empty()
+    }) && rows.next().is_none()
+}
+
+pub(super) async fn publish(
     bridge: &RuntimeBridge,
     rpc: &PeerRpcClient,
     source: &ClickSource,
-    id: &str,
+    input: &SubmitInputRequest,
     reply: &crate::rpc::SubmitInputResponse,
     host_active: bool,
 ) -> Option<bool> {
+    let id = input.input_id.as_str();
     let queued = accepted(reply, id)?;
     let ws = &source.origin.workspace;
+    // The scoped response has an operation id but no copy of the original.
+    // Only plain text can be compared in full through this existing read.
+    let received = if !queued
+        && source.binding.is_some()
+        && input.quote_refs.is_empty()
+        && input.attachments.is_empty()
+        && admissible(bridge, rpc, &bridge.snapshot(), source, ws, id)
+    {
+        let mut request = conversation_request(ws, None);
+        request.conversation_id = Some(source.logical.clone());
+        matches!(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rpc.read_conversation(&request),
+        ).await, Ok(Ok(page)) if received_text(&page, source, id, &input.text))
+    } else {
+        false
+    };
     let mut published = false;
     bridge.update_snapshot(|s| {
         if !admissible(bridge, rpc, s, source, ws, id) {
@@ -343,7 +398,7 @@ pub(super) fn publish(
             .drafts
             .lock()
             .ok()
-            .and_then(|mut book| book.receipt(source, id, queued))
+            .and_then(|mut book| book.receipt(source, id, !received))
         else {
             return;
         };
@@ -380,6 +435,81 @@ pub(super) fn publish(
     published.then_some(queued)
 }
 
+fn remember(s: &mut RuntimeSnapshot, ws: &str, id: &str, query: Option<ReceiptQuery>) {
+    s.send_checks.entry(id.into()).or_insert(Check {
+        workspace: ws.into(),
+        query,
+        reader: None,
+        recovered_attempt: None,
+        waiting: false,
+        recorded: false,
+    });
+}
+
+// Close before draining. SendBotMessage is enqueued under the snapshot
+// lock, so no successful send can slip behind this final drain. Never
+// re-target a discarded command at the currently displayed conversation.
+pub(crate) struct Inbox {
+    owner: std::sync::Weak<RuntimeBridge>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<AppCommand>,
+}
+
+impl RuntimeBridge {
+    pub(super) fn worker_inbox(&self) -> Inbox {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if let Ok(mut slot) = self.worker_tx.lock() {
+            *slot = Some(tx);
+        }
+        Inbox {
+            owner: self.owner.clone(),
+            rx,
+        }
+    }
+}
+
+impl std::ops::Deref for Inbox {
+    type Target = tokio::sync::mpsc::UnboundedReceiver<AppCommand>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rx
+    }
+}
+
+impl std::ops::DerefMut for Inbox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rx
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.rx.close();
+        let Some(bridge) = self.owner.upgrade() else {
+            return;
+        };
+        bridge.update_snapshot(|s| {
+            while let Ok(cmd) = self.rx.try_recv() {
+                let AppCommand::SendBotMessage {
+                    source: Some(source),
+                    input_id,
+                    workspace_id,
+                    ..
+                } = cmd
+                else {
+                    continue;
+                };
+                let query = input_query(
+                    &workspace_id,
+                    source.origin.registration,
+                    source.logical,
+                    &input_id,
+                );
+                remember(s, &workspace_id, &input_id, query);
+            }
+        });
+    }
+}
+
 pub(super) async fn unanswered(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
@@ -388,16 +518,7 @@ pub(super) async fn unanswered(
     id: &str,
 ) {
     let query = identity(before, ws, id);
-    bridge.update_snapshot(|s| {
-        s.send_checks.entry(id.into()).or_insert(Check {
-            workspace: ws.into(),
-            query,
-            reader: None,
-            recovered_attempt: None,
-            waiting: false,
-            recorded: false,
-        });
-    });
+    bridge.update_snapshot(|s| remember(s, ws, id, query));
     reconcile(rpc, bridge).await;
 }
 
@@ -494,12 +615,21 @@ pub(super) fn owns_attempt(s: &RuntimeSnapshot, ws: &str, attempt: &str) -> bool
     })
 }
 
+fn next_reader(s: &RuntimeSnapshot, id: &str, check: &Check) -> Option<Origin> {
+    let q = check.query.as_ref()?;
+    let reader = Origin::capture(s, &check.workspace)?;
+    (check.reader.as_ref() != Some(&reader)
+        && identity(s, &check.workspace, id).as_ref() == Some(q)
+        && still_pending(s, q, check.recovered_attempt.as_deref()))
+    .then_some(reader)
+}
+
 pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
     if !bridge.current_reader(rpc) {
         return;
     }
-    // At most one bounded read per operation and connection, including when
-    // the disconnect event races the original response.
+    // At most one bounded read per operation and authorized origin.
+    // A new grant on the same connection requires its own read.
     let mut work = Vec::new();
     bridge.update_snapshot(|s| {
         if !s.connected || s.reconnecting {
@@ -507,14 +637,8 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
         }
         for (id, check) in &s.send_checks {
             if let Some(q) = &check.query
-                && let Some(reader) = Origin::capture(s, &check.workspace)
+                && let Some(reader) = next_reader(s, id, check)
                 && reader.current(s, rpc)
-                && !check.reader.as_ref().is_some_and(|prior| {
-                    prior.generation == s.generation
-                        && prior.mount.attachment == s.edits.source.attachment
-                })
-                && identity(s, &check.workspace, id).as_ref() == Some(q)
-                && still_pending(s, q, check.recovered_attempt.as_deref())
             {
                 work.push((reader, q.clone(), check.recovered_attempt.clone()));
             }

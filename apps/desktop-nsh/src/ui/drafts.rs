@@ -9,6 +9,7 @@ use nsh_core::prelude::*;
 use std::sync::Arc;
 pub(super) fn bot_key(bot: &crate::rpc::BotListItem, thread: &str) -> Key {
     let ws = &bot.workspace_id;
+    provide_context(DraftRegistration(bot.profile.registration_id.clone()));
     if let Some(b) = use_context::<Arc<RuntimeBridge>>() {
         let cid = [bot.logical_conversation_id.as_str(), thread]
             .into_iter()
@@ -99,6 +100,11 @@ impl Resident {
         })
     }
 
+    pub fn has_quote(&self, quote: &QuoteReference) -> bool {
+        self.point()
+            .is_some_and(|point| self.bridge.selected_quote(&point, quote))
+    }
+
     pub fn point(&self) -> Option<crate::state::drafts::EditPoint> {
         let source = self
             .fields
@@ -106,4 +112,41 @@ impl Resident {
             .with_untracked(|s| s.capture_input_source(&self.workspace))?;
         self.bridge.edit_point(&self.editor, source)
     }
+}
+
+#[derive(Clone)]
+struct DraftRegistration(Option<String>);
+
+/// Keep the editor mounted, but remove its content and actions from the
+/// visible tree as soon as its registered workspace loses access. Local
+/// unregistered editors have no access to a registered draft key.
+pub(super) fn visible(workspace: &str) -> Memo<bool> {
+    let live = use_context::<super::runtime_fields::RuntimeFields>().map(|f| f.live);
+    let ws = workspace.to_owned();
+    let registration = use_context::<DraftRegistration>()
+        .map(|v| v.0)
+        .unwrap_or_else(|| {
+            live.and_then(|l| {
+                l.with_untracked(|s| {
+                    s.bots
+                        .iter()
+                        .find(|b| b.workspace_id == ws)?
+                        .profile
+                        .registration_id
+                        .clone()
+                })
+            })
+        });
+    computed(move || {
+        live.is_none_or(|l| {
+            l.with(|s| {
+                let mut rows = s.bots.iter().filter(|b| b.workspace_id == ws);
+                let Some(bot) = rows.next() else { return false };
+                rows.next().is_none()
+                    && bot.profile.registration_id == registration
+                    && (registration.is_none()
+                        || crate::state::send_check::Origin::capture(s, &ws).is_some())
+            })
+        })
+    })
 }

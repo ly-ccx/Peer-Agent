@@ -241,6 +241,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let bridge_for_send = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         .unwrap_or_else(crate::state::RuntimeBridge::global);
 
+    let visible = crate::ui::drafts::visible(&workspace_id);
     let draft_key = use_context::<crate::state::drafts::Key>();
     let owner = use_context::<crate::state::drafts::Editor>();
     let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
@@ -293,7 +294,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         let owner = owner.clone();
 
         Rc::new(move || {
-            if composing.get_untracked() {
+            if !visible.get_untracked()
+                || composing.get_untracked()
+                || !ime_guard.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
+            {
                 return;
             }
             let qkey = queue_target_key.get_untracked();
@@ -419,6 +423,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         })
         // Optional QuoteChip strip
         .child(dynamic(move || {
+            if !visible.get() {
+                return None;
+            }
             let q = quote.get()?;
             Some(composer_quote_bar(
                 theme,
@@ -433,6 +440,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         }))
         // Optional Attachment chips strip
         .child(dynamic(move || {
+            if !visible.get() {
+                return None;
+            }
             let list = attachments.get();
             (!list.is_empty()).then(|| {
                 composer_attachments_strip(
@@ -514,7 +524,13 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .placeholder("")
                     .placeholder_color(p.graphite_fade)
                     .caret_color(p.graphite_base)
-                    .value(move || draft.get())
+                    .value(move || {
+                        if visible.get() {
+                            draft.get()
+                        } else {
+                            String::new()
+                        }
+                    })
                     .on_composition_change(move |comp: &Composition| {
                         editor_guard.changed();
                         if let Some(owner) = &composition_owner
@@ -547,6 +563,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         }
                     })
                     .on_change(move |next: &str| {
+                        if !visible.get_untracked() {
+                            return;
+                        }
                         editor_guard.changed();
                         mark_edit();
                         let next_owned = next.to_owned();
@@ -1010,7 +1029,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 editor: target.target_id.clone(),
                 guard: editor_guard,
                 accept_text: Rc::new(move |text| {
-                    if queue_target_key.get_untracked() != target
+                    if !visible.get_untracked()
+                        || queue_target_key.get_untracked() != target
                         || !draft.with_untracked(String::is_empty)
                         || quote.with_untracked(Option::is_some)
                         || !attachments.with_untracked(Vec::is_empty)
@@ -1036,6 +1056,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         .w_full()
         .flex_shrink_0()
         .flex_col()
+        .style_with(move |s| if visible.get() { s } else { s.hidden() })
         .child(queue_tray)
         .child(card)
         .child(view().absolute().w_full().h(px(0.)).child(runtime_pop))

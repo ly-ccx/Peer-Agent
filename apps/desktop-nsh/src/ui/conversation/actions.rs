@@ -96,6 +96,12 @@ fn feedback(
         Action::Copy(_) => (Icon::Copy, if zh { "已复制" } else { "Copied" }),
         Action::Quote(..) => (Icon::Quote, if zh { "已引用" } else { "Quoted" }),
     };
+    let owner = match use_context::<crate::state::drafts::Key>() {
+        Some(crate::state::drafts::Key::Bot(ws, _)) if matches!(action, Action::Quote(..)) => {
+            crate::ui::drafts::Resident::current(&ws)
+        }
+        _ => None,
+    };
     let state = signal(None::<bool>);
     let opacity = nsh_core::element::animated_value(1.);
     let reduced = nsh_core::element::reduce_motion();
@@ -114,7 +120,12 @@ fn feedback(
         alpha.set(1.);
         let write = match &action {
             Action::Quote(q, submit) => {
-                submit(q());
+                let quote = q();
+                submit(quote.clone());
+                if owner.as_ref().is_some_and(|owner| !owner.has_quote(&quote)) {
+                    state.set(None);
+                    return;
+                }
                 None
             }
             Action::Copy(content) => {

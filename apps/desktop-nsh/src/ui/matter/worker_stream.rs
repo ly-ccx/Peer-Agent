@@ -273,7 +273,10 @@ pub(super) fn live(
         }
         turns
     });
-    let quote = super::matter_composer::key(detail, Some(run));
+    let quote = super::matter_composer::worker_key(
+        &detail.workspace_id,
+        super::matter_composer::key(detail, Some(run)),
+    );
     effect(move || {
         messages.set(turns.with(|rows| {
             rows.iter()

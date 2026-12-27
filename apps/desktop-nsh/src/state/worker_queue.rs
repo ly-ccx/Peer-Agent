@@ -680,6 +680,7 @@ impl crate::state::RuntimeBridge {
         let bridge = self.clone_handle();
         let before = bridge.snapshot();
         let source = (before.generation, before.edits.source);
+        let origin = before.input_origins.get(&req.workspace_id).copied();
         let registration = before.bots.iter().find(|b| b.workspace_id == req.workspace_id)
             .and_then(|b| b.profile.registration_id.clone());
         let _job = worker.spawn(async move {
@@ -687,6 +688,7 @@ impl crate::state::RuntimeBridge {
             let now = bridge.snapshot();
             if !bridge.current_reader(&rpc) || !now.connected || now.reconnecting
                 || source != (now.generation, now.edits.source)
+                || origin != now.input_origins.get(&req.workspace_id).copied()
                 || registration.is_none() || now.bots.iter().find(|b| b.workspace_id == req.workspace_id)
                     .and_then(|b| b.profile.registration_id.as_ref()) != registration.as_ref()
             {

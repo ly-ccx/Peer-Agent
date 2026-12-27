@@ -73,7 +73,7 @@ impl WorkerEditor {
         ime: Signal<ImeCompositionGuard>,
         zh: bool,
     ) {
-        if ime.with_untracked(|g| g.is_composing()) {
+        if !ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms())) {
             return;
         }
         let projected = self

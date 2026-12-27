@@ -111,6 +111,9 @@ impl Book {
                 value.files.get(old) == before.and_then(|d| d.files.get(old))
             });
         }
+        // A new material edit ends the guard. A mount, selection or IME
+        // preedit can invalidate clearing without creating a new intention.
+        self.accepted.remove(&key);
         self.edited(&key);
         if value == Draft::default() {
             self.rows.remove(&key);
@@ -119,7 +122,6 @@ impl Book {
         }
     }
     pub(crate) fn edited(&mut self, key: &Key) {
-        self.accepted.remove(key);
         *self.revisions.entry(key.clone()).or_default() += 1;
     }
 
@@ -223,7 +225,7 @@ impl Book {
             return false;
         };
         if bot {
-            if ok && unchanged {
+            if ok && (unchanged || (source.is_some() && self.rows.get(&key) == Some(&draft))) {
                 // Bound rows remain owned until the live editor consumes the receipt.
                 if source.is_none() {
                     self.rows.remove(&key);
@@ -236,7 +238,7 @@ impl Book {
                         source: source.cloned(),
                     },
                 );
-                return true;
+                return unchanged;
             }
             // Unchanged refusal leaves the original in the current editor.
             return false;

@@ -436,16 +436,13 @@ pub(crate) struct ImageCache(Rc<std::cell::RefCell<std::collections::VecDeque<Ca
 struct CachedImage {
     ws: String,
     key: String,
-    alias: Option<String>,
     source: ImageSrc,
     len: usize,
 }
 impl ImageCache {
     fn lookup(&self, ws: &str, key: &str) -> Option<ImageSrc> {
         let mut entries = self.0.borrow_mut();
-        let i = entries
-            .iter()
-            .position(|e| e.ws == ws && (e.key == key || e.alias.as_deref() == Some(key)))?;
+        let i = entries.iter().position(|e| e.ws == ws && e.key == key)?;
         let entry = entries.remove(i)?;
         let src = entry.source.clone();
         entries.push_front(entry);
@@ -461,7 +458,6 @@ impl ImageCache {
         entries.push_front(CachedImage {
             ws: ws.into(),
             key,
-            alias: None,
             source: source.clone(),
             len,
         });
@@ -499,8 +495,13 @@ pub(crate) fn thumbnail(
         .and_then(|s| inline_key(s))
         .or_else(|| a.blob_digest.clone())
         .unwrap_or_else(|| format!("draft:{}", a.id));
-    let warm = cache
-        .lookup(&ws, &key)
+    let resident = remove
+        .as_ref()
+        .and_then(|_| crate::ui::drafts::Resident::current(&ws));
+    // A path or draft id cannot identify bytes across selections or grants.
+    let warm = (!key.starts_with("draft:"))
+        .then(|| cache.lookup(&ws, &key))
+        .flatten()
         .or_else(|| inline.map(|s| cache.insert(&ws, key.clone(), s.clone())));
     let src = signal(warm);
     let loaded = signal(false);
@@ -515,23 +516,30 @@ pub(crate) fn thumbnail(
             .unwrap_or_else(crate::state::RuntimeBridge::global);
         // A pending read must not retain a departed conversation's image cache.
         let weak_cache = Rc::downgrade(&cache.0);
+        let selection = if let Some(owner) = resident {
+            Some((owner.point()?, a.clone()))
+        } else {
+            None
+        };
         let _load = spawn(async move {
+            let current = || {
+                selection
+                    .as_ref()
+                    .is_none_or(|(point, file)| bridge.selected_image(point, file))
+            };
+            if !current() {
+                return;
+            }
             let data = bridge.input_image(ws.clone(), digest, path, mime).await;
+            if !current() {
+                return;
+            }
             failed.try_set(data.is_none());
             if let Some((digest, url)) = data
                 && let Some(entries) = weak_cache.upgrade()
             {
                 let cache = ImageCache(entries);
-                let source = cache.insert(&ws, digest.clone(), url);
-                if key.starts_with("draft:")
-                    && let Some(item) = cache
-                        .0
-                        .borrow_mut()
-                        .iter_mut()
-                        .find(|e| e.ws == ws && e.key == digest)
-                {
-                    item.alias = Some(key);
-                }
+                let source = cache.insert(&ws, digest, url);
                 src.try_set(Some(source));
             }
         });

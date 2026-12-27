@@ -2024,10 +2024,7 @@ impl RuntimeBridge {
         };
 
         let bridge = Arc::clone(self);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppCommand>();
-        if let Ok(mut guard) = self.worker_tx.lock() {
-            *guard = Some(tx);
-        }
+        let mut rx = self.worker_inbox();
 
         if thread::Builder::new()
             .name("peer-nsh-core".to_owned())
@@ -2254,9 +2251,10 @@ impl RuntimeBridge {
                                                     method: "project.bot.submitInput".into(),
                                                     timeout: deadline,
                                                 }));
-                                            let published = response.as_ref().ok().and_then(|reply| {
-                                                send_check::publish(&bridge_c, &rpc_c, &source, &input_id, reply, host_active)
-                                            });
+                                            let published = match response.as_ref() {
+                                                Ok(reply) => send_check::publish(&bridge_c, &rpc_c, &source, &request.input, reply, host_active).await,
+                                                Err(_) => None,
+                                            };
                                             match published {
                                                 None => send_check::unanswered(&rpc_c, &bridge_c, &snap_now, &workspace_id, &input_id).await,
                                                 Some(true) => bridge_c.hydrate_worker_queue(
@@ -4425,16 +4423,34 @@ async fn refresh_access(
     b: &RuntimeBridge,
     ws: &str,
 ) -> Option<WorkspaceAccessLevel> {
+    let before = b.snapshot();
     let (policy, path) = tokio::join!(rpc.access_revision(ws), rpc.project_folder(ws));
-    let policy = policy.ok();
+    let mut applied = None;
+    let mut check = false;
     b.update_snapshot(|s| {
+        if !b.current_reader(rpc)
+            || !s.connected
+            || s.reconnecting
+            || s.generation != before.generation
+            || s.edits.source != before.edits.source
+            || s.input_origins.get(ws) != before.input_origins.get(ws)
+        {
+            return;
+        }
         if let Ok(path) = path
             && let Some(bot) = s.bots.iter_mut().find(|b| b.workspace_id == ws)
         {
             bot.path = path;
         }
 
-        if let Some((level, rev)) = policy {
+        if let Ok((level, rev)) = policy {
+            if s.access_revisions.get(ws).is_some_and(|old| *old > rev) {
+                return;
+            }
+            applied = Some(level);
+            check = !s.send_checks.is_empty()
+                && (s.access_revisions.get(ws) != Some(&rev)
+                    || s.access_policies.get(ws) != Some(&level));
             s.access_policies.insert(ws.into(), level);
             s.access_revisions.insert(ws.into(), rev);
         } else {
@@ -4442,7 +4458,12 @@ async fn refresh_access(
             s.access_policies.remove(ws);
         }
     });
-    policy.map(|v| v.0)
+    if check && let Some((rpc, worker)) = b.read_client.get() {
+        let rpc = rpc.clone();
+        let bridge = b.clone_handle();
+        worker.spawn(async move { send_check::reconcile(&rpc, &bridge).await });
+    }
+    applied
 }
 async fn refresh_checkouts(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str) {
     if let Ok(v) = rpc.fenced_checkouts(ws).await
