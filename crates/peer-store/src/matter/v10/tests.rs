@@ -4877,6 +4877,21 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     assert!(!elig_empty.has_real_history);
     assert!(!elig_empty.eligible());
 
+    let due = DueScheduleFilter {
+        sources: Some(vec![DueKind::Mail]),
+        task_turns_only: true,
+        ..Default::default()
+    };
+    let key = json!(["r", 0, 1]).to_string();
+    assert_eq!(
+        k.peek_next_due_work(F.now, &due)?
+            .ready_items
+            .pop()
+            .unwrap()
+            .key,
+        key
+    );
+
     // 2. Admit one real owner input -> becomes eligible.
     k.enqueue_admitted_input(
         op("owner-1"),
@@ -4889,8 +4904,82 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     let elig = k.autonomous_wake_eligibility("w", "bot", &l, "m", &res)?;
     assert!(elig.eligible());
 
-    // Claim the settled mail (transitions matter_results to running, version=2; mailbox leased, lease_gen=1, version=2).
-    let key = json!(["r", 0, 1]).to_string();
+    // A stale peek cannot move a parent ahead of a committed user input.
+    assert!(k.peek_next_due_work(F.now, &due)?.ready_items.is_empty());
+    assert!(matches!(
+        k.claim_task_turn(op("stale-claim"), "bot", &key, 5000),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='settled' AND state='pending' AND attempts=0 AND ack_at IS NULL"
+        ),
+        1
+    );
+    // The original owner remains visible until claimed.
+    let snap_win = k.interaction_snapshot("w", "bot", &l, None)?;
+    let (pending, total, _) = snap_win.pending_inputs()?;
+    assert_eq!(
+        total, 1,
+        "only owner-msg-1 should be visible in pending_inputs"
+    );
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["inputId"], "owner-msg-1");
+    drop(snap_win);
+
+    // Complete the first owner through the real reply path. No silent finish.
+    let owner_claim = k
+        .claim_next_due_input(op("claim-owner"), &l, 5000)?
+        .unwrap();
+    assert_eq!(owner_claim.input_id, "owner-msg-1");
+    k.transition_attempt(
+        op("run-owner"),
+        &owner_claim.attempt_id,
+        owner_claim.version,
+        Transition::Running("t-owner"),
+    )?;
+    let owner_exec = ForegroundExecution {
+        fence: F,
+        bot: "bot",
+        logical: &l,
+        generation: 0,
+        attempt: &owner_claim.attempt_id,
+        turn: "t-owner",
+        lease_generation: owner_claim.lease_generation,
+    };
+    k.record_foreground_execution(
+        owner_exec,
+        &json!({"id":"t-owner","turnId":"t-owner","kind":"agent_turn"}),
+        &[],
+    )?;
+    assert!(
+        matches!(
+            k.finish_quiet_autonomous_turn(owner_exec),
+            Err(Error::Fenced)
+        ),
+        "ordinary user input must NEVER be silently finished via finish_quiet_autonomous_turn"
+    );
+    let owner_msg = k.seal_foreground_reply(
+        owner_exec,
+        &json!({"kind":"agent_reply","role":"assistant","content":"On it."}),
+    )?;
+    k.finish_foreground_reply(
+        owner_exec,
+        &json!({"id":"t-owner-final","turnId":"t-owner","kind":"agent_turn"}),
+        &[],
+    )?;
+    assert!(!owner_msg.is_empty());
+
+    // Claim the original settled mail once and keep its lease through handoff.
+    assert_eq!(
+        k.peek_next_due_work(F.now, &due)?
+            .ready_items
+            .pop()
+            .unwrap()
+            .key,
+        key
+    );
     let snap = k.claim_task_turn(op("claim-1"), "bot", &key, 5000)?;
     let mail = snap.target.unwrap();
     let result = snap.result.unwrap();
@@ -4900,6 +4989,40 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
         generation: mail.lease_generation,
         version: mail.version,
     };
+
+    let replay = k
+        .claim_task_turn(op("claim-1"), "bot", &key, 5000)?
+        .target
+        .unwrap();
+    assert_eq!(
+        (replay.seq, replay.lease_generation, replay.version),
+        (lease.seq, lease.generation, lease.version)
+    );
+    assert!(matches!(
+        k.claim_task_turn(op("duplicate-claim"), "bot", &key, 5000),
+        Err(Error::Conflict)
+    ));
+    // Conversely, a later user input cannot steal a legally reserved lane,
+    // even during the gap before the internal wake has been enqueued.
+    k.enqueue_admitted_input(
+        op("owner-late"),
+        &l,
+        "owner-msg-late",
+        "Next task",
+        None,
+        Some(&admission),
+    )?;
+    assert!(
+        k.claim_next_due_input(op("late-preemption"), &l, 5000)?
+            .is_none()
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE kind='settled' AND state='leased' AND attempts=1 AND lease_generation=1 AND ack_at IS NULL"
+        ),
+        1
+    );
 
     // 3. Atomic handoff + exact idempotency replay produces 1 attempt and 0 duplicate bubbles.
     let handoff = || AutonomousWakeHandoff {
@@ -4949,10 +5072,10 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     let (pending, total, _) = snap_win.pending_inputs()?;
     assert_eq!(
         total, 1,
-        "only owner-msg-1 should be visible in pending_inputs"
+        "only owner-msg-late should be visible in pending_inputs"
     );
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0]["inputId"], "owner-msg-1");
+    assert_eq!(pending[0]["inputId"], "owner-msg-late");
     drop(snap_win);
 
     // 5. foreground_submission works cleanly for autonomous_wake (task = None).
@@ -4962,49 +5085,6 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     assert_eq!(sub["surface"], "autonomous_wake");
     assert_eq!(sub["workspaceId"], "w");
     assert!(sub["lockedRuntime"].is_object());
-
-    // 6. Claim owner-msg-1 first so queue advances to auto-wake:r1, and verify finish_quiet_autonomous_turn REJECTS non-autonomous_wake!
-    let owner_claim = k
-        .claim_next_due_input(op("claim-owner"), &l, 5000)?
-        .unwrap();
-    assert_eq!(owner_claim.input_id, "owner-msg-1");
-    k.transition_attempt(
-        op("run-owner"),
-        &owner_claim.attempt_id,
-        owner_claim.version,
-        Transition::Running("t-owner"),
-    )?;
-    let owner_exec = ForegroundExecution {
-        fence: F,
-        bot: "bot",
-        logical: &l,
-        generation: 0,
-        attempt: &owner_claim.attempt_id,
-        turn: "t-owner",
-        lease_generation: owner_claim.lease_generation,
-    };
-    k.record_foreground_execution(
-        owner_exec,
-        &json!({"id":"t-owner","turnId":"t-owner","kind":"agent_turn"}),
-        &[],
-    )?;
-    assert!(
-        matches!(
-            k.finish_quiet_autonomous_turn(owner_exec),
-            Err(Error::Fenced)
-        ),
-        "ordinary user input must NEVER be silently finished via finish_quiet_autonomous_turn"
-    );
-    let owner_msg = k.seal_foreground_reply(
-        owner_exec,
-        &json!({"kind":"agent_reply","role":"assistant","content":"On it."}),
-    )?;
-    k.finish_foreground_reply(
-        owner_exec,
-        &json!({"id":"t-owner-final","turnId":"t-owner","kind":"agent_turn"}),
-        &[],
-    )?;
-    assert!(!owner_msg.is_empty());
 
     // 7. Claim auto-wake:r1, record private agent_turn, and finish quietly -> state='answered' with NULL timeline_message_id!
     let wake_claim = k.claim_next_due_input(op("claim-wake"), &l, 5000)?.unwrap();
@@ -5082,6 +5162,22 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     )?;
     assert_eq!(wake_state, "answered");
     assert!(wake_msg.is_none());
+
+    close_breaker_fixture_turns(&mut k, &l, "owner-msg-late", F.now)?;
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM turn_attempts WHERE input_id='owner-msg-late' AND state='answered'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='acked' AND attempts=1 AND lease_generation=1"
+        ),
+        1
+    );
 
     // 8. Second matter settles -> visible final reply -> terminal transaction links without duplicate timeline row!
     let r2 = Run {
@@ -5198,6 +5294,70 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
     Ok(())
 }
 
+#[test]
+fn leased_parent_expiry_never_acks_or_blocks_an_independent_target() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let other = k.register_bot("w", "88f88243-2d5f-4a4a-9c88-64a98432d359")?;
+    k.settle_run(op("settle"), R, evidence("report"))?;
+    let key = json!(["r", 0, 1]).to_string();
+    let mail = k
+        .claim_task_turn(op("reserve"), "bot", &key, 500)?
+        .target
+        .unwrap();
+    k.enqueue_input(op("later"), &l, "later", "later")?;
+    k.enqueue_input(op("independent"), &other, "independent", "other")?;
+    assert!(
+        k.claim_next_due_input(op("no-preempt"), &l, 5000)?
+            .is_none()
+    );
+    let independent = k
+        .claim_next_due_input(op("take-other"), &other, 5000)?
+        .unwrap();
+    assert_eq!(independent.input_id, "independent");
+    let expired = k.peek_next_due_work(
+        500,
+        &DueScheduleFilter {
+            sources: Some(vec![DueKind::MailExpiry]),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(expired.ready_items.len(), 1);
+    assert!(
+        k.claim_next_due_input(
+            Operation {
+                key: "after-expiry",
+                fence: Fence { now: 500, ..F }
+            },
+            &l,
+            5000
+        )?
+        .is_none()
+    );
+    let current = k
+        .read_task_turn_context("w", "m", "r", 0, Some(mail.seq), 0)?
+        .target
+        .unwrap();
+    assert_eq!(
+        (current.lease_generation, current.version),
+        (mail.lease_generation, mail.version)
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE state='leased' AND ack_at IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM matter_results WHERE finalization_status='running'"
+        ),
+        1
+    );
+    Ok(())
+}
+
 // A breaker hop needs a settled predecessor. Exercise actual parent
 // settlement instead of consuming a second mailbox while the first is leased.
 fn close_breaker_fixture_turns(
@@ -5233,7 +5393,7 @@ fn close_breaker_fixture_turns(
             &json!({"id":turn,"turnId":turn,"kind":"agent_turn"}),
             &[],
         )?;
-        if claim.input_id == target {
+        if claim.input_id == target && target.starts_with("auto-wake:") {
             k.finish_quiet_autonomous_turn(c)?;
             return Ok(());
         }
@@ -5247,8 +5407,11 @@ fn close_breaker_fixture_turns(
             &json!({"id":format!("{turn}-final"),"turnId":turn,"kind":"agent_turn"}),
             &[],
         )?;
+        if claim.input_id == target {
+            return Ok(());
+        }
     }
-    panic!("missing autonomous wake {target}");
+    panic!("missing fixture input {target}");
 }
 
 #[test]
@@ -5263,6 +5426,7 @@ fn autonomous_chain_dual_breaker_thresholds_and_owner_watermark_resets() -> Resu
         None,
         Some(&admission),
     )?;
+    close_breaker_fixture_turns(&mut k, &l, "owner-0", 100)?;
 
     // Helper to create + settle + claim a matter with given outcome & verification_json.
     let spawn_and_claim = |k: &mut MatterKernelV10,
@@ -5727,6 +5891,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
         None,
         Some(&admission),
     )?;
+    close_breaker_fixture_turns(&mut k, &l, "owner-r42-1", 10)?;
 
     let create_matter = |k: &mut MatterKernelV10,
                          mid: &str,
@@ -5922,7 +6087,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
     )?;
     close_breaker_fixture_turns(&mut k, &l, "auto-wake:patch-1", 200)?;
     // Same report_digest, still 0 commits, but worktree changed from a.rs -> a.rs + b.rs -> STILL progress!
-    let (_r_p2, _l_p2, res_p2) = spawn_result(
+    let (r_p2, l_p2, res_p2) = spawn_result(
         &mut k,
         "m-patch",
         "code_patch",
@@ -5939,6 +6104,23 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
     assert!(c_p2.current_progress);
     assert_eq!(c_p2.effective_idle, 0);
 
+    k.commit_finalization(
+        Operation {
+            key: "finish-r_p2",
+            fence: Fence { now: 210, ..F },
+        },
+        r_p2,
+        &res_p2.result_id,
+        res_p2.version,
+        l_p2,
+        &Conclusion {
+            status: "completed",
+            summary: Some("Fixture result reviewed."),
+            error: None,
+            action: None,
+        },
+    )?;
+
     // Case 3: Cross-Matter isolation (#A and #B idle do NOT contaminate #C!).
     // Reset L's TotalChainLimit watermark first so we isolate ConsecutiveNoProgress from TotalChainLimit.
     k.enqueue_admitted_input(
@@ -5952,6 +6134,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
         None,
         Some(&admission),
     )?;
+    close_breaker_fixture_turns(&mut k, &l, "owner-r42-case3", 250)?;
     create_matter(&mut k, "m-a", 63, "code_patch")?;
     create_matter(&mut k, "m-b", 64, "code_patch")?;
     create_matter(&mut k, "m-c", 65, "code_patch")?;
@@ -5995,7 +6178,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
         )?;
         close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:cross-{idx}"), now)?;
     }
-    let (_rc, _lc, res_c) = spawn_result(
+    let (rc, lc, res_c) = spawn_result(
         &mut k,
         "m-c",
         "code_patch",
@@ -6012,6 +6195,23 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
     );
     assert!(chain_c.breaker_reason.is_none());
 
+    k.commit_finalization(
+        Operation {
+            key: "finish-rc",
+            fence: Fence { now: 330, ..F },
+        },
+        rc,
+        &res_c.result_id,
+        res_c.version,
+        lc,
+        &Conclusion {
+            status: "completed",
+            summary: Some("Fixture result reviewed."),
+            error: None,
+            action: None,
+        },
+    )?;
+
     // Case 4: Same Matter 3 consecutive identical evidence_digest -> trips ConsecutiveNoProgress!
     // Reset watermark first via owner foreground message.
     k.enqueue_admitted_input(
@@ -6025,6 +6225,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
         None,
         Some(&admission),
     )?;
+    close_breaker_fixture_turns(&mut k, &l, "owner-r42-2", 350)?;
     create_matter(&mut k, "m-dup", 66, "research_report")?;
     for idx in 0..3 {
         let now = 400 + idx * 10;
@@ -6072,7 +6273,7 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
         )?;
         close_breaker_fixture_turns(&mut k, &l, &format!("auto-wake:dup-{idx}"), now)?;
     }
-    let (_r_dup3, _l_dup3, res_dup3) = spawn_result(
+    let (r_dup3, l_dup3, res_dup3) = spawn_result(
         &mut k,
         "m-dup",
         "research_report",
@@ -6093,6 +6294,23 @@ fn r42_item723_breaker_contracts_scoping_interruptions_and_r38_reset() -> Result
         chain_dup3.breaker_reason,
         Some(AutonomousBreakerReason::ConsecutiveNoProgress)
     );
+
+    k.commit_finalization(
+        Operation {
+            key: "finish-r_dup3",
+            fence: Fence { now: 440, ..F },
+        },
+        r_dup3,
+        &res_dup3.result_id,
+        res_dup3.version,
+        l_dup3,
+        &Conclusion {
+            status: "completed",
+            summary: Some("Fixture result reviewed."),
+            error: None,
+            action: None,
+        },
+    )?;
 
     // Case 10: Non-idle interruptions NEVER increment ConsecutiveNoProgress or trip breaker!
     create_matter(&mut k, "m-int", 67, "code_patch")?;
