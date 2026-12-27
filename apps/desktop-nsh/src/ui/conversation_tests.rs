@@ -70,7 +70,12 @@ fn mount_source(
     *BRIDGE.lock().unwrap() = Some(b.clone());
     b.set_embedded_capture(true);
     b.update_snapshot(|s| {
-        apply_wave1_verification_fixture(s);
+        if logical.is_some() {
+            // Wave 2 includes Wave 1's roster and the matching workspace policies.
+            crate::state::apply_wave2_verification_fixture(s);
+        } else {
+            apply_wave1_verification_fixture(s);
+        }
         s.ready = true;
         s.connected = true;
         let id = default_bot(&s.bots).unwrap().workspace_id.clone();
