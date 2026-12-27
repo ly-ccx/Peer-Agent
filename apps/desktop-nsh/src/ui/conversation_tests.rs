@@ -419,7 +419,7 @@ fn send_message_never_flashes_above_composer() {
         .collect::<Vec<_>>()
     };
     let original = ids(&app, 5);
-    let cmd=crate::state::AppCommand::SendBotMessage{workspace_id:ws.clone(),input_id:"inp".into(),text:"新图片".into(),quote:None,attachments:vec![serde_json::from_value(json!({"id":"send","name":"sent.png","kind":"image","mimeType":"image/png","dataUrl":PNG})).unwrap()],runtime_override:None};
+    let cmd=crate::state::AppCommand::SendBotMessage{source:None,workspace_id:ws.clone(),input_id:"inp".into(),text:"新图片".into(),quote:None,attachments:vec![serde_json::from_value(json!({"id":"send","name":"sent.png","kind":"image","mimeType":"image/png","dataUrl":PNG})).unwrap()],runtime_override:None};
     if let crate::state::AppCommand::SendBotMessage {
         workspace_id,
         input_id,
@@ -2953,6 +2953,7 @@ fn r45f_long_thinking_turn_60s_never_triggers_false_send_receipt_timeout() {
         // 1. User sends a message -> SendBotMessage goes straight out (no 12s blind death timer!).
         let input_id = "inp-long-60s".to_owned();
         bridge.send_worker_command(AppCommand::SendBotMessage {
+            source: crate::state::send_check::ClickSource::capture(&bridge.snapshot(), &ws),
             workspace_id: ws.clone(),
             input_id: input_id.clone(),
             text: "请用 Codex 6.3 astra high 做深度架构分析".into(),

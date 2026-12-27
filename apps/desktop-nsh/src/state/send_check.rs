@@ -3,32 +3,76 @@ use super::*;
 use peer_contract::delivery_receipt::{AdmissionEvidence, OriginalMethod, ReceiptQuery};
 use peer_contract::worker_delivery::WorkerDeliveryTargetKind;
 
+/// Captured by the editor mounted for the original target. No fallback to the
+/// workspace selected later by the async command loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClickSource {
+    registration: String,
+    logical: String,
+    generation: u64,
+    attachment: u64,
+}
+
+impl ClickSource {
+    pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
+        if !s.connected || s.reconnecting {
+            return None;
+        }
+        Some(Self {
+            registration: s
+                .bots
+                .iter()
+                .find(|b| b.workspace_id == ws)?
+                .profile
+                .registration_id
+                .clone()?,
+            logical: s.main_runtime_conversation_id(ws)?,
+            generation: s.generation,
+            attachment: s.edits.source.attachment,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Check {
     workspace: String,
     query: Option<ReceiptQuery>,
     generation: Option<(u64, u64)>,
+    recovered_attempt: Option<String>,
     waiting: bool,
     recorded: bool,
 }
 
 pub(crate) fn unknown(zh: bool) -> &'static str {
-    if zh { "还不能确认是否送达，不会自动再发。" }
-    else { "Delivery is unconfirmed. This message won’t be sent again automatically." }
+    if zh {
+        "还不能确认是否送达，不会自动再发。"
+    } else {
+        "Delivery is unconfirmed. This message won’t be sent again automatically."
+    }
 }
 
 pub(crate) fn unsupported(zh: bool) -> &'static str {
-    if zh { "当前版本无法安全发送。原稿和附件已保留。" }
-    else { "This version can’t send the message safely. Your draft and attachments are saved." }
+    if zh {
+        "当前版本无法安全发送。原稿和附件已保留。"
+    } else {
+        "This version can’t send the message safely. Your draft and attachments are saved."
+    }
 }
 
 pub(super) fn same_source(before: &RuntimeSnapshot, now: &RuntimeSnapshot, ws: &str) -> bool {
-    let registration = |s: &RuntimeSnapshot| s.bots.iter().find(|b| b.workspace_id == ws)
-        .and_then(|b| b.profile.registration_id.clone());
+    let registration = |s: &RuntimeSnapshot| {
+        s.bots
+            .iter()
+            .find(|b| b.workspace_id == ws)
+            .and_then(|b| b.profile.registration_id.clone())
+    };
     let original = registration(before);
-    now.connected && !now.reconnecting && now.generation == before.generation
+    now.connected
+        && !now.reconnecting
+        && now.generation == before.generation
         && before.edits.source.attachment == now.edits.source.attachment
-        && original.is_some() && registration(now) == original
+        && original.is_some()
+        && registration(now) == original
         && before.main_runtime_conversation_id(ws).is_some()
         && before.main_runtime_conversation_id(ws) == now.main_runtime_conversation_id(ws)
 }
@@ -51,17 +95,40 @@ pub(crate) fn label(s: &RuntimeSnapshot, ws: &str, id: &str, zh: bool) -> Option
     if check.workspace != ws {
         return None;
     }
-    if !s.connected || check.generation != Some((s.generation, s.edits.source.attachment))
-        || check.query.is_none() || check.query != identity(s, ws, id)
+    if !s.connected
+        || check.generation != Some((s.generation, s.edits.source.attachment))
+        || check.query.is_none()
+        || check.query != identity(s, ws, id)
     {
         return Some(unknown(zh));
     }
-    Some(if check.waiting {
-        if zh { "正在核对" } else { "Checking delivery…" }
+    if !still_pending(s, check.query.as_ref()?, check.recovered_attempt.as_deref()) {
+        return None;
+    }
+    Some(if check.recovered_attempt.is_some() {
+        match (check.waiting, check.recorded, zh) {
+            (true, _, true) => "执行中断，正在核对记录",
+            (true, _, false) => "Turn interrupted. Checking the record…",
+            (_, true, true) => "本机已记录，执行结果待核对",
+            (_, true, false) => "Recorded locally. Turn outcome unconfirmed.",
+            (_, _, true) => "执行中断，结果待核对",
+            (_, _, false) => "Turn interrupted. Outcome unconfirmed.",
+        }
+    } else if check.waiting {
+        if zh {
+            "正在核对"
+        } else {
+            "Checking delivery…"
+        }
     } else if check.recorded {
-        if zh { "本机已记录，尚未确认送达。" }
-        else { "Recorded locally. Delivery is still unconfirmed." }
-    } else { unknown(zh) })
+        if zh {
+            "本机已记录，尚未确认送达。"
+        } else {
+            "Recorded locally. Delivery is still unconfirmed."
+        }
+    } else {
+        unknown(zh)
+    })
 }
 
 /// The local transport has not sent a frame. Release only that pending
@@ -70,7 +137,8 @@ pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
     bridge.settle_draft(id, false);
     bridge.update_snapshot(|s| {
         if let Some(c) = s.conversations.get_mut(ws) {
-            c.messages.retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
+            c.messages
+                .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
             c.local_failed_anchors.remove(id);
         }
         s.command_error = Some(unsupported(s.locale.starts_with("zh")).into());
@@ -78,15 +146,102 @@ pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
 }
 
 pub(super) async fn unanswered(
-    rpc: &PeerRpcClient, bridge: &RuntimeBridge, before: &RuntimeSnapshot, ws: &str, id: &str,
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    before: &RuntimeSnapshot,
+    ws: &str,
+    id: &str,
 ) {
     let query = identity(before, ws, id);
     bridge.update_snapshot(|s| {
         s.send_checks.entry(id.into()).or_insert(Check {
-            workspace: ws.into(), query, generation: None, waiting: false, recorded: false,
+            workspace: ws.into(),
+            query,
+            generation: None,
+            recovered_attempt: None,
+            waiting: false,
+            recorded: false,
         });
     });
     reconcile(rpc, bridge).await;
+}
+
+/// Only the current, authenticated projection can supply a cold key. Never
+/// create an editable draft from timeline text or an attachment preview.
+pub(super) fn restore(s: &mut RuntimeSnapshot, ws: &str) -> bool {
+    use peer_contract::projection::AttemptState;
+    if !s.connected || s.reconnecting || s.projection_reads.get(ws) != Some(&reads::Read::Confirmed)
+    {
+        return false;
+    }
+    let Some(page) = s.projections.get(ws) else {
+        return false;
+    };
+    if s.main_runtime_conversation_id(ws).as_ref() != Some(&page.logical_conversation_id) {
+        return false;
+    }
+    let mut pending = Vec::new();
+    for a in &page.attempts {
+        if a.state != AttemptState::EffectUnknown
+            || a.version == 0
+            || a.attempt_id.is_empty()
+            || a.parent_attempt_id.is_some()
+            || a.superseded_by_attempt_id.is_some()
+            || page
+                .attempts
+                .iter()
+                .filter(|other| other.input_id == a.input_id)
+                .count()
+                != 1
+            || s.send_checks.contains_key(&a.input_id)
+        {
+            continue;
+        }
+        if let Some(query) = identity(s, ws, &a.input_id) {
+            pending.push((query, a.attempt_id.clone()));
+        }
+    }
+    let changed = !pending.is_empty();
+    for (query, attempt) in pending {
+        s.send_checks.insert(
+            query.operation_id.clone(),
+            Check {
+                workspace: ws.into(),
+                query: Some(query),
+                generation: None,
+                recovered_attempt: Some(attempt),
+                waiting: false,
+                recorded: false,
+            },
+        );
+    }
+    changed
+}
+
+fn still_pending(s: &RuntimeSnapshot, q: &ReceiptQuery, attempt: Option<&str>) -> bool {
+    let Some(attempt) = attempt else { return true };
+    s.projection_reads.get(&q.workspace_id) == Some(&reads::Read::Confirmed)
+        && s.projections.get(&q.workspace_id).is_some_and(|p| {
+            p.logical_conversation_id == q.target_id
+                && p.attempts.iter().any(|a| {
+                    a.attempt_id == attempt
+                        && a.input_id == q.operation_id
+                        && a.parent_attempt_id.is_none()
+                        && a.superseded_by_attempt_id.is_none()
+                        && a.state == peer_contract::projection::AttemptState::EffectUnknown
+                })
+        })
+}
+
+pub(super) fn owns_attempt(s: &RuntimeSnapshot, ws: &str, attempt: &str) -> bool {
+    s.send_checks.values().any(|check| {
+        check.workspace == ws
+            && check.recovered_attempt.as_deref() == Some(attempt)
+            && check
+                .query
+                .as_ref()
+                .is_some_and(|q| identity(s, ws, &q.operation_id).as_ref() == Some(q))
+    })
 }
 
 pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
@@ -104,11 +259,16 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
             if let Some(q) = &check.query
                 && check.generation != Some((s.generation, s.edits.source.attachment))
                 && identity(s, &check.workspace, id).as_ref() == Some(q)
+                && still_pending(s, q, check.recovered_attempt.as_deref())
             {
-                work.push(((s.generation, s.edits.source.attachment), q.clone()));
+                work.push((
+                    (s.generation, s.edits.source.attachment),
+                    q.clone(),
+                    check.recovered_attempt.clone(),
+                ));
             }
         }
-        for (generation, q) in &work {
+        for (generation, q, _) in &work {
             if let Some(check) = s.send_checks.get_mut(&q.operation_id) {
                 check.generation = Some(*generation);
                 check.waiting = false;
@@ -116,13 +276,17 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
             }
         }
     });
-    for (generation, q) in work {
+    for (generation, q, attempt) in work {
         let publish = |waiting, recorded| {
             bridge.update_snapshot(|s| {
-                if s.connected && !s.reconnecting && generation == (s.generation, s.edits.source.attachment)
+                if s.connected
+                    && !s.reconnecting
+                    && generation == (s.generation, s.edits.source.attachment)
                     && identity(s, &q.workspace_id, &q.operation_id).as_ref() == Some(&q)
+                    && still_pending(s, &q, attempt.as_deref())
                     && let Some(c) = s.send_checks.get_mut(&q.operation_id)
-                    && c.query.as_ref() == Some(&q) && c.generation == Some(generation)
+                    && c.query.as_ref() == Some(&q)
+                    && c.generation == Some(generation)
                 {
                     c.waiting = waiting;
                     c.recorded = recorded;
@@ -130,12 +294,18 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
             });
         };
         let s = bridge.snapshot();
-        if !bridge.current_reader(rpc) || (s.generation, s.edits.source.attachment) != generation || !s.connected
+        if !bridge.current_reader(rpc)
+            || (s.generation, s.edits.source.attachment) != generation
+            || !s.connected
+            || !still_pending(&s, &q, attempt.as_deref())
             || identity(&s, &q.workspace_id, &q.operation_id).as_ref() != Some(&q)
         {
             continue;
         }
-        let read = tokio::time::timeout(std::time::Duration::from_secs(5), rpc.read_delivery_receipt(&q));
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rpc.read_delivery_receipt(&q),
+        );
         tokio::pin!(read);
         let result = tokio::select! {
             biased;
@@ -146,7 +316,7 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
             }
         };
         let recorded = matches!(result, Ok(Ok(ref r)) if r.matches(&q)
-            && matches!(&r.evidence, AdmissionEvidence::Recorded { .. }));
+            && matches!(&r.evidence, AdmissionEvidence::Recorded { attempt_id, .. } if attempt.as_ref().is_none_or(|expected|expected==attempt_id)));
         if bridge.current_reader(rpc) {
             publish(false, recorded);
         }
@@ -157,17 +327,26 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
 fn only_a_current_scoped_wait_can_show_checking() {
     let mut s = RuntimeSnapshot::default();
     let mut bot = BotListItem {
-        workspace_id: "w".into(), logical_conversation_id: "L".into(), ..Default::default()
+        workspace_id: "w".into(),
+        logical_conversation_id: "L".into(),
+        ..Default::default()
     };
     bot.profile.registration_id = Some("bot".into());
     s.bots.push(bot);
     s.connected = true;
     s.generation = 2;
     let original = identity(&s, "w", "op").unwrap();
-    s.send_checks.insert("op".into(), Check {
-        workspace: "w".into(), query: Some(original),
-        generation: Some((2, s.edits.source.attachment)), waiting: true, recorded: false,
-    });
+    s.send_checks.insert(
+        "op".into(),
+        Check {
+            workspace: "w".into(),
+            query: Some(original),
+            recovered_attempt: None,
+            generation: Some((2, s.edits.source.attachment)),
+            waiting: true,
+            recorded: false,
+        },
+    );
     assert_eq!(label(&s, "w", "op", true), Some("正在核对"));
     assert_eq!(label(&s, "w", "op", false), Some("Checking delivery…"));
     assert_eq!(label(&s, "other", "op", true), None);
@@ -176,7 +355,10 @@ fn only_a_current_scoped_wait_can_show_checking() {
     s.send_checks.get_mut("op").unwrap().waiting = false;
     assert_eq!(label(&s, "w", "op", false), Some(unknown(false)));
     s.send_checks.get_mut("op").unwrap().recorded = true;
-    assert_eq!(label(&s, "w", "op", true), Some("本机已记录，尚未确认送达。"));
+    assert_eq!(
+        label(&s, "w", "op", true),
+        Some("本机已记录，尚未确认送达。")
+    );
     assert!(same_source(&prior, &s, "w"));
     s.edits.source.attachment += 1;
     assert!(!same_source(&prior, &s, "w"));
@@ -185,4 +367,52 @@ fn only_a_current_scoped_wait_can_show_checking() {
     s.bots[0].profile.registration_id = Some("other".into());
     assert!(!same_source(&prior, &s, "w"));
     assert_eq!(label(&s, "w", "op", false), Some(unknown(false)));
+}
+
+#[test]
+fn cold_original_only_tracks_the_projected_unsuperseded_attempt() {
+    let mut s = RuntimeSnapshot {
+        connected: true,
+        generation: 3,
+        ..Default::default()
+    };
+    let mut bot = BotListItem {
+        workspace_id: "w".into(),
+        logical_conversation_id: "L".into(),
+        ..Default::default()
+    };
+    bot.profile.registration_id = Some("registration".into());
+    s.bots.push(bot);
+    let click = ClickSource::capture(&s, "w").unwrap();
+    s.edits.source.attachment += 1;
+    assert_ne!(ClickSource::capture(&s, "w").as_ref(), Some(&click));
+    let projection = |state: &str| -> ProjectionSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":"L",
+            "segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[
+                {"inputId":"first","attemptId":"a","state":state,"version":1,"retryable":false,"actionIds":[]},
+                {"inputId":"child","attemptId":"b","parentAttemptId":"b0","state":"effect_unknown","version":1,"retryable":false,"actionIds":[]}
+            ],"rail":[],"actions":[],"tombstones":[],"resetRequired":false
+        })).unwrap()
+    };
+    s.projections
+        .insert("w".into(), projection("effect_unknown"));
+    assert!(!restore(&mut s, "w"));
+    s.projection_reads
+        .insert("w".into(), reads::Read::Confirmed);
+    assert!(restore(&mut s, "w"));
+    assert!(!restore(&mut s, "w"));
+    assert_eq!(s.send_checks.len(), 1);
+    assert!(owns_attempt(&s, "w", "a"));
+    assert!(!owns_attempt(&s, "w", "b"));
+    let check = s.send_checks.get_mut("first").unwrap();
+    assert_eq!(check.recovered_attempt.as_deref(), Some("a"));
+    check.generation = Some((3, s.edits.source.attachment));
+    check.recorded = true;
+    assert_eq!(
+        label(&s, "w", "first", true),
+        Some("本机已记录，执行结果待核对")
+    );
+    s.projections.insert("w".into(), projection("answered"));
+    assert_eq!(label(&s, "w", "first", false), None);
 }

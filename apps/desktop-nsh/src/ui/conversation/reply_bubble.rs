@@ -425,7 +425,7 @@ fn user_footer(
     let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let scope = use_context::<crate::state::drafts::Key>();
     let original = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
-    let provisional = msg.delivery_state == DeliveryReceiptState::Sending;
+    let provisional = matches!(msg.delivery_state, DeliveryReceiptState::Sending | DeliveryReceiptState::Uncertain);
     let zh = strings.locale.is_zh();
     let copy_text = msg.content.clone();
     let quote_cb = Rc::clone(&callbacks.on_quote);

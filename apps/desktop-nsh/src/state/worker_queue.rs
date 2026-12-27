@@ -272,6 +272,16 @@ impl WorkerQueueStore {
         refresh
     }
 
+    fn unavailable(&self, key: &QueueTargetKey, requested_revision: u64) {
+        let Ok(mut map) = self.targets.write() else { return };
+        let Some(row) = map.get_mut(key) else { return };
+        if row.state_revision != requested_revision || row.needs_refresh { return; }
+        row.needs_refresh = true;
+        row.refresh_floor = row.refresh_floor.max(requested_revision);
+        drop(map);
+        self.bump();
+    }
+
     pub fn apply_list_response(&self, resp: QueueListResponse) {
         if !resp.ok {
             return;
@@ -552,10 +562,11 @@ impl crate::state::RuntimeBridge {
         };
         let rpc = rpc.clone();
         let store = Arc::clone(&self.worker_queues);
+        let requested_revision = store.get(&key).state_revision;
         let req = QueueListRequest {
-            workspace_id: key.workspace_id,
+            workspace_id: key.workspace_id.clone(),
             target_kind: key.target_kind,
-            target_id: key.target_id,
+            target_id: key.target_id.clone(),
         };
         let bridge = self.clone_handle();
         let before = bridge.snapshot();
@@ -563,16 +574,20 @@ impl crate::state::RuntimeBridge {
         let registration = before.bots.iter().find(|b| b.workspace_id == req.workspace_id)
             .and_then(|b| b.profile.registration_id.clone());
         let _job = worker.spawn(async move {
-            if let Ok(resp) = rpc.worker_queue_list(&req).await {
-                let now = bridge.snapshot();
-                if bridge.current_reader(&rpc) && now.connected && source == (now.generation, now.edits.source.attachment)
-                    && registration.is_some() && now.bots.iter().find(|b| b.workspace_id == req.workspace_id)
-                        .and_then(|b| b.profile.registration_id.as_ref()) == registration.as_ref()
-                    && resp.target_id == req.target_id && resp.workspace_id == req.workspace_id
-                    && resp.target_kind == req.target_kind
-                {
-                    store.apply_list_response(resp);
-                }
+            let result = rpc.worker_queue_list(&req).await;
+            let now = bridge.snapshot();
+            if !bridge.current_reader(&rpc) || !now.connected || now.reconnecting
+                || source != (now.generation, now.edits.source.attachment)
+                || registration.is_none() || now.bots.iter().find(|b| b.workspace_id == req.workspace_id)
+                    .and_then(|b| b.profile.registration_id.as_ref()) != registration.as_ref()
+            {
+                return;
+            }
+            match result {
+                Ok(resp) if resp.ok && resp.target_id == req.target_id
+                    && resp.workspace_id == req.workspace_id && resp.target_kind == req.target_kind =>
+                    store.apply_list_response(resp),
+                _ => store.unavailable(&key, requested_revision),
             }
         });
     }
@@ -695,4 +710,37 @@ fn queued_only_and_incomplete_snapshots_cannot_replace_the_last_complete_view() 
     bad.state_revision = Some(8);
     assert!(!store.reduce(bad, true));
     assert_eq!(store.get(&key).queued_count(), Some(0));
+}
+
+#[test]
+fn failed_queue_read_keeps_rows_without_invalidating_a_newer_projection() {
+    let store = WorkerQueueStore::new();
+    let key = QueueTargetKey::main_chat("w", "L");
+    let full = QueueDeltaNotification {
+        workspace_id: "w".into(),
+        target_id: "L".into(),
+        target_kind: key.target_kind,
+        state_revision: Some(8),
+        slot_phase: Some(ExecutionSlotPhaseWire::Preparing),
+        has_visible_text: Some(false),
+        drain_policy: Some(QueueDrainPolicyWire::Auto),
+        background: Some(Default::default()),
+        items: vec![QueuedMessageItem {
+            queue_id: "original".into(),
+            target_kind: key.target_kind,
+            target_id: "L".into(),
+            version: 1,
+            status: "queued".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    store.apply_delta(full.clone());
+    store.unavailable(&key, 7);
+    assert_eq!(store.get(&key).queued_count(), Some(1));
+    store.unavailable(&key, 8);
+    assert_eq!(store.get(&key).queued_count(), None);
+    assert_eq!(store.get(&key).items, full.items);
+    store.reduce(full, true);
+    assert_eq!(store.get(&key).queued_count(), Some(1));
 }

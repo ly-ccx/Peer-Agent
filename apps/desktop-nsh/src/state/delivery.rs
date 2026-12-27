@@ -699,6 +699,12 @@ pub(super) fn auto_check(b: &RuntimeBridge, ws: &str) {
     else {
         return;
     };
+    // Cold delivery lookup has no authority to submit a recovery action.
+    if matches!(&action, Recovery::Reconcile { attempt, .. }
+        if super::send_check::owns_attempt(&s, ws, attempt))
+    {
+        return;
+    }
     if s.checked_turns.get(ws) == Some(&action)
         || s.recovering.contains(ws)
         || s.conversations

@@ -158,6 +158,7 @@ impl RuntimeBridge {
         let mut store = OrderedProjectionStore::default();
         store.update(&p.wire);
         let mut applied = false;
+        let mut restored = false;
         if let Ok(mut stores) = self.ordered.lock() {
             self.update_snapshot(|s| {
                 if s.ready && (!s.connected || !s.bots.iter().any(|b| b.workspace_id == ws)) {
@@ -222,8 +223,15 @@ impl RuntimeBridge {
                     bot.state.needs_you = bot.state.needs_you.saturating_sub(resolved as u32);
                 }
                 s.projections.insert(ws.to_owned(), p);
+                restored = ticket.is_some() && super::send_check::restore(s, ws);
                 applied = true;
             });
+        }
+        if restored && let Some((rpc, worker)) = self.read_client.get()
+            && let Some(bridge) = self.owner.upgrade()
+        {
+            let rpc = rpc.clone();
+            worker.spawn(async move { super::send_check::reconcile(&rpc, &bridge).await; });
         }
         if applied {
             super::delivery::auto_check(self, ws);

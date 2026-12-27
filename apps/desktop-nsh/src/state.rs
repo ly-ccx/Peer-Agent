@@ -540,6 +540,7 @@ pub enum AppCommand {
         before: Option<String>,
     },
     SendBotMessage {
+        source: Option<send_check::ClickSource>,
         workspace_id: String,
         input_id: String,
         text: String,
@@ -1666,8 +1667,13 @@ impl RuntimeBridge {
                     m.role == ConversationRole::User
                         && (m.id == *id || m.input_id.as_deref() == Some(id.as_str()))
                 })?;
+                if s.send_checks.contains_key(&msg.id)
+                    || msg.input_id.as_ref().is_some_and(|key| s.send_checks.contains_key(key)) {
+                    return None;
+                }
                 if safely_dismissible(msg) {
                     Some((
+                        send_check::ClickSource::capture(&s, workspace_id),
                         msg.input_id.clone().unwrap_or_else(|| msg.id.clone()),
                         msg.content.clone(),
                         msg.quote.clone(),
@@ -1677,8 +1683,9 @@ impl RuntimeBridge {
                     None
                 }
             });
-            if let Some((input_id, text, quote, attachments)) = local_retry {
+            if let Some((source, input_id, text, quote, attachments)) = local_retry {
                 self.send_worker_command(AppCommand::SendBotMessage {
+                    source,
                     workspace_id: workspace_id.clone(),
                     input_id,
                     text,
@@ -2125,6 +2132,7 @@ impl RuntimeBridge {
                                         });
                                     }
                                     Some(AppCommand::SendBotMessage {
+                                        source,
                                         workspace_id,
                                         input_id,
                                         text,
@@ -2140,7 +2148,9 @@ impl RuntimeBridge {
                                         tokio::spawn(async move {
                                             let snap_now = bridge_c.snapshot();
                                             let Some(scope) = send_check::identity(&snap_now, &workspace_id, &input_id)
-                                                .filter(|_| rpc_c.supports_scoped_input())
+                                                .filter(|_| source.is_some()
+                                                    && source == send_check::ClickSource::capture(&snap_now, &workspace_id)
+                                                    && rpc_c.supports_scoped_input())
                                             else {
                                                 send_check::refused(&bridge_c, &workspace_id, &input_id);
                                                 return;
