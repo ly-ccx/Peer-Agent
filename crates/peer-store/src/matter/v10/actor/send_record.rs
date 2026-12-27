@@ -12,14 +12,23 @@ pub struct QueueMeasure {
     pub queued: u32,
 }
 
-fn measure(db: &Connection, scope: &str, kind: DeliveryTargetKind, target: &str) -> Result<QueueMeasure> {
+fn measure(
+    db: &Connection,
+    scope: &str,
+    kind: DeliveryTargetKind,
+    target: &str,
+) -> Result<QueueMeasure> {
     // read_scheduler_slot may synthesize a default from a legacy head.
     // Such a head is not a versioned observation.
-    let state_revision = db.query_row(
-        "SELECT state_revision FROM worker_scheduler_slots
+    let state_revision = db
+        .query_row(
+            "SELECT state_revision FROM worker_scheduler_slots
          WHERE scope=? AND target_kind=? AND target_id=? AND state_revision>0",
-        params![scope,kind.as_str(),target], |r| r.get(0),
-    ).optional()?.ok_or(Error::Conflict)?;
+            params![scope, kind.as_str(), target],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(Error::Conflict)?;
     let n = v11::count_queued_for_target(db, scope, kind, target)?;
     Ok(QueueMeasure {
         state_revision,
@@ -37,16 +46,19 @@ impl MatterActor {
     ) -> std::result::Result<(EnqueueDeliveryOutcome, Option<QueueMeasure>), ActorError> {
         self.write(Durability::Strong, move |db| {
             use EnqueueDeliveryOutcome::*;
-            let result = v11::admit_main_chat_delivery(db, &cmd, active)
-                .map_err(ActorError::from_kernel)?;
+            let result =
+                v11::admit_main_chat_delivery(db, &cmd, active).map_err(ActorError::from_kernel)?;
             let at_commit = match &result {
-                QueuedForNextTurn { row, .. } | QueuedTurnBoundary { row, .. }
-                | ResumedInPlaceClaimed { row, .. } => {
-                    Some(measure(db, &row.scope, row.target_kind, &row.target_id)
-                        .map_err(ActorError::from_kernel)?)
-                }
+                QueuedForNextTurn { row, .. }
+                | QueuedTurnBoundary { row, .. }
+                | ResumedInPlaceClaimed { row, .. } => Some(
+                    measure(db, &row.scope, row.target_kind, &row.target_id)
+                        .map_err(ActorError::from_kernel)?,
+                ),
                 SteerLiveTicket { .. } => return Err(ActorError::from_kernel(Error::Fenced)),
-                Deduped { .. } | EffectUnknownRequiresAck | SessionSuperseded { .. }
+                Deduped { .. }
+                | EffectUnknownRequiresAck
+                | SessionSuperseded { .. }
                 | OperationConflict => None,
             };
             Ok(((result, at_commit), false))
@@ -70,35 +82,97 @@ pub fn read_desktop_admission(
     input: String,
     deadline: Instant,
 ) -> Result<Option<DesktopAdmission>> {
+    lookup(
+        home,
+        workspace,
+        registration,
+        logical,
+        input,
+        deadline,
+        true,
+    )
+}
+
+/// Narrower scope for callers authorized only for the original admission.
+/// The desktop queue has its own read path and must not be joined implicitly.
+pub fn read_original_attempt(
+    home: &Path,
+    workspace: String,
+    registration: String,
+    logical: String,
+    input: String,
+    deadline: Instant,
+) -> Result<Option<String>> {
+    Ok(lookup(
+        home,
+        workspace,
+        registration,
+        logical,
+        input,
+        deadline,
+        false,
+    )?
+    .map(|r| r.attempt_id))
+}
+
+fn lookup(
+    home: &Path,
+    workspace: String,
+    registration: String,
+    logical: String,
+    input: String,
+    deadline: Instant,
+    include_current: bool,
+) -> Result<Option<DesktopAdmission>> {
     let deadline = crate::ReadDeadline::restrict(deadline);
     super::super::remaining(deadline)?;
-    RoPool::route(home)?.run(deadline, move |k| {
-        k.read_versioned(|k| {
-            let db = &k.db;
-            let full = v11::delivery::check_schema_and_v11_completeness(db)?;
-            if !db.prepare("SELECT 1 FROM logical_conversations
-                WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?
-                .exists(params![workspace,registration,logical])?
-            {
-                return Ok(None);
-            }
-            let Some(attempt_id) = v11::delivery::desktop_admission_in_tx(db, &registration, &logical, &input)?
-            else {
-                return Ok(None);
-            };
-            // An admission says nothing about external dispatch or receipt.
-            // Do not disclose a different queue's count for an alias.
-            let current = if full && db.prepare("SELECT 1 FROM worker_scheduler_slots
-                WHERE scope=? AND target_kind='main_chat' AND target_id=? AND state_revision>0")?
-                .exists(params![workspace,logical])?
-            {
-                Some(measure(db, &workspace, DeliveryTargetKind::MainChat, &logical)?)
-            } else {
-                None
-            };
-            Ok(Some(DesktopAdmission { attempt_id, current }))
-        }).map_err(ActorError::from_kernel)
-    }).map_err(Into::into)
+    RoPool::route(home)?
+        .run(deadline, move |k| {
+            k.read_versioned(|k| {
+                let db = &k.db;
+                let full = v11::delivery::check_schema_and_v11_completeness(db)?;
+                if !db
+                    .prepare(
+                        "SELECT 1 FROM logical_conversations
+                WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?",
+                    )?
+                    .exists(params![workspace, registration, logical])?
+                {
+                    return Ok(None);
+                }
+                let Some(attempt_id) =
+                    v11::delivery::desktop_admission_in_tx(db, &registration, &logical, &input)?
+                else {
+                    return Ok(None);
+                };
+                // An admission says nothing about external dispatch or receipt.
+                // Do not disclose a different queue's count for an alias.
+                let current = if include_current
+                    && full
+                    && db
+                        .prepare(
+                            "SELECT 1 FROM worker_scheduler_slots
+                WHERE scope=? AND target_kind='main_chat' AND target_id=? AND state_revision>0",
+                        )?
+                        .exists(params![workspace, logical])?
+                {
+                    Some(measure(
+                        db,
+                        &workspace,
+                        DeliveryTargetKind::MainChat,
+                        &logical,
+                    )?)
+                } else {
+                    None
+                };
+                Ok(Some(DesktopAdmission {
+                    attempt_id,
+                    current,
+                }))
+            })
+            .map_err(ActorError::from_kernel)
+        })
+        .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -118,7 +192,16 @@ pub fn read_current_queue(
             if !v11::delivery::check_schema_and_v11_completeness(&k.db)? {
                 return Err(Error::Conflict);
             }
-            v11::read_projected_slot_snapshot(&k.db, &workspace, kind, &target)
+            let mut projection = v11::read_projected_slot_snapshot(&k.db, &workspace, kind, &target)?;
+            // An old head can synthesize a useful read-only display but cannot
+            // supply a current scheduler revision or an actionable count.
+            if !k.db.prepare("SELECT 1 FROM worker_scheduler_slots
+                WHERE scope=? AND target_kind=? AND target_id=? AND state_revision=? AND state_revision>0")?
+                .exists(params![workspace,kind.as_str(),target,projection.slot.state_revision])?
+            {
+                projection.slot.state_revision = 0;
+            }
+            Ok(projection)
         }).map_err(ActorError::from_kernel)
     })
 }

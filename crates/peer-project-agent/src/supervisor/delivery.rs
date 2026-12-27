@@ -1704,6 +1704,56 @@ mod u13_settlement {
         peer_store::matter::v10::evict_actor(home.path());
     }
 
+    #[test]
+    fn n5_current_writer_claim_requeues_once_and_rejects_late_acceptance() {
+        use peer_store::matter::v10::{Fence, MatterKernelV10};
+        let home = tempfile::tempdir().unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        {
+            let mut kernel = MatterKernelV10::open_live(home.path()).unwrap();
+            kernel.initialize_workspace(
+                Fence { workspace: "u13", owner: "owner", generation: 1, now },
+                now + 600_000, "bot-u13",
+            ).unwrap();
+        }
+        let actor = actor_for(home.path()).unwrap();
+        seed(&actor, "active", "original");
+        let first = send(home.path(), "active", "first", WorkerDeliveryIntent::Followup);
+        assert_eq!(first.queued_count, 1);
+        let before = cold(&actor, "first");
+        let claim = actor.apply_queue_action(QueueActionCmd {
+            scope: "u13".into(), target_kind: KIND, target_id: "active".into(),
+            claim_owner: "supervisor:original".into(), claim_ttl_ms: 120_000,
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            action: QueueActionKind::SendNow {
+                delivery_id: before.delivery_id.clone(), expected_version: before.version,
+                interrupt_current: false,
+            },
+        }).unwrap();
+        let QueueActionOutcome::Applied {
+            affected: Some(ticket), steer_live_ticket: true, expected_turn_id, ..
+        } = claim else { panic!("did not reach original claim") };
+        assert_eq!(expected_turn_id.as_deref(), Some("original"));
+        assert_eq!(ticket.delivery_status, DeliveryStatus::Claimed);
+        assert_eq!(ticket.version, before.version + 1);
+        assert_eq!(cold(&actor, "first"), ticket);
+        let claimed = view(&actor, "active");
+        actor.settle_steer(ticket.clone(), expected_turn_id.clone(),
+            SteerReceipt::NotDispatched, ticket.updated_at).unwrap();
+        let queued = cold(&actor, "first");
+        assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
+        assert_eq!(queued.version, ticket.version + 1);
+        assert!(queued.claim_owner.is_none());
+        let settled = view(&actor, "active");
+        assert_eq!(settled.slot.state_revision, claimed.slot.state_revision + 1);
+        for answer in [SteerReceipt::NotDispatched, SteerReceipt::Accepted] {
+            assert!(actor.settle_steer(ticket.clone(), expected_turn_id.clone(),
+                answer, ticket.updated_at + 1).is_err());
+            assert_eq!(cold(&actor, "first"), queued);
+            assert_eq!(view(&actor, "active"), settled);
+        }
+    }
+
     // N5 with the original writer precondition. Keep the original case below
     // intact, including the assertion reached when the precondition is absent.
     #[test]

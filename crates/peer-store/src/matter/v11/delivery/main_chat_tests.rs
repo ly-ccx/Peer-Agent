@@ -3103,3 +3103,147 @@ fn four_engines_accept_independent_followups_without_a_live_ticket() {
         actor.shutdown();
     }
 }
+
+#[test]
+fn r02_active_turn_claim_must_precede_negative_settlement_and_cold_count() {
+    let home = tempfile::tempdir().unwrap();
+    let (actor, logical) = seed_workspace(home.path(), "w", "bot-1");
+    let engine = DeliveryEngineKind::Codex;
+    set_slot(
+        &actor,
+        ("w", &logical),
+        (ExecutionSlotPhase::StreamingOrTools, QueueDrainPolicy::Auto),
+        (Some("original-turn"), None),
+        (true, "epoch-1", engine, true),
+        1500,
+    );
+    let mut first = make_tray_cmd("w", &logical, "q0", "previous", 2000);
+    first.engine_kind = engine;
+    let (_, original) = actor.admit_main_chat_measured(first, true).unwrap();
+    assert_eq!(original.unwrap().queued, 1);
+    let mut cmd = make_tray_cmd("w", &logical, "steer", "same turn", 2010);
+    cmd.engine_kind = engine;
+    cmd.intent = DeliveryIntent::Steer;
+    let EnqueueDeliveryOutcome::SteerLiveTicket { row, .. } =
+        actor.admit_main_chat_delivery(cmd, true).unwrap()
+    else {
+        panic!("direct queueing bypassed the required claim")
+    };
+    let db = open_cold_ro(home.path());
+    let read = || get_delivery_by_id(&db, "steer").unwrap().unwrap();
+    let claimed = read();
+    assert_eq!(claimed, row);
+    assert_eq!(claimed.delivery_status, DeliveryStatus::Claimed);
+    assert_eq!(claimed.delivery_mode, Some(DeliveryMode::SteeredLive));
+    let view = || read_scheduler_slot(&db, "w", DeliveryTargetKind::MainChat, &logical).unwrap();
+    let prior = view();
+    assert_eq!(prior.active_turn_id.as_deref(), Some("original-turn"));
+    assert!(
+        actor
+            .settle_steer(
+                claimed.clone(),
+                Some("later".into()),
+                SteerReceipt::NotDispatched,
+                2020
+            )
+            .is_err()
+    );
+    assert_eq!(read(), claimed);
+    assert_eq!(view(), prior);
+    // The fixture is the exclusive holder and has never handed off this ticket.
+    actor
+        .settle_steer(
+            claimed.clone(),
+            Some("original-turn".into()),
+            SteerReceipt::NotDispatched,
+            2030,
+        )
+        .unwrap();
+    let queued = read();
+    assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
+    assert_eq!(queued.version, claimed.version + 1);
+    assert!(queued.claim_owner.is_none());
+    assert_eq!(view().state_revision, prior.state_revision + 1);
+    assert_eq!(
+        crate::matter::v11::count_queued_for_target(
+            &db,
+            "w",
+            DeliveryTargetKind::MainChat,
+            &logical
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        get_delivery_by_id(&db, "q0")
+            .unwrap()
+            .unwrap()
+            .delivery_status,
+        DeliveryStatus::Queued
+    );
+    assert!(
+        actor
+            .settle_steer(
+                claimed,
+                Some("original-turn".into()),
+                SteerReceipt::Accepted,
+                2040
+            )
+            .is_err()
+    );
+    assert_eq!(read(), queued);
+    actor.shutdown();
+}
+
+#[test]
+fn original_attempt_lookup_keeps_nested_attachments_private_and_never_creates_a_child() {
+    use crate::matter::v10::actor::send_record::read_original_attempt;
+    let home = tempfile::tempdir().unwrap();
+    let (actor, logical) = seed_workspace(home.path(), "w", "bot-1");
+    let admission = make_admission("bot-1", 0, "inst-1");
+    let mut message = make_msg("original", "  first ", "2026-12-26T00:00:01.000Z");
+    message["attachments"] = json!([
+        {"id":"a","name":"same","kind":"text","text":"private","meta":{"nested":[null,{"extra":[1,2]}]}},
+        {"id":"b","name":"same","kind":"image","dataUrl":"data:image/png;base64,AAA"}
+    ]);
+    let cmd = make_tray_cmd("w", &logical, "original", "  first ", 2000);
+    let req = make_direct_req(
+        ("w", "bot-1", &logical, 0),
+        ("original", "  first ", None),
+        (Some(&admission), Some(&message)),
+        &cmd,
+        2000,
+    );
+    let MainChatAdmissionOutcome::AdmittedDirect { attempt_id, .. } = actor
+        .with_kernel(false, |k| k.admit_main_chat(req))
+        .unwrap()
+    else {
+        panic!("admission was not reached")
+    };
+    actor.shutdown();
+    drop(actor);
+    let db = open_cold_ro(home.path());
+    let read = |bot: &str, id: &str| {
+        read_original_attempt(
+            home.path(),
+            "w".into(),
+            bot.into(),
+            logical.clone(),
+            id.into(),
+            crate::ReadDeadline::after(std::time::Duration::from_secs(5)),
+        )
+        .unwrap()
+    };
+    let version = || count_rows(&db, "PRAGMA data_version");
+    let before = version();
+    for _ in 0..2 {
+        assert_eq!(
+            read("bot-1", "original").as_deref(),
+            Some(attempt_id.as_str())
+        );
+        assert!(read("bot-2", "original").is_none());
+        assert!(read("bot-1", "alias").is_none());
+    }
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM turn_attempts"), 1);
+    assert_eq!(version(), before);
+}

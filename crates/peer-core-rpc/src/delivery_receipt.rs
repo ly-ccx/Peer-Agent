@@ -4,7 +4,7 @@ use crate::{protocol::RpcError, server::ServerContext};
 use peer_contract::delivery_receipt::{
     AdmissionEvidence, AdmissionReceipt, OriginalMethod, QueueObservation,
 };
-use peer_store::matter::v10::actor::send_record::read_desktop_admission;
+use peer_store::matter::v10::actor::send_record::read_original_attempt;
 use serde_json::Value;
 
 pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
@@ -18,9 +18,14 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
         if !ctx.receipt_negotiated() || peer_store::ReadDeadline::expired() {
             return None;
         }
-        let (p, revision) = host.profiles().read_strict_with_revision(&original.workspace_id).ok()??;
-        (p.is_active() && p.workspace_id == original.workspace_id && p.registration_id.as_ref() == Some(&original.registration_id))
-            .then_some(revision)
+        let (p, revision) = host
+            .profiles()
+            .read_strict_with_revision(&original.workspace_id)
+            .ok()??;
+        (p.is_active()
+            && p.workspace_id == original.workspace_id
+            && p.registration_id.as_ref() == Some(&original.registration_id))
+        .then_some(revision)
     };
     let evidence = (|| {
         // The legacy mutable worker ticket lacks original principal/registration
@@ -29,22 +34,25 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
             return None;
         }
         let before = authorized()?;
-        let admission = read_desktop_admission(
-            host.data_home(), original.workspace_id.clone(), original.registration_id.clone(),
-            original.target_id.clone(), original.operation_id.clone(),
+        let attempt_id = read_original_attempt(
+            host.data_home(),
+            original.workspace_id.clone(),
+            original.registration_id.clone(),
+            original.target_id.clone(),
+            original.operation_id.clone(),
             peer_store::ReadDeadline::after(std::time::Duration::from_secs(5)),
-        ).ok()??;
+        )
+        .ok()??;
         if authorized()? != before || peer_store::ReadDeadline::expired() {
             return None;
         }
         Some(AdmissionEvidence::Recorded {
-            attempt_id: admission.attempt_id,
-            current: admission.current.map_or(QueueObservation::Unknown, |m| QueueObservation::Complete {
-                state_revision: m.state_revision.to_string(),
-                queued: m.queued,
-            }),
+            attempt_id,
+            // Only a separately authorized queue read can speak for the tray.
+            current: QueueObservation::Unknown,
         })
-    })().unwrap_or(AdmissionEvidence::Unconfirmed);
+    })()
+    .unwrap_or(AdmissionEvidence::Unconfirmed);
     serde_json::to_value(AdmissionReceipt { original, evidence })
         .map_err(|_| RpcError::internal_error("RECEIPT_UNAVAILABLE"))
 }
