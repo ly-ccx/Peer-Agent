@@ -203,3 +203,181 @@ fn batch_records_survive_lost_replies_and_preserve_original_counts() {
         assert!(f.cold("q0", "other").is_err());
     }
 }
+
+fn combine(db: &Connection, target: &str, expected: i64, members: &[(String, i64)]) -> Result<QueueMeasure> {
+    let digest = body_sha256_hex(&serde_json::to_string(members)?);
+    if let Some(old) = begin(db, "all", target, "sendAll", &digest, expected, Some((2,1)))? {
+        return Ok(old);
+    }
+    let queued = list_queued_deliveries(db, "w", KIND, target)?;
+    if members.is_empty() || !queued.iter().map(|r| (&r.delivery_id,r.version))
+        .eq(members.iter().map(|(id,v)| (id,*v))) {
+        return Err(Error::Conflict);
+    }
+    for (index, item) in queued.iter().enumerate() {
+        // This fixture has no blob authority. Never silently strip a member.
+        if item.sender_ref != "owner:desktop" || item.attachments_json != "[]" {
+            return Err(Error::Fenced);
+        }
+        remember_member(db, "all", i64::try_from(index).map_err(|_| Error::Invalid)?, item)?;
+    }
+    let QueueActionOutcome::Applied { affected: Some(row), .. } = apply_queue_action(db, &QueueActionCmd {
+        scope: "w".into(), target_id: target.into(), target_kind: KIND,
+        claim_owner: "main_chat:epoch".into(), claim_ttl_ms: 120_000, now_ms: 1300,
+        action: QueueActionKind::SendAll { coalesced_delivery_id: "all".into(),
+            sender_ref: "owner:desktop".into(), interrupt_current: false },
+    })? else {
+        return Err(Error::Conflict);
+    };
+    stage(db, "all", 0, &row)
+}
+
+// The winner is moved into the consumer, never serialized or returned by lookup.
+struct Issued {
+    ticket: WorkerDeliveryRow,
+    dispatch: String,
+    receiver: String,
+    op: String,
+}
+struct Consumed(Issued);
+
+fn eligible(db: &Connection, op: &str, now: i64) -> Result<WorkerDeliveryRow> {
+    let key: String = db.query_row("SELECT s.delivery FROM send_operation o JOIN send_stage s USING(scope,op)
+        JOIN worker_deliveries d ON d.delivery_id=s.delivery AND d.scope=o.scope AND d.target_id=o.target
+        JOIN worker_delivery_heads h ON h.scope=o.scope AND h.target_kind=o.kind AND h.target_id=o.target
+        JOIN worker_scheduler_slots t ON t.scope=o.scope AND t.target_kind=o.kind AND t.target_id=o.target
+        WHERE o.scope='w' AND o.op=? AND o.registration='bot' AND o.principal='owner:desktop'
+        AND o.owner='host' AND o.generation=1 AND o.authority='grant'
+        AND s.stage=0 AND s.status='claimed' AND s.mode='steered_live' AND s.row_version=d.version
+        AND d.claim_owner='main_chat:epoch' AND d.claim_lease_until>? AND d.delivery_status='claimed'
+        AND d.target_epoch=h.current_epoch AND h.active_turn_id='turn' AND t.active_turn_id=h.active_turn_id
+        AND h.state='running' AND h.pending_approval=0 AND t.slot_phase='streaming_or_tools'
+        AND h.engine_kind='codex' AND h.supports_mid_turn_steer=1 AND t.owner_epoch='epoch'
+        AND t.drain_policy='auto' AND d.attachments_json='[]'",
+        params![op,now], |r| r.get(0)).optional()?.ok_or(Error::Fenced)?;
+    let row = get_delivery_by_id(db, &key)?.ok_or(Error::Corrupt)?;
+    authorize(db, &row.target_id, now)?;
+    Ok(row)
+}
+
+fn issue(db: &Connection, op: &str, dispatch: &str) -> Result<Issued> {
+    let ticket = eligible(db, op, 1400)?;
+    let receiver = "synthetic:codex:thread:turn:connection-1";
+    db.execute("INSERT INTO send_command(dispatch,scope,op,attempt,receiver,turn,ticket,
+        claim_version,claim_owner,lease_until,epoch) VALUES(?,'w',?,?,?,'turn',?,?,?,?,?)",
+        params![dispatch,op,format!("attempt-{op}"),receiver,ticket.delivery_id,ticket.version,
+                ticket.claim_owner,ticket.claim_lease_until,ticket.target_epoch])?;
+    Ok(Issued { ticket, dispatch: dispatch.into(), receiver: receiver.into(), op: op.into() })
+}
+
+fn consume(db: &Connection, issued: Issued) -> Result<Consumed> {
+    if eligible(db, &issued.op, 1500)? != issued.ticket || db.execute(
+        "UPDATE send_command SET consumed=1 WHERE dispatch=? AND receiver=? AND scope='w' AND op=?
+         AND turn='turn' AND consumed=0 AND confirmation IS NULL AND ticket=? AND claim_version=?",
+        params![issued.dispatch,issued.receiver,issued.op,issued.ticket.delivery_id,issued.ticket.version])? != 1 {
+        return Err(Error::Fenced);
+    }
+    Ok(Consumed(issued))
+}
+
+fn accepted(db: &Connection, Consumed(c): Consumed, confirmation: &str) -> Result<QueueMeasure> {
+    if eligible(db, &c.op, 1600)? != c.ticket || confirmation != c.dispatch || db.execute(
+        "UPDATE send_command SET confirmation=? WHERE dispatch=? AND receiver=? AND op=? AND scope='w'
+        AND consumed=1 AND confirmation IS NULL AND ticket=? AND claim_version=? AND epoch=?
+        AND turn='turn' AND claim_owner=? AND lease_until=?",
+        params![confirmation,c.dispatch,c.receiver,c.op,c.ticket.delivery_id,c.ticket.version,
+            c.ticket.target_epoch,c.ticket.claim_owner,c.ticket.claim_lease_until])? != 1 {
+        return Err(Error::Fenced);
+    }
+    settle_steer(db, &c.ticket, Some("turn"), SteerReceipt::Accepted, 1600)?;
+    let row = get_delivery_by_id(db, &c.ticket.delivery_id)?.ok_or(Error::Corrupt)?;
+    stage(db, &c.op, 1, &row)
+}
+
+// Only the isolated writer owns the whole history, including the only possible
+// signer. Reject direct reuse of this proof on a legacy ticket or handed-off input.
+fn never_issued(db: &Connection, op: &str) -> Result<QueueMeasure> {
+    let ticket = eligible(db, op, 1600)?;
+    if db.prepare("SELECT 1 FROM send_command c WHERE c.scope='w' AND (c.op=? OR c.ticket=?
+        OR c.ticket IN (SELECT delivery FROM send_member WHERE scope='w' AND op=?))
+        UNION ALL SELECT 1 FROM input_admissions WHERE input_id=? OR input_id IN
+        (SELECT delivery FROM send_member WHERE scope='w' AND op=?)")?
+        .exists(params![op,ticket.delivery_id,op,ticket.delivery_id,op])? {
+        return Err(Error::Fenced);
+    }
+    settle_steer(db, &ticket, Some("turn"), SteerReceipt::NotDispatched, 1600)?;
+    let row = get_delivery_by_id(db, &ticket.delivery_id)?.ok_or(Error::Corrupt)?;
+    stage(db, op, 1, &row)
+}
+
+#[test]
+fn concurrent_claims_leave_one_receiver_and_lost_confirmation_cannot_requeue() {
+    let f = Fixture::fresh();
+    let mut c = f.input("live");
+    c.intent = DeliveryIntent::Steer;
+    let original = write(&f.actor, move |db| admit(db, &c, 1, Some((2,1)))).unwrap();
+    assert_eq!(original.queued, 0);
+    let winners = std::thread::scope(|scope| {
+        let calls: Vec<_> = ["d1","d2"].into_iter().map(|id| {
+            let actor = &f.actor;
+            scope.spawn(move || write(actor, move |db| issue(db, "live", id)))
+        }).collect();
+        calls.into_iter().filter_map(|j| j.join().unwrap().ok()).collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    let winner = winners.into_iter().next().unwrap();
+    let reply = winner.dispatch.clone();
+    let consumed = write(&f.actor, move |db| consume(db, winner)).unwrap();
+    assert!(write(&f.actor, |db| never_issued(db, "live")).is_err());
+    assert!(write(&f.actor, |db| issue(db, "live", "d3")).is_err());
+    assert_eq!(f.cold("live","owner:desktop").unwrap(), (original, original));
+    let settled = write(&f.actor, move |db| accepted(db, consumed, &reply)).unwrap();
+    assert_eq!(settled.queued, 0);
+    assert_eq!(settled.state_revision, original.state_revision + 1);
+    assert_eq!(f.cold("live","owner:desktop").unwrap(), (original, settled));
+}
+
+#[test]
+fn ordered_members_survive_negative_settlement_replay_and_successor() {
+    let f = Fixture::fresh();
+    let a = f.input("a");
+    let b = f.input("b");
+    let first = write(&f.actor, move |db| admit(db, &a, 1, Some((2,1)))).unwrap();
+    let second = write(&f.actor, move |db| admit(db, &b, first.state_revision, Some((2,1)))).unwrap();
+    let target = f.logical.clone();
+    let all = move |db: &Connection, reverse| {
+        let mut members = [("a".into(),1), ("b".into(),1)];
+        if reverse { members.reverse(); }
+        combine(db, &target, second.state_revision, &members)
+    };
+    let wrong = all.clone();
+    assert!(write(&f.actor, move |db| wrong(db,true)).is_err());
+    let right = all.clone();
+    let claim = write(&f.actor, move |db| right(db,false)).unwrap();
+    assert_eq!(claim.queued, 0);
+    let settled = write(&f.actor, |db| never_issued(db, "all")).unwrap();
+    assert_eq!(settled.queued, 1);
+    assert!(write(&f.actor, |db| never_issued(db, "all")).is_err());
+    let next = f.input("next");
+    let new = write(&f.actor, move |db| admit(db, &next, settled.state_revision, Some((2,1)))).unwrap();
+    assert_eq!(new.queued, 2);
+    assert_eq!(write(&f.actor, move |db| all(db,false)).unwrap(), claim);
+    assert_eq!(f.cold("all","owner:desktop").unwrap(), (claim,new));
+}
+
+#[test]
+fn insufficient_capacity_and_changed_material_do_not_mutate_the_first_receipt() {
+    let f = Fixture::fresh();
+    for space in [None,Some((1,2))] {
+        let cmd = f.input("key");
+        assert!(write(&f.actor, move |db| admit(db, &cmd, 1, space)).is_err());
+    }
+    let c = f.input("key");
+    let original = write(&f.actor, move |db| admit(db, &c, 1, Some((2,1)))).unwrap();
+    let mut different = f.input("key");
+    different.attachments_json = r#"[{"id":"changed"}]"#.into();
+    assert!(write(&f.actor, move |db| admit(db, &different, 1, None)).is_err());
+    let same = f.input("key");
+    assert_eq!(write(&f.actor, move |db| admit(db, &same, 1, None)).unwrap(), original);
+    assert_eq!(f.cold("key","owner:desktop").unwrap(), (original,original));
+}

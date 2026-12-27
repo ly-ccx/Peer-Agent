@@ -815,8 +815,8 @@ impl SessionSupervisor {
                     }
                     WorkerObservation::ProtocolTerminal(reason) => protocol_stop = Some(reason),
                 };
-                let (steer_rx, _steer_guard) =
-                    super::delivery::register_live_steer_channel(workspace, &canonical_run_id);
+                // The legacy sender has no per-command ownership proof. Do
+                // not attach it to the live or deferred engine consumer.
                 let res = observer
                     .observe(launch.run(transport.run_with_steer(
                         &bridge,
@@ -834,7 +834,7 @@ impl SessionSupervisor {
                             freeze: &mut freeze,
                             observe: &mut observe,
                         },
-                        Some(steer_rx),
+                        None,
                     )))
                     .await;
                 drop(stream_tx);

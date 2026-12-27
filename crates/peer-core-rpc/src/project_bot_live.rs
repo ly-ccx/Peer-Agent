@@ -1070,13 +1070,15 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         let hint_active = ctx
             .project_host
             .is_main_chat_turn_active(workspace_id, Some(&target_conv_id));
-        if let Ok(actor) = peer_store::matter::v10::actor_for(host.data_home()) {
+        {
+            let actor = peer_store::matter::v10::actor_for(host.data_home())
+                .map_err(|_| RpcError::internal_error("MATTER_STORE_UNAVAILABLE".to_owned()))?;
             let queued_atts: Vec<_> = attachments
                 .iter()
                 .map(crate::worker_delivery_rpc::hydrated_value_to_queued_meta)
                 .collect();
             let attachments_json =
-                serde_json::to_string(&queued_atts).unwrap_or_else(|_| "[]".to_owned());
+                serde_json::to_string(&queued_atts).map_err(|_| RpcError::invalid_params("INVALID_ATTACHMENTS"))?;
             let (engine_kind, supports_mid_turn_steer) =
                 crate::worker_delivery_rpc::resolve_workspace_engine(
                     &ctx.project_host,
@@ -1084,11 +1086,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                     Some(&target_conv_id),
                 );
             let now_ms = chrono::Utc::now().timestamp_millis();
-            if let Ok(Some(
-                peer_store::matter::v11::EnqueueDeliveryOutcome::QueuedForNextTurn { .. }
-                | peer_store::matter::v11::EnqueueDeliveryOutcome::QueuedTurnBoundary { .. }
-                | peer_store::matter::v11::EnqueueDeliveryOutcome::Deduped { .. },
-            )) = actor.enqueue_main_chat_if_active(
+            let decision = actor.enqueue_main_chat_if_active(
                 peer_store::matter::v11::EnqueueDeliveryCmd {
                     delivery_id: input_id.clone(),
                     scope: workspace_id.to_owned(),
@@ -1113,7 +1111,15 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 },
                 Some(target_conv_id.clone()),
                 hint_active,
-            ) {
+            ).map_err(|_| RpcError::internal_error("DELIVERY_UNCONFIRMED".to_owned()))?;
+            if let Some(outcome) = decision {
+                use peer_store::matter::v11::EnqueueDeliveryOutcome as Admission;
+                match outcome {
+                    Admission::QueuedForNextTurn { .. } | Admission::QueuedTurnBoundary { .. } => {}
+                    Admission::OperationConflict => return Ok(ok_fail("OPERATION_CONFLICT")),
+                    Admission::EffectUnknownRequiresAck => return Ok(ok_fail("EFFECT_UNKNOWN_REQUIRES_ACK")),
+                    _ => return Err(RpcError::internal_error("DELIVERY_UNCONFIRMED".to_owned())),
+                }
                 crate::worker_delivery_rpc::emit_queue_delta(
                     &ctx.project_host,
                     workspace_id,

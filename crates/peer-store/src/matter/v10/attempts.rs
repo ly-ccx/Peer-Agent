@@ -215,6 +215,7 @@ impl MatterKernelV10 {
                 WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND a.retryable=1 AND a.attempt_kind='foreground'
                 AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
             let (l,binding)=candidate;
+            retry_lineage::check(db, parent, true)?;
             if binding.as_deref().is_none_or(|raw| serde_json::from_str(raw).map_or(true, |a| !authorize(&a))) {
                 use peer_protocol::projection::{CauseCode,FailureFacts,FailureStage,FailureSubjectV1};
                 let diagnostic=json!(FailureFacts::new(FailureStage::Selection,CauseCode::BindingInvalid)
@@ -388,6 +389,9 @@ impl MatterKernelV10 {
                     )
                     .optional()?
                     .ok_or(Error::Conflict)?;
+                if matches!(&next, Transition::Running(_)) && parent.is_some() {
+                    retry_lineage::check(db, attempt, false)?;
+                }
                 if let Some(sealed)=db.query_row("SELECT timeline_message_id FROM turn_attempts WHERE attempt_id=?",[attempt],|r|r.get::<_,Option<String>>(0))? {
                     match (&next,&proof) {
                         (Transition::EffectUnknown,None) if state=="running"=>{},
@@ -525,6 +529,7 @@ impl MatterKernelV10 {
         a: &ClaimedTurnAttempt,
     ) -> Result<Option<ClaimedInput>> {
         f.check(&self.db)?;
+        retry_lineage::check(&self.db, &a.attempt_id, false)?;
         let row=self.db.query_row(
           "SELECT i.binding_json,i.generation,t.payload_json,t.payload_digest,a.fingerprint,
             coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=c.logical_conversation_id),0)

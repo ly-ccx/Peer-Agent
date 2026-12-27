@@ -14,9 +14,11 @@ use peer_contract::worker_delivery::{
     QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryOutcomeKind,
     WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
 };
+#[cfg(test)]
 use peer_runtime::harness::worker::WorkerSteerCommand;
 use peer_store::matter::v10::{ActorError, ActorErrorKind, Durability, MatterActor, actor_for};
 use peer_store::matter::v11;
+#[cfg(test)]
 use peer_store::matter::v11::SteerReceipt;
 use peer_store::matter::v11::{
     BackgroundCoordSummary, DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode,
@@ -24,23 +26,33 @@ use peer_store::matter::v11::{
     ExecutionSlotPhase, QueueActionCmd, QueueActionKind, QueueActionOutcome, QueueDrainPolicy,
     SyncHeadCmd, WorkerDeliveryHead, WorkerDeliveryRow,
 };
+#[cfg(test)]
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
+#[cfg(test)]
+use tokio::sync::mpsc;
+#[cfg(test)]
+use tokio::sync::oneshot;
 
 /// Process-local live steer channels for active workers keyed by `(workspace_id, target_id)`.
+#[cfg(test)]
 type SteerRegistry = HashMap<(String, String), mpsc::UnboundedSender<WorkerSteerCommand>>;
 
+#[cfg(test)]
 fn live_steer_registry() -> &'static Mutex<SteerRegistry> {
     static REG: OnceLock<Mutex<SteerRegistry>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
 pub(crate) struct LiveSteerGuard {
     key: (String, String),
     channel: mpsc::WeakUnboundedSender<WorkerSteerCommand>,
 }
 
+#[cfg(test)]
 impl Drop for LiveSteerGuard {
     fn drop(&mut self) {
         // A replacement may already own this key in the same process.
@@ -55,6 +67,7 @@ impl Drop for LiveSteerGuard {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn register_live_steer_channel(
     workspace_id: &str,
     target_id: &str,
@@ -73,6 +86,7 @@ pub(crate) fn register_live_steer_channel(
     (rx, LiveSteerGuard { key, channel })
 }
 
+#[cfg(test)]
 pub(crate) fn try_dispatch_live_steer(
     workspace_id: &str,
     target_id: &str,
@@ -99,58 +113,14 @@ pub(crate) fn try_dispatch_live_steer(
     Some(ack_rx)
 }
 
-fn settle_live_steer(
-    actor: &MatterActor,
-    ticket: WorkerDeliveryRow,
-    turn: Option<String>,
-    receipt: SteerReceipt,
-) {
-    let key = crate::sha256_hex(ticket.delivery_id.as_bytes());
-    let version = ticket.version;
-    if let Err(error) =
-        actor.settle_steer(ticket, turn, receipt, chrono::Utc::now().timestamp_millis())
-    {
-        // A lost reply can follow a commit. Never retry or log the payload.
-        peer_runtime::diagnostics::stderr_line(format_args!(
-            "steer settlement unconfirmed key={key} version={version} receipt={receipt:?} kind={:?}",
-            error.kind
-        ));
-    }
-}
-
-/// The bool describes only this local send. It cannot attest to a committed
-/// settlement or rule out an earlier handoff of the same ticket.
+/// Old public SDK entry. A clonable row cannot prove exclusive issuance,
+/// so this entry neither sends nor settles. False only describes this call.
 pub fn dispatch_steer_ticket(
-    actor: &Arc<MatterActor>,
-    ticket: &WorkerDeliveryRow,
-    turn: Option<String>,
+    _actor: &Arc<MatterActor>,
+    _ticket: &WorkerDeliveryRow,
+    _turn: Option<String>,
 ) -> bool {
-    let work = tokio::runtime::Handle::try_current()
-        .ok()
-        .and_then(|handle| {
-            let rx = try_dispatch_live_steer(
-                &ticket.scope,
-                &ticket.target_id,
-                ticket.delivery_id.clone(),
-                ticket.body_text.clone(),
-            )?;
-            Some((handle, rx))
-        });
-    let Some((handle, rx)) = work else {
-        settle_live_steer(actor, ticket.clone(), turn, SteerReceipt::NotDispatched);
-        return false;
-    };
-    let actor = actor.clone();
-    let ticket = ticket.clone();
-    handle.spawn(async move {
-        let receipt = match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
-            Ok(Ok(Ok(()))) => SteerReceipt::Accepted,
-            Ok(Ok(Err("runtime_steer_turn_ended"))) => SteerReceipt::NotDispatched,
-            _ => SteerReceipt::Unknown,
-        };
-        settle_live_steer(&actor, ticket, turn, receipt);
-    });
-    true
+    false
 }
 
 pub fn map_target_kind(k: WorkerDeliveryTargetKind) -> DeliveryTargetKind {
@@ -309,6 +279,11 @@ fn enqueue_with_count(
         v11::sync_delivery_head(db, head).map_err(delivery_write_error)?;
     }
     let outcome = v11::enqueue_or_resume_delivery(db, cmd).map_err(delivery_write_error)?;
+    // Do not commit a live claim under an envelope that cannot bind the
+    // command to an execution generation. Roll back the plan sync as well.
+    if matches!(&outcome, EnqueueDeliveryOutcome::SteerLiveTicket { .. }) {
+        return Err(delivery_write_error(peer_store::matter::v10::Error::Fenced));
+    }
     let count = match &outcome {
         EnqueueDeliveryOutcome::OperationConflict
         | EnqueueDeliveryOutcome::EffectUnknownRequiresAck
@@ -328,6 +303,12 @@ fn action_with_view(
     cmd: &QueueActionCmd,
 ) -> Result<(QueueActionOutcome, v11::ProjectedSlotSnapshot, u32), ActorError> {
     let action = v11::apply_queue_action(db, cmd).map_err(delivery_write_error)?;
+    if matches!(&action, QueueActionOutcome::Applied { affected: Some(row), .. }
+        if row.delivery_status == v11::DeliveryStatus::Claimed
+            && row.delivery_mode == Some(DeliveryMode::SteeredLive))
+    {
+        return Err(delivery_write_error(peer_store::matter::v10::Error::Fenced));
+    }
     let view = v11::read_projected_slot_snapshot(db, &cmd.scope, cmd.target_kind, &cmd.target_id)
         .map_err(delivery_write_error)?;
     if view.slot.state_revision < 0 {
@@ -461,6 +442,9 @@ impl SessionSupervisor {
         sender_ref: &str,
         forbid_model_ack_unknown: bool,
     ) -> Result<WorkerSendResponse, ProjectError> {
+        if req.operation_id.trim().is_empty() || req.interrupt_current == Some(true) {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
         let trimmed = req.text.trim();
         if trimmed.is_empty() && req.attachments.is_empty() {
             return Err(ProjectError::code("invalid_input"));
@@ -617,21 +601,11 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
 
         match outcome {
-            EnqueueDeliveryOutcome::Deduped { row, head } => Ok(WorkerSendResponse {
-                ok: true,
-                delivery_id: row.delivery_id,
-                target_kind: req.target_kind,
-                target_id: resolved_target_id,
-                outcome: row
-                    .delivery_mode
-                    .map_or(WorkerDeliveryOutcomeKind::Deduped, unmap_delivery_mode),
-                target_epoch: head.current_epoch.max(0) as u64,
-                queue_seq: Some(row.seq.max(0) as u64),
-                turn_id: row.acked_turn_id,
-                deduped: true,
-                queued_count,
-                ..Default::default()
-            }),
+            // The old wire requires an original count, which cannot be
+            // recovered from a mutable row. A replay grants no launch right.
+            EnqueueDeliveryOutcome::Deduped { .. } | EnqueueDeliveryOutcome::SteerLiveTicket { .. } => {
+                Err(ProjectError::code("DELIVERY_UNCONFIRMED"))
+            }
             EnqueueDeliveryOutcome::QueuedForNextTurn { row, head, reason } => {
                 Ok(WorkerSendResponse {
                     ok: true,
@@ -659,48 +633,6 @@ impl SessionSupervisor {
                 queued_count,
                 ..Default::default()
             }),
-            EnqueueDeliveryOutcome::SteerLiveTicket {
-                row,
-                head,
-                expected_turn_id,
-            } => {
-                // Attempt immediate live steer if the worker has an active steer channel;
-                // otherwise leave cleanly rolled back for zero-gap next-turn resume.
-                if dispatch_steer_ticket(&actor,&row,expected_turn_id.clone()) {
-                    Ok(WorkerSendResponse {
-                        ok: true,
-                        delivery_id: row.delivery_id,
-                        target_kind: req.target_kind,
-                        target_id: resolved_target_id,
-                        outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
-                        target_epoch: head.current_epoch.max(0) as u64,
-                        queue_seq: Some(row.seq.max(0) as u64),
-                        turn_id: expected_turn_id,
-                        deduped: false,
-                        queued_count,
-                        ..Default::default()
-                    })
-                } else {
-
-                    let refreshed_count = actor
-                        .list_queued_deliveries(&req.workspace_id, target_kind, &resolved_target_id)
-                        .map(|(_, rows)| rows.len() as u32)
-                        .unwrap_or(queued_count);
-                    Ok(WorkerSendResponse {
-                        ok: true,
-                        delivery_id: row.delivery_id,
-                        target_kind: req.target_kind,
-                        target_id: resolved_target_id,
-                        outcome: WorkerDeliveryOutcomeKind::QueuedForNextTurn,
-                        target_epoch: head.current_epoch.max(0) as u64,
-                        queue_seq: Some(row.seq.max(0) as u64),
-                        reason: Some("steer_channel_unavailable".into()),
-                        deduped: false,
-                        queued_count: refreshed_count,
-                        ..Default::default()
-                    })
-                }
-            }
             EnqueueDeliveryOutcome::ResumedInPlaceClaimed {
                 row,
                 head: _,
@@ -835,10 +767,18 @@ impl SessionSupervisor {
     pub fn execute_worker_queue_action(
         &self,
         req: &QueueActionRequest,
-        sender_ref: &str,
+        _sender_ref: &str,
     ) -> Result<QueueActionResponse, ProjectError> {
-        let actor = actor_for(&self.data_home)
-            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
+        // V1 has no ordered membership or slot/turn precondition. Never
+        // reconstruct either from a later queue, nor fabricate an operation key.
+        if req.operation_id.as_deref().is_none_or(|k| k.trim().is_empty())
+            || req.interrupt_current == Some(true)
+        {
+            return Err(ProjectError::code("UPGRADE_REQUIRED"));
+        }
+        let row_version = || req.expected_version
+            .and_then(|v| i64::try_from(v).ok()).filter(|v| *v > 0)
+            .ok_or_else(|| ProjectError::code("UPGRADE_REQUIRED"));
         let target_kind = map_target_kind(req.target_kind);
         let now_ms = chrono::Utc::now().timestamp_millis();
 
@@ -855,41 +795,29 @@ impl SessionSupervisor {
                     .queue_id
                     .clone()
                     .ok_or_else(|| ProjectError::code("invalid_input"))?,
-                expected_version: req.expected_version.unwrap_or(1) as i64,
+                expected_version: row_version()?,
                 interrupt_current: req.interrupt_current.unwrap_or(false),
             },
-            WorkerQueueActionKind::SendAll => QueueActionKind::SendAll {
-                coalesced_delivery_id: req
-                    .operation_id
-                    .clone()
-                    .unwrap_or_else(|| format!("coalesce-{}", uuid::Uuid::new_v4())),
-                sender_ref: sender_ref.to_owned(),
-                interrupt_current: req.interrupt_current.unwrap_or(false),
-            },
+            WorkerQueueActionKind::SendAll | WorkerQueueActionKind::WithdrawToEdit => {
+                return Err(ProjectError::code("UPGRADE_REQUIRED"));
+            }
             WorkerQueueActionKind::Cancel => QueueActionKind::Cancel {
                 delivery_id: req
                     .queue_id
                     .clone()
                     .ok_or_else(|| ProjectError::code("invalid_input"))?,
-                expected_version: req.expected_version.unwrap_or(1) as i64,
+                expected_version: row_version()?,
             },
             WorkerQueueActionKind::Edit => QueueActionKind::Edit {
                 delivery_id: req
                     .queue_id
                     .clone()
                     .ok_or_else(|| ProjectError::code("invalid_input"))?,
-                expected_version: req.expected_version.unwrap_or(1) as i64,
+                expected_version: row_version()?,
                 new_body_text: req
                     .new_text
                     .clone()
                     .ok_or_else(|| ProjectError::code("invalid_input"))?,
-            },
-            WorkerQueueActionKind::WithdrawToEdit => QueueActionKind::WithdrawToEdit {
-                delivery_id: req
-                    .queue_id
-                    .clone()
-                    .ok_or_else(|| ProjectError::code("invalid_input"))?,
-                expected_version: req.expected_version.unwrap_or(1) as i64,
             },
             WorkerQueueActionKind::ResumeQueue => QueueActionKind::ResumeQueue,
         };
@@ -903,6 +831,8 @@ impl SessionSupervisor {
             now_ms,
             action,
         };
+        let actor = actor_for(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
         let (res, snap_after, remaining_count) = actor
             .write(Durability::Strong, move |db| {
                 Ok((action_with_view(db, &cmd)?, false))
@@ -914,26 +844,13 @@ impl SessionSupervisor {
         match res {
             QueueActionOutcome::Applied {
                 affected,
-                steer_live_ticket,
-                expected_turn_id,
                 restored_text,
                 restored_attachments_json,
                 ..
             } => {
-                let mut delivery_mode = affected
-                    .as_ref()
+                let delivery_mode = affected.as_ref()
                     .and_then(|r| r.delivery_mode)
                     .map(unmap_delivery_mode);
-                if steer_live_ticket
-                    && let Some(aff) = affected.as_ref()
-                    && aff.delivery_mode == Some(DeliveryMode::SteeredLive)
-                {
-                    delivery_mode = if dispatch_steer_ticket(&actor, aff, expected_turn_id) {
-                        None
-                    } else {
-                        Some(WorkerDeliveryOutcomeKind::QueuedForNextTurn)
-                    };
-                }
                 let restored_attachments: Vec<QueuedAttachmentMeta> = restored_attachments_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok())

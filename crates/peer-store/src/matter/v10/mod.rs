@@ -62,6 +62,7 @@ pub use legacy_migrator::{
 mod memory;
 pub use memory::MemoryDelivery;
 mod results;
+mod retry_lineage;
 mod reverify;
 pub use reverify::*;
 mod termination;

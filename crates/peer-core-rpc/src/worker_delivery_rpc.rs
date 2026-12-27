@@ -553,6 +553,9 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
     let req: WorkerSendRequest = serde_json::from_value(params)
         .map_err(|e| RpcError::invalid_params(format!("invalid worker.delivery.send: {e}")))?;
 
+    if req.operation_id.trim().is_empty() || req.interrupt_current == Some(true) {
+        return Err(RpcError::invalid_params("UPGRADE_REQUIRED"));
+    }
     // MainChat shares the exact same single-writer admission gate as
     // `project.bot.submitInput`: when busy OR existing queue > 0 (e.g.
     // PausedAfterStop), atomically enqueue into `worker_deliveries` without
@@ -593,8 +596,8 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
             }
             _ => DeliveryIntent::Followup,
         };
-        let outcome = actor
-            .admit_main_chat_delivery(
+        let (outcome, measure) = actor
+            .admit_main_chat_measured(
                 EnqueueDeliveryCmd {
                     delivery_id: req.operation_id.clone(),
                     scope: req.workspace_id.clone(),
@@ -621,35 +624,12 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
             )
             .map_err(|_| RpcError::internal_error("DELIVERY_STORE_ERROR".to_owned()))?;
         let mut prepare = None;
-        // TrayOrClaimIdle can only create the direct Preparing claim in
-        // an empty tray. A subsequent admission cannot change its receipt.
-        let queued_count = match &outcome {
-            EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. }
-            | EnqueueDeliveryOutcome::OperationConflict
-            | EnqueueDeliveryOutcome::EffectUnknownRequiresAck
-            | EnqueueDeliveryOutcome::SessionSuperseded { .. } => 0,
-            _ => actor
-                .list_queued_deliveries(
-                    &req.workspace_id,
-                    DeliveryTargetKind::MainChat,
-                    &req.target_id,
-                )
-                .map(|(_, rows)| rows.len() as u32)
-                .unwrap_or(0),
-        };
+        let queued_count = || measure.map(|m| m.queued)
+            .ok_or_else(|| RpcError::internal_error("DELIVERY_UNCONFIRMED".to_owned()));
         let resp = match outcome {
-            EnqueueDeliveryOutcome::Deduped { row, head } => WorkerSendResponse {
-                ok: true,
-                delivery_id: row.delivery_id,
-                target_kind: req.target_kind,
-                target_id: req.target_id.clone(),
-                outcome: WorkerDeliveryOutcomeKind::Deduped,
-                target_epoch: head.current_epoch.max(0) as u64,
-                queue_seq: Some(row.seq.max(0) as u64),
-                deduped: true,
-                queued_count,
-                ..Default::default()
-            },
+            EnqueueDeliveryOutcome::Deduped { .. } | EnqueueDeliveryOutcome::SteerLiveTicket { .. } => {
+                return Err(RpcError::internal_error("DELIVERY_UNCONFIRMED".to_owned()));
+            }
             EnqueueDeliveryOutcome::QueuedForNextTurn { row, head, reason } => WorkerSendResponse {
                 ok: true,
                 delivery_id: row.delivery_id,
@@ -659,7 +639,7 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
                 target_epoch: head.current_epoch.max(0) as u64,
                 queue_seq: Some(row.seq.max(0) as u64),
                 reason: Some(reason),
-                queued_count,
+                queued_count: queued_count()?,
                 ..Default::default()
             },
             EnqueueDeliveryOutcome::QueuedTurnBoundary { row, head } => WorkerSendResponse {
@@ -670,7 +650,7 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
                 outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
                 target_epoch: head.current_epoch.max(0) as u64,
                 queue_seq: Some(row.seq.max(0) as u64),
-                queued_count,
+                queued_count: queued_count()?,
                 ..Default::default()
             },
             EnqueueDeliveryOutcome::EffectUnknownRequiresAck => WorkerSendResponse {
@@ -700,27 +680,7 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
                     target_id: req.target_id.clone(),
                     outcome: WorkerDeliveryOutcomeKind::ResumedInPlace,
                     target_epoch: new_epoch.max(0) as u64,
-                    queued_count,
-                    ..Default::default()
-                }
-            }
-            EnqueueDeliveryOutcome::SteerLiveTicket {
-                row,
-                expected_turn_id,
-                ..
-            } => {
-                peer_project_agent::supervisor::delivery::dispatch_steer_ticket(
-                    &actor,
-                    &row,
-                    expected_turn_id,
-                );
-                WorkerSendResponse {
-                    ok: true,
-                    delivery_id: row.delivery_id,
-                    target_kind: req.target_kind,
-                    target_id: req.target_id.clone(),
-                    outcome: WorkerDeliveryOutcomeKind::QueuedTurnBoundary,
-                    queued_count,
+                    queued_count: queued_count()?,
                     ..Default::default()
                 }
             }
