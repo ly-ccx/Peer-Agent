@@ -101,7 +101,8 @@ pub(super) fn composer(
         expanded: true,
         ..Default::default()
     };
-    let worker_editor = WorkerEditor::mount(drafts, k.clone(), initial.clone());
+    let zh = bridge.snapshot().locale.starts_with("zh");
+    let worker_editor = WorkerEditor::mount(drafts, k.clone(), initial.clone(), zh);
     let instance = worker_editor.instance;
     let worker_target = task.map(|(r, _)| Target {
         workspace: ws.clone(),
@@ -112,7 +113,6 @@ pub(super) fn composer(
     let worker_queue_key = task.map(|(r, _)| {
         crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), r.run_id.clone())
     });
-    let zh = bridge.snapshot().locale.starts_with("zh");
     let ime = signal(ImeCompositionGuard::new());
     let editor_guard = EditorGuard::new();
     let editor_key = k.clone();
@@ -765,6 +765,7 @@ pub(super) fn standalone_worker_composer(
             expanded: true,
             ..Default::default()
         },
+        zh,
     );
     let current = computed(move || drafts.with(|all| all.get(&read).cloned().unwrap_or_default()));
     let draft = computed(move || current.with(|d| d.text.clone()));

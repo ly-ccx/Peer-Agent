@@ -14,8 +14,8 @@ pub(super) fn bot_key(bot: &crate::rpc::BotListItem, thread: &str) -> Key {
             .into_iter()
             .find(|id| !id.trim().is_empty() && !id.starts_with("bot:"))
             .map(str::to_owned);
-        if let Ok(mut book) = b.drafts.lock() {
-            return book.bot(ws, crate::state::reads::registration(bot), cid);
+        if let Some(key) = b.layout_key(bot, cid) {
+            return key;
         }
     }
     Key::Bot(ws.clone(), bot.effective_conversation_id())

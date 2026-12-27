@@ -247,6 +247,31 @@ impl Book {
 }
 
 impl RuntimeBridge {
+    // A late layout can look up an existing key, but cannot decide which
+    // logical conversation inherits the provisional editor.
+    pub(crate) fn layout_key(&self, bot: &BotListItem, cid: Option<String>) -> Option<Key> {
+        let ws = &bot.workspace_id;
+        let registration = reads::registration(bot);
+        let s = self.snapshot.lock().ok()?;
+        let mut book = self.drafts.lock().ok()?;
+        // A known layout can be mounted while the reader is connecting.
+        // edit_point and reserve still require a current origin and policy.
+        let mut bots = s.bots.iter().filter(|b| b.workspace_id == *ws);
+        if bots.next().is_some_and(|b| {
+            b.profile.registration_id == bot.profile.registration_id
+                && b.effective_bot_id() == bot.effective_bot_id()
+        }) && bots.next().is_none()
+            && cid == s.main_runtime_conversation_id(ws)
+        {
+            return Some(book.bot(ws, registration, cid));
+        }
+        let bound = book
+            .bots
+            .get(&(ws.clone(), registration.to_owned()))
+            .and_then(Option::as_ref);
+        Some(Book::conversation_key(ws, registration, cid, bound))
+    }
+
     pub(crate) fn submit_editor(&self, point: EditPoint, id: String, draft: Draft) -> bool {
         let workspace_id = point.source.origin.workspace.clone();
         let source = {

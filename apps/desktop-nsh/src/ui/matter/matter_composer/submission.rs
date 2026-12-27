@@ -15,14 +15,17 @@ impl WorkerEditor {
         drafts: Signal<BTreeMap<String, Draft>>,
         key: String,
         initial: Draft,
+        zh: bool,
     ) -> Self {
         let mut instance = 0;
         drafts.update(|map| {
             let row = map.entry(key.clone()).or_insert(initial);
             instance = row.mount();
-            if row.pending && row.mode == Mode::Worker {
+            // No callback from the retired widget may clear this new editor.
+            // Keep its operation id and any originals, but allow a fresh edit.
+            if row.pending {
                 row.pending = false;
-                row.status.clear();
+                row.status = crate::state::send_check::unknown(zh).into();
             }
         });
         Self {

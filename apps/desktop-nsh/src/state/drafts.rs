@@ -52,9 +52,18 @@ impl Book {
         if bound.is_none() {
             bound.clone_from(&cid)
         }
+        Self::conversation_key(ws, registration, cid, bound.as_ref())
+    }
+
+    fn conversation_key(
+        ws: &str,
+        registration: &str,
+        cid: Option<String>,
+        bound: Option<&String>,
+    ) -> Key {
         // Always derive the same key when revisiting the first resolved
         // conversation after another logical thread in the same workspace.
-        let suffix = if *bound == cid {
+        let suffix = if bound == cid.as_ref() {
             String::new()
         } else {
             // Losing a resolved identity cannot expose its draft in an
