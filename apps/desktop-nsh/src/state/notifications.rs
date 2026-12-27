@@ -313,21 +313,19 @@ pub(super) async fn dispatch(
             decode_notification::<WorkspaceBotTeamsChanged>(method, params)?;
         }
         WORKER_QUEUE_DELTA => {
-            let delta = decode_notification::<WorkerQueueDelta>(method, params)?;
+            let covered = params["items"].is_array() && params.get("nextCursor").is_none()
+                && params.get("hasMore").is_none();
+            let mut delta = decode_notification::<WorkerQueueDelta>(method, params)?;
+            if !covered {
+                delta.state_revision = None;
+            }
             let key = super::worker_queue::QueueTargetKey {
                 workspace_id: delta.workspace_id.clone(),
                 target_kind: delta.target_kind,
                 target_id: delta.target_id.clone(),
             };
-            let previous = bridge.worker_queues.get(&key).state_revision;
-            if previous > 0
-                && delta
-                    .state_revision
-                    .is_some_and(|rev| rev > previous.saturating_add(1))
-            {
+            if bridge.current_reader(rpc) && bridge.worker_queues.reduce(delta, false) {
                 bridge.hydrate_worker_queue(key);
-            } else {
-                bridge.worker_queues.apply_delta(delta);
             }
         }
         _ => {}

@@ -1267,11 +1267,11 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     ctx.project_host
         .emit_conversation_changed(workspace_id, matter_id);
     ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
-    Ok(json!({
-        "ok": true,
-        "input": input,
-        "delivery": delivery,
-    }))
+    let mut reply = json!({"ok": true, "input": input, "delivery": delivery});
+    if ctx.receipt_negotiated() {
+        reply["inputId"] = json!(input.input_id);
+    }
+    Ok(reply)
 }
 
 // ---------------------------------------------------------------------------

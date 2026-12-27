@@ -165,11 +165,9 @@ pub(crate) fn build_queue_delta(
     target_kind: WorkerDeliveryTargetKind,
     target_id: &str,
 ) -> Option<QueueDeltaNotification> {
-    let actor = actor_for(data_home).ok()?;
-    let store_kind = map_target_kind(target_kind);
-    let snap = actor
-        .read_projected_slot_snapshot(workspace_id, store_kind, target_id)
-        .ok()?;
+    let snap = peer_store::matter::v10::actor::send_record::read_current_queue(
+        data_home, workspace_id.to_owned(), map_target_kind(target_kind), target_id.to_owned(),
+    ).ok()?;
     let head = snap.head;
     let slot = snap.slot;
     let engine_kind = head

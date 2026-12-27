@@ -21,6 +21,7 @@ pub(crate) struct Book {
     rows: HashMap<Key, Draft>,
     pending: HashMap<String, (Key, Draft, u64)>,
     revisions: HashMap<Key, u64>,
+    accepted: HashMap<Key, (Draft, u64)>,
 }
 impl Book {
     // A provisional editor belongs to one registration. Resolving its first
@@ -56,6 +57,7 @@ impl Book {
         if self.rows.get(&key).cloned().unwrap_or_default() == value {
             return;
         }
+        self.accepted.remove(&key);
         *self.revisions.entry(key.clone()).or_default() += 1;
         if value == Draft::default() {
             self.rows.remove(&key);
@@ -64,6 +66,18 @@ impl Book {
         }
     }
     pub fn begin(&mut self, key: Key, id: &str, value: Draft) -> bool {
+        if self.pending.contains_key(id) {
+            return false;
+        }
+        if matches!(key, Key::Bot(..)) {
+            if self.pending.values().any(|(k,d,_)| k == &key && d == &value) {
+                return false;
+            }
+            self.save(key.clone(), value.clone());
+            let rev = *self.revisions.entry(key.clone()).or_default();
+            self.pending.insert(id.into(), (key, value, rev));
+            return true;
+        }
         if self
             .pending
             .values()
@@ -78,10 +92,25 @@ impl Book {
         self.pending.insert(id.into(), (key, value, *revision));
         true
     }
+    pub(crate) fn take_accepted(&mut self, key: &Key, draft: &Draft) -> bool {
+        if self.accepted.get(key).is_some_and(|(d,r)| d == draft && self.revisions.get(key) == Some(r)) {
+            self.accepted.remove(key);
+            return true;
+        }
+        false
+    }
     pub fn settle(&mut self, id: &str, ok: bool) -> bool {
         let Some((key, draft, revision)) = self.pending.remove(id) else {
             return false;
         };
+        if matches!(key, Key::Bot(..)) {
+            if ok && self.revisions.get(&key) == Some(&revision) && self.rows.get(&key) == Some(&draft) {
+                self.rows.remove(&key);
+                self.accepted.insert(key, (draft, revision));
+                return true;
+            }
+            return false;
+        }
         if ok || self.revisions.get(&key) != Some(&revision) || self.rows.contains_key(&key) {
             return false;
         }
@@ -137,4 +166,30 @@ fn provisional_editor_binds_only_to_first_verified_identity() {
     let next = book.bot("w", "registration", Some("next".into()));
     assert!(book.read(&next).is_none());
     assert_eq!(book.bot("w", "registration", Some("first".into())), key);
+}
+
+#[test]
+fn unanswered_attachment_is_locked_but_independent_edits_survive_late_answers() {
+    let mut b = Book::default();
+    let k = b.bot("w", "registration", Some("L".into()));
+    let a = Draft {
+        text: "A".into(),
+        files: vec![ComposerAttachmentPayload { id: "file".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let mut next = a.clone();
+    next.text = "B".into();
+    assert!(b.begin(k.clone(), "a", a.clone()));
+    assert_eq!(b.read(&k), Some(a.clone()));
+    assert!(!b.begin(k.clone(), "second-key", a.clone()));
+    assert!(b.begin(k.clone(), "b", next.clone()));
+    b.save(k.clone(), a.clone());
+    assert!(!b.settle("a", true));
+    assert!(!b.take_accepted(&k, &a));
+    assert!(!b.settle("b", false));
+    assert_eq!(b.read(&k), Some(a));
+    assert!(b.begin(k.clone(), "c", next.clone()));
+    assert!(b.settle("c", true));
+    assert!(b.take_accepted(&k, &next));
+    assert!(!b.take_accepted(&k, &next));
 }

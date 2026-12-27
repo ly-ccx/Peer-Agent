@@ -75,3 +75,20 @@ export function decodeAdmissionReceipt(raw: string, query: ReceiptQuery): Admiss
     return undefined;
   }
 }
+
+/** The existing matter-specific form of project.bot.submitInput. Never coerce
+ * this to an ordinary main-thread input or drop the expected version. */
+export interface BoundSubmitRequest {
+  readonly workspaceId: string;
+  readonly inputId: string;
+  readonly matterId: string;
+  readonly expectedVersion: number;
+  readonly text: string;
+  readonly surface: 'desktop';
+}
+export function isBoundSubmitRequest(v: unknown): v is BoundSubmitRequest {
+  return record(v) && Object.keys(v).length === 6 && token(v.workspaceId) &&
+    token(v.inputId) && token(v.matterId) && v.surface === 'desktop' &&
+    typeof v.text === 'string' && v.text.trim().length > 0 &&
+    typeof v.expectedVersion === 'number' && Number.isSafeInteger(v.expectedVersion) && v.expectedVersion > 0;
+}

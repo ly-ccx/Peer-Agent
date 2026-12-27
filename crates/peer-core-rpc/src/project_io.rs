@@ -599,6 +599,7 @@ impl ProjectIo {
                 | "project.bot.get"
                 | peer_contract::registry::PROJECT_ACCESS_READ
                 | peer_contract::registry::READ_DELIVERY_RECEIPT
+                | peer_contract::registry::WORKER_QUEUE_LIST
         ) {
             // No file-token coalescing: a later get requires its own WAL view.
             // Keep the lane permit with the work even after a timeout or drop.

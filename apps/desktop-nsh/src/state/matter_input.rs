@@ -57,6 +57,7 @@ impl Draft {
     pub fn edit(&mut self, text: String) {
         if self.text != text {
             self.text = text;
+            self.pending = false;
             self.op.clear();
             self.status.clear();
         }
@@ -93,6 +94,24 @@ impl Draft {
         })
     }
 }
+pub(crate) enum WorkerReply {
+    Unsupported,
+    Unknown,
+    Queued(u32),
+}
+
+impl WorkerReply {
+    pub(crate) fn label(&self, zh: bool) -> String {
+        match self {
+            Self::Unsupported => super::send_check::unsupported(zh).into(),
+            Self::Unknown => super::send_check::unknown(zh).into(),
+            Self::Queued(n) if zh => format!("当时有 {n} 条在排队。"),
+            Self::Queued(1) => "There was 1 message in the queue then.".into(),
+            Self::Queued(n) => format!("There were {n} messages in the queue then."),
+        }
+    }
+}
+
 impl RuntimeBridge {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn worker_direct_submit(
@@ -104,7 +123,7 @@ impl RuntimeBridge {
         operation_id: String,
         text: String,
         expected_epoch: Option<u64>,
-    ) -> Option<WorkerSendResponse> {
+    ) -> WorkerReply {
         let req = WorkerSendRequest {
             workspace_id: ws.clone(),
             target_kind,
@@ -118,43 +137,23 @@ impl RuntimeBridge {
             ack_unknown_risk: None,
             interrupt_current: None,
         };
-        let resp = self.worker_delivery_send_rpc(req).await;
-        if resp.as_ref().is_some_and(|r| r.ok)
-            && let Some(mid) = matter_id
-        {
+        let result = self.worker_delivery_send_rpc(req.clone()).await;
+        let resp: WorkerSendResponse = match result {
+            Ok(r) if r.delivery_id == req.operation_id && r.target_id == req.target_id
+                && r.target_kind == req.target_kind && r.ok && !r.deduped && r.error_code.is_none()
+                && matches!(r.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn
+                    | WorkerDeliveryOutcomeKind::QueuedTurnBoundary) && r.queued_count > 0 => r,
+            Err(peer_core_rpc::LocalCoreError::Protocol { message }) if message == "UPGRADE_REQUIRED" =>
+                return WorkerReply::Unsupported,
+            _ => return WorkerReply::Unknown,
+        };
+        if let Some(mid) = matter_id {
             self.send_worker_command(AppCommand::LoadMatterDetail {
                 workspace_id: ws,
                 matter_id: mid,
             });
         }
-        resp
-    }
-
-    pub(crate) fn format_worker_send_status(resp: &WorkerSendResponse) -> String {
-        if !resp.ok {
-            return match resp.outcome {
-                WorkerDeliveryOutcomeKind::SessionSuperseded => {
-                    "该线程已交棒至后续执行，草稿已保留".into()
-                }
-                WorkerDeliveryOutcomeKind::EffectUnknownRequiresAck => {
-                    "上轮写操作结果未知，请确认风险后再续跑".into()
-                }
-                _ => "提交未确认，草稿已保留".into(),
-            };
-        }
-        match resp.outcome {
-            WorkerDeliveryOutcomeKind::SteeredLive => "已实时注入当前回合".into(),
-            WorkerDeliveryOutcomeKind::QueuedTurnBoundary => "已入队 · 下一工具边界生效".into(),
-            WorkerDeliveryOutcomeKind::QueuedForNextTurn => "已加入排队 · 本轮完成后发送".into(),
-            WorkerDeliveryOutcomeKind::ResumedInPlace => {
-                format!("已原地续聊 · 第 {} 轮", resp.target_epoch.saturating_add(1))
-            }
-            WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff => {
-                format!("已摘要续跑 · 第 {} 轮", resp.target_epoch.saturating_add(1))
-            }
-            WorkerDeliveryOutcomeKind::Deduped => "已确认送达".into(),
-            _ => "已提交".into(),
-        }
+        WorkerReply::Queued(resp.queued_count)
     }
 
     pub(crate) async fn matter_submit(
@@ -176,13 +175,18 @@ impl RuntimeBridge {
             .spawn(async move {
                 match method {
                     "project.bot.submitInput" => {
-                        let req: peer_contract::conversation::SubmitInputRequest =
+                        let req: peer_contract::conversation::BoundSubmitRequest =
                             serde_json::from_value(data).map_err(|e| {
                                 peer_core_rpc::LocalCoreError::Protocol {
                                     message: e.to_string(),
                                 }
                             })?;
-                        rpc.call::<peer_contract::registry::ProjectBotSubmitInput>(&req)
+                        if req.expected_version <= 0 {
+                            return Err(peer_core_rpc::LocalCoreError::Protocol {
+                                message: "MISSING_MATTER_VERSION".into(),
+                            });
+                        }
+                        rpc.call::<peer_contract::conversation::BoundSubmit>(&req)
                             .await
                             .map(|v| serde_json::to_value(v).unwrap_or_default())
                     }
@@ -231,6 +235,11 @@ impl RuntimeBridge {
                     && match d.mode {
                         Mode::Bot => {
                             v["delivery"] == "queued"
+                                && v["code"].is_null()
+                                && v["input"]["surface"] == "desktop"
+                                && v["input"]["runtimeOverride"].is_null()
+                                && v["input"]["logicalConversationId"].as_str().is_some_and(|v| !v.is_empty())
+                                && v["input"]["attemptId"].as_str().is_some_and(|v| !v.is_empty())
                                 && v["input"]["inputId"] == d.op
                                 && v["input"]["matterId"] == mid
                                 && v["input"]["workspaceId"] == ws

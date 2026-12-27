@@ -231,15 +231,44 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let bridge_for_send = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         .unwrap_or_else(crate::state::RuntimeBridge::global);
 
+    if let Some(key) = use_context::<crate::state::drafts::Key>()
+        && let Some(fields) = use_context::<crate::ui::runtime_fields::RuntimeFields>()
+    {
+        let bridge = std::sync::Arc::clone(&bridge_for_send);
+        effect(move || {
+            let _ = fields.live.with(|s| s.draft_epoch);
+            if composing.get() {
+                return;
+            }
+            let sent = crate::state::drafts::Draft {
+                text: draft.get_untracked(),
+                quote: quote.get_untracked(),
+                files: attachments.get_untracked(),
+                ..Default::default()
+            };
+            if bridge.drafts.lock().is_ok_and(|mut book| book.take_accepted(&key, &sent)) {
+                batch(|| {
+                    draft.set(String::new());
+                    quote.set(None);
+                    attachments.set(Vec::new());
+                    attachment_notice.set(None);
+                });
+            }
+        });
+    }
+
     let send_action = {
         let on_send = Rc::clone(&callbacks.on_send);
         let cancel_pred = Rc::clone(&callbacks.on_cancel_prediction);
         let cid = composer_instance_id.clone();
 
         let bridge_send = std::sync::Arc::clone(&bridge_for_send);
-        let ws_send_q = workspace_id.clone();
+
 
         Rc::new(move || {
+            if composing.get_untracked() {
+                return;
+            }
             let qkey = queue_target_key.get_untracked();
             if bridge_send.has_rpc_client()
                 && (qkey.target_id.is_empty() || qkey.target_id.starts_with("bot:"))
@@ -259,91 +288,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             let q = quote.get_untracked();
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
-            // Anti-reordering rule (ADR 176 Domain 1): derive tray enqueue strictly
-            // from the unified `ProjectedTurnState` (`composer_should_enqueue`: active
-            // foreground slot OR non-empty queue such as `PausedAfterStop`), falling
-            // back to `generating || !items.is_empty()` before Core sends `state_revision`.
-            let q_state = bridge_send.worker_queues.get(&qkey);
-            let should_enqueue = if q_state.has_authoritative_projection() {
-                q_state.composer_should_enqueue()
-            } else {
-                generating.get_untracked() || !q_state.items.is_empty()
-            };
-            if should_enqueue {
-                let live_engine_kind = active_runtime
-                    .with_untracked(|rt| {
-                        rt.as_ref().map(|b| {
-                            let k = b.kind.to_ascii_lowercase();
-                            if k.contains("codex") {
-                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
-                            } else if k.contains("claude") {
-                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::ClaudeCode
-                            } else if k.contains("acp") {
-                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::Acp
-                            } else {
-                                peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
-                            }
-                        })
-                    })
-                    .unwrap_or(peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer);
-                let live_supports_steer = matches!(
-                    live_engine_kind,
-                    peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
-                        | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
-                );
-                let op_id = crate::ui::shell::next_op_id("qmsg");
-                let queued_atts: Vec<_> = atts
-                    .iter()
-                    .map(crate::state::worker_queue::payload_to_queued_meta)
-                    .collect();
-                bridge_send.worker_queues.optimistic_enqueue(
-                    &qkey,
-                    op_id.clone(),
-                    text_val.clone(),
-                    queued_atts.clone(),
-                    live_engine_kind,
-                    live_supports_steer,
-                    now_ms() as i64,
-                );
-                batch(|| {
-                    draft.set(String::new());
-                    quote.set(None);
-                    attachments.set(Vec::new());
-                    attachment_notice.set(None);
-                });
-                editor.focus();
-                if bridge_send.has_rpc_client() {
-                    let b = std::sync::Arc::clone(&bridge_send);
-                    let req = peer_contract::worker_delivery::WorkerSendRequest {
-                        workspace_id: ws_send_q.clone(),
-                        target_kind:
-                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat,
-                        target_id: qkey.target_id.clone(),
-                        matter_id: None,
-                        operation_id: op_id,
-                        text: text_val,
-                        intent: Some(
-                            peer_contract::worker_delivery::WorkerDeliveryIntent::Followup,
-                        ),
-                        attachments: queued_atts,
-                        expected_epoch: None,
-                        ack_unknown_risk: None,
-                        interrupt_current: None,
-                    };
-                    let _job = spawn(async move {
-                        let _ = b.worker_delivery_send_rpc(req).await;
-                    });
-                }
-                return;
-            }
-            batch(|| {
-                on_send(text_val, q, atts);
-                // The bridge retains the sent revision until a matching receipt.
-                draft.set(String::new());
-                quote.set(None);
-                attachments.set(Vec::new());
-                attachment_notice.set(None);
-            });
+            // Core decides direct versus queued in its writer. A busy
+            // editor must keep exactly the same quote, files and operation.
+            on_send(text_val, q, atts);
         })
     };
 

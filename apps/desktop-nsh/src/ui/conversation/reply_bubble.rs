@@ -422,6 +422,11 @@ fn user_footer(
         }
     };
 
+    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let scope = use_context::<crate::state::drafts::Key>();
+    let original = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
+    let provisional = msg.delivery_state == DeliveryReceiptState::Sending;
+    let zh = strings.locale.is_zh();
     let copy_text = msg.content.clone();
     let quote_cb = Rc::clone(&callbacks.on_quote);
     let quote_ref = QuoteReference {
@@ -454,7 +459,17 @@ fn user_footer(
             .gap(px(6.0))
             .px(px(4.0))
             .child(
-                text(receipt_text)
+                text(move || {
+                    if provisional && let Some(fields) = fields
+                        && let Some(crate::state::drafts::Key::Bot(ws, _)) = &scope
+                        && let Some(label) = fields.live.with(|s| {
+                            crate::state::send_check::label(s, ws, &original, zh)
+                        })
+                    {
+                        return label;
+                    }
+                    receipt_text
+                })
                     .text_size(px(FONT_SIZE_MICRO))
                     .text_color(
                         if msg.delivery_state == DeliveryReceiptState::NeedsRecovery {

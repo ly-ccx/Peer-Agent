@@ -14,6 +14,13 @@ use peer_contract::{
 use peer_core_rpc::LocalCoreError;
 
 impl PeerRpcClient {
+    pub(crate) async fn read_delivery_receipt(
+        &self,
+        req: &peer_contract::delivery_receipt::ReceiptQuery,
+    ) -> Result<peer_contract::delivery_receipt::AdmissionReceipt, LocalCoreError> {
+        self.call::<peer_contract::registry::ReadDeliveryReceipt>(req).await
+    }
+
     pub async fn worker_delivery_send(
         &self,
         req: &WorkerSendRequest,

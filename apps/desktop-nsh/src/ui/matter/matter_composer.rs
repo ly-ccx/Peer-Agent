@@ -3,7 +3,7 @@ use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
     state::{
         AppCommand, RuntimeBridge,
-        matter_input::{Draft, Mode},
+        matter_input::{Draft, Mode, WorkerReply},
     },
     ui::{
         composer::{ime::ImeCompositionGuard, now_ms},
@@ -99,25 +99,12 @@ pub(super) fn composer(
         expanded: true,
         ..Default::default()
     };
-    let worker_run_meta = task.map(|(r, _)| {
-        let engine = crate::state::matter_input::engine_kind_from_executor(&r.executor_kind);
-        let supports_steer = matches!(
-            engine,
-            peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
-                | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
-        );
-        (
-            r.run_id.clone(),
-            r.session_id.clone(),
-            r.follow_up_epoch,
-            r.is_active() && r.state != "stopping" && !d.is_terminal(),
-            engine,
-            supports_steer,
-        )
-    });
-    let worker_queue_key = worker_run_meta.as_ref().map(|(rid, _, _, _, _, _)| {
+    let worker_run_meta = task.map(|(r, _)| (r.run_id.clone(), r.follow_up_epoch));
+    let worker_queue_key = worker_run_meta.as_ref().map(|(rid, _)| {
         crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), rid.clone())
     });
+    let zh = bridge.snapshot().locale.starts_with("zh");
+    let ime = signal(ImeCompositionGuard::new());
     let receipt_key = k.clone();
     let read = k.clone();
     let draft = computed(move || {
@@ -136,81 +123,46 @@ pub(super) fn composer(
     let w = ws.clone();
     let m = mid.clone();
     let send_worker_meta = worker_run_meta.clone();
-    let send_queue_key = worker_queue_key.clone();
+
     let send = Rc::new(move || {
         let mut current = draft.get_untracked();
-        if current.pending || current.text.trim().is_empty() {
+        if current.pending || current.text.trim().is_empty()
+            || ime.with_untracked(|g| g.is_composing())
+            || (matches!(current.mode, Mode::Worker | Mode::Bot) && !current.op.is_empty())
+        {
             return;
         }
         let s = session.map(|s| s.get_untracked()).unwrap_or_default();
-        if current.mode == Mode::Worker
-            && let Some((run_id, _sid, epoch, is_running, engine, supports_steer)) =
-                send_worker_meta.clone()
-        {
-            let op_id = if current.op.is_empty() {
-                crate::ui::shell::next_op_id("wk-send")
-            } else {
-                current.op.clone()
-            };
-            let text_to_send = current.text.clone();
-            let should_enqueue = send_queue_key
-                .as_ref()
-                .map(|qkey| {
-                    let st = b.worker_queues.get(qkey);
-                    if st.has_authoritative_projection() {
-                        st.composer_should_enqueue()
-                    } else {
-                        is_running || !st.items.is_empty()
+        if current.mode == Mode::Worker {
+            let Some((run_id, epoch)) = send_worker_meta.clone() else { return };
+            let op_id = crate::ui::shell::next_op_id("wk-send");
+            current.op = op_id.clone();
+            current.pending = true;
+            current.status = if zh { "正在提交…" } else { "Submitting…" }.into();
+            change_send(current.clone());
+            let b = b.clone();
+            let w = w.clone();
+            let m = m.clone();
+            let update = change_send.clone();
+            let key = receipt_key.clone();
+            let _job = spawn(async move {
+                let reply = b.worker_direct_submit(
+                    w, peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun,
+                    run_id, Some(m), op_id.clone(), current.text, Some(epoch),
+                ).await;
+                if let Some(mut now) = drafts.try_get().and_then(|mut all| all.remove(&key))
+                    && now.op == op_id && now.mode == Mode::Worker
+                {
+                    now.pending = false;
+                    if matches!(reply, WorkerReply::Queued(_)) && !ime.with_untracked(|g| g.is_composing()) {
+                        now.edit(String::new());
+                    } else if matches!(reply, WorkerReply::Unsupported) {
+                        now.op.clear();
                     }
-                })
-                .unwrap_or(is_running);
-            if should_enqueue && let Some(ref qkey) = send_queue_key {
-                b.worker_queues.optimistic_enqueue(
-                    qkey,
-                    op_id.clone(),
-                    text_to_send.clone(),
-                    Vec::new(),
-                    engine,
-                    supports_steer,
-                    now_ms() as i64,
-                );
-            }
-            let mut cleared = current.clone();
-            cleared.pending = false;
-            cleared.edit(String::new());
-            cleared.status = if should_enqueue {
-                "正在确认排队消息…".into()
-            } else {
-                "正在原地续聊…".into()
-            };
-            change_send(cleared);
-            if b.has_rpc_client() {
-                let b = b.clone();
-                let w = w.clone();
-                let m = m.clone();
-                let update = change_send.clone();
-                let key = receipt_key.clone();
-                let _job = spawn(async move {
-                    let resp = b
-                        .worker_direct_submit(
-                            w,
-                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun,
-                            run_id,
-                            Some(m),
-                            op_id,
-                            text_to_send,
-                            Some(epoch),
-                        )
-                        .await;
-                    if let Some(mut now) = drafts.try_get().and_then(|mut all| all.remove(&key)) {
-                        now.pending = false;
-                        if let Some(r) = resp {
-                            now.status = RuntimeBridge::format_worker_send_status(&r);
-                        }
-                        update(now);
-                    }
-                });
-            }
+                    now.status = reply.label(zh);
+                    update(now);
+                }
+            });
             return;
         }
         if session.is_some() && s.is_null() {
@@ -243,7 +195,7 @@ pub(super) fn composer(
                 && now.op == current.op
             {
                 now.pending = false;
-                if ok {
+                if ok && !ime.with_untracked(|g| g.is_composing()) {
                     now.edit(String::new());
                     now.status = if now.mode == Mode::Bot {
                         "已加入队列"
@@ -252,13 +204,14 @@ pub(super) fn composer(
                     }
                     .into();
                 } else {
-                    now.status = "提交未确认，草稿已保留".into();
+                    now.status = if now.mode == Mode::Bot {
+                        crate::state::send_check::unknown(zh).into()
+                    } else { "提交未确认，草稿已保留".into() };
                 }
                 update(now);
             }
         });
     });
-    let ime = signal(ImeCompositionGuard::new());
     let enter = send.clone();
     let mode_change = change.clone();
     let input_change = change.clone();
@@ -339,7 +292,7 @@ pub(super) fn composer(
                             })
                             .on_change(move |s: &str| {
                                 let mut v = draft.get_untracked();
-                                if !v.pending {
+                                if !v.pending || v.mode == Mode::Bot {
                                     v.edit(s.into());
                                     change(v);
                                 }
@@ -594,7 +547,7 @@ pub(super) fn composer(
                 })
                 .on_change(move |s: &str| {
                     let mut v = draft.get_untracked();
-                    if !v.pending {
+                    if !v.pending || matches!(v.mode, Mode::Bot | Mode::Worker) {
                         v.edit(s.into());
                         input_change(v);
                     }
@@ -759,89 +712,60 @@ pub(super) fn standalone_worker_composer(
     session_id: String,
     follow_up_epoch: u64,
     runtime_id: &str,
-    is_active: bool,
+    _is_active: bool,
 ) -> View {
     let p = theme.get().palette();
     let zh = locale.is_zh();
     let bridge = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     let engine = crate::state::matter_input::engine_kind_from_executor(runtime_id);
-    let supports_steer = matches!(
-        engine,
-        peer_contract::worker_delivery::WorkerDeliveryEngineKind::Peer
-            | peer_contract::worker_delivery::WorkerDeliveryEngineKind::Codex
-    );
     let qkey = crate::state::worker_queue::QueueTargetKey::standalone_worker(
         workspace_id.clone(),
         session_id.clone(),
     );
-    let draft = signal(String::new());
-    let status = signal(String::new());
+    let drafts = use_context::<Drafts>()
+        .unwrap_or_else(|| Drafts(signal(BTreeMap::new()))).0;
+    let key = json!(["standalone",workspace_id,session_id,follow_up_epoch]).to_string();
+    let read = key.clone();
+    let initial = drafts.with_untracked(|all| all.get(&read).cloned().unwrap_or_default());
+    let draft = signal(initial.text);
+    let status = signal(initial.status);
+    let op = signal(initial.op);
     let ime = signal(ImeCompositionGuard::new());
+    effect(move || {
+        let value = Draft { mode: Mode::Worker, text: draft.get(), op: op.get(),
+            status: status.get(), ..Default::default() };
+        drafts.update(|all| { all.insert(key.clone(), value); });
+    });
 
     let send_action = {
         let b = Arc::clone(&bridge);
-        let ws = workspace_id.clone();
-        let sid = session_id.clone();
-        let qkey_send = qkey.clone();
         Rc::new(move || {
-            let text_val = draft.get_untracked();
-            if text_val.trim().is_empty() {
+            let text = draft.get_untracked();
+            if text.trim().is_empty() || !op.get_untracked().is_empty()
+                || ime.with_untracked(|g| g.is_composing()) {
                 return;
             }
-            let op_id = crate::ui::shell::next_op_id("sw-send");
-            let q_state = b.worker_queues.get(&qkey_send);
-            let should_enqueue = if q_state.has_authoritative_projection() {
-                q_state.composer_should_enqueue()
-            } else {
-                is_active || !q_state.items.is_empty()
-            };
-            if should_enqueue {
-                b.worker_queues.optimistic_enqueue(
-                    &qkey_send,
-                    op_id.clone(),
-                    text_val.clone(),
-                    Vec::new(),
-                    engine,
-                    supports_steer,
-                    now_ms() as i64,
-                );
-            }
-            draft.set(String::new());
-            status.set(
-                if should_enqueue {
-                    if zh {
-                        "正在确认排队消息…"
-                    } else {
-                        "Checking queue…"
-                    }
-                } else if zh {
-                    "正在原地续聊…"
-                } else {
-                    "Resuming in place…"
+            let id = crate::ui::shell::next_op_id("sw-send");
+            op.set(id.clone());
+            status.set(if zh { "正在提交…" } else { "Submitting…" }.into());
+            let b = Arc::clone(&b);
+            let ws = workspace_id.clone();
+            let sid = session_id.clone();
+            let _job = spawn(async move {
+                let reply = b.worker_direct_submit(ws,
+                    peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker,
+                    sid, None, id.clone(), text.clone(), Some(follow_up_epoch)).await;
+                if op.try_get().as_ref() != Some(&id) || draft.try_get().as_ref() != Some(&text) {
+                    return;
                 }
-                .into(),
-            );
-            if b.has_rpc_client() {
-                let b_rpc = Arc::clone(&b);
-                let ws_rpc = ws.clone();
-                let sid_rpc = sid.clone();
-                let _job = spawn(async move {
-                    if let Some(resp) = b_rpc
-                        .worker_direct_submit(
-                            ws_rpc,
-                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker,
-                            sid_rpc,
-                            None,
-                            op_id,
-                            text_val,
-                            Some(follow_up_epoch),
-                        )
-                        .await
-                    {
-                        let _ = status.try_set(RuntimeBridge::format_worker_send_status(&resp));
-                    }
-                });
-            }
+                if matches!(reply, WorkerReply::Queued(_)) && !ime.with_untracked(|g| g.is_composing()) {
+                    draft.set(String::new());
+                    op.set(String::new());
+                } else if matches!(reply, WorkerReply::Unsupported) {
+                    op.set(String::new());
+                }
+                status.set(reply.label(zh));
+            });
         })
     };
 
@@ -884,7 +808,13 @@ pub(super) fn standalone_worker_composer(
                 .on_composition_change(move |c: &Composition| {
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
-                .on_change(move |s: &str| draft.set(s.to_owned()))
+                .on_change(move |s: &str| {
+                    if draft.get_untracked() != s {
+                        op.set(String::new());
+                        status.set(String::new());
+                        draft.set(s.to_owned());
+                    }
+                })
                 .on_submit(move |_: &str| {
                     if ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms())) {
                         enter_send();

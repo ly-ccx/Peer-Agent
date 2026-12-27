@@ -2994,8 +2994,7 @@ fn center_paper_card(
                           quote: Option<QuoteReference>,
                           attachments: Vec<ComposerAttachmentPayload>| {
                         let input_id = next_op_id("inp");
-                        if let Ok(mut book) = b_send.drafts.lock()
-                            && !book.begin(
+                        if !b_send.drafts.lock().is_ok_and(|mut book| book.begin(
                                 draft_key.clone(),
                                 &input_id,
                                 crate::state::drafts::Draft {
@@ -3004,8 +3003,7 @@ fn center_paper_card(
                                     quote: quote.clone(),
                                     ..Default::default()
                                 },
-                            )
-                        {
+                            )) {
                             return;
                         }
                         b_send.send_worker_command(AppCommand::SendBotMessage {

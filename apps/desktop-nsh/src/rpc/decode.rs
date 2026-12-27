@@ -25,6 +25,12 @@ pub(super) fn projection(
 pub(super) fn response<E: peer_contract::RpcEndpoint>(
     value: super::Value,
 ) -> Result<E::Response, LocalCoreError> {
+    if E::METHOD == peer_contract::registry::WORKER_QUEUE_LIST
+        && (!value["items"].is_array() || value.get("nextCursor").is_some()
+            || value.get("hasMore").is_some())
+    {
+        return Err(invalid(E::METHOD, "incomplete queue"));
+    }
     serde_json::from_value(value).map_err(|err| {
         // Serde error text may contain a secret value or a dynamic map key.
         let detail = err.to_string();

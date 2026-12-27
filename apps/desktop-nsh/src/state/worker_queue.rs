@@ -75,12 +75,19 @@ pub struct QueueTargetState {
     pub drain_pause_reason: Option<String>,
     pub state_revision: u64,
     pub background: BackgroundCoordSummaryWire,
+    pub needs_refresh: bool,
 }
 
 impl QueueTargetState {
     /// True once Core has published a versioned `ProjectedTurnState` (`state_revision > 0`).
     pub fn has_authoritative_projection(&self) -> bool {
-        self.state_revision > 0
+        self.state_revision > 0 && !self.needs_refresh
+    }
+
+    pub fn queued_count(&self) -> Option<usize> {
+        self.has_authoritative_projection().then(|| {
+            self.items.iter().filter(|item| item.status == "queued").count()
+        })
     }
 
     /// Pure derived predicate: whether the foreground execution slot is actively running.
@@ -107,10 +114,8 @@ impl QueueTargetState {
 
     /// Pure derived predicate: whether the single bottom `正在处理…` slot should show.
     pub fn show_processing_indicator(&self) -> bool {
-        matches!(
-            self.slot_phase,
-            ExecutionSlotPhaseWire::Preparing | ExecutionSlotPhaseWire::StreamingOrTools
-        ) && !self.has_visible_text
+        self.has_authoritative_projection() && (self.slot_phase == ExecutionSlotPhaseWire::Preparing
+            || (self.slot_phase == ExecutionSlotPhaseWire::StreamingOrTools && !self.has_visible_text))
     }
 
     /// Pure derived predicate: whether automatic queue drain is paused after Stop or Failure.
@@ -173,136 +178,116 @@ impl WorkerQueueStore {
             .unwrap_or_default()
     }
 
+    pub(super) fn invalidate(&self, before: &super::RuntimeSnapshot, now: &super::RuntimeSnapshot) {
+        let changed_host = before.edits.source.attachment != now.edits.source.attachment
+            || before.generation != now.generation;
+        if !changed_host && before.bots == now.bots {
+            return;
+        }
+        let Ok(mut map) = self.targets.write() else { return };
+        let count = map.len();
+        map.retain(|key, _| {
+            if changed_host { return false; }
+            let registration = |s: &super::RuntimeSnapshot| s.bots.iter()
+                .find(|b| b.workspace_id == key.workspace_id)
+                .and_then(|b| b.profile.registration_id.clone());
+            let previous = registration(before);
+            previous.is_some() && previous == registration(now)
+        });
+        let changed = count != map.len();
+        drop(map);
+        if changed { self.bump(); }
+    }
+
     pub fn apply_delta(&self, delta: QueueDeltaNotification) {
+        self.reduce(delta, false);
+    }
+
+    /// True on entry into a gap. Only that transition requests a fresh list.
+    pub(super) fn reduce(&self, delta: QueueDeltaNotification, full: bool) -> bool {
         let key = QueueTargetKey {
             workspace_id: delta.workspace_id,
             target_kind: delta.target_kind,
             target_id: delta.target_id,
         };
-        let mut applied = false;
-        if let Ok(mut map) = self.targets.write() {
-            let entry = map.entry(key).or_default();
-            let incoming_state_rev = delta.state_revision.unwrap_or(0);
-            if entry.state_revision > 0 && incoming_state_rev <= entry.state_revision {
-                return;
-            }
-            if incoming_state_rev == 0
-                && entry.state_revision == 0
-                && entry.revision > 0
-                && delta.revision < entry.revision
-            {
-                return;
-            }
-            entry.engine_kind = delta.engine_kind;
-            entry.supports_mid_turn_steer = delta.supports_mid_turn_steer;
-            entry.can_steer_live = delta.can_steer_live;
-            entry.head_state = delta.head_state;
-            entry.current_epoch = delta.current_epoch;
-            entry.revision = delta.revision;
-            entry.items = delta.items;
-            if let Some(phase) = delta.slot_phase {
-                entry.slot_phase = phase;
-                entry.active_turn_id = delta.active_turn_id;
-            } else if incoming_state_rev > 0 {
-                entry.active_turn_id = delta.active_turn_id;
-            }
-            if let Some(has_text) = delta.has_visible_text {
-                entry.has_visible_text = has_text;
-            }
-            if let Some(policy) = delta.drain_policy {
-                entry.drain_policy = policy;
-                entry.drain_pause_reason = delta.drain_pause_reason;
-            } else if incoming_state_rev > 0 {
-                entry.drain_pause_reason = delta.drain_pause_reason;
-            }
-            if incoming_state_rev > 0 {
-                entry.state_revision = incoming_state_rev;
-            }
-            if let Some(bg) = delta.background {
-                entry.background = bg;
-            }
-            applied = true;
+        let Ok(mut map) = self.targets.write() else { return false };
+        let current = map.entry(key.clone()).or_default();
+        let revision = delta.state_revision.unwrap_or_default();
+        if revision != 0 && revision < current.state_revision {
+            return false;
         }
-        if applied {
-            self.bump();
+        let mut seen = std::collections::HashSet::new();
+        let complete = revision > 0 && revision <= i64::MAX as u64
+            && delta.slot_phase.is_some() && delta.has_visible_text.is_some()
+            && delta.drain_policy.is_some() && delta.background.is_some()
+            && delta.items.iter().all(|row| row.target_kind == key.target_kind
+                && row.target_id == key.target_id && !row.queue_id.is_empty()
+                && seen.insert(row.queue_id.as_str()) && row.version > 0
+                && matches!(row.status.as_str(), "queued" | "claimed"));
+        let mut next = QueueTargetState {
+            engine_kind: delta.engine_kind,
+            supports_mid_turn_steer: delta.supports_mid_turn_steer,
+            can_steer_live: delta.can_steer_live,
+            head_state: delta.head_state,
+            current_epoch: delta.current_epoch,
+            // Transport order isn't a business revision.
+            revision: current.revision,
+            items: delta.items,
+            slot_phase: delta.slot_phase.unwrap_or_default(),
+            active_turn_id: delta.active_turn_id,
+            has_visible_text: delta.has_visible_text.unwrap_or_default(),
+            drain_policy: delta.drain_policy.unwrap_or_default(),
+            drain_pause_reason: delta.drain_pause_reason,
+            state_revision: revision,
+            background: delta.background.unwrap_or_default(),
+            needs_refresh: false,
+        };
+        let gap = !full && (current.needs_refresh || (current.state_revision > 0
+            && revision > current.state_revision.saturating_add(1)));
+        let mut previous = current.clone();
+        previous.needs_refresh = false;
+        let conflict = revision == current.state_revision && previous != next;
+        let refresh = !complete || gap || conflict;
+        if refresh {
+            if current.needs_refresh {
+                return false;
+            }
+            current.needs_refresh = true;
+        } else {
+            if next == *current {
+                return false;
+            }
+            next.revision = if full { current.revision } else { delta.revision };
+            *current = next;
         }
+        drop(map);
+        self.bump();
+        refresh
     }
 
     pub fn apply_list_response(&self, resp: QueueListResponse) {
         if !resp.ok {
             return;
         }
-        let key = QueueTargetKey {
+        self.reduce(QueueDeltaNotification {
             workspace_id: resp.workspace_id,
             target_kind: resp.target_kind,
             target_id: resp.target_id,
-        };
-        let mut applied = false;
-        if let Ok(mut map) = self.targets.write() {
-            let entry = map.entry(key).or_default();
-            let incoming_state_rev = resp.state_revision.unwrap_or(0);
-            if entry.state_revision > 0 && incoming_state_rev <= entry.state_revision {
-                return;
-            }
-            entry.engine_kind = resp.engine_kind;
-            entry.supports_mid_turn_steer = resp.supports_mid_turn_steer;
-            entry.can_steer_live = resp.can_steer_live;
-            entry.head_state = resp.head_state;
-            entry.current_epoch = resp.current_epoch;
-            entry.items = resp.items;
-            if let Some(phase) = resp.slot_phase {
-                entry.slot_phase = phase;
-                entry.active_turn_id = resp.active_turn_id;
-            } else if incoming_state_rev > 0 {
-                entry.active_turn_id = resp.active_turn_id;
-            }
-            if let Some(has_text) = resp.has_visible_text {
-                entry.has_visible_text = has_text;
-            }
-            if let Some(policy) = resp.drain_policy {
-                entry.drain_policy = policy;
-                entry.drain_pause_reason = resp.drain_pause_reason;
-            } else if incoming_state_rev > 0 {
-                entry.drain_pause_reason = resp.drain_pause_reason;
-            }
-            if incoming_state_rev > 0 {
-                entry.state_revision = incoming_state_rev;
-            }
-            if let Some(bg) = resp.background {
-                entry.background = bg;
-            }
-            applied = true;
-        }
-        if applied {
-            self.bump();
-        }
-    }
-
-    pub fn apply_action_response(&self, key: &QueueTargetKey, resp: &QueueActionResponse) {
-        let mut applied = false;
-        if let Ok(mut map) = self.targets.write() {
-            let entry = map.entry(key.clone()).or_default();
-            let incoming_state_rev = resp.state_revision.unwrap_or(0);
-            if entry.state_revision > 0 && incoming_state_rev <= entry.state_revision {
-                return;
-            }
-            if !resp.items.is_empty() || resp.remaining_count == 0 {
-                entry.items = resp.items.clone();
-            }
-            if let Some(policy) = resp.drain_policy {
-                entry.drain_policy = policy;
-                if policy == QueueDrainPolicyWire::Auto {
-                    entry.drain_pause_reason = None;
-                }
-            }
-            if incoming_state_rev > 0 {
-                entry.state_revision = incoming_state_rev;
-            }
-            applied = true;
-        }
-        if applied {
-            self.bump();
-        }
+            engine_kind: resp.engine_kind,
+            supports_mid_turn_steer: resp.supports_mid_turn_steer,
+            can_steer_live: resp.can_steer_live,
+            head_state: resp.head_state,
+            current_epoch: resp.current_epoch,
+            revision: 0,
+            items: resp.items,
+            slot_phase: resp.slot_phase,
+            active_turn_id: resp.active_turn_id,
+            has_visible_text: resp.has_visible_text,
+            drain_policy: resp.drain_policy,
+            drain_pause_reason: resp.drain_pause_reason,
+            state_revision: resp.state_revision,
+            background: resp.background,
+        }, true);
     }
 
     /// Frame-0 optimistic insert while `worker.delivery.send` is in flight.
@@ -523,14 +508,14 @@ impl crate::state::RuntimeBridge {
     pub(crate) async fn worker_delivery_send_rpc(
         &self,
         req: WorkerSendRequest,
-    ) -> Option<WorkerSendResponse> {
-        let (rpc, worker) = self.read_client.get()?;
+    ) -> Result<WorkerSendResponse, peer_core_rpc::LocalCoreError> {
+        let disconnected = || peer_core_rpc::LocalCoreError::Disconnected {
+            reason: "Worker connection unavailable".into(),
+        };
+        let (rpc, worker) = self.read_client.get().ok_or_else(disconnected)?;
         let rpc = rpc.clone();
-        worker
-            .spawn(async move { rpc.worker_delivery_send(&req).await.ok() })
-            .await
-            .ok()
-            .flatten()
+        worker.spawn(async move { rpc.worker_delivery_send(&req).await })
+            .await.map_err(|_| disconnected())?
     }
 
     pub(crate) async fn worker_queue_action_rpc(
@@ -565,9 +550,22 @@ impl crate::state::RuntimeBridge {
             target_kind: key.target_kind,
             target_id: key.target_id,
         };
+        let bridge = self.clone_handle();
+        let before = bridge.snapshot();
+        let source = (before.generation, before.edits.source.attachment);
+        let registration = before.bots.iter().find(|b| b.workspace_id == req.workspace_id)
+            .and_then(|b| b.profile.registration_id.clone());
         let _job = worker.spawn(async move {
             if let Ok(resp) = rpc.worker_queue_list(&req).await {
-                store.apply_list_response(resp);
+                let now = bridge.snapshot();
+                if bridge.current_reader(&rpc) && now.connected && source == (now.generation, now.edits.source.attachment)
+                    && registration.is_some() && now.bots.iter().find(|b| b.workspace_id == req.workspace_id)
+                        .and_then(|b| b.profile.registration_id.as_ref()) == registration.as_ref()
+                    && resp.target_id == req.target_id && resp.workspace_id == req.workspace_id
+                    && resp.target_kind == req.target_kind
+                {
+                    store.apply_list_response(resp);
+                }
             }
         });
     }
@@ -581,7 +579,10 @@ impl crate::state::RuntimeBridge {
         interrupt_current: Option<bool>,
         on_done: impl FnOnce(Option<QueueActionResponse>) + 'static,
     ) {
-        let store = Arc::clone(&self.worker_queues);
+        if !self.worker_queues.get(&key).has_authoritative_projection() {
+            on_done(None);
+            return;
+        }
         let req = QueueActionRequest {
             workspace_id: key.workspace_id.clone(),
             target_kind: key.target_kind,
@@ -596,12 +597,10 @@ impl crate::state::RuntimeBridge {
         let bridge = self.clone_handle();
         let _job = nsh_core::prelude::spawn(async move {
             let resp = bridge.worker_queue_action_rpc(req).await;
-            if let Some(ref r) = resp
-                && r.state_revision.unwrap_or_default() == 0
-            {
-                store.apply_action_response(&key, r);
+            // An action response lacks complete target coverage.
+            if resp.is_some() {
+                bridge.hydrate_worker_queue(key);
             }
-            bridge.hydrate_worker_queue(key);
             on_done(resp);
         });
     }

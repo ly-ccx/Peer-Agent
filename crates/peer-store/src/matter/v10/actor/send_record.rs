@@ -75,14 +75,14 @@ pub fn read_desktop_admission(
     RoPool::route(home)?.run(deadline, move |k| {
         k.read_versioned(|k| {
             let db = &k.db;
-            let full = v11::check_schema_and_v11_completeness(db)?;
+            let full = v11::delivery::check_schema_and_v11_completeness(db)?;
             if !db.prepare("SELECT 1 FROM logical_conversations
                 WHERE workspace_id=? AND bot_id=? AND logical_conversation_id=?")?
                 .exists(params![workspace,registration,logical])?
             {
                 return Ok(None);
             }
-            let Some(attempt_id) = v11::desktop_admission_in_tx(db, &registration, &logical, &input)?
+            let Some(attempt_id) = v11::delivery::desktop_admission_in_tx(db, &registration, &logical, &input)?
             else {
                 return Ok(None);
             };
@@ -103,3 +103,22 @@ pub fn read_desktop_admission(
 
 #[cfg(test)]
 mod isolated;
+
+/// Current projection only. A cold lookup must not start a writer or open
+/// a migration path. Both projection and version come from the same WAL view.
+pub fn read_current_queue(
+    home: &Path,
+    workspace: String,
+    kind: DeliveryTargetKind,
+    target: String,
+) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
+    let until = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
+    RoPool::route(home)?.run(until, move |k| {
+        k.read_versioned(|k| {
+            if !v11::delivery::check_schema_and_v11_completeness(&k.db)? {
+                return Err(Error::Conflict);
+            }
+            v11::read_projected_slot_snapshot(&k.db, &workspace, kind, &target)
+        }).map_err(ActorError::from_kernel)
+    })
+}

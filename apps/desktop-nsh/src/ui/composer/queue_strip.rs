@@ -90,7 +90,7 @@ pub fn queue_strip_slot(
             }
             let p = theme.get().palette();
             let zh = strings.locale.is_zh();
-            let count = st.items.len();
+            let count = st.queued_count();
             let is_collapsed = collapsed.get();
             let is_paused = st.is_paused();
             let header_title = if zh {
@@ -121,7 +121,17 @@ pub fn queue_strip_slot(
                     }
                 }
             };
-            let count_text = count.to_string();
+            let count_text = match (count, zh) {
+                (Some(n), true) => format!("现在 {n} 条"),
+                (Some(n), false) => format!("{n} now"),
+                (None, true) => "数量待核对".into(),
+                (None, false) => "Count unknown".into(),
+            };
+            let header_subtitle = if st.needs_refresh {
+                if zh { "正在等待完整队列" } else { "Waiting for the full queue" }
+            } else if bridge.has_rpc_client() {
+                if zh { "当前版本仅支持查看" } else { "View only in this version" }
+            } else { header_subtitle };
 
             let toggle_btn = peer_pressable(
                 theme,
@@ -208,7 +218,7 @@ pub fn queue_strip_slot(
                         .text_size(px(12.))
                         .text_color(p.graphite_mute),
                 );
-            } else if is_paused {
+            } else if is_paused && !st.needs_refresh && !bridge.has_rpc_client() {
                 let key_resume = target_key.clone();
                 let b_resume = Arc::clone(&bridge);
                 let bus_resume = notice_bus;
@@ -347,6 +357,11 @@ fn queued_message_row(
                 .text_color(p.graphite_mute),
         );
     }
+    // The available wire cannot identify a frozen batch or a durable
+    // withdraw hand-off. Keep the original row without exposing those actions.
+    if bridge.has_rpc_client() || item.status != "queued" {
+        return view().w_full().flex_row().items_center().child(left);
+    }
     let can_live = item.can_steer_live
         && matches!(
             item.engine_kind,
@@ -374,9 +389,7 @@ fn queued_message_row(
         peer_pressable(theme, label, move || {
             // Only Core can steer. Calling the ordinary send callback here
             // would dispatch the same user intent a second time.
-            if !can_live {
-                interrupt_confirm_id.set(Some(qid.clone()));
-            }
+            let promoted = qid.clone();
             let bus = notice_bus;
             b.dispatch_queue_action(
                 key.clone(),
@@ -394,7 +407,10 @@ fn queued_message_row(
                             } else {
                                 "This message just started running"
                             });
-                        } else if r.ok && !can_live {
+                        } else if r.ok && !can_live && r.status == "applied"
+                            && r.state_revision.is_some_and(|rev| rev > 0)
+                        {
+                            interrupt_confirm_id.set(Some(promoted));
                             bus.warning(
                                 if zh {
                                     "当前引擎不支持打断在途工具，已置顶本轮结束后优先发送"

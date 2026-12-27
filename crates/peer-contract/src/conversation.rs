@@ -486,3 +486,45 @@ pub struct ReadInlineCanvasResponse {
 fn default_true() -> bool {
     true
 }
+
+/// Existing bound form of project.bot.submitInput. Do not round-trip this
+/// through SubmitInputRequest, which only represents the main thread.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoundSubmitRequest {
+    pub workspace_id: String,
+    pub input_id: String,
+    pub matter_id: String,
+    pub expected_version: i64,
+    pub text: String,
+    pub surface: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoundSubmitRecord {
+    pub workspace_id: String,
+    pub input_id: String,
+    pub matter_id: String,
+    pub logical_conversation_id: String,
+    pub attempt_id: String,
+    pub text: String,
+    pub surface: String,
+    pub runtime_override: Option<RuntimeBinding>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoundSubmitReply {
+    pub ok: bool,
+    pub delivery: Option<String>,
+    pub input: Option<BoundSubmitRecord>,
+    pub code: Option<String>,
+}
+
+pub struct BoundSubmit;
+impl crate::RpcEndpoint for BoundSubmit {
+    const METHOD: &'static str = crate::registry::PROJECT_BOT_SUBMIT_INPUT;
+    type Request = BoundSubmitRequest;
+    type Response = BoundSubmitReply;
+}

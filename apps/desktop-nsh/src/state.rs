@@ -87,6 +87,7 @@ pub use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;
+pub(crate) mod send_check;
 pub use history::History;
 mod first_paint;
 pub(crate) mod onboarding_gate;
@@ -246,6 +247,7 @@ pub struct GroupThreadState {
 pub struct RuntimeSnapshot {
     pub revision: u64,
     pub draft_epoch: u64,
+    pub(crate) send_checks: HashMap<String, send_check::Check>,
     pub connection_label: String,
     pub connected: bool,
     pub reconnecting: bool,
@@ -451,6 +453,7 @@ impl Default for RuntimeSnapshot {
             runtime_directory: RuntimeDirectoryState::default(),
             revision: 0,
             draft_epoch: 0,
+            send_checks: HashMap::new(),
             install_log: Default::default(),
             installation: None,
             probing_instance: None,
@@ -1149,6 +1152,7 @@ impl RuntimeBridge {
             let before = guard.clone();
             f(&mut guard);
             reads::changed(&before, &mut guard);
+            self.worker_queues.invalidate(&before, &guard);
             subagent_roster::reconcile(&mut guard, &before);
             // Hydration and unrelated preference saves can finish after a selection.
             if let Some((_, choice)) = guard.pending_locale.clone() {
@@ -1656,6 +1660,7 @@ impl RuntimeBridge {
         }
         if let AppCommand::RetryInput(workspace_id, id) = &cmd {
             let local_retry = self.snapshot.lock().ok().and_then(|s| {
+                if s.send_checks.contains_key(id) { return None; }
                 let conv = s.conversations.get(workspace_id)?;
                 let msg = conv.messages.iter().find(|m| {
                     m.role == ConversationRole::User
@@ -1778,6 +1783,9 @@ impl RuntimeBridge {
                             attachments,
                         );
                     } else {
+                        if let Ok(mut book) = self.drafts.lock() {
+                            book.settle(input_id, false);
+                        }
                         s.command_error = Some(
                             if s.locale.starts_with("zh") {
                                 "发送失败，连接已断开"
@@ -2179,22 +2187,26 @@ impl RuntimeBridge {
                                                 answer_to: None,
                                             };
                                             let deadline = std::time::Duration::from_secs(25);
-                                            let mut response = tokio::time::timeout(deadline, rpc_c.submit_input(&req))
+                                            let response = tokio::time::timeout(deadline, rpc_c.submit_input(&req))
                                                 .await
                                                 .unwrap_or_else(|_| Err(peer_core_rpc::LocalCoreError::Timeout {
                                                     method: "project.bot.submitInput".into(),
                                                     timeout: deadline,
                                                 }));
-                                            // Auto-reconnect and issue one idempotent retry if the local transport
-                                            // dropped transiently (Core deduplicates by `input_id`).
-                                            if matches!(response, Err(peer_core_rpc::LocalCoreError::Disconnected { .. })) {
-                                                let _ = rpc_c.probe_now().await;
-                                                response = tokio::time::timeout(deadline, rpc_c.submit_input(&req))
-                                                    .await
-                                                    .unwrap_or_else(|_| Err(peer_core_rpc::LocalCoreError::Timeout {
-                                                        method: "project.bot.submitInput".into(),
-                                                        timeout: deadline,
-                                                    }));
+                                            // A lost answer is not evidence that the writer rolled back.
+                                            let ambiguous = match &response {
+                                                Err(_) => true,
+                                                Ok(r) if r.ok => r.input_id.as_deref() != Some(input_id.as_str())
+                                                    || r.code.is_some() || !bridge_c.current_reader(&rpc_c)
+                                                    || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id),
+                                                Ok(r) => !matches!(r.code.as_deref(), Some(
+                                                    "INVALID_INPUT" | "INVALID_INPUT_ID" | "INPUT_TOO_LARGE"
+                                                    | "EMPTY_INPUT" | "RUNTIME_ATTACHMENT_UNSUPPORTED" | "UPGRADE_REQUIRED"
+                                                )),
+                                            };
+                                            if ambiguous {
+                                                send_check::unanswered(&rpc_c, &bridge_c, &snap_now, &workspace_id, &input_id).await;
+                                                return;
                                             }
                                             bridge_c.settle_draft(&input_id, response.as_ref().is_ok_and(|v| v.ok));
                                             match response {
@@ -3225,7 +3237,10 @@ impl RuntimeBridge {
                                         let bridge_c = Arc::clone(&bridge);
                                         tokio::spawn(async move {
                                             match rpc_c.bootstrap().await {
-                                                Ok(snap)=>resync_open_conversations(&rpc_c,&bridge_c,snap).await,
+                                                Ok(snap)=>{
+                                                        resync_open_conversations(&rpc_c,&bridge_c,snap).await;
+                                                        send_check::reconcile(&rpc_c, &bridge_c).await;
+                                                    },
                                                 Err(err)=>bridge_c.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
                                             }
                                         });
@@ -3251,7 +3266,10 @@ impl RuntimeBridge {
                                             let bridge_c = Arc::clone(&bridge);
                                             tokio::spawn(async move {
                                                 match rpc_c.bootstrap().await {
-                                                    Ok(snap)=>resync_open_conversations(&rpc_c,&bridge_c,snap).await,
+                                                    Ok(snap)=>{
+                                                        resync_open_conversations(&rpc_c,&bridge_c,snap).await;
+                                                        send_check::reconcile(&rpc_c, &bridge_c).await;
+                                                    },
                                                     Err(err)=>bridge_c.update_snapshot(|s|s.command_error=Some(startup::reason(&err,s.locale.starts_with("zh")).into()))
                                                 }
                                             });

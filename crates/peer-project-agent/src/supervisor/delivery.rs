@@ -728,11 +728,9 @@ impl SessionSupervisor {
         &self,
         req: &QueueListRequest,
     ) -> Result<QueueListResponse, ProjectError> {
-        let actor = actor_for(&self.data_home)
-            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
-        let target_kind = map_target_kind(req.target_kind);
-        let snap = actor
-            .read_projected_slot_snapshot(&req.workspace_id, target_kind, &req.target_id)
+        let snap = peer_store::matter::v10::actor::send_record::read_current_queue(
+            &self.data_home, req.workspace_id.clone(), map_target_kind(req.target_kind), req.target_id.clone(),
+        )
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
         let (can_steer_live, items) = projected_steer_items(&snap);
         let head = snap.head;
