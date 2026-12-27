@@ -13,6 +13,7 @@ use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
     ui::{
         airspace::OverlayAirspaceCoordinator,
+        composer::aligned_with_dock,
         controls::{icon_button, secondary_button, status_dot},
         i18n::{Locale, UiStrings},
         icons::{executor_brand_icon, peer_icon},
@@ -69,8 +70,8 @@ pub fn task_workspace_card(
     use std::sync::Arc;
     let b = use_context::<Arc<RuntimeBridge>>().unwrap_or_else(RuntimeBridge::global);
     let bot = callbacks.bot_name;
-    let panel = crate::ui::columns::current();
-    let width = panel.window.get() - panel.left();
+    // The mounted workspace already excludes any open shell columns and splitters.
+    let width = signal(0_f32);
     let narrow = super::fixture::suite("narrow-task-workspace");
     let session = signal(serde_json::Value::Null);
     let key = run.review_key(&detail.workspace_id);
@@ -121,9 +122,11 @@ pub fn task_workspace_card(
     }
     let island = |right| crate::ui::surface_effects::header_island(theme.get(), right);
     let mut header = view()
+        .test_id("worker-header")
+        .w_full()
+        .min_w_0()
         .h(px(56.))
         .flex_shrink_0()
-        .px(px(16.))
         .flex_row()
         .items_center()
         .gap(px(5.))
@@ -184,44 +187,48 @@ pub fn task_workspace_card(
     let run_shared_key: std::sync::Arc<str> = format!("run-capsule-{}", run.run_id).into();
     let capsule_transition =
         nsh_core::LayoutTransition::new(nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0), 240.0);
-    let mut tools = island(true).shared_scope(Some(matter_scope)).child(
-        view()
-            .test_id("task-workspace-run-capsule")
-            .shared_bounds(Some(run_shared_key))
-            .shared_transition(Some(capsule_transition))
-            .flex_row()
-            .items_center()
-            .gap(px(6.))
-            .rounded(px(crate::ui::theme::RADIUS_SHEET))
-            .border_curve(crate::ui::theme::CURVE)
-            .px(px(10.))
-            .py(px(5.))
-            .bg(p.control_hover)
-            .child(dynamic(move || {
-                let (tone, _) = live_capsule.get();
-                status_dot(tone, 6., None, theme.get().palette())
-            }))
-            .child(executor_brand_icon(
-                &run.executor_kind,
-                run.manifest_id.as_deref(),
-                15.,
-                dark,
-            ))
-            .child(
-                view()
-                    .min_w_0()
-                    .max_w(px((width * 0.3).clamp(90., 300.)))
-                    .child(super::worker_transcript::identity_view(theme, identity)),
-            )
-            .child(
-                view().flex_shrink_0().child(
-                    text(move || live_capsule.get().1)
-                        .truncate()
-                        .text_size(px(12.5))
-                        .text_color(p.graphite_base),
+    let mut tools = island(true)
+        .max_w(percentage(0.65))
+        .shared_scope(Some(matter_scope))
+        .child(
+            view()
+                .min_w_0()
+                .test_id("task-workspace-run-capsule")
+                .shared_bounds(Some(run_shared_key))
+                .shared_transition(Some(capsule_transition))
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(crate::ui::theme::RADIUS_SHEET))
+                .border_curve(crate::ui::theme::CURVE)
+                .px(px(10.))
+                .py(px(5.))
+                .bg(p.control_hover)
+                .child(dynamic(move || {
+                    let (tone, _) = live_capsule.get();
+                    status_dot(tone, 6., None, theme.get().palette())
+                }))
+                .child(executor_brand_icon(
+                    &run.executor_kind,
+                    run.manifest_id.as_deref(),
+                    15.,
+                    dark,
+                ))
+                .child(
+                    view()
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .child(super::worker_transcript::identity_view(theme, identity)),
+                )
+                .child(
+                    view().flex_shrink_0().child(
+                        text(move || live_capsule.get().1)
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(p.graphite_base),
+                    ),
                 ),
-            ),
-    );
+        );
     tools = tools
         .child(icon_button(
             theme,
@@ -267,7 +274,6 @@ pub fn task_workspace_card(
             .flex_row()
             .items_center()
             .gap(px(6.))
-            .px(px(18.))
             .py(px(7.))
             .border_b(px(0.5))
             .border_color(p.hairline)
@@ -347,13 +353,14 @@ pub fn task_workspace_card(
             .child(executor_brand_icon(&w.runtime_id, None, 11.5, dark));
             bar = bar.child(chip);
         }
-        stage = stage.child(
+        stage = stage.child(aligned_with_dock(
             scroll()
                 .horizontal()
+                .w_full()
                 .flex_shrink_0()
                 .child(bar)
                 .test_id("ws-sibling-switcher"),
-        );
+        ));
     }
     if let Some(path) = run
         .worktree_path
@@ -373,7 +380,7 @@ pub fn task_workspace_card(
             .unwrap_or("隔离工作区");
         let subbar_label = format_worktree_subbar(workspace_fallback_path, base_raw, branch);
         let expanded = signal(false);
-        stage = stage.child(
+        stage = stage.child(aligned_with_dock(
             crate::ui::controls::peer_pressable(theme, "工作树详情", move || {
                 expanded.update(|x| *x = !*x)
             })
@@ -410,7 +417,7 @@ pub fn task_workspace_card(
                     view()
                 }
             })),
-        );
+        ));
     }
     let ws = detail.workspace_id.clone();
     let mid = detail.matter_id.clone();
@@ -418,11 +425,13 @@ pub fn task_workspace_card(
     let epoch = run.follow_up_epoch;
     let plan_open = signal(false);
     stage = stage
-        .child(crate::ui::conversation::approvals::pending(
-            theme,
-            strings,
-            ws.clone(),
-            Some(sid.clone()),
+        .child(aligned_with_dock(
+            crate::ui::conversation::approvals::pending(
+                theme,
+                strings,
+                ws.clone(),
+                Some(sid.clone()),
+            ),
         ))
         .child(super::worker_stream::live(
             theme, strings, detail, run, session, trace, messages,
@@ -468,11 +477,10 @@ pub fn task_workspace_card(
                 }
                 v = v.child(scroll().max_h(px(128.)).child(list));
             }
-            v
+            aligned_with_dock(v)
         }));
     let mut bar = view()
         .w_full()
-        .max_w(px(720.))
         .min_w_0()
         .flex_row()
         .items_center()
@@ -560,28 +568,20 @@ pub fn task_workspace_card(
                 run.failure_code.as_deref().unwrap_or_default()
             };
         stage = stage.child(
-            view()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .px(px(16.))
-                .pb(px(8.))
-                .child(crate::ui::composer::dock_column().child(
-                    super::worker_transcript::failure_view(
-                        theme,
-                        strings,
-                        code,
-                        run.diagnostic_id.as_deref().unwrap_or_default(),
-                    ),
-                )),
+            aligned_with_dock(super::worker_transcript::failure_view(
+                theme,
+                strings,
+                code,
+                run.diagnostic_id.as_deref().unwrap_or_default(),
+            ))
+            .pb(px(8.)),
         );
     }
-    let mut footer = view().w_full().min_w_0().items_center().px(px(24.));
     let mut actions = Some(bar);
     if active {
-        footer = footer.child(actions.take().unwrap());
+        stage = stage.child(aligned_with_dock(actions.take().unwrap()));
     }
-    stage = stage.child(footer).child(super::matter_composer::composer(
+    stage = stage.child(super::matter_composer::composer(
         theme,
         detail,
         Some((run, session)),
@@ -635,7 +635,7 @@ pub fn task_workspace_card(
         .style_with(move |s| {
             if !info.get() || trace.open.get() {
                 s.hidden()
-            } else if width < 960. || narrow {
+            } else if width.get() < 960. || narrow {
                 s.absolute().right(px(0.)).top(px(0.)).bottom(px(0.))
             } else {
                 s
@@ -681,10 +681,15 @@ pub fn task_workspace_card(
                 p.paper_base
             }
         })
-        .child(header)
+        .child(aligned_with_dock(header))
         .child(stage);
     let area = view()
         .test_id("task-workspace")
+        .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+            if width.get_untracked() != b.size.width.0 {
+                width.set(b.size.width.0);
+            }
+        })
         .relative()
         .flex_1()
         .min_w_0()
@@ -768,9 +773,11 @@ pub fn standalone_worker_workspace_card(
     let island = |right| crate::ui::surface_effects::header_island(theme.get(), right);
     let engine_label = peer_state_kernel::format_engine_label(runtime_id);
     let header = view()
+        .test_id("worker-header")
+        .w_full()
+        .min_w_0()
         .h(px(56.))
         .flex_shrink_0()
-        .px(px(16.))
         .flex_row()
         .items_center()
         .justify_between()
@@ -842,8 +849,9 @@ pub fn standalone_worker_workspace_card(
                 ),
         )
         .child(
-            island(true).child(
+            island(true).max_w(percentage(0.5)).min_w_0().child(
                 view()
+                    .min_w_0()
                     .flex_row()
                     .items_center()
                     .gap(px(6.))
@@ -863,7 +871,8 @@ pub fn standalone_worker_workspace_card(
                         )
                         .text_size(px(11.5))
                         .text_color(p.graphite_base)
-                        .whitespace_nowrap(),
+                        .min_w_0()
+                        .truncate(),
                     )
                     .child(
                         text(format!("· {capsule_label}"))
@@ -899,7 +908,7 @@ pub fn standalone_worker_workspace_card(
         .flex_col()
         .overflow_hidden()
         .bg(p.paper_base)
-        .child(header)
+        .child(aligned_with_dock(header))
         .child(
             view()
                 .test_id("standalone-worker-body")

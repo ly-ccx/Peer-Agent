@@ -1,3 +1,4 @@
+use super::worker_brief::{preview, visible};
 use super::*;
 use crate::ui::icons::{PeerIconName as Icon, peer_icon};
 use nsh_core::geometry::px;
@@ -150,7 +151,7 @@ fn delivery_contract_badge(contract: Option<&str>) -> &'static str {
     }
 }
 
-fn is_placeholder_brief(s: &str) -> bool {
+pub(super) fn is_placeholder_brief(s: &str) -> bool {
     let t = s.trim();
     t.is_empty()
         || t == "请查看任务书详情"
@@ -174,91 +175,59 @@ pub(super) fn resolve_brief_spec_and_badge(
     };
 
     let authoritative = ctx
-        .filter(|c| !c.spec_markdown.trim().is_empty())
-        .map(|c| {
-            let cleaned = peer_state_kernel::sanitize_spec_markdown_for_display(
-                &c.spec_markdown,
-                &c.title,
-                &c.goal,
-            );
-            if !cleaned.trim().is_empty() {
-                cleaned
-            } else {
-                c.spec_markdown.trim().to_owned()
-            }
-        })
+        .map(|c| visible(&c.spec_markdown, ctx))
         .unwrap_or_default();
-
-    let extra = (!is_placeholder_brief(&parsed_body)).then_some(parsed_body.trim());
-
+    let extra = visible(&parsed_body, ctx);
+    let extra = if let Some(c) = ctx
+        && let Some(first) = extra.lines().next()
+        && super::worker_brief::same_title(first, c)
+    {
+        extra.split_once('\n').map_or("", |(_, body)| body.trim())
+    } else {
+        extra.as_str()
+    };
     let content = if !authoritative.is_empty() {
-        match extra {
-            Some(ex) if !authoritative.contains(ex) && ex.chars().count() > 2 => {
-                format!("{authoritative}\n\n---\n\n{ex}")
-            }
-            _ => authoritative,
+        if !extra.is_empty() && !authoritative.contains(extra) {
+            format!("{authoritative}\n\n---\n\n{extra}")
+        } else {
+            authoritative
         }
-    } else if let Some(ex) = extra {
-        ex.to_owned()
+    } else if !extra.is_empty() {
+        extra.to_owned()
     } else if let Some(c) = ctx {
         let mut parts = Vec::new();
-        if !c.goal.trim().is_empty() {
-            parts.push(c.goal.trim().to_owned());
+        let goal = visible(&c.goal, None);
+        let done = visible(&c.done_means, None);
+        if !goal.is_empty() {
+            parts.push(goal);
         }
-        if !c.done_means.trim().is_empty() {
-            parts.push(format!("完成标准：{}", c.done_means.trim()));
+        if !done.is_empty() {
+            parts.push(format!("完成标准：{done}"));
         }
-        if parts.is_empty() && !c.title.trim().is_empty() {
-            parts.push(c.title.trim().to_owned());
+        if parts.is_empty() {
+            parts.push(visible(&c.title, None));
         }
         parts.join("\n\n")
     } else {
         String::new()
     };
-
     (content, badge)
 }
 
-/// Returns `true` only when the specification genuinely overflows a compact
-/// 2–3 line summary (> 3 non-empty lines or > 140 characters). Short specs
-/// render inline with NO collapse/expand toggle button.
-pub(super) fn spec_is_collapsible(content: &str) -> bool {
-    let non_empty_lines = content.lines().filter(|l| !l.trim().is_empty()).count();
-    non_empty_lines > 3 || content.chars().count() > 140
-}
-
-/// Compact 2–3 line preview rendered while a long specification card is collapsed.
-pub(super) fn spec_collapsed_preview(content: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut total_chars = 0usize;
-    let mut truncated = false;
-    for line in content.lines() {
-        let cleaned = line.trim().trim_start_matches('#').trim();
-        if cleaned.is_empty() || cleaned == "---" {
-            continue;
-        }
-        if lines.len() >= 2 || total_chars >= 120 {
-            truncated = true;
-            break;
-        }
-        let budget = 128usize.saturating_sub(total_chars).max(24);
-        let piece: String = cleaned.chars().take(budget).collect();
-        if piece.chars().count() < cleaned.chars().count() {
-            truncated = true;
-        }
-        total_chars += piece.chars().count();
-        lines.push(piece);
+fn reply_times(m: &Value, content: &str) -> (String, String) {
+    let time = crate::state::worker_transcript::source_time(m)
+        .map(|raw| crate::local_time::display(&raw))
+        .unwrap_or_default();
+    if content.trim().is_empty() {
+        (time, String::new())
+    } else {
+        (String::new(), time)
     }
-    let mut preview = lines.join("\n");
-    if truncated && !preview.ends_with('…') {
-        preview.push('…');
-    }
-    preview
 }
 
 /// Fine-grained reactive row mounted ONCE per stable turn key (`Fix 8 Layer 2`):
 /// - `"brief"` spec card mounts strictly once (`spec_card_mounts == 1`) with real spec text,
-///   neutral ADR 174 pill, and collapse button ONLY when `spec_is_collapsible` is true.
+///   neutral ADR 174 pill, and disclosure for omitted sections or measured overflow.
 /// - `"assistant"` row splits visible prose (`prose_memo`) from step count (`rail_memo`) so
 ///   tool progression (`1 步 -> 20 步`) updates ONLY the quiet rail without remounting the
 ///   prose `TextView` (`bubble_content_remounts == 0`) or scrolling container.
@@ -269,14 +238,14 @@ pub(super) fn row_reactive(
     label: Signal<String>,
     epoch: u64,
     brand: &(String, Option<String>),
-    host: &super::timeline::Host,
+    host: std::rc::Rc<super::timeline::Host>,
 ) -> View {
     let Some(initial) = row_memo.get_untracked() else {
         return view();
     };
     let role = identity(&initial);
     if role != "assistant" {
-        return row(theme, strings, &initial, label, epoch, brand, host);
+        return non_assistant_row(theme, strings, &initial, epoch, host);
     }
 
     let p = theme.get().palette();
@@ -291,32 +260,14 @@ pub(super) fn row_reactive(
     let stage_has_failure_ctx =
         use_context::<super::worker_stream::StageHasFailure>().is_some_and(|s| s.0);
 
-    let time_memo = computed(move || {
-        row_memo.with(|r| {
-            r.as_ref()
-                .and_then(|m| crate::state::worker_transcript::source_time(m))
-                .map(|raw| crate::local_time::display(&raw))
-                .unwrap_or_default()
-        })
-    });
-
-    // Only depends on visible prose text + message identity (NOT quiet_steps!),
-    // guaranteeing 0 prose TextView remounts during tool step progression.
+    // Text and timestamp placement always use the same version of this row.
+    // Step-only changes leave this memo equal, including the very first tool.
     let prose_memo = computed(move || {
         row_memo.with(|r| {
             let m = r.as_ref()?;
-            let mut msg = super::worker_tool::message(m);
-            let time = crate::state::worker_transcript::source_time(m)
-                .map(|raw| crate::local_time::display(&raw))
-                .unwrap_or_default();
-            msg.timestamp_label = time;
-            Some((
-                msg.id,
-                msg.content,
-                msg.streaming,
-                msg.timestamp_label,
-                msg.quiet_steps.is_empty(),
-            ))
+            let msg = super::worker_tool::message(m);
+            let times = reply_times(m, &msg.content);
+            Some((msg.id, msg.content, msg.streaming, times))
         })
     });
 
@@ -377,9 +328,15 @@ pub(super) fn row_reactive(
         )
         .child(view().flex_1().min_w_0().child(identity_view(theme, label)))
         .child(
-            text(move || time_memo.get())
-                .text_size(px(11.))
-                .text_color(p.graphite_soft),
+            text(move || {
+                prose_memo.with(|p| {
+                    p.as_ref()
+                        .map(|(_, _, _, (head, _))| head.clone())
+                        .unwrap_or_default()
+                })
+            })
+            .text_size(px(11.))
+            .text_color(p.graphite_soft),
         );
 
     let quote_for_prose = quote_key.clone();
@@ -390,23 +347,19 @@ pub(super) fn row_reactive(
         .gap(px(5.))
         .child(head)
         .child(dynamic(move || {
-            let Some((id, content, streaming, ts, no_steps)) = prose_memo.get() else {
+            let Some((id, content, streaming, (_, ts))) = prose_memo.get() else {
                 return view();
             };
-            let is_empty_prose = content.trim().is_empty();
-            if is_empty_prose && !streaming {
-                return view();
-            }
-            if is_empty_prose && !no_steps {
+            if content.trim().is_empty() {
                 return view();
             }
             #[cfg(test)]
-            if !is_empty_prose && let Some(probe) = use_context::<super::WorkerMountProbe>() {
+            if let Some(probe) = use_context::<super::WorkerMountProbe>() {
                 probe
                     .bubble_content_mounts
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            let mut msg = crate::rpc::ConversationMessage {
+            let only_prose = crate::rpc::ConversationMessage {
                 id,
                 role: crate::rpc::ConversationRole::Assistant,
                 content,
@@ -414,18 +367,8 @@ pub(super) fn row_reactive(
                 timestamp_label: ts,
                 ..Default::default()
             };
-            if !no_steps {
-                // Keep `preparing_reply` suppressed when quiet steps are present.
-                msg.quiet_steps.push(crate::rpc::QuietStepItem::default());
-            }
             let qk = quote_for_prose.clone();
-            let mut only_prose = msg;
-            // Rail renders in its own fine-grained slot below so prose never remounts on steps.
-            only_prose.quiet_steps.clear();
             let p_now = theme.get().palette();
-            if is_empty_prose {
-                return view();
-            }
             let wide = crate::ui::conversation::markdown::contains_wide_markdown_blocks(
                 &only_prose.content,
             );
@@ -518,14 +461,12 @@ pub(super) fn row_reactive(
         }))
 }
 
-pub(super) fn row(
+fn non_assistant_row(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     m: &Value,
-    label: Signal<String>,
     epoch: u64,
-    brand: &(String, Option<String>),
-    host: &super::timeline::Host,
+    host: std::rc::Rc<super::timeline::Host>,
 ) -> View {
     let p = theme.get().palette();
     let role = identity(m);
@@ -559,29 +500,31 @@ pub(super) fn row(
             .child(small("系统记录".into()))
             .child(super::prose(theme, strings, raw));
     }
-    let mut head = view()
-        .w_full()
-        .min_w_0()
-        .flex_row()
-        .items_center()
-        .gap(px(7.));
-    if role != "assistant" {
-        let brief = role == "brief";
-        let spec_ctx = use_context::<super::worker_stream::DispatchSpecContext>();
-        let (content, badge) = if brief {
-            #[cfg(test)]
-            if let Some(probe) = use_context::<super::WorkerMountProbe>() {
-                probe
-                    .spec_card_mounts
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            resolve_brief_spec_and_badge(raw, spec_ctx.as_ref())
-        } else {
-            assignment(raw)
-        };
-        let open = signal(false);
-        head = head
-            .child(avatar(theme, host, if brief { 20. } else { 22. }))
+    let header = move || {
+        view()
+            .w_full()
+            .min_w_0()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+    };
+    let brief = role == "brief";
+    let spec_ctx = use_context::<super::worker_stream::DispatchSpecContext>();
+    let (content, badge) = if brief {
+        #[cfg(test)]
+        if let Some(probe) = use_context::<super::WorkerMountProbe>() {
+            probe
+                .spec_card_mounts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        resolve_brief_spec_and_badge(raw, spec_ctx.as_ref())
+    } else {
+        assignment(raw)
+    };
+    let review = m["senderKind"] == "review_reply";
+    let head = move || {
+        header()
+            .child(avatar(theme, &host, if brief { 20. } else { 22. }))
             .child(
                 text(host.name.clone())
                     .text_size(px(12.))
@@ -602,7 +545,7 @@ pub(super) fn row(
                     .child(
                         text(if brief {
                             format!("派发任务 · 第 {} 轮", epoch + 1)
-                        } else if m["senderKind"] == "review_reply" {
+                        } else if review {
                             "审阅回复".into()
                         } else {
                             "补充指引".into()
@@ -612,158 +555,127 @@ pub(super) fn row(
                         .text_color(p.graphite_soft),
                     ),
             )
-            .child(view().flex_1().min_w_0().child(small(badge).truncate()));
-        body = body
-            .test_id(if brief {
-                "worker-brief-spec-card"
-            } else {
-                "worker-steer-card"
-            })
-            .rounded(px(crate::ui::theme::RADIUS_SHEET))
-            .bg(if brief {
-                p.paper_sunken
-            } else {
-                p.paper_raised
-            })
-            .px(px(14.))
-            .py(px(9.));
-        if brief {
-            if spec_is_collapsible(&content) {
-                let preview = spec_collapsed_preview(&content);
-                return body
-                    .child(
-                        crate::ui::controls::peer_pressable(theme, "展开规格", move || {
-                            open.update(|v| *v = !*v)
-                        })
-                        .test_id("worker-brief-spec-toggle")
-                        .w_full()
-                        .rounded(px(crate::ui::theme::RADIUS_SM))
-                        .child(
-                            head.child(
-                                text(move || {
-                                    if open.get() {
-                                        "收起规格"
-                                    } else {
-                                        "展开规格"
-                                    }
-                                })
-                                .text_color(p.graphite_soft)
-                                .text_size(px(11.)),
-                            )
-                            .child(dynamic(move || {
-                                peer_icon(
-                                    if open.get() {
-                                        Icon::ChevronUp
-                                    } else {
-                                        Icon::ChevronDown
-                                    },
-                                    12.,
-                                    p.graphite_soft,
-                                )
-                            })),
-                        ),
-                    )
-                    .child(dynamic(move || {
-                        if open.get() {
-                            view()
-                                .test_id("worker-brief-spec-expanded")
-                                .w_full()
-                                .min_w_0()
-                                .child(super::prose(theme, strings, &content))
-                        } else {
-                            view()
-                                .test_id("worker-brief-spec-collapsed")
-                                .w_full()
-                                .min_w_0()
-                                .child(
-                                    text(preview.clone())
-                                        .text_size(px(12.5))
-                                        .text_color(p.graphite_soft),
-                                )
-                        }
-                    }));
-            }
-            // Short spec fits cleanly inline: render full content directly with NO fake toggle button.
-            return body.child(head).child(
-                view()
-                    .test_id("worker-brief-spec-inline")
-                    .w_full()
-                    .min_w_0()
-                    .child(super::prose(theme, strings, &content)),
-            );
-        }
+            .child(
+                view().flex_1().min_w_0().child(
+                    text(badge.clone())
+                        .text_size(px(11.))
+                        .text_color(p.graphite_soft)
+                        .truncate(),
+                ),
+            )
+    };
+    const INSET: f32 = 14.;
+    body = body
+        .test_id(if brief {
+            "worker-brief-spec-card"
+        } else {
+            "worker-steer-card"
+        })
+        .rounded(px(crate::ui::theme::RADIUS_SHEET))
+        .bg(if brief {
+            p.paper_sunken
+        } else {
+            p.paper_raised
+        })
+        .px(px(INSET))
+        .py(px(9.));
+    if !brief {
         return body
-            .child(head.child(small(time.to_owned())))
+            .child(head().child(small(time)))
             .child(super::prose(theme, strings, &content));
     }
-    body = body.child(
-        head.child(crate::ui::icons::executor_brand_icon(
-            &brand.0,
-            brand.1.as_deref(),
-            22.,
-            theme.get().is_dark(),
-        ))
-        .child(
-            text("子 Agent")
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.graphite_base)
-                .text_size(px(13.)),
-        )
-        .child(view().flex_1().min_w_0().child(identity_view(theme, label)))
-        .child(small(time.to_owned())),
-    );
-    let mut msg = super::worker_tool::message(m);
-    msg.timestamp_label = time.to_owned();
-    let quote = use_context::<super::worker_stream::QuoteKey>()
-        .expect("mounted worker")
-        .0;
-    body = body.child(crate::ui::conversation::reply_bubble::reply_content(
-        theme,
-        strings,
-        "子 Agent",
-        &msg,
-        false,
-        None,
-        None,
-        use_context::<crate::ui::airspace::OverlayAirspaceCoordinator>().unwrap_or_default(),
-        crate::ui::action_feedback::link(crate::state::RuntimeBridge::global()),
-        None,
-        std::rc::Rc::new(move |r| super::matter_composer::quote(quote.clone(), r.excerpt)()),
-        None,
-    ));
-    if m["interrupted"] == true || m["streamFailure"].is_object() {
-        let error = &m["streamFailure"];
-        let explicit_code = error["causeCode"]
-            .as_str()
-            .or_else(|| error["code"].as_str())
-            .filter(|s| !s.trim().is_empty());
-        let fallback_code = if let Some(code) = explicit_code {
-            Some(code)
-        } else {
-            let run_state = use_context::<super::worker_stream::RunStatus>()
-                .map(|s| s.0)
-                .unwrap_or_default();
-            match run_state.as_str() {
-                "unknown" | "awaiting_outcome" => Some("execution_outcome_unknown"),
-                "cancelled" | "canceled" => Some("cancelled"),
-                _ => Some("interrupted"),
+
+    let goal = spec_ctx
+        .as_ref()
+        .map(|c| visible(&c.goal, None))
+        .unwrap_or_default();
+    let (summary, omitted) = preview(&content, &goal);
+    let overflow = signal(omitted);
+    let open = signal(false);
+    // One or two source lines may still wrap. Measure a bounded, non-interactive
+    // third line independently of disclosure so widening can restore inline mode.
+    if !omitted && !content.is_empty() {
+        let measure = crate::ui::conversation::markdown::sanitize_visible_prose(&content);
+        body = body.relative().child(
+            view()
+                .absolute()
+                .left(px(INSET))
+                .right(px(INSET))
+                .top(px(0.))
+                .h(px(0.))
+                .overflow_hidden()
+                .pointer_events(nsh_core::PointerEvents::None)
+                .accessibility_elements_hidden(true)
+                .child(
+                    text(measure)
+                        .w_full()
+                        .flex_shrink_0()
+                        .number_of_lines(3)
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                            let wraps = b.size.height.0 > 36.5;
+                            if wraps != overflow.get_untracked() {
+                                overflow.set(wraps);
+                            }
+                        }),
+                ),
+        );
+    }
+    body.child(dynamic(move || {
+        let header = head();
+        if !overflow.get() {
+            return header;
+        }
+        let caption = move || {
+            if open.get() {
+                "收起规格"
+            } else {
+                "展开规格"
             }
         };
-        let stage_already_shows_failure = use_context::<super::worker_stream::StageHasFailure>()
-            .is_some_and(|s| s.0)
-            && m["live"] != true;
-        if let Some(code) = fallback_code
-            && !stage_already_shows_failure
-        {
-            body = body.child(failure_view(
-                theme,
-                strings,
-                code,
-                error["diagnosticId"].as_str().unwrap_or_default(),
-            ));
+        crate::ui::controls::peer_pressable(theme, "展开规格", move || {
+            open.update(|v| *v = !*v)
+        })
+        .label(move || caption().to_owned())
+        .test_id("worker-brief-spec-toggle")
+        .w_full()
+        .rounded(px(crate::ui::theme::RADIUS_SM))
+        .child(
+            header
+                .child(text(caption).text_color(p.graphite_soft).text_size(px(11.)))
+                .child(dynamic(move || {
+                    peer_icon(
+                        if open.get() {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        12.,
+                        p.graphite_soft,
+                    )
+                })),
+        )
+    }))
+    .child(dynamic(move || {
+        let base = view().w_full().min_w_0();
+        if !overflow.get() {
+            base.test_id("worker-brief-spec-inline")
+                .child(super::prose(theme, strings, &content))
+        } else if open.get() {
+            base.test_id("worker-brief-spec-expanded")
+                .child(super::prose(theme, strings, &content))
+        } else {
+            base.test_id("worker-brief-spec-collapsed").child(
+                text(summary.clone())
+                    .w_full()
+                    .number_of_lines(2)
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(p.graphite_soft),
+            )
         }
-    }
-    body
+    }))
 }
 #[test]
 fn identities_use_only_the_worker_record() {
@@ -792,6 +704,7 @@ fn strips_assignment_boilerplate_and_preserves_criteria() {
 #[test]
 fn r45f_spec_card_uses_real_spec_hides_toggle_when_short_and_collapses_when_long() {
     let ctx_long = super::worker_stream::DispatchSpecContext {
+        number: 0,
         spec_markdown: "# 承接 #86 修复失败消息排序和移除\n\n\
 ## 目标\n恢复聊天时间线按时间顺序展示，失败消息不再占据底部且允许用户安全移除。\n\n\
 ## 排查范围\n- 检查 timeline_outbox 与前端消息合并顺序\n- 检查删除失败草稿按钮和本地状态清理\n\n\
@@ -809,13 +722,14 @@ fn r45f_spec_card_uses_real_spec_hides_toggle_when_short_and_collapses_when_long
     assert_eq!(badge, "代码补丁");
     assert!(resolved.contains("恢复聊天时间线按时间顺序展示"));
     assert!(!resolved.contains("请查看任务书详情"));
-    assert!(spec_is_collapsible(&resolved));
-    let preview = spec_collapsed_preview(&resolved);
+    let (preview, omitted) = preview(&resolved, &ctx_long.goal);
+    assert!(omitted);
     assert!(preview.ends_with('…'));
     assert!(preview.len() < resolved.len());
 
     // Short spec must NOT be collapsible (no fake expand/collapse button).
     let ctx_short = super::worker_stream::DispatchSpecContext {
+        number: 0,
         spec_markdown: "核对版本号是否为 v0.2.0-rc.1。".into(),
         goal: "核对版本号".into(),
         done_means: String::new(),
@@ -825,7 +739,7 @@ fn r45f_spec_card_uses_real_spec_hides_toggle_when_short_and_collapses_when_long
     let (short_text, short_badge) = resolve_brief_spec_and_badge("", Some(&ctx_short));
     assert_eq!(short_badge, "调研报告");
     assert_eq!(short_text, "核对版本号是否为 v0.2.0-rc.1。");
-    assert!(!spec_is_collapsible(&short_text));
+    assert!(!super::worker_brief::preview(&short_text, &ctx_short.goal).1);
 }
 
 pub(super) fn identity_view(theme: Signal<FrostTheme>, label: Signal<String>) -> impl IntoElement {

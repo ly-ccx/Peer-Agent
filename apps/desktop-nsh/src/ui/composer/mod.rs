@@ -104,13 +104,15 @@ pub struct ComposerViewProps {
     pub callbacks: ComposerCallbacks,
 }
 
+fn dock_insets() -> View {
+    view().w_full().items_center().px(px(16.)).flex_shrink_0()
+}
 pub(crate) fn dock_frame() -> View {
-    view()
-        .w_full()
-        .items_center()
-        .px(px(16.))
-        .pb(px(14.))
-        .flex_shrink_0()
+    dock_insets().pb(px(14.))
+}
+/// Use the same horizontal constraints inside the measured pane and each list row.
+pub(crate) fn aligned_with_dock(content: impl IntoElement) -> View {
+    dock_insets().min_w_0().child(dock_column().child(content))
 }
 pub(crate) fn dock_column() -> View {
     view()

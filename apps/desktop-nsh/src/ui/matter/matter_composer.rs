@@ -576,6 +576,7 @@ pub(super) fn composer(
     let status = computed(move || draft.with(|d| d.status.clone()));
     let mode = computed(move || draft.with(|d| d.mode));
     let body = crate::ui::composer::dock_card(theme, signal(false))
+        .when(session.is_some(), |v| v.test_id("worker-composer-card"))
         .child(
             input()
                 .w_full()
