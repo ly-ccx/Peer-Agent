@@ -6,7 +6,7 @@ use crate::{
         matter_input::{Draft, Mode, WorkerReply},
     },
     ui::{
-        composer::{ime::ImeCompositionGuard, now_ms},
+        composer::{ime::ImeCompositionGuard, now_ms, queue_strip::EditorGuard},
         controls::{icon_button, secondary_button},
         i18n::Locale,
         icons::PeerIconName as Icon,
@@ -105,10 +105,19 @@ pub(super) fn composer(
     });
     let zh = bridge.snapshot().locale.starts_with("zh");
     let ime = signal(ImeCompositionGuard::new());
+    let editor_guard = EditorGuard::new();
+    let editor_key = k.clone();
     let receipt_key = k.clone();
     let read = k.clone();
     let draft = computed(move || {
         drafts.with(|all| all.get(&read).cloned().unwrap_or_else(|| initial.clone()))
+    });
+    effect(move || {
+        draft.with(|_| ());
+        if let Some(session) = session {
+            session.with(|_| ());
+        }
+        editor_guard.changed();
     });
     let change = Rc::new(move |mut next: Draft| {
         if next.text.trim().is_empty() {
@@ -535,7 +544,7 @@ pub(super) fn composer(
     let mode = computed(move || draft.with(|d| d.mode));
     let body = crate::ui::composer::dock_card(theme, signal(false))
         .child(
-            input()
+            editor_guard.track(input())
                 .w_full()
                 .h(px(if session.is_some() { 28. } else { 42. }))
                 .text_size(px(14.))
@@ -548,6 +557,7 @@ pub(super) fn composer(
                 })
                 .value(move || draft.with(|d| d.text.clone()))
                 .on_composition_change(move |c: &Composition| {
+                    editor_guard.changed();
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
                 .on_change(move |s: &str| {
@@ -666,21 +676,35 @@ pub(super) fn composer(
                 }))
                 .child(view().flex_1().min_w_0().child(controls)),
         );
-    let restore_draft_cb = change.clone();
-    let queue_tray_view = worker_queue_key.map(|qkey| {
+    let queue_tray_view = task.zip(worker_queue_key).map(|((run, session), qkey)| {
+        let sid = run.session_id.clone();
+        let epoch = run.follow_up_epoch;
+        let workspace = d.workspace_id.clone();
+        let read_only = run.is_read_only;
+        let restore = change.clone();
         crate::ui::composer::queue_strip::queue_strip_slot(
             theme,
-            UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn),
+            UiStrings::for_locale(if zh { Locale::ZhCn } else { Locale::En }),
             qkey,
             crate::ui::composer::queue_strip::QueueStripCallbacks {
-                on_restore_to_draft: Rc::new(move |restored_text, _atts| {
-                    let mut v = draft.get_untracked();
-                    v.expanded = true;
-                    v.mode = Mode::Worker;
-                    let merged =
-                        crate::state::worker_queue::merge_restored_draft(&v.text, &restored_text);
-                    v.edit(merged);
-                    restore_draft_cb(v);
+                editor: editor_key,
+                guard: editor_guard,
+                accept_text: Rc::new(move |text| {
+                    let mut current = draft.get_untracked();
+                    if read_only || current.mode != Mode::Worker || !current.expanded
+                        || !current.text.is_empty() || current.pending || !current.op.is_empty()
+                        || !ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
+                        || !session.with_untracked(|s| {
+                            s["workspaceId"].as_str() == Some(workspace.as_str())
+                                && s["sessionId"].as_str() == Some(sid.as_str())
+                                && s["followUpEpoch"].as_u64() == Some(epoch)
+                        })
+                    {
+                        return false;
+                    }
+                    current.edit(text.to_owned());
+                    restore(current);
+                    true
                 }),
             },
         )
@@ -731,12 +755,15 @@ pub(super) fn standalone_worker_composer(
         .unwrap_or_else(|| Drafts(signal(BTreeMap::new()))).0;
     let key = json!(["standalone",workspace_id,session_id,follow_up_epoch]).to_string();
     let read = key.clone();
+    let editor_guard = EditorGuard::new();
+    let editor_key = key.clone();
     let initial = drafts.with_untracked(|all| all.get(&read).cloned().unwrap_or_default());
     let draft = signal(initial.text);
     let status = signal(initial.status);
     let op = signal(initial.op);
     let ime = signal(ImeCompositionGuard::new());
     effect(move || {
+        editor_guard.changed();
         let value = Draft { mode: Mode::Worker, text: draft.get(), op: op.get(),
             status: status.get(), ..Default::default() };
         drafts.update(|all| { all.insert(key.clone(), value); });
@@ -779,8 +806,13 @@ pub(super) fn standalone_worker_composer(
         UiStrings::for_locale(locale),
         qkey,
         crate::ui::composer::queue_strip::QueueStripCallbacks {
-            on_restore_to_draft: Rc::new(move |restored_text, _atts| {
-                crate::ui::composer::queue_strip::restore_text_into_draft(draft, &restored_text);
+            editor: editor_key,
+            guard: editor_guard,
+            accept_text: Rc::new(move |text| {
+                draft.with_untracked(String::is_empty)
+                    && op.with_untracked(String::is_empty)
+                    && ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
+                    && draft.try_set(text.to_owned())
             }),
         },
     );
@@ -802,7 +834,7 @@ pub(super) fn standalone_worker_composer(
     let body = crate::ui::composer::dock_card(theme, signal(false))
         .test_id("standalone-worker-composer")
         .child(
-            input()
+            editor_guard.track(input())
                 .w_full()
                 .h(px(30.))
                 .text_size(px(14.))
@@ -811,6 +843,7 @@ pub(super) fn standalone_worker_composer(
                 .placeholder(placeholder_text)
                 .value(move || draft.get())
                 .on_composition_change(move |c: &Composition| {
+                    editor_guard.changed();
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
                 .on_change(move |s: &str| {

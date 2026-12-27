@@ -61,6 +61,8 @@ impl QueueTargetKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct QueueTargetState {
+    // Never populated by a list, notification or an optimistic in-flight row.
+    local: Option<LocalOrigin>,
     pub engine_kind: WorkerDeliveryEngineKind,
     pub supports_mid_turn_steer: bool,
     pub can_steer_live: bool,
@@ -227,6 +229,7 @@ impl WorkerQueueStore {
                 && seen.insert(row.queue_id.as_str()) && row.version > 0
                 && matches!(row.status.as_str(), "queued" | "claimed"));
         let mut next = QueueTargetState {
+            local: None,
             engine_kind: delta.engine_kind,
             supports_mid_turn_steer: delta.supports_mid_turn_steer,
             can_steer_live: delta.can_steer_live,
@@ -319,6 +322,24 @@ impl WorkerQueueStore {
         supports_mid_turn_steer: bool,
         created_at_ms: i64,
     ) {
+        self.insert_local(
+            key, queue_id, text, attachments, engine_kind, supports_mid_turn_steer,
+            created_at_ms, None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_local(
+        &self,
+        key: &QueueTargetKey,
+        queue_id: String,
+        text: String,
+        attachments: Vec<QueuedAttachmentMeta>,
+        engine_kind: WorkerDeliveryEngineKind,
+        supports_mid_turn_steer: bool,
+        created_at_ms: i64,
+        origin: Option<LocalOrigin>,
+    ) {
         let local_seq = self.next_local_seq.fetch_add(1, Ordering::Relaxed);
         let preview_text = build_preview_text(&text, &attachments);
         let item = QueuedMessageItem {
@@ -340,49 +361,61 @@ impl WorkerQueueStore {
         };
         if let Ok(mut map) = self.targets.write() {
             let entry = map.entry(key.clone()).or_default();
+            if entry.state_revision != 0 || entry.needs_refresh || entry.refresh_floor != 0 {
+                return;
+            }
+            if entry.items.iter().any(|existing| existing.queue_id == queue_id) {
+                return;
+            }
+            if entry.items.is_empty() {
+                entry.local = origin;
+            } else if entry.local != origin {
+                // A mixed slot has no proof that every item is ours.
+                entry.local = None;
+            }
             entry.engine_kind = engine_kind;
             entry.supports_mid_turn_steer = supports_mid_turn_steer;
             entry.can_steer_live = supports_mid_turn_steer;
             if entry.head_state.is_empty() {
                 entry.head_state = "running".into();
             }
-            if !entry
-                .items
-                .iter()
-                .any(|existing| existing.queue_id == queue_id)
-            {
-                entry.items.push(item);
-            }
+            entry.items.push(item);
         }
         self.bump();
     }
 
-    /// Only entries created offline can be removed locally.
-    /// Auto-resets a paused queue back to `Auto` once its last item is removed (ADR 176 E7).
-    pub fn optimistic_remove(
+    fn take_local(
         &self,
         key: &QueueTargetKey,
-        queue_id: &str,
-    ) -> Option<QueuedMessageItem> {
-        let mut removed = None;
-        if let Ok(mut map) = self.targets.write()
-            && let Some(entry) = map.get_mut(key)
-            && let Some(idx) = entry
-                .items
-                .iter()
-                .position(|it| it.queue_id == queue_id && it.version == 0)
+        origin: &LocalOrigin,
+        expected: &QueuedMessageItem,
+        action: LocalAction<'_>,
+    ) -> bool {
+        let Ok(mut map) = self.targets.write() else { return false };
+        let Some(slot) = map.get_mut(key) else { return false };
+        if slot.local.as_ref() != Some(origin)
+            || slot.state_revision != 0 || slot.needs_refresh || slot.refresh_floor != 0
+            || slot.is_paused() || slot.slot_phase != ExecutionSlotPhaseWire::Idle
+            || expected.target_kind != key.target_kind || expected.target_id != key.target_id
+            || expected.queue_id.is_empty() || expected.version != 0 || expected.status != "queued"
         {
-            removed = Some(entry.items.remove(idx));
-            if entry.items.is_empty() && !entry.has_authoritative_projection() && entry.is_paused()
+            return false;
+        }
+        let Some(index) = slot.items.iter().position(|row| row == expected) else {
+            return false;
+        };
+        let row = &slot.items[index];
+        if let LocalAction::Withdraw(accept) = action {
+            // Metadata cannot prove a complete original. Do not convert, trim
+            // or merge. The editor must accept while the exact row is held.
+            if row.attachment_count != 0 || !row.attachments.is_empty()
+                || row.full_text.trim().is_empty() || !accept(&row.full_text)
             {
-                entry.drain_policy = QueueDrainPolicyWire::Auto;
-                entry.drain_pause_reason = None;
+                return false;
             }
         }
-        if removed.is_some() {
-            self.bump();
-        }
-        removed
+        slot.items.remove(index);
+        true
     }
 
     /// Pop the head FIFO item (highest `priority_rank`, lowest `seq`) when a turn finishes
@@ -391,6 +424,7 @@ impl WorkerQueueStore {
         let mut popped = None;
         if let Ok(mut map) = self.targets.write()
             && let Some(entry) = map.get_mut(key)
+            && entry.state_revision == 0 && !entry.needs_refresh
             && !entry.items.is_empty()
         {
             let best_idx = entry
@@ -417,6 +451,7 @@ impl WorkerQueueStore {
         let mut changed = false;
         if let Ok(mut map) = self.targets.write()
             && let Some(entry) = map.get_mut(key)
+            && entry.state_revision == 0 && !entry.needs_refresh
             && let Some(idx) = entry.items.iter().position(|it| it.queue_id == queue_id)
         {
             let max_rank = entry
@@ -502,18 +537,17 @@ pub fn queued_meta_to_payload(att: &QueuedAttachmentMeta) -> ComposerAttachmentP
     }
 }
 
-/// Append restored text to an existing composer draft without ever clobbering
-/// newly typed unsent user text (ADR 175 §7).
-pub fn merge_restored_draft(existing_draft: &str, restored: &str) -> String {
-    let restored_trimmed = restored.trim();
-    if restored_trimmed.is_empty() {
-        return existing_draft.to_owned();
-    }
-    if existing_draft.trim().is_empty() {
-        restored.to_owned()
-    } else {
-        format!("{existing_draft}\n{restored}")
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LocalOrigin {
+    registration: String,
+    access_revision: u64,
+    access: crate::rpc::WorkspaceAccessLevel,
+    editor: String,
+}
+
+pub(crate) enum LocalAction<'a> {
+    Withdraw(&'a dyn Fn(&str) -> bool),
+    Delete,
 }
 
 /// UI-thread signal tick provided via `provide_context` so `queue_strip` reacts
@@ -522,6 +556,73 @@ pub fn merge_restored_draft(existing_draft: &str, restored: &str) -> String {
 pub struct WorkerQueueTick(pub nsh_core::prelude::Signal<u64>);
 
 impl crate::state::RuntimeBridge {
+    fn local_origin(
+        &self,
+        s: &super::RuntimeSnapshot,
+        key: &QueueTargetKey,
+        editor: &str,
+    ) -> Option<LocalOrigin> {
+        let ws = &key.workspace_id;
+        if ws.is_empty() || editor.is_empty() || key.target_id.is_empty()
+            || self.has_rpc_client() || self.started.load(Ordering::Acquire)
+            || self.is_embedded_capture() || s.connected || s.reconnecting || s.generation != 0
+            || s.edits.source != Default::default()
+            || *s.access_policies.get(ws)? == crate::rpc::WorkspaceAccessLevel::ReadOnly
+            || (key.target_kind == WorkerDeliveryTargetKind::MainChat
+                && (key.target_id.starts_with("bot:")
+                    || s.main_runtime_conversation_id(ws).as_ref() != Some(&key.target_id)))
+        {
+            return None;
+        }
+        let mut bots = s.bots.iter().filter(|b| b.workspace_id == *ws);
+        let registration = bots.next()?.profile.registration_id.clone()?;
+        if registration.is_empty() || bots.next().is_some() {
+            return None;
+        }
+        Some(LocalOrigin {
+            registration,
+            access_revision: *s.access_revisions.get(ws)?,
+            access: *s.access_policies.get(ws)?,
+            editor: editor.to_owned(),
+        })
+    }
+
+    // B has no production producer of unsent tray drafts. Keep the positive
+    // fixture separate from optimistic_enqueue; it cannot attest to non-dispatch.
+    #[cfg(test)]
+    pub(crate) fn seed_unsent_draft(
+        &self,
+        key: &QueueTargetKey,
+        editor: &str,
+        text: &str,
+        attachments: Vec<QueuedAttachmentMeta>,
+    ) {
+        let source = self.local_origin(&self.snapshot(), key, editor).expect("isolated origin");
+        self.worker_queues.insert_local(
+            key, "unsent".into(), text.into(), attachments, WorkerDeliveryEngineKind::Peer,
+            false, 1, Some(source),
+        );
+    }
+
+    // Lock order is the same as update_snapshot -> invalidate. The UI caller
+    // batches signal writes so observers only run after both locks are released.
+    pub(crate) fn take_local_row(
+        &self,
+        key: &QueueTargetKey,
+        editor: &str,
+        row: &QueuedMessageItem,
+        action: LocalAction<'_>,
+    ) -> bool {
+        let Ok(snapshot) = self.snapshot.lock() else { return false };
+        let Some(origin) = self.local_origin(&snapshot, key, editor) else { return false };
+        let done = self.worker_queues.take_local(key, &origin, row, action);
+        drop(snapshot);
+        if done {
+            self.worker_queues.bump();
+        }
+        done
+    }
+
     pub(crate) async fn worker_delivery_send_rpc(
         &self,
         req: WorkerSendRequest,
@@ -631,15 +732,6 @@ impl crate::state::RuntimeBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn merge_restored_draft_preserves_existing_typed_text() {
-        assert_eq!(merge_restored_draft("", "queued msg"), "queued msg");
-        assert_eq!(
-            merge_restored_draft("new draft", "queued msg"),
-            "new draft\nqueued msg"
-        );
-    }
 
     #[test]
     fn optimistic_enqueue_promote_and_fifo_pop_keep_strict_order() {

@@ -207,6 +207,13 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     );
 
     let ime_guard = signal(ImeCompositionGuard::new());
+    let editor_guard = queue_strip::EditorGuard::new();
+    effect(move || {
+        draft.with(|_| ());
+        quote.with(|_| ());
+        attachments.with(|_| ());
+        editor_guard.changed();
+    });
     let composing = signal(false);
     provide_context(runtime_capsule::EditorComposition(composing));
     let pred_state = signal(GhostPredictionState::default());
@@ -398,6 +405,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                             Some(crate::state::drafts::Key::Bot(ws, id)) => (ws, id),
                             _ => (workspace_id.clone(), conversation_id.clone()),
                         },
+                        editor_guard,
                         draft,
                         quote,
                         attachments,
@@ -434,6 +442,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .caret_color(p.graphite_base)
                     .value(move || draft.get())
                     .on_composition_change(move |comp: &Composition| {
+                        editor_guard.changed();
                         composing.set(comp.composing || !comp.text.is_empty());
                         ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
                     })
@@ -460,6 +469,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         }
                     })
                     .on_change(move |next: &str| {
+                        editor_guard.changed();
                         let next_owned = next.to_owned();
                         crate::state::reads::trace("editor-change");
                         draft.set(next_owned.clone());
@@ -899,24 +909,25 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         )
     };
 
-    let tray_callbacks = queue_strip::QueueStripCallbacks {
-        on_restore_to_draft: Rc::new(move |restored_text, restored_atts| {
-            queue_strip::restore_text_into_draft(draft, &restored_text);
-            if !restored_atts.is_empty() {
-                attachments.update(|list| {
-                    for att in restored_atts {
-                        if !list.iter().any(|existing| existing.id == att.id) {
-                            list.push(att);
-                        }
-                    }
-                });
-            }
-            editor.focus();
-        }),
-    };
     let queue_tray = dynamic(move || {
         let key = queue_target_key.get();
-        queue_strip::queue_strip_slot(theme, strings, key, tray_callbacks.clone())
+        let target = key.clone();
+        queue_strip::queue_strip_slot(theme, strings, key, queue_strip::QueueStripCallbacks {
+            editor: target.target_id.clone(),
+            guard: editor_guard,
+            accept_text: Rc::new(move |text| {
+                if queue_target_key.get_untracked() != target
+                    || !draft.with_untracked(String::is_empty)
+                    || quote.with_untracked(Option::is_some)
+                    || !attachments.with_untracked(Vec::is_empty)
+                    || composing.get_untracked() || airspace.is_active()
+                    || !ime_guard.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
+                {
+                    return false;
+                }
+                draft.try_set(text.to_owned())
+            }),
+        })
     });
 
     view()

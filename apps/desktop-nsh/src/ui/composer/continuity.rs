@@ -18,12 +18,13 @@ struct Draft {
 
 pub(super) fn editor(
     key: Key,
+    guard: queue_strip::EditorGuard,
     text: Signal<String>,
     quote: Signal<Option<QuoteReference>>,
     attachments: Signal<Vec<ComposerAttachmentPayload>>,
 ) -> Input {
     let Some(memory) = use_context::<ComposerMemory>() else {
-        return input();
+        return guard.track(input());
     };
     let state = {
         let mut drafts = memory.0.borrow_mut();
@@ -68,9 +69,16 @@ pub(super) fn editor(
     let focused = state.clone();
     let blurred = state.clone();
     field
-        .on_focus(move || focused.borrow_mut().focused = true)
-        .on_blur(move || blurred.borrow_mut().focused = false)
+        .on_focus(move || {
+            focused.borrow_mut().focused = true;
+            guard.changed();
+        })
+        .on_blur(move || {
+            blurred.borrow_mut().focused = false;
+            guard.changed();
+        })
         .on_selection_change(move |sel: &Selection| {
+            guard.selection(sel);
             state.borrow_mut().selection = Some((sel.start, sel.end))
         })
 }

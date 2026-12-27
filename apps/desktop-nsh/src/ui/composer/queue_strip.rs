@@ -32,7 +32,7 @@ use crate::{
     state::{
         RuntimeBridge,
         worker_queue::{
-            QueueTargetKey, WorkerQueueTick, merge_restored_draft, queued_meta_to_payload,
+            LocalAction, QueueTargetKey, WorkerQueueTick,
         },
     },
     ui::{
@@ -46,16 +46,73 @@ use crate::{
     },
 };
 
+/// A signal belongs to one mounted editor. A disposed signal cannot authorize
+/// a callback, even if a later mount has the same target and text.
+#[derive(Clone, Copy)]
+pub(crate) struct EditorGuard {
+    revision: Signal<u64>,
+    selected: Signal<bool>,
+}
+
+impl EditorGuard {
+    pub(crate) fn new() -> Self {
+        Self { revision: signal(0), selected: signal(false) }
+    }
+
+    pub(crate) fn changed(self) {
+        self.revision.update(|v| *v = v.wrapping_add(1));
+    }
+
+    pub(crate) fn selection(self, sel: &nsh_core::element::Selection) {
+        self.selected.set(sel.start != 0 || sel.end != 0);
+        self.changed();
+    }
+
+    pub(crate) fn track(self, field: nsh_core::element::Input) -> nsh_core::element::Input {
+        field.on_focus(move || self.changed())
+            .on_blur(move || self.changed())
+            .on_selection_change(move |s| self.selection(s))
+    }
+}
+
 #[derive(Clone)]
-pub struct QueueStripCallbacks {
-    /// Restore withdrawn text and attachments back into the composer draft and focus it.
-    pub on_restore_to_draft: Rc<dyn Fn(String, Vec<crate::rpc::ComposerAttachmentPayload>)>,
+pub(crate) struct QueueStripCallbacks {
+    pub editor: String,
+    pub guard: EditorGuard,
+    pub accept_text: Rc<dyn Fn(&str) -> bool>,
+}
+
+impl QueueStripCallbacks {
+    fn apply(
+        &self,
+        bridge: &RuntimeBridge,
+        target: &QueueTargetKey,
+        row: &QueuedMessageItem,
+        revision: u64,
+        delete: bool,
+    ) -> bool {
+        if self.guard.revision.try_get() != Some(revision)
+            || (!delete && self.guard.selected.try_get() != Some(false))
+        {
+            return false;
+        }
+        let action = if delete {
+            LocalAction::Delete
+        } else {
+            LocalAction::Withdraw(self.accept_text.as_ref())
+        };
+        let mut done = false;
+        batch(|| {
+            done = bridge.take_local_row(target, &self.editor, row, action);
+        });
+        done
+    }
 }
 
 /// Renders the fine-grained reactive `排队消息` tray slot directly above the composer
 /// input card. Collapses to 0 height when the queue is empty so no empty placeholder
 /// frame ever appears.
-pub fn queue_strip_slot(
+pub(crate) fn queue_strip_slot(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     target_key: QueueTargetKey,
@@ -67,6 +124,7 @@ pub fn queue_strip_slot(
         .unwrap_or_else(|| signal(0));
     let notice_bus = use_context::<NoticeBus>();
     let collapsed = signal(false);
+    let blocked = signal(false);
     let interrupt_confirm_id: Signal<Option<String>> = signal(None);
 
     // Hydrate once on mount from Core persistent queue so switches/restarts retain queued items.
@@ -280,6 +338,18 @@ pub fn queue_strip_slot(
                 .gap(px(2.0))
                 .child(header);
 
+            if blocked.get() {
+                card = card.child(
+                    text(if zh {
+                        "未更改消息。请核对队列和当前草稿。"
+                    } else {
+                        "No changes made. Check the queue and your draft."
+                    })
+                    .test_id("queue-draft-blocked")
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(p.graphite_soft),
+                );
+            }
             if !is_collapsed {
                 let mut list = view().w_full().flex_col().gap(px(2.0));
                 for (idx, item) in st.items.iter().enumerate() {
@@ -293,6 +363,7 @@ pub fn queue_strip_slot(
                         notice_bus,
                         interrupt_confirm_id,
                         callbacks.clone(),
+                        blocked,
                     ));
                 }
                 card = card.child(list);
@@ -313,6 +384,7 @@ fn queued_message_row(
     notice_bus: Option<NoticeBus>,
     interrupt_confirm_id: Signal<Option<String>>,
     callbacks: QueueStripCallbacks,
+    blocked: Signal<bool>,
 ) -> View {
     let p = theme.get().palette();
     let preview = if item.preview_text.trim().is_empty() {
@@ -359,7 +431,7 @@ fn queued_message_row(
     }
     // The available wire cannot identify a frozen batch or a durable
     // withdraw hand-off. Keep the original row without exposing those actions.
-    if bridge.has_rpc_client() || item.status != "queued" {
+    if bridge.has_rpc_client() || item.version != 0 || item.status != "queued" {
         return view().w_full().flex_row().items_center().child(left);
     }
     let can_live = item.can_steer_live
@@ -493,71 +565,14 @@ fn queued_message_row(
     let edit_btn = {
         let key = target_key.clone();
         let b = Arc::clone(&bridge);
-        let qid = item.queue_id.clone();
-        let ver = item.version;
-        let fallback_text = item.full_text.clone();
-        let fallback_atts: Vec<_> = item
-            .attachments
-            .iter()
-            .map(queued_meta_to_payload)
-            .collect();
-        let restore_cb = Rc::clone(&callbacks.on_restore_to_draft);
+        let row = item.clone();
+        let editor = callbacks.clone();
+        let revision = editor.guard.revision.get();
         let label = if zh { "编辑" } else { "Edit" };
         peer_pressable(theme, label, move || {
-            if !b.has_rpc_client() {
-                // A local, never-submitted draft can be edited without a Core receipt.
-                if ver == 0 && b.worker_queues.optimistic_remove(&key, &qid).is_some() {
-                    restore_cb(fallback_text.clone(), fallback_atts.clone());
-                }
-                return;
+            if blocked.try_get().is_some() {
+                blocked.set(!editor.apply(&b, &key, &row, revision, false));
             }
-            let expected = fallback_atts.len();
-            let restore = Rc::clone(&restore_cb);
-            let bus = notice_bus;
-            b.dispatch_queue_action(
-                key.clone(),
-                WorkerQueueActionKind::WithdrawToEdit,
-                Some(qid.clone()),
-                Some(ver),
-                None,
-                move |resp| match resp {
-                    Some(r)
-                        if r.ok
-                            && r.status == "applied"
-                            && r.restored_text.is_some()
-                            && r.restored_attachments.len() == expected =>
-                    {
-                        restore(
-                            r.restored_text.unwrap_or_default(),
-                            r.restored_attachments
-                                .iter()
-                                .map(queued_meta_to_payload)
-                                .collect(),
-                        );
-                    }
-                    Some(r) if r.status == "already_dispatched" => {
-                        if let Some(bus) = bus {
-                            bus.info(if zh {
-                                "该消息刚开始执行"
-                            } else {
-                                "This message just started running"
-                            });
-                        }
-                    }
-                    _ => {
-                        if let Some(bus) = bus {
-                            bus.warning(
-                                if zh {
-                                    "暂时无法确认撤回，请核对排队消息。"
-                                } else {
-                                    "Check the queue before editing."
-                                },
-                                None,
-                            );
-                        }
-                    }
-                },
-            );
         })
         .test_id(&edit_id)
         .w(px(28.0))
@@ -575,34 +590,12 @@ fn queued_message_row(
     let delete_btn = {
         let key = target_key.clone();
         let b = Arc::clone(&bridge);
-        let qid = item.queue_id.clone();
-        let ver = item.version;
+        let revision = callbacks.guard.revision.get();
         let label = if zh { "删除" } else { "Delete" };
         peer_pressable(theme, label, move || {
-            if !b.has_rpc_client() && ver == 0 {
-                b.worker_queues.optimistic_remove(&key, &qid);
-                return;
+            if blocked.try_get().is_some() {
+                blocked.set(!callbacks.apply(&b, &key, &item, revision, true));
             }
-            let bus = notice_bus;
-            b.dispatch_queue_action(
-                key.clone(),
-                WorkerQueueActionKind::Cancel,
-                Some(qid.clone()),
-                Some(ver),
-                None,
-                move |resp| {
-                    if let Some(r) = resp
-                        && r.status == "already_dispatched"
-                        && let Some(bus) = bus
-                    {
-                        bus.info(if zh {
-                            "该消息刚开始执行"
-                        } else {
-                            "This message just started running"
-                        });
-                    }
-                },
-            );
         })
         .test_id(&delete_id)
         .w(px(28.0))
@@ -736,10 +729,4 @@ fn queued_attachment_placeholder(theme: Signal<FrostTheme>, total_count: u32) ->
         );
     }
     box_view
-}
-
-/// Helper for `draft.update(|cur| *cur = merge_restored_draft(cur, &text))`
-/// exported for composer & matter_composer integration.
-pub fn restore_text_into_draft(draft: Signal<String>, restored_text: &str) {
-    draft.update(|cur| *cur = merge_restored_draft(cur, restored_text));
 }
