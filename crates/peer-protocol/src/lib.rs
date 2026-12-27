@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod bot_direct_step;
+pub mod delivery_receipt;
 pub mod browser;
 pub mod design_selection;
 pub mod directory;

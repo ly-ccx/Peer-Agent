@@ -826,7 +826,8 @@ impl LocalCoreClient {
         }
         let conn = active_connection(&self.inner)?;
         let should_probe_on_timeout = self.inner.config.transport == TransportMode::Daemon
-            && !matches!(method, "core.ping" | "core.initialize" | "core.shutdown");
+            && !matches!(method, "core.ping" | "core.initialize" | "core.shutdown"
+                | peer_contract::registry::READ_DELIVERY_RECEIPT);
         send_request_on_connection(
             &self.inner,
             &conn,
@@ -847,9 +848,12 @@ impl LocalCoreClient {
             "method": method,
             "params": params,
         });
-        if peer_protocol::directory::handles(method) {
+        if peer_protocol::delivery_receipt::legacy_write(method)
+            || peer_protocol::directory::handles(method)
+            || method == peer_contract::registry::READ_DELIVERY_RECEIPT
+        {
             return Err(LocalCoreError::Protocol {
-                message: "Directory messages require a response".into(),
+                message: "This method requires a negotiated request".into(),
             });
         }
         let priority = write_priority_for_method(method);
@@ -1416,6 +1420,7 @@ async fn send_request_on_connection(
         peer_contract::registry::PROJECT_BOT_LIST
             | "project.bot.get"
             | peer_contract::registry::PROJECT_ACCESS_READ
+            | peer_contract::registry::READ_DELIVERY_RECEIPT
     )
     .then(|| tokio::time::Instant::now().checked_add(timeout))
     .flatten();
@@ -1426,8 +1431,21 @@ async fn send_request_on_connection(
     if read_until.is_some_and(|d| tokio::time::Instant::now() >= d) {
         return Err(timed_out());
     }
-    let strict = peer_protocol::directory::handles(method);
-    if strict && !peer_protocol::directory::request(method, &params) {
+    if peer_protocol::delivery_receipt::legacy_write(method) {
+        return Err(LocalCoreError::Protocol { message: "UPGRADE_REQUIRED".into() });
+    }
+    let receipt = method == peer_contract::registry::READ_DELIVERY_RECEIPT;
+    let negotiated = || inner.session.lock().ok().is_some_and(|s| {
+        s.active.as_ref().is_some_and(|active| active.generation == conn.generation)
+            && s.initialize_result.as_ref().is_some_and(|i| i.capabilities.domains.iter()
+                .any(|d| d == peer_contract::delivery_receipt::ADMISSION_QUERY))
+    });
+    if receipt && (!negotiated() || peer_protocol::delivery_receipt::request(&params).is_none()) {
+        return Err(LocalCoreError::Protocol { message: "Receipt lookup unavailable".into() });
+    }
+    let directory = peer_protocol::directory::handles(method);
+    let strict = receipt || directory;
+    if directory && !peer_protocol::directory::request(method, &params) {
         return Err(LocalCoreError::Protocol {
             message: "Invalid directory request".into(),
         });
@@ -1509,7 +1527,9 @@ async fn send_request_on_connection(
             slot_guard.disarm();
             if read_until.is_some_and(|d|tokio::time::Instant::now()>=d){return Err(timed_out());}
             match reply {
-                Ok(Ok(value)) if strict && !peer_protocol::directory::matches_reply(method,&params,&value)=>Err(LocalCoreError::Protocol{message:"Unconfirmed directory response".into()}),
+                Ok(Ok(value)) if receipt && (!negotiated() || !peer_protocol::delivery_receipt::matches_reply(&params,&value)) =>
+                    Err(LocalCoreError::Protocol { message: "Unconfirmed delivery receipt".into() }),
+                Ok(Ok(value)) if directory && !peer_protocol::directory::matches_reply(method,&params,&value)=>Err(LocalCoreError::Protocol{message:"Unconfirmed directory response".into()}),
                 Ok(res) => res,
                 Err(_) => Err(LocalCoreError::Disconnected {
                     reason: format!("connection closed while waiting for '{method}'"),

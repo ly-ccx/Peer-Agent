@@ -11,6 +11,7 @@ macro_rules! records {
         }
     )*};
 }
+pub mod delivery_receipt;
 pub mod common;
 pub mod conversation;
 pub mod lenient;

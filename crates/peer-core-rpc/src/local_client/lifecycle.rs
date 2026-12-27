@@ -482,9 +482,12 @@ pub(super) async fn handshake_initialize(
         external_capabilities: config.external_capabilities.clone(),
         auth_token,
     };
-    let params_val = serde_json::to_value(init_params).map_err(|err| LocalCoreError::Protocol {
+    let mut params_val = serde_json::to_value(init_params).map_err(|err| LocalCoreError::Protocol {
         message: format!("failed to serialize core.initialize params: {err}"),
     })?;
+    if config.client_name == "peer-desktop" {
+        params_val["deliveryReceipt"] = json!(peer_contract::delivery_receipt::ADMISSION_QUERY);
+    }
     let req_id: u64 = 0;
     let payload = json!({
         "jsonrpc": "2.0",
@@ -567,6 +570,12 @@ pub(super) async fn handshake_initialize(
                     });
                 }
                 return Err(LocalCoreError::Rpc(rpc_err));
+            }
+            if msg["result"]["capabilities"]["domains"].as_array().is_some_and(|list|
+                list.iter().any(|d| d == peer_contract::delivery_receipt::ADMISSION_QUERY))
+                && !peer_protocol::directory::frame(&frame, true)
+            {
+                return Err(LocalCoreError::Protocol { message: "Ambiguous receipt negotiation".into() });
             }
             let result_val = msg.get("result").cloned().unwrap_or(Value::Null);
             let initialize_result: InitializeResult =

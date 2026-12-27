@@ -1,0 +1,93 @@
+//! Side-effect-free reconciliation. No content, authority, or retry payload.
+use crate::worker_delivery::WorkerDeliveryTargetKind;
+use serde::{Deserialize, Serialize};
+
+/// Exact format offer in core.initialize. No change to the global version.
+pub const ADMISSION_QUERY: &str = "deliveryReceipt.desktopAdmission";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OriginalMethod {
+    #[serde(rename = "project.bot.submitInput")]
+    Input,
+    #[serde(rename = "worker.delivery.send")]
+    Worker,
+    #[serde(rename = "worker.queue.action")]
+    Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReceiptQuery {
+    pub workspace_id: String,
+    pub registration_id: String,
+    pub target_kind: WorkerDeliveryTargetKind,
+    pub target_id: String,
+    pub method: OriginalMethod,
+    pub operation_id: String,
+}
+
+impl ReceiptQuery {
+    pub fn valid(&self) -> bool {
+        [&self.workspace_id, &self.registration_id, &self.target_id, &self.operation_id]
+            .iter().all(|s| !s.is_empty() && s.trim() == s.as_str() && !s.chars().any(char::is_control))
+            && (self.method != OriginalMethod::Input || self.target_kind == WorkerDeliveryTargetKind::MainChat)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "coverage", rename_all = "camelCase", deny_unknown_fields)]
+pub enum QueueObservation {
+    Unknown,
+    Complete {
+        // Decimal string avoids lossy JS numbers above 2^53.
+        #[serde(rename = "stateRevision")]
+        state_revision: String,
+        queued: u32,
+    },
+}
+
+impl QueueObservation {
+    pub fn revision(&self) -> Option<i64> {
+        match self {
+            Self::Complete { state_revision, .. } => state_revision.parse::<i64>().ok()
+                .filter(|v| *v > 0 && v.to_string() == *state_revision),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn valid(&self) -> bool {
+        matches!(self, Self::Unknown) || self.revision().is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AdmissionEvidence {
+    Unconfirmed,
+    // Neither a delivery confirmation nor a permission to re-submit.
+    Recorded {
+        #[serde(rename = "attemptId")]
+        attempt_id: String,
+        current: QueueObservation,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionReceipt {
+    pub original: ReceiptQuery,
+    pub evidence: AdmissionEvidence,
+}
+
+impl AdmissionReceipt {
+    pub fn matches(&self, query: &ReceiptQuery) -> bool {
+        self.original == *query && query.valid() && match &self.evidence {
+            AdmissionEvidence::Unconfirmed => true,
+            AdmissionEvidence::Recorded { attempt_id, current } => {
+                query.method == OriginalMethod::Input && !attempt_id.is_empty()
+                    && attempt_id.trim() == attempt_id
+                    && !attempt_id.chars().any(char::is_control) && current.valid()
+            }
+        }
+    }
+}

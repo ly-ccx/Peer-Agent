@@ -808,6 +808,9 @@ fn example(name: &str) -> Value {
             "remainingCount": 0,
             "items": []
         }),
+        "ReceiptQuery" => json!({"workspaceId":"w","registrationId":"bot","targetKind":"main_chat",
+            "targetId":"L","method":"project.bot.submitInput","operationId":"key"}),
+        "AdmissionReceipt" => json!({"original":example("ReceiptQuery"),"evidence":{"stage":"unconfirmed"}}),
         "QueueDeltaNotification" => json!({
             "workspaceId": "ws-1",
             "targetKind": "main_chat",

@@ -56,6 +56,7 @@ mod task_overview_rpc;
 mod transport;
 mod vault;
 mod verification;
+mod delivery_receipt;
 mod worker_delivery_rpc;
 mod workspace;
 mod workspace_discover;

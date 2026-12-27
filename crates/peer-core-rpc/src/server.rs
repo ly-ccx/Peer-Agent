@@ -304,6 +304,7 @@ struct ClientSlot {
     desktop_browser: Option<peer_browser::host_bridge::DesktopRegistration>,
     writer: FrameWriter,
     initialized: bool,
+    receipt_query: bool,
     client_info: Option<crate::protocol::ClientInfo>,
     external_capabilities: Vec<ExternalCapabilityManifest>,
     pending: Arc<Mutex<PendingMap>>,
@@ -344,6 +345,7 @@ impl PeerHub {
                     desktop_browser: None,
                     writer,
                     initialized: false,
+                    receipt_query: false,
                     client_info: None,
                     external_capabilities: Vec::new(),
                     pending: Arc::new(Mutex::new(HashMap::new())),
@@ -370,6 +372,7 @@ impl PeerHub {
     fn mark_initialized(
         &self,
         client_id: u64,
+        receipt_query: bool,
         client_info: crate::protocol::ClientInfo,
         external_capabilities: Vec<ExternalCapabilityManifest>,
     ) -> Result<(), RpcError> {
@@ -384,6 +387,7 @@ impl PeerHub {
             return Err(RpcError::already_initialized());
         }
         slot.initialized = true;
+        slot.receipt_query = receipt_query;
         slot.client_info = Some(client_info);
         slot.external_capabilities = external_capabilities;
         Ok(())
@@ -1404,6 +1408,11 @@ impl ServerContext {
     pub(crate) fn notifications(&self) -> &Arc<crate::notifications_rpc::NotificationService> {
         &self.engine.notifications
     }
+    pub(crate) fn receipt_negotiated(&self) -> bool {
+        self.engine.hub.clients.lock().ok().is_some_and(|clients| {
+            clients.get(&self.client_id).is_some_and(|slot| slot.initialized && slot.receipt_query)
+        })
+    }
     pub(crate) fn client_id(&self) -> u64 {
         self.client_id
     }
@@ -1496,6 +1505,7 @@ impl ServerContext {
     }
 
     async fn initialize(&self, params_value: Value, pid: Option<u32>) -> Result<Value, RpcError> {
+        let offer = params_value.get("deliveryReceipt").and_then(Value::as_str).map(str::to_owned);
         let mut params: InitializeParams = serde_json::from_value(params_value)
             .map_err(|err| RpcError::invalid_params(format!("Invalid initialize params: {err}")))?;
         params.validate()?;
@@ -1521,6 +1531,9 @@ impl ServerContext {
         if self.engine.is_draining() {
             return Err(RpcError::shutting_down());
         }
+        let receipt_query = peer_protocol::delivery_receipt::select(
+            offer.as_deref(), bound_cdhash.is_some() && params.client.name == "peer-desktop",
+        );
         // Older Desktop clients can still connect with their other capabilities.
         // Retired external-browser tools cannot re-enter the runtime projection.
         params.external_capabilities.retain(|cap| {
@@ -1536,6 +1549,7 @@ impl ServerContext {
             .collect();
         self.engine.hub.mark_initialized(
             self.client_id,
+            receipt_query,
             params.client,
             params.external_capabilities,
         )?;
@@ -1557,7 +1571,13 @@ impl ServerContext {
                 project_session_coordination_version: Some(
                     peer_protocol::PARENT_COORDINATION_VERSION,
                 ),
-                domains: classic_domains(),
+                domains: {
+                    let mut domains = classic_domains();
+                    if receipt_query {
+                        domains.push(peer_contract::delivery_receipt::ADMISSION_QUERY.to_owned());
+                    }
+                    domains
+                },
                 planned_domains: vec!["bot".into()],
                 bidirectional_host_calls: true,
                 registered_external_capabilities: aliases,
@@ -1678,6 +1698,11 @@ impl ServerContext {
         }
         if !self.engine.hub.is_client_initialized(self.client_id) {
             return ready_rpc(Err(RpcError::not_initialized()));
+        }
+        // Neither legacy envelope carries an immutable original and a full
+        // outcome. An admission *read* offer cannot authorize a write.
+        if peer_protocol::delivery_receipt::legacy_write(method) {
+            return ready_rpc(Err(RpcError::invalid_params("UPGRADE_REQUIRED")));
         }
         if directory::handles(method) {
             let Some((cancel, deadline)) = directory else {
@@ -2702,6 +2727,17 @@ where
         // The ordinary compatibility decoder permits duplicate members. Check
         // command material against the original bytes before choosing any
         // directory, decision, projection, or operation branch.
+        if method == peer_contract::registry::READ_DELIVERY_RECEIPT
+            && !peer_protocol::directory::frame(&frame, false)
+        {
+            let id = reply_id.flatten().unwrap_or(Value::Null);
+            if let Err(error) = client_writer.send_value(
+                &RpcError::invalid_params("INVALID_RECEIPT_FRAME").to_response(id)
+            ).await {
+                break Err(error);
+            }
+            continue;
+        }
         if directory::handles(method) && !peer_protocol::directory::frame(&frame, false) {
             let id = reply_id.flatten().unwrap_or(Value::Null);
             if let Err(write_err) = client_writer
@@ -2722,7 +2758,9 @@ where
         let explicit = operation_command(method, &decoded["params"]);
         let ambiguous = if explicit {
             peer_protocol::decode_operation_bounded(&frame, raw_limits).is_err()
-        } else if projection_command(method) || decision_command {
+        } else if projection_command(method) || decision_command
+            || (method == "core.initialize" && decoded["params"].get("deliveryReceipt").is_some())
+        {
             peer_protocol::decode_unique_json(&frame, raw_limits).is_err()
         } else {
             false
@@ -2790,6 +2828,11 @@ where
                     }
                 }
                 "core.rebindBundle" if engine.hub.is_client_initialized(client_id) => {
+                    if let Ok(mut clients) = engine.hub.clients.lock()
+                        && let Some(slot) = clients.get_mut(&client_id)
+                    {
+                        slot.receipt_query = false;
+                    }
                     engine.directory.disconnect(context.edit_scope);
                     let result = match serde_json::from_value(params) {
                         Ok(bundle) => context

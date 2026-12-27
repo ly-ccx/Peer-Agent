@@ -198,6 +198,7 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             }
             out
         }),
+        peer_contract::registry::READ_DELIVERY_RECEIPT => (Interactive, crate::delivery_receipt::read),
         peer_contract::registry::WORKER_DELIVERY_SEND => {
             (Write, crate::worker_delivery_rpc::handle_send)
         }
@@ -597,6 +598,7 @@ impl ProjectIo {
             peer_contract::registry::PROJECT_BOT_LIST
                 | "project.bot.get"
                 | peer_contract::registry::PROJECT_ACCESS_READ
+                | peer_contract::registry::READ_DELIVERY_RECEIPT
         ) {
             // No file-token coalescing: a later get requires its own WAL view.
             // Keep the lane permit with the work even after a timeout or drop.

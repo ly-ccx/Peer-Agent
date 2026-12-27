@@ -1057,6 +1057,12 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         && answer_to.is_none()
         && !is_browser_attach
         && runtime_override.is_none()
+        // The legacy tray has nowhere to keep these references. Preserve
+        // them on ordinary direct admission. Its writer rejects busy slots.
+        && anchor_refs.is_empty()
+        && quote_refs.is_empty()
+        && task_refs.is_empty()
+        && attachment_refs.is_empty()
         && (!text.trim().is_empty() || !attachments.is_empty())
     {
         let target_conv_id = conversation_id
