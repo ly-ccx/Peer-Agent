@@ -37,11 +37,18 @@ fn live_steer_registry() -> &'static Mutex<SteerRegistry> {
 
 pub(crate) struct LiveSteerGuard {
     key: (String, String),
+    channel: mpsc::WeakUnboundedSender<WorkerSteerCommand>,
 }
 
 impl Drop for LiveSteerGuard {
     fn drop(&mut self) {
-        if let Ok(mut reg) = live_steer_registry().lock() {
+        // A replacement may already own this key in the same process.
+        if let Some(channel) = self.channel.upgrade()
+            && let Ok(mut reg) = live_steer_registry().lock()
+            && reg
+                .get(&self.key)
+                .is_some_and(|tx| tx.same_channel(&channel))
+        {
             reg.remove(&self.key);
         }
     }
@@ -52,11 +59,17 @@ pub(crate) fn register_live_steer_channel(
     target_id: &str,
 ) -> (mpsc::UnboundedReceiver<WorkerSteerCommand>, LiveSteerGuard) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let channel = tx.downgrade();
     let key = (workspace_id.to_owned(), target_id.to_owned());
-    if let Ok(mut reg) = live_steer_registry().lock() {
-        reg.insert(key.clone(), tx);
+    match live_steer_registry().lock() {
+        Ok(mut reg) => {
+            reg.insert(key.clone(), tx);
+        }
+        Err(_) => peer_runtime::diagnostics::stderr_line(format_args!(
+            "steer registration unavailable: poisoned registry"
+        )),
     }
-    (rx, LiveSteerGuard { key })
+    (rx, LiveSteerGuard { key, channel })
 }
 
 pub(crate) fn try_dispatch_live_steer(
@@ -65,10 +78,6 @@ pub(crate) fn try_dispatch_live_steer(
     delivery_id: String,
     text: String,
 ) -> Option<oneshot::Receiver<Result<(), &'static str>>> {
-    let tx = live_steer_registry().lock().ok().and_then(|reg| {
-        reg.get(&(workspace_id.to_owned(), target_id.to_owned()))
-            .cloned()
-    })?;
     let (ack_tx, ack_rx) = oneshot::channel();
     let cmd = WorkerSteerCommand {
         delivery_id,
@@ -76,12 +85,40 @@ pub(crate) fn try_dispatch_live_steer(
         images: Vec::new(),
         ack_tx,
     };
+    // Linearize lookup and the nonblocking send with registration changes.
+    // Never hold this lock across a receipt, actor call or await.
+    let Ok(reg) = live_steer_registry().lock() else {
+        peer_runtime::diagnostics::stderr_line(format_args!(
+            "steer lookup unavailable: poisoned registry"
+        ));
+        return None;
+    };
+    let tx = reg.get(&(workspace_id.to_owned(), target_id.to_owned()))?;
     tx.send(cmd).ok()?;
     Some(ack_rx)
 }
 
-/// Missing channel means nothing left the host. Missing acknowledgement
-/// after handing off is different and cannot fall back to another send.
+fn settle_live_steer(
+    actor: &MatterActor,
+    ticket: WorkerDeliveryRow,
+    turn: Option<String>,
+    receipt: SteerReceipt,
+) {
+    let key = crate::sha256_hex(ticket.delivery_id.as_bytes());
+    let version = ticket.version;
+    if let Err(error) =
+        actor.settle_steer(ticket, turn, receipt, chrono::Utc::now().timestamp_millis())
+    {
+        // A lost reply can follow a commit. Never retry or log the payload.
+        peer_runtime::diagnostics::stderr_line(format_args!(
+            "steer settlement unconfirmed key={key} version={version} receipt={receipt:?} kind={:?}",
+            error.kind
+        ));
+    }
+}
+
+/// The bool describes only this local send. It cannot attest to a committed
+/// settlement or rule out an earlier handoff of the same ticket.
 pub fn dispatch_steer_ticket(
     actor: &Arc<MatterActor>,
     ticket: &WorkerDeliveryRow,
@@ -99,12 +136,7 @@ pub fn dispatch_steer_ticket(
             Some((handle, rx))
         });
     let Some((handle, rx)) = work else {
-        let _ = actor.settle_steer(
-            ticket.clone(),
-            turn,
-            SteerReceipt::NotDispatched,
-            chrono::Utc::now().timestamp_millis(),
-        );
+        settle_live_steer(actor, ticket.clone(), turn, SteerReceipt::NotDispatched);
         return false;
     };
     let actor = actor.clone();
@@ -115,7 +147,7 @@ pub fn dispatch_steer_ticket(
             Ok(Ok(Err("runtime_steer_turn_ended"))) => SteerReceipt::NotDispatched,
             _ => SteerReceipt::Unknown,
         };
-        let _ = actor.settle_steer(ticket, turn, receipt, chrono::Utc::now().timestamp_millis());
+        settle_live_steer(&actor, ticket, turn, receipt);
     });
     true
 }
@@ -234,15 +266,45 @@ fn preview_for_text(text: &str, attachments: &[QueuedAttachmentMeta]) -> String 
     out
 }
 
+fn projected_steer_items(
+    snap: &peer_store::matter::v11::ProjectedSlotSnapshot,
+) -> (bool, Vec<QueuedMessageItem>) {
+    let slot = &snap.slot;
+    let head = snap.head.as_ref();
+    let can_steer_live = slot.slot_phase == ExecutionSlotPhase::StreamingOrTools
+        && slot
+            .active_turn_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && head.is_some_and(|h| {
+            h.active_turn_id == slot.active_turn_id
+                && h.state == DeliveryHeadState::Running
+                && h.supports_mid_turn_steer
+                && !h.pending_approval
+        });
+    let items = snap
+        .items
+        .iter()
+        .map(|r| {
+            let mut item = row_to_queued_item(r, head);
+            item.can_steer_live &= can_steer_live;
+            item
+        })
+        .collect();
+    (can_steer_live, items)
+}
+
 pub fn row_to_queued_item(
     row: &WorkerDeliveryRow,
     head: Option<&WorkerDeliveryHead>,
 ) -> QueuedMessageItem {
-    let attachments: Vec<QueuedAttachmentMeta> =
-        serde_json::from_str(&row.attachments_json).unwrap_or_default();
+    let parsed = serde_json::from_str::<Vec<QueuedAttachmentMeta>>(&row.attachments_json);
+    let no_attachments = parsed.as_ref().is_ok_and(Vec::is_empty);
+    let attachments = parsed.unwrap_or_default();
     let engine_kind = head.map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
     let supports_mid_turn_steer = head.is_some_and(|h| h.supports_mid_turn_steer);
-    let can_steer_live = attachments.is_empty()
+    let can_steer_live = row.delivery_status == peer_store::matter::v11::DeliveryStatus::Queued
+        && no_attachments
         && head.is_some_and(|h| {
             h.state == DeliveryHeadState::Running
                 && h.supports_mid_turn_steer
@@ -660,22 +722,13 @@ impl SessionSupervisor {
         let snap = actor
             .read_projected_slot_snapshot(&req.workspace_id, target_kind, &req.target_id)
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+        let (can_steer_live, items) = projected_steer_items(&snap);
         let head = snap.head;
         let slot = snap.slot;
-        let items = snap
-            .items
-            .iter()
-            .map(|r| row_to_queued_item(r, head.as_ref()))
-            .collect();
         let engine_kind = head
             .as_ref()
             .map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
         let supports_mid_turn_steer = head.as_ref().is_some_and(|h| h.supports_mid_turn_steer);
-        let can_steer_live = head.as_ref().is_some_and(|h| {
-            h.state == DeliveryHeadState::Running
-                && h.supports_mid_turn_steer
-                && !h.pending_approval
-        });
         Ok(QueueListResponse {
             ok: true,
             workspace_id: req.workspace_id.clone(),
@@ -776,13 +829,8 @@ impl SessionSupervisor {
         let snap_after = actor
             .read_projected_slot_snapshot(&req.workspace_id, target_kind, &req.target_id)
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
-        let head_after = snap_after.head;
+        let (_, items) = projected_steer_items(&snap_after);
         let slot_after = snap_after.slot;
-        let items: Vec<QueuedMessageItem> = snap_after
-            .items
-            .iter()
-            .map(|r| row_to_queued_item(r, head_after.as_ref()))
-            .collect();
 
         match res {
             QueueActionOutcome::Applied {
@@ -1173,5 +1221,352 @@ mod tests {
             }
         }
         assert_eq!(cells_verified, 20);
+    }
+}
+
+#[cfg(test)]
+mod u13_settlement {
+    use super::*;
+    use peer_store::matter::v11::{DeliveryStatus, ProjectedSlotSnapshot, get_delivery_by_id};
+    use rusqlite::{Connection, OpenFlags};
+
+    const KIND: DeliveryTargetKind = DeliveryTargetKind::StandaloneWorker;
+
+    fn seed(actor: &MatterActor, target: &str, turn: &str) {
+        let now = chrono::Utc::now().timestamp_millis();
+        actor
+            .sync_delivery_head(SyncHeadCmd {
+                scope: "u13".into(),
+                target_kind: KIND,
+                target_id: target.into(),
+                matter_id: None,
+                run_id: Some(target.into()),
+                session_id: Some(target.into()),
+                state: DeliveryHeadState::Running,
+                engine_kind: DeliveryEngineKind::Codex,
+                supports_mid_turn_steer: true,
+                active_turn_id: Some(turn.into()),
+                pending_approval: false,
+                superseded_by_run_id: None,
+                now_ms: now,
+            })
+            .unwrap();
+        actor
+            .set_slot_phase(
+                "u13".into(),
+                KIND,
+                target.into(),
+                ExecutionSlotPhase::StreamingOrTools,
+                Some(turn.into()),
+                Some(true),
+                Some(QueueDrainPolicy::Auto),
+                None,
+                Some("owner".into()),
+                DeliveryEngineKind::Codex,
+                true,
+                now,
+            )
+            .unwrap();
+    }
+
+    fn send(
+        home: &Path,
+        target: &str,
+        key: &str,
+        intent: WorkerDeliveryIntent,
+    ) -> WorkerSendResponse {
+        SessionSupervisor::new(home, None)
+            .deliver_worker_message(
+                &WorkerSendRequest {
+                    workspace_id: "u13".into(),
+                    target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
+                    target_id: target.into(),
+                    operation_id: key.into(),
+                    text: format!("body-{key}"),
+                    intent: Some(intent),
+                    ..Default::default()
+                },
+                DeliverySenderKind::User,
+                "owner:desktop",
+                false,
+            )
+            .unwrap()
+    }
+
+    fn cold(actor: &MatterActor, key: &str) -> WorkerDeliveryRow {
+        let db =
+            Connection::open_with_flags(actor.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        get_delivery_by_id(&db, key).unwrap().unwrap()
+    }
+
+    fn view(actor: &MatterActor, target: &str) -> ProjectedSlotSnapshot {
+        actor
+            .read_projected_slot_snapshot("u13", KIND, target)
+            .unwrap()
+    }
+
+    async fn wait_for_reply(actor: &MatterActor, before: &peer_store::matter::v10::ActorStats) {
+        // All other commands have returned. Only the original ack waiter can finish a write.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let after = actor.stats();
+                if after.ops_committed != before.ops_committed
+                    || after.ops_failed != before.ops_failed
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("original steer settlement did not finish");
+    }
+
+    #[tokio::test]
+    async fn old_guard_and_late_ack_leave_replacement_and_its_ticket_intact() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        let target = "replace";
+        seed(&actor, target, "old");
+        let (mut old_rx, old_guard) = register_live_steer_channel("u13", target);
+        let response = send(home.path(), target, "old-key", WorkerDeliveryIntent::Steer);
+        assert!(response.ok);
+        let old = old_rx.try_recv().unwrap();
+        assert_eq!(old.delivery_id, "old-key");
+        let old_ticket = cold(&actor, "old-key");
+        assert_eq!(old_ticket.delivery_status, DeliveryStatus::Claimed);
+
+        seed(&actor, target, "next");
+        let (mut next_rx, _next_guard) = register_live_steer_channel("u13", target);
+        drop(old_guard);
+        let next = send(home.path(), target, "next-key", WorkerDeliveryIntent::Steer);
+        assert!(next.ok);
+        let current = next_rx
+            .try_recv()
+            .expect("old guard removed the replacement");
+        assert_eq!(current.delivery_id, "next-key");
+        assert!(old_rx.try_recv().is_err());
+        let current_ticket = cold(&actor, "next-key");
+        assert_eq!(current_ticket.delivery_status, DeliveryStatus::Claimed);
+        let before = view(&actor, target);
+        assert_eq!(before.slot.active_turn_id.as_deref(), Some("next"));
+        let (can_steer, items) = projected_steer_items(&before);
+        assert!(can_steer);
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| !item.can_steer_live));
+        let stats = actor.stats();
+        old.ack_tx.send(Ok(())).unwrap();
+        wait_for_reply(&actor, &stats).await;
+        assert_eq!(actor.stats().ops_failed, stats.ops_failed + 1);
+        assert_eq!(view(&actor, target), before);
+        assert_eq!(cold(&actor, "old-key"), old_ticket);
+        assert_eq!(cold(&actor, "next-key"), current_ticket);
+
+        let stats = actor.stats();
+        current.ack_tx.send(Ok(())).unwrap();
+        wait_for_reply(&actor, &stats).await;
+        let done = cold(&actor, "next-key");
+        assert_eq!(done.delivery_status, DeliveryStatus::SteeredLive);
+        assert_eq!(done.acked_turn_id.as_deref(), Some("next"));
+        assert_eq!(done.version, current_ticket.version + 1);
+        assert_eq!(
+            view(&actor, target).slot.state_revision,
+            before.slot.state_revision + 1
+        );
+        assert_eq!(cold(&actor, "old-key"), old_ticket);
+        assert!(next_rx.try_recv().is_err());
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    #[tokio::test]
+    async fn earlier_acceptance_survives_later_closed_channel_and_replay() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        let target = "accepted";
+        seed(&actor, target, "live");
+        let (mut rx, _guard) = register_live_steer_channel("u13", target);
+        let first = send(home.path(), target, "once", WorkerDeliveryIntent::Steer);
+        assert!(first.ok);
+        let cmd = rx.try_recv().unwrap();
+        let ticket = cold(&actor, "once");
+        assert_eq!(cmd.delivery_id, ticket.delivery_id);
+        assert_eq!(ticket.delivery_status, DeliveryStatus::Claimed);
+        let revision = view(&actor, target).slot.state_revision;
+        rx.close();
+        let stats = actor.stats();
+        cmd.ack_tx.send(Ok(())).unwrap();
+        // No yield on this current-thread runtime. Acceptance precedes the failed
+        // send, but the earlier receipt has not yet reached the actor.
+        assert!(
+            try_dispatch_live_steer(
+                "u13",
+                target,
+                ticket.delivery_id.clone(),
+                ticket.body_text.clone()
+            )
+            .is_none()
+        );
+        assert_eq!(cold(&actor, "once"), ticket);
+        wait_for_reply(&actor, &stats).await;
+        let done = cold(&actor, "once");
+        assert_eq!(done.delivery_status, DeliveryStatus::SteeredLive);
+        assert_eq!(done.acked_turn_id.as_deref(), Some("live"));
+        assert_eq!(done.version, ticket.version + 1);
+        let replay = send(home.path(), target, "once", WorkerDeliveryIntent::Steer);
+        assert!(replay.ok && replay.deduped);
+        assert_eq!(cold(&actor, "once"), done);
+        assert_eq!(view(&actor, target).slot.state_revision, revision + 1);
+        assert!(rx.try_recv().is_err());
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    #[tokio::test]
+    async fn lost_ack_blocks_only_its_target_and_closed_peer_requeues_once() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        seed(&actor, "uncertain", "live-a");
+        seed(&actor, "independent", "live-b");
+        let (mut rx, _guard) = register_live_steer_channel("u13", "uncertain");
+        let (other, _other_guard) = register_live_steer_channel("u13", "independent");
+        drop(other);
+        assert!(send(home.path(), "uncertain", "a", WorkerDeliveryIntent::Steer).ok);
+        let original = cold(&actor, "a");
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.delivery_id, original.delivery_id);
+        let stats = actor.stats();
+        drop(cmd.ack_tx);
+        wait_for_reply(&actor, &stats).await;
+        let blocked = view(&actor, "uncertain");
+        assert_eq!(blocked.slot.slot_phase, ExecutionSlotPhase::RecoveryBlocked);
+        assert_eq!(
+            blocked.slot.pause_reason.as_deref(),
+            Some("delivery_unconfirmed")
+        );
+        assert_eq!(blocked.items.as_slice(), std::slice::from_ref(&original));
+        assert_eq!(original.delivery_status, DeliveryStatus::Claimed);
+
+        let first = send(
+            home.path(),
+            "independent",
+            "b0",
+            WorkerDeliveryIntent::Followup,
+        );
+        assert_eq!(first.queued_count, 1);
+        let q0 = cold(&actor, "b0");
+        let projection = view(&actor, "independent");
+        let revision = projection.slot.state_revision;
+        let mut malformed = projection.clone();
+        malformed.items[0].attachments_json = "[{}]".into();
+        assert!(!projected_steer_items(&malformed).1[0].can_steer_live);
+        let mut stale = projection;
+        stale.slot.active_turn_id = Some("stale".into());
+        let (eligible, items) = projected_steer_items(&stale);
+        assert!(!eligible && !items[0].can_steer_live);
+        let reply = send(
+            home.path(),
+            "independent",
+            "b1",
+            WorkerDeliveryIntent::Steer,
+        );
+        let row = cold(&actor, "b1");
+        let after = view(&actor, "independent");
+        assert_eq!(row.delivery_status, DeliveryStatus::Queued);
+        assert_eq!(row.delivery_mode, Some(DeliveryMode::ResumedInPlace));
+        assert_eq!(row.version, 2);
+        assert!(row.claim_owner.is_none() && row.claim_lease_until.is_none());
+        assert_eq!(after.slot.state_revision, revision + 2);
+        assert_eq!(after.items, [row, q0]);
+        assert!(reply.ok);
+        assert_eq!(reply.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn);
+        assert_eq!(reply.queued_count, 2);
+        assert_eq!(cold(&actor, "a"), original);
+        assert_eq!(view(&actor, "uncertain"), blocked);
+        assert!(rx.try_recv().is_err());
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    #[test]
+    fn same_epoch_reclaim_rejects_old_receipt_and_expired_claim() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        let target = "reclaim";
+        seed(&actor, target, "same");
+        let first = send(home.path(), target, "row", WorkerDeliveryIntent::Followup);
+        assert_eq!(first.queued_count, 1);
+        let claim = |version| {
+            let action = QueueActionKind::SendNow {
+                delivery_id: "row".into(),
+                expected_version: version,
+                interrupt_current: false,
+            };
+            let outcome = actor
+                .apply_queue_action(QueueActionCmd {
+                    scope: "u13".into(),
+                    target_kind: KIND,
+                    target_id: target.into(),
+                    claim_owner: format!("supervisor:{}", std::process::id()),
+                    claim_ttl_ms: 120_000,
+                    now_ms: chrono::Utc::now().timestamp_millis(),
+                    action,
+                })
+                .unwrap();
+            let QueueActionOutcome::Applied {
+                affected: Some(row),
+                steer_live_ticket: true,
+                expected_turn_id,
+                ..
+            } = outcome
+            else {
+                panic!("expected fresh claim")
+            };
+            assert_eq!(expected_turn_id.as_deref(), Some("same"));
+            assert_eq!(cold(&actor, "row"), row);
+            row
+        };
+        let old = claim(cold(&actor, "row").version);
+        // The fixture owns both calls. There is no dispatch before this settlement.
+        actor
+            .settle_steer(
+                old.clone(),
+                Some("same".into()),
+                SteerReceipt::NotDispatched,
+                old.updated_at,
+            )
+            .unwrap();
+        let queued = cold(&actor, "row");
+        assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
+        let new = claim(queued.version);
+        assert_eq!(new.target_epoch, old.target_epoch);
+        assert_eq!(new.claim_owner, old.claim_owner);
+        assert_eq!(new.version, old.version + 2);
+        let before = view(&actor, target);
+        let stats = actor.stats();
+        assert!(
+            actor
+                .settle_steer(
+                    old,
+                    Some("same".into()),
+                    SteerReceipt::Accepted,
+                    new.updated_at
+                )
+                .is_err()
+        );
+        assert_eq!(cold(&actor, "row"), new);
+        let expired = actor
+            .settle_steer(
+                new.clone(),
+                Some("same".into()),
+                SteerReceipt::NotDispatched,
+                new.claim_lease_until.unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            expired.kind,
+            peer_store::matter::v10::ActorErrorKind::Fenced
+        );
+        assert_eq!(actor.stats().ops_failed, stats.ops_failed + 2);
+        assert_eq!(cold(&actor, "row"), new);
+        assert_eq!(view(&actor, target), before);
+        peer_store::matter::v10::evict_actor(home.path());
     }
 }

@@ -172,18 +172,30 @@ pub(crate) fn build_queue_delta(
         .ok()?;
     let head = snap.head;
     let slot = snap.slot;
-    let items = snap
-        .items
-        .iter()
-        .map(|r| row_to_queued_item(r, head.as_ref()))
-        .collect();
     let engine_kind = head
         .as_ref()
         .map_or(DeliveryEngineKind::Peer, |h| h.engine_kind);
     let supports_mid_turn_steer = head.as_ref().is_some_and(|h| h.supports_mid_turn_steer);
-    let can_steer_live = head.as_ref().is_some_and(|h| {
-        h.state == DeliveryHeadState::Running && h.supports_mid_turn_steer && !h.pending_approval
-    });
+    let can_steer_live = slot.slot_phase == ExecutionSlotPhase::StreamingOrTools
+        && slot
+            .active_turn_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        && head.as_ref().is_some_and(|h| {
+            h.active_turn_id == slot.active_turn_id
+                && h.state == DeliveryHeadState::Running
+                && h.supports_mid_turn_steer
+                && !h.pending_approval
+        });
+    let items = snap
+        .items
+        .iter()
+        .map(|r| {
+            let mut item = row_to_queued_item(r, head.as_ref());
+            item.can_steer_live &= can_steer_live;
+            item
+        })
+        .collect();
     let state_revision = slot.state_revision.max(0) as u64;
     Some(QueueDeltaNotification {
         workspace_id: workspace_id.to_owned(),
@@ -870,4 +882,113 @@ pub(crate) fn emit_worker_send_delta_from_control(
 #[allow(dead_code)]
 fn _unused_json_marker() -> Value {
     json!({})
+}
+
+#[cfg(test)]
+mod u13_projection {
+    use super::*;
+    use crate::{CoreEngine, CoreServerConfig};
+    use peer_contract::worker_delivery::WorkerDeliveryIntent;
+    use peer_protocol::runtime_harness::{RuntimeBinding, RuntimeKind};
+    use peer_runtime::CancellationToken;
+    use peer_store::matter::v11::QueueDrainPolicy;
+
+    #[tokio::test]
+    async fn list_delta_and_items_require_a_matching_live_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let engine = CoreEngine::new(
+            CoreServerConfig::new("0.1.0-u13", home.path().to_owned()),
+            CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+        let host = engine.project_host.host();
+        let (entry, profile) = host.bind_workspace(workspace.path(), Some("U13")).unwrap();
+        let ws = entry.workspace_id;
+        let target = host.logical_main(&profile).unwrap();
+        host.ensure_lease(&ws).unwrap();
+        host.profiles()
+            .set_runtime_binding(
+                &ws,
+                Some(RuntimeBinding {
+                    kind: RuntimeKind::Codex,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let ctx = engine.context_for_client(1);
+        let actor = actor_for(home.path()).unwrap();
+        let kind = WorkerDeliveryTargetKind::MainChat;
+        let phase = |phase, turn: Option<&str>| {
+            actor
+                .set_slot_phase(
+                    ws.clone(),
+                    DeliveryTargetKind::MainChat,
+                    target.clone(),
+                    phase,
+                    turn.map(str::to_owned),
+                    Some(false),
+                    Some(QueueDrainPolicy::Auto),
+                    None,
+                    Some(engine.project_host.owner_epoch().to_owned()),
+                    DeliveryEngineKind::Codex,
+                    true,
+                    chrono::Utc::now().timestamp_millis(),
+                )
+                .unwrap();
+        };
+        phase(ExecutionSlotPhase::Preparing, None);
+        let response: WorkerSendResponse = serde_json::from_value(
+            handle_send(
+                &ctx,
+                serde_json::to_value(WorkerSendRequest {
+                    workspace_id: ws.clone(),
+                    target_kind: kind,
+                    target_id: target.clone(),
+                    operation_id: "q0".into(),
+                    text: "first".into(),
+                    intent: Some(WorkerDeliveryIntent::Followup),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(response.ok);
+        assert_eq!(response.queued_count, 1);
+        let check = |expected: bool| {
+            let list: QueueListResponse = serde_json::from_value(
+                handle_list(
+                    &ctx,
+                    serde_json::to_value(QueueListRequest {
+                        workspace_id: ws.clone(),
+                        target_kind: kind,
+                        target_id: target.clone(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let delta = build_queue_delta(home.path(), &ws, kind, &target).unwrap();
+            assert_eq!(list.state_revision, delta.state_revision);
+            assert!(list.supports_mid_turn_steer && delta.supports_mid_turn_steer);
+            assert_eq!(list.can_steer_live, expected);
+            assert_eq!(delta.can_steer_live, expected);
+            assert_eq!(list.items, delta.items);
+            assert_eq!(list.items.len(), 1);
+            assert_eq!(list.items[0].queue_id, "q0");
+            assert_eq!(list.items[0].can_steer_live, expected);
+        };
+        check(false);
+        phase(ExecutionSlotPhase::StreamingOrTools, Some("turn"));
+        check(true);
+        phase(ExecutionSlotPhase::AwaitingApproval, Some("turn"));
+        check(false);
+        phase(ExecutionSlotPhase::Stopping, Some("turn"));
+        check(false);
+        engine.shutdown_and_drain().await;
+    }
 }
