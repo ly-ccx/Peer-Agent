@@ -745,10 +745,28 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
 pub(crate) fn handle_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let req: QueueListRequest = serde_json::from_value(params)
         .map_err(|e| RpcError::invalid_params(format!("invalid worker.queue.list: {e}")))?;
-    let supervisor = ctx.project_host.host().supervisor();
-    let resp: QueueListResponse = supervisor
+    // The list uses its own existing RPC admission and current workspace,
+    // never the historical receipt's offer, target, count or registration.
+    let host = ctx.project_host.host();
+    let current = || {
+        if peer_store::ReadDeadline::expired() {
+            return None;
+        }
+        let (profile, revision) = host.profiles().read_strict_with_revision(&req.workspace_id).ok()??;
+        if !profile.is_active() || profile.workspace_id != req.workspace_id {
+            return None;
+        }
+        let registration = profile.registration_id.filter(|id| !id.trim().is_empty())?;
+        Some((registration, revision))
+    };
+    let unavailable = || RpcError::internal_error("QUEUE_UNAVAILABLE");
+    let before = current().ok_or_else(unavailable)?;
+    let resp: QueueListResponse = host.supervisor()
         .list_worker_queue(&req)
-        .map_err(|e| RpcError::internal_error(format!("{}: {}", e.code, e.detail)))?;
+        .map_err(|_| unavailable())?;
+    if current().as_ref() != Some(&before) || peer_store::ReadDeadline::expired() {
+        return Err(unavailable());
+    }
     serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
 }
 
