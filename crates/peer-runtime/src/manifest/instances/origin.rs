@@ -1,0 +1,451 @@
+//! Private catalog envelope for newly provisioned isolated roots. Never upgrade
+//! a v1 file in place or infer a new directory from a missing catalog.
+use super::*;
+use peer_store::matter::worktree_fences::WorkerKey;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::{LazyLock, Mutex},
+};
+
+const LOST: InstanceStoreError = InstanceStoreError::new("RUNTIME_INSTANCE_CONTINUITY_UNKNOWN");
+const CONFLICT: InstanceStoreError = InstanceStoreError::new("RUNTIME_INSTANCE_START_CONFLICT");
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Catalog {
+    pub snapshot: RuntimeInstanceStoreSnapshot,
+    pub origins: Origins,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Origins {
+    root: String,
+    registrations: BTreeMap<String, String>,
+    // Includes retired registrations and abandoned launches. Never trim to fit.
+    used: HashSet<String>,
+    starts: Vec<Start>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerOrigin {
+    root: String,
+    registration: String,
+    instance: String,
+    bot: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Start {
+    origin: WorkerOrigin,
+    execution: String,
+    key: WorkerKey,
+    workspace: String,
+}
+
+/// Only a reference, never authority to dispatch. A connection cannot be
+/// inferred here. It must be established by the actual protocol endpoint.
+pub struct WorkerStart {
+    session: String,
+    origin: WorkerOrigin,
+    execution: String,
+}
+
+// A live process can reject an old copy. It cannot attest a cold boot. This
+// witness is deliberately neither persisted nor reconstructed from the file.
+#[derive(PartialEq)]
+struct Witness {
+    directory: (u64, u64),
+    file: (u64, u64),
+    digest: [u8; 32],
+}
+static LIVE: LazyLock<Mutex<BTreeMap<PathBuf, Witness>>> = LazyLock::new(Default::default);
+
+fn witness(path: &Path, bytes: &[u8]) -> Result<Witness, InstanceStoreError> {
+    Ok(Witness {
+        directory: peer_store::path_dev_ino(path.parent().ok_or(LOST)?).map_err(|_| LOST)?,
+        file: peer_store::path_dev_ino(path).map_err(|_| LOST)?,
+        digest: Sha256::digest(bytes).into(),
+    })
+}
+
+pub(super) fn legacy(path: &Path) -> Result<(), InstanceStoreError> {
+    if LIVE.lock().map_err(|_| LOST)?.contains_key(path) {
+        return Err(LOST);
+    }
+    Ok(())
+}
+
+pub(super) fn decode(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(RuntimeInstanceStoreSnapshot, Option<Origins>), InstanceStoreError> {
+    if let Ok(snapshot) = serde_json::from_slice::<RuntimeInstanceStoreSnapshot>(bytes) {
+        legacy(path)?;
+        return Ok((snapshot, None));
+    }
+    let Catalog { snapshot, origins } = serde_json::from_slice(bytes)
+        .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_INVALID"))?;
+    let observed = witness(path, bytes)?;
+    if LIVE.lock().map_err(|_| LOST)?.get(path) != Some(&observed) {
+        return Err(LOST);
+    }
+    Ok((snapshot, Some(origins)))
+}
+
+impl Origins {
+    fn fresh(&mut self) -> Result<String, InstanceStoreError> {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| LOST)?;
+        let value = uuid::Uuid::from_bytes(bytes).to_string();
+        if !self.used.insert(value.clone()) {
+            return Err(CONFLICT);
+        }
+        Ok(value)
+    }
+
+    pub(super) fn sync(
+        &mut self,
+        snapshot: &RuntimeInstanceStoreSnapshot,
+        rotate: Option<&str>,
+    ) -> Result<(), InstanceStoreError> {
+        self.registrations.retain(|id, _| {
+            snapshot
+                .instances
+                .iter()
+                .any(|r| r.settings.instance_id == *id)
+        });
+        for row in &snapshot.instances {
+            let id = &row.settings.instance_id;
+            if rotate == Some(id.as_str()) || !self.registrations.contains_key(id) {
+                let value = self.fresh()?;
+                self.registrations.insert(id.clone(), value);
+            }
+        }
+        Ok(())
+    }
+
+    fn selection(&self, id: &str, bot: &str) -> Result<WorkerOrigin, InstanceStoreError> {
+        if bot.trim().is_empty() {
+            return Err(LOST);
+        }
+        Ok(WorkerOrigin {
+            root: self.root.clone(),
+            registration: self.registrations.get(id).ok_or(LOST)?.clone(),
+            instance: id.into(),
+            bot: bot.into(),
+        })
+    }
+}
+
+impl RuntimeInstanceStore {
+    // No RPC, discovery or startup may turn an existing directory into this format.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn create_isolated_worker_root(home: &Path) -> Result<Self, InstanceStoreError> {
+        fs::create_dir(home).map_err(|_| CONFLICT)?;
+        let store = Self::new(home);
+        let lock =
+            DirectoryLock::acquire_recoverable(&store.path, Duration::from_millis(750), None)
+                .map_err(|_| LOST)?;
+        let mut snapshot = store.list()?;
+        if snapshot.revision != 0 || store.path.try_exists().map_err(|_| LOST)? {
+            return Err(CONFLICT);
+        }
+        let mut origins = Origins {
+            root: String::new(),
+            registrations: BTreeMap::new(),
+            used: HashSet::new(),
+            starts: vec![],
+        };
+        origins.root = origins.fresh()?;
+        origins.sync(&snapshot, None)?;
+        snapshot.revision = 1;
+        store.publish_catalog(&lock, &snapshot, Some(origins))?;
+        Ok(store)
+    }
+
+    pub(super) fn publish_catalog(
+        &self,
+        lock: &DirectoryLock,
+        snapshot: &RuntimeInstanceStoreSnapshot,
+        origins: Option<Origins>,
+    ) -> Result<(), InstanceStoreError> {
+        let isolated = origins.is_some();
+        let mut encoded = match origins {
+            Some(origins) => serde_json::to_vec(&Catalog {
+                snapshot: snapshot.clone(),
+                origins,
+            }),
+            None => serde_json::to_vec_pretty(snapshot),
+        }
+        .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_INVALID"))?;
+        encoded.push(b'\n');
+        if encoded.len() as u64 > MAX_STORE_BYTES {
+            return Err(InstanceStoreError::new("RUNTIME_INSTANCE_LIMIT"));
+        }
+        let dir = if isolated {
+            Some(peer_store::path_dev_ino(self.path.parent().ok_or(LOST)?).map_err(|_| LOST)?)
+        } else {
+            None
+        };
+        lock.replace_file(&self.path, &encoded).map_err(|error| {
+            InstanceStoreError::new(if matches!(error, StoreError::CommitUncertain) {
+                "RUNTIME_INSTANCE_COMMIT_UNCERTAIN"
+            } else {
+                "RUNTIME_INSTANCE_STORE_UNWRITABLE"
+            })
+        })?;
+        if let Some(dir) = dir {
+            let observed = witness(&self.path, &encoded)?;
+            if observed.directory != dir || lock.check_owned().is_err() {
+                return Err(LOST);
+            }
+            LIVE.lock()
+                .map_err(|_| LOST)?
+                .insert(self.path.clone(), observed);
+        }
+        Ok(())
+    }
+
+    pub fn bind_worker_origin(
+        &self,
+        frozen: &FrozenRuntimeInstance,
+        bot: Option<&str>,
+    ) -> Result<Option<WorkerOrigin>, InstanceStoreError> {
+        let (snapshot, Some(origins)) = self.read_catalog()? else {
+            return Ok(None);
+        };
+        check_revision(&snapshot, Some(frozen.revision))?;
+        let id = &frozen.instance.settings.instance_id;
+        if find_enabled(&snapshot, id)? != &frozen.instance {
+            return Err(CONFLICT);
+        }
+        origins.selection(id, bot.ok_or(LOST)?).map(Some)
+    }
+
+    pub fn register_worker_start(
+        &self,
+        chosen: Option<&WorkerOrigin>,
+        key: &WorkerKey,
+        workspace: &str,
+        bot: &str,
+        instance: &str,
+    ) -> Result<Option<WorkerStart>, InstanceStoreError> {
+        let (snapshot, origins) = self.read_catalog()?;
+        let Some(chosen) = chosen else {
+            return if origins.is_none() {
+                Ok(None)
+            } else {
+                Err(LOST)
+            };
+        };
+        if chosen.instance != instance
+            || [
+                workspace,
+                &key.run_id,
+                &key.session_id,
+                &key.attempt_id,
+                &key.generation,
+            ]
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(LOST);
+        }
+        let (start, _) = self.change_catalog(Some(snapshot.revision), None, |rows, origins| {
+            let origins = origins.ok_or(LOST)?;
+            find_enabled(rows, &chosen.instance)?;
+            if origins.selection(&chosen.instance, bot)? != *chosen
+                || origins.starts.iter().any(|old| {
+                    old.key.generation == key.generation
+                        && old.key.attempt_id == key.attempt_id
+                        && old.key.follow_up_epoch == key.follow_up_epoch
+                })
+            {
+                return Err(CONFLICT);
+            }
+            let execution = origins.fresh()?;
+            origins.starts.push(Start {
+                origin: chosen.clone(),
+                execution: execution.clone(),
+                key: key.clone(),
+                workspace: workspace.into(),
+            });
+            Ok(WorkerStart {
+                session: key.session_id.clone(),
+                origin: chosen.clone(),
+                execution,
+            })
+        })?;
+        Ok(Some(start))
+    }
+
+    pub fn check_worker_start(
+        &self,
+        start: &WorkerStart,
+        instance: &str,
+        bot: &str,
+    ) -> Result<(), InstanceStoreError> {
+        let (snapshot, origins) = self.read_catalog()?;
+        let origins = origins.ok_or(LOST)?;
+        find_enabled(&snapshot, instance)?;
+        if origins.selection(instance, bot)? != start.origin
+            || origins
+                .starts
+                .iter()
+                .rev()
+                .find(|s| s.key.session_id == start.session)
+                .is_none_or(|s| s.execution != start.execution || s.origin != start.origin)
+        {
+            return Err(LOST);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> WorkerKey {
+        WorkerKey {
+            session_id: "session".into(),
+            run_id: "run".into(),
+            attempt_id: "attempt".into(),
+            generation: "generation".into(),
+            follow_up_epoch: 0,
+            worktree_id: None,
+        }
+    }
+
+    fn select(store: &RuntimeInstanceStore) -> WorkerOrigin {
+        let frozen = store.freeze(None).unwrap();
+        store
+            .bind_worker_origin(&frozen, Some("bot"))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn worker_start_is_single_use_and_old_catalog_is_not_enrolled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            RuntimeInstanceStore::create_isolated_worker_root(&tmp.path().join("fresh")).unwrap();
+        let legacy = RuntimeInstanceStore::new(tmp.path());
+        assert!(RuntimeInstanceStore::create_isolated_worker_root(tmp.path()).is_err());
+        assert!(
+            legacy
+                .bind_worker_origin(&legacy.freeze(None).unwrap(), Some("bot"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!legacy.path.exists());
+        let chosen = select(&store);
+        let register = |key: &WorkerKey| {
+            store.register_worker_start(
+                Some(&chosen),
+                key,
+                "ws",
+                "bot",
+                BUILTIN_RUNTIME_INSTANCE_ID,
+            )
+        };
+        assert!(
+            store
+                .register_worker_start(None, &key(), "ws", "bot", BUILTIN_RUNTIME_INSTANCE_ID)
+                .is_err()
+        );
+        assert!(
+            legacy
+                .register_worker_start(
+                    Some(&chosen),
+                    &key(),
+                    "ws",
+                    "bot",
+                    BUILTIN_RUNTIME_INSTANCE_ID
+                )
+                .is_err()
+        );
+        let before = fs::read(&store.path).unwrap();
+        assert!(serde_json::from_slice::<RuntimeInstanceStoreSnapshot>(&before).is_err());
+        let start = register(&key()).unwrap().unwrap();
+        assert!(register(&key()).is_err());
+        assert!(
+            store
+                .check_worker_start(&start, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+                .is_ok()
+        );
+        assert!(
+            store
+                .check_worker_start(&start, BUILTIN_RUNTIME_INSTANCE_ID, "recreated")
+                .is_err()
+        );
+        let next = register(&WorkerKey {
+            attempt_id: "next".into(),
+            ..key()
+        })
+        .unwrap()
+        .unwrap();
+        assert_ne!(next.execution, start.execution);
+        assert!(
+            store
+                .check_worker_start(&start, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+                .is_err()
+        );
+        fs::copy(&store.path, &legacy.path).unwrap();
+        assert!(legacy.list().is_err());
+        fs::write(&store.path, before).unwrap();
+        assert!(
+            store
+                .check_worker_start(&next, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+                .is_err()
+        );
+        assert!(store.list().is_err());
+    }
+
+    #[test]
+    fn concurrent_launch_has_one_winner_and_login_fences_aba() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            RuntimeInstanceStore::create_isolated_worker_root(&tmp.path().join("new")).unwrap();
+        let selected = select(&store);
+        let issue = || {
+            store.register_worker_start(
+                Some(&selected),
+                &key(),
+                "ws",
+                "bot",
+                BUILTIN_RUNTIME_INSTANCE_ID,
+            )
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(&issue);
+            (issue(), other.join().unwrap())
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let winner = a.or(b).unwrap().unwrap();
+        let revision = store.list().unwrap().revision;
+        assert_eq!(revision, 2);
+        assert!(
+            store
+                .begin_login(BUILTIN_RUNTIME_INSTANCE_ID, revision - 1)
+                .is_err()
+        );
+        store
+            .check_worker_start(&winner, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+            .unwrap();
+        store
+            .begin_login(BUILTIN_RUNTIME_INSTANCE_ID, revision)
+            .unwrap();
+        assert!(select(&store) != selected);
+        assert!(
+            store
+                .check_worker_start(&winner, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+                .is_err()
+        );
+    }
+}

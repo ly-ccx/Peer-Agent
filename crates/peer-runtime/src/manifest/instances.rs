@@ -1,7 +1,9 @@
 //! Single-file CAS. Disk is authoritative between operations; dispatch owns an
 //! independent snapshot for the lifetime of a turn.
+mod origin;
 mod removal;
 use super::ManifestCatalog;
+pub use origin::{WorkerOrigin, WorkerStart};
 use peer_protocol::{
     runtime_harness::{RuntimeBinding, RuntimeKind, WorkerRuntimeSpec},
     runtime_manifest::*,
@@ -91,16 +93,28 @@ impl RuntimeInstanceStore {
     }
 
     pub fn list(&self) -> Result<RuntimeInstanceStoreSnapshot, InstanceStoreError> {
+        self.read_catalog().map(|(snapshot, _)| snapshot)
+    }
+
+    fn read_catalog(
+        &self,
+    ) -> Result<(RuntimeInstanceStoreSnapshot, Option<origin::Origins>), InstanceStoreError> {
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) if metadata.is_file() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(RuntimeInstanceStoreSnapshot {
-                    schema_version: RUNTIME_INSTANCE_SCHEMA_VERSION,
-                    revision: 0,
-                    default_instance_id: BUILTIN_RUNTIME_INSTANCE_ID.into(),
-                    dismissed_manifests: Vec::new(),
-                    instances: vec![preset(ManifestCatalog::get("peer").expect("Peer manifest"))],
-                });
+                origin::legacy(&self.path)?;
+                return Ok((
+                    RuntimeInstanceStoreSnapshot {
+                        schema_version: RUNTIME_INSTANCE_SCHEMA_VERSION,
+                        revision: 0,
+                        default_instance_id: BUILTIN_RUNTIME_INSTANCE_ID.into(),
+                        dismissed_manifests: Vec::new(),
+                        instances: vec![preset(
+                            ManifestCatalog::get("peer").expect("Peer manifest"),
+                        )],
+                    },
+                    None,
+                ));
             }
             _ => return Err(InstanceStoreError::new("RUNTIME_INSTANCE_STORE_UNREADABLE")),
         }
@@ -114,8 +128,7 @@ impl RuntimeInstanceStore {
         if bytes.len() as u64 > MAX_STORE_BYTES {
             return Err(corrupt);
         }
-        let snapshot: RuntimeInstanceStoreSnapshot =
-            serde_json::from_slice(&bytes).map_err(|_| corrupt)?;
+        let (snapshot, origins) = origin::decode(&self.path, &bytes)?;
         let mut ids = HashSet::new();
         if snapshot.schema_version != RUNTIME_INSTANCE_SCHEMA_VERSION
             || snapshot.revision > MAX_REVISION
@@ -136,54 +149,58 @@ impl RuntimeInstanceStore {
         {
             return Err(corrupt);
         }
-        Ok(snapshot)
+        Ok((snapshot, origins))
     }
 
     pub fn upsert(
         &self,
         input: RuntimeInstanceUpsertInput,
     ) -> Result<RuntimeInstanceUpsertResult, InstanceStoreError> {
-        let (instance, snapshot) = self.update(input.expected_revision, |snapshot| {
-            let settings = input.instance;
-            snapshot
-                .dismissed_manifests
-                .retain(|m| m != &settings.manifest_id);
-            validate_settings(&settings)?;
-            validate_paths(&settings)?;
-            let existing = snapshot
-                .instances
-                .iter_mut()
-                .find(|row| row.settings.instance_id == settings.instance_id);
-            let now = OffsetDateTime::now_utc()
-                .format(&Rfc3339)
-                .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_CLOCK_INVALID"))?;
-            let instance = RuntimeInstanceConfig {
-                builtin: settings.instance_id == BUILTIN_RUNTIME_INSTANCE_ID,
-                created_at: existing
-                    .as_ref()
-                    .map_or_else(|| now.clone(), |old| old.created_at.clone()),
-                updated_at: now,
-                settings,
-            };
-            if let Some(old) = existing {
-                if old.settings.manifest_id != instance.settings.manifest_id {
-                    return Err(InstanceStoreError::new(
-                        "RUNTIME_INSTANCE_MANIFEST_IMMUTABLE",
-                    ));
+        let (instance, snapshot) = self.update(
+            input.expected_revision,
+            Some(input.instance.instance_id.clone()),
+            |snapshot| {
+                let settings = input.instance;
+                snapshot
+                    .dismissed_manifests
+                    .retain(|m| m != &settings.manifest_id);
+                validate_settings(&settings)?;
+                validate_paths(&settings)?;
+                let existing = snapshot
+                    .instances
+                    .iter_mut()
+                    .find(|row| row.settings.instance_id == settings.instance_id);
+                let now = OffsetDateTime::now_utc()
+                    .format(&Rfc3339)
+                    .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_CLOCK_INVALID"))?;
+                let instance = RuntimeInstanceConfig {
+                    builtin: settings.instance_id == BUILTIN_RUNTIME_INSTANCE_ID,
+                    created_at: existing
+                        .as_ref()
+                        .map_or_else(|| now.clone(), |old| old.created_at.clone()),
+                    updated_at: now,
+                    settings,
+                };
+                if let Some(old) = existing {
+                    if old.settings.manifest_id != instance.settings.manifest_id {
+                        return Err(InstanceStoreError::new(
+                            "RUNTIME_INSTANCE_MANIFEST_IMMUTABLE",
+                        ));
+                    }
+                    *old = instance.clone();
+                } else if snapshot.instances.len() < MAX_INSTANCES {
+                    snapshot.instances.push(instance.clone());
+                } else {
+                    return Err(InstanceStoreError::new("RUNTIME_INSTANCE_LIMIT"));
                 }
-                *old = instance.clone();
-            } else if snapshot.instances.len() < MAX_INSTANCES {
-                snapshot.instances.push(instance.clone());
-            } else {
-                return Err(InstanceStoreError::new("RUNTIME_INSTANCE_LIMIT"));
-            }
-            if !instance.settings.enabled
-                && snapshot.default_instance_id == instance.settings.instance_id
-            {
-                snapshot.default_instance_id = BUILTIN_RUNTIME_INSTANCE_ID.into();
-            }
-            Ok(instance)
-        })?;
+                if !instance.settings.enabled
+                    && snapshot.default_instance_id == instance.settings.instance_id
+                {
+                    snapshot.default_instance_id = BUILTIN_RUNTIME_INSTANCE_ID.into();
+                }
+                Ok(instance)
+            },
+        )?;
         Ok(RuntimeInstanceUpsertResult {
             revision: snapshot.revision,
             default_instance_id: snapshot.default_instance_id,
@@ -193,7 +210,7 @@ impl RuntimeInstanceStore {
 
     /// Fence late observations and pooled sessions before an explicit login.
     pub fn begin_login(&self, id: &str, expected: u64) -> Result<u64, InstanceStoreError> {
-        let (_, snapshot) = self.update(Some(expected), |snapshot| {
+        let (_, snapshot) = self.update(Some(expected), Some(id.to_owned()), |snapshot| {
             find_enabled(snapshot, id).map(|_| ())
         })?;
         Ok(snapshot.revision)
@@ -204,7 +221,7 @@ impl RuntimeInstanceStore {
         input: RuntimeInstanceMutationInput,
     ) -> Result<RuntimeInstanceMutationResult, InstanceStoreError> {
         let ((default_changed, cleanup), snapshot) =
-            self.update(input.expected_revision, |snapshot| {
+            self.update(input.expected_revision, None, |snapshot| {
                 if input.instance_id == BUILTIN_RUNTIME_INSTANCE_ID {
                     return Err(InstanceStoreError::new(
                         "RUNTIME_INSTANCE_BUILTIN_PROTECTED",
@@ -254,7 +271,7 @@ impl RuntimeInstanceStore {
         instance_id: &str,
         revision: u64,
     ) -> Result<RuntimeInstanceMutationResult, InstanceStoreError> {
-        let (default_changed, snapshot) = self.update(Some(revision), |snapshot| {
+        let (default_changed, snapshot) = self.update(Some(revision), None, |snapshot| {
             find_enabled(snapshot, instance_id)?;
             let default_changed = snapshot.default_instance_id != instance_id;
             snapshot.default_instance_id = instance_id.into();
@@ -285,15 +302,36 @@ impl RuntimeInstanceStore {
     fn update<T>(
         &self,
         expected: Option<u64>,
+        rotate: Option<String>,
         change: impl FnOnce(&mut RuntimeInstanceStoreSnapshot) -> Result<T, InstanceStoreError>,
+    ) -> Result<(T, RuntimeInstanceStoreSnapshot), InstanceStoreError> {
+        self.change_catalog(expected, rotate.as_deref(), |snapshot, _| change(snapshot))
+    }
+
+    fn change_catalog<T>(
+        &self,
+        expected: Option<u64>,
+        rotate: Option<&str>,
+        change: impl FnOnce(
+            &mut RuntimeInstanceStoreSnapshot,
+            Option<&mut origin::Origins>,
+        ) -> Result<T, InstanceStoreError>,
     ) -> Result<(T, RuntimeInstanceStoreSnapshot), InstanceStoreError> {
         fs::create_dir_all(self.path.parent().expect("instance store parent"))
             .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_UNWRITABLE"))?;
         let lock = DirectoryLock::acquire_recoverable(&self.path, Duration::from_millis(750), None)
             .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_BUSY"))?;
-        let mut snapshot = self.list()?;
+        let (mut snapshot, mut origins) = self.read_catalog()?;
+        if origins.is_some() && expected.is_none() {
+            return Err(InstanceStoreError::new(
+                "RUNTIME_INSTANCE_REVISION_REQUIRED",
+            ));
+        }
         check_revision(&snapshot, expected)?;
-        let receipt = change(&mut snapshot)?;
+        let receipt = change(&mut snapshot, origins.as_mut())?;
+        if let Some(state) = &mut origins {
+            state.sync(&snapshot, rotate)?;
+        }
         snapshot.revision = snapshot
             .revision
             .checked_add(1)
@@ -301,19 +339,7 @@ impl RuntimeInstanceStore {
             .ok_or(InstanceStoreError::new(
                 "RUNTIME_INSTANCE_REVISION_EXHAUSTED",
             ))?;
-        let mut encoded = serde_json::to_vec_pretty(&snapshot)
-            .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_INVALID"))?;
-        encoded.push(b'\n');
-        if encoded.len() as u64 > MAX_STORE_BYTES {
-            return Err(InstanceStoreError::new("RUNTIME_INSTANCE_LIMIT"));
-        }
-        lock.replace_file(&self.path, &encoded).map_err(|error| {
-            InstanceStoreError::new(if matches!(error, StoreError::CommitUncertain) {
-                "RUNTIME_INSTANCE_COMMIT_UNCERTAIN"
-            } else {
-                "RUNTIME_INSTANCE_STORE_UNWRITABLE"
-            })
-        })?;
+        self.publish_catalog(&lock, &snapshot, origins)?;
         Ok((receipt, snapshot))
     }
 }

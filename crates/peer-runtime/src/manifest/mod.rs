@@ -7,8 +7,8 @@ pub use install_plan::attach_managed_install;
 #[cfg(test)]
 pub(crate) use instances::{CREDENTIAL_VALUES, ORDINARY_PATHS};
 pub use instances::{
-    FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore, check_revision, find_enabled,
-    preset,
+    FrozenRuntimeInstance, InstanceStoreError, RuntimeInstanceStore, WorkerOrigin, WorkerStart,
+    check_revision, find_enabled, preset,
 };
 
 pub(crate) use instances::{
