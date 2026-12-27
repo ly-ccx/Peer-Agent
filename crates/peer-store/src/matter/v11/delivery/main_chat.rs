@@ -240,6 +240,27 @@ fn load_verified_ordinary_in_tx(
     }))
 }
 
+/// The lookup never repairs an admission or infers a negative from a missing row.
+pub(in crate::matter) fn desktop_admission_in_tx(
+    db: &Connection,
+    bot: &str,
+    logical: &str,
+    input: &str,
+) -> Result<Option<String>> {
+    let Some(record) = load_verified_ordinary_in_tx(db, logical, input)? else {
+        return Ok(None);
+    };
+    if record.matter_bound
+        || record.question_id.is_some()
+        || record.message.as_ref().and_then(|m| m["surface"].as_str()) != Some("desktop")
+        || record.admission.as_ref().is_none_or(|a| a.bot != bot || a.generation != record.generation)
+        || record.idempotency_key != foreground_idempotency_key(logical, input, &record.text, None)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(record.attempt_id))
+}
+
 fn admissions_semantically_equal(
     stored: Option<&InputAdmission>,
     requested: Option<&InputAdmission>,

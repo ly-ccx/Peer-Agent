@@ -8,6 +8,7 @@ pub use main_chat::{
 };
 pub(in crate::matter) use main_chat::{
     MainChatDecisionMode, check_erasure_fence, check_schema_and_v11_completeness, decide_and_apply,
+    desktop_admission_in_tx,
     has_unclaimed_dual_retention,
 };
 
