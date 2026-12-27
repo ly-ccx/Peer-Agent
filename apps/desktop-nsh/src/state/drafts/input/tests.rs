@@ -473,3 +473,51 @@ fn bind744_first_rejected_before_second_and_then_full() {
     assert_eq!(book.submissions["b"].draft, body("B"));
     assert_eq!(book.read(&e.key), Some(body("C")));
 }
+
+#[test]
+fn bind744_missing_sender_replay_cannot_withdraw_submitted_command() {
+    let b = bridge();
+    let e = mounted(&b);
+    let cmd = send(&b, &e, "original", "kept");
+    *b.worker_tx.lock().unwrap() = None;
+    b.send_worker_command(cmd.clone());
+    assert!(send_check::claim(&b, &cmd));
+    b.send_worker_command(cmd.clone());
+    let mut book = b.drafts.lock().unwrap();
+    assert!(!book.settle("original", false));
+    assert!(book.awaiting_bot("w", "original"));
+    assert_eq!(book.read(&e.key), Some(body("kept")));
+    assert_eq!(book.receipt(parts(&cmd).1, "original", false), Some(true));
+}
+
+#[test]
+fn bind744_unmounted_stage_and_callback_have_no_successor_right() {
+    let b = bridge();
+    let e = mounted(&b);
+    let raw = ComposerAttachmentPayload {
+        id: "original".into(),
+        local_path: Some("path".into()),
+        kind: AttachmentKind::File,
+        ..Default::default()
+    };
+    let stage = b
+        .append_files(point(&b, &e), &[], &[raw])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let stale = point(&b, &e);
+    let mut book = b.drafts.lock().unwrap();
+    assert!(book.pending(&stage));
+    book.unmount(&e);
+    assert!(!book.pending(&stage));
+    let next = book.mount(&e.key);
+    let revision = book.revisions[&next.key];
+    book.change(&e);
+    book.unmount(&e);
+    assert!(book.owns(&next));
+    assert_eq!(book.revisions[&next.key], revision);
+    assert_eq!(book.read(&next.key).unwrap().files, vec![stage.original]);
+    drop(book);
+    assert!(!b.unchanged(&stale, false));
+}

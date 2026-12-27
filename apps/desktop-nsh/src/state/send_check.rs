@@ -732,3 +732,56 @@ fn guard744_unknown_stays_a_check_even_after_refusal_callback() {
     assert!(!book.begin(key.clone(), "new", material.clone()));
     assert_eq!(book.read(&key), Some(material));
 }
+
+#[test]
+fn bind744_waiting_and_recorded_cannot_borrow_restored_access() {
+    let b = RuntimeBridge::new_isolated();
+    b.update_snapshot(|s| {
+        s.connected = true;
+        let mut bot = BotListItem {
+            workspace_id: "w".into(),
+            logical_conversation_id: "L".into(),
+            ..Default::default()
+        };
+        bot.profile.registration_id = Some("registration".into());
+        s.bots.push(bot);
+        s.access_policies
+            .insert("w".into(), WorkspaceAccessLevel::AskBeforeLocal);
+        s.access_revisions.insert("w".into(), 2);
+        let reader = Origin::capture(s, "w");
+        let query = identity(s, "w", "original");
+        s.send_checks.insert(
+            "original".into(),
+            Check {
+                workspace: "w".into(),
+                query,
+                reader,
+                recovered_attempt: None,
+                waiting: true,
+                recorded: false,
+            },
+        );
+    });
+    assert_eq!(
+        label(&b.snapshot(), "w", "original", true),
+        Some("正在核对")
+    );
+    b.update_snapshot(|s| {
+        s.access_revisions.remove("w");
+    });
+    assert_eq!(
+        label(&b.snapshot(), "w", "original", true),
+        Some(unknown(true))
+    );
+    b.update_snapshot(|s| {
+        s.access_revisions.insert("w".into(), 2);
+        let check = s.send_checks.get_mut("original").unwrap();
+        check.waiting = false;
+        check.recorded = true;
+    });
+    assert_eq!(
+        label(&b.snapshot(), "w", "original", false),
+        Some(unknown(false))
+    );
+    assert!(b.snapshot().send_checks.contains_key("original"));
+}
