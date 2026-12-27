@@ -6,12 +6,12 @@
 use super::{AppCommand, RuntimeBridge};
 use std::sync::Arc;
 mod worker;
-pub(crate) use worker::{Target, WorkerInput};
 use peer_contract::worker_delivery::{
     WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryOutcomeKind,
     WorkerDeliveryTargetKind, WorkerSendRequest, WorkerSendResponse,
 };
 use serde_json::{Value, json};
+pub(crate) use worker::{Target, WorkerInput};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Mode {
     #[default]
@@ -137,12 +137,28 @@ impl RuntimeBridge {
             return WorkerReply::Unknown;
         }
         let resp: WorkerSendResponse = match result {
-            Ok(r) if r.delivery_id == req.operation_id && r.target_id == req.target_id
-                && r.target_kind == req.target_kind && r.ok && !r.deduped && r.error_code.is_none()
-                && matches!(r.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn
-                    | WorkerDeliveryOutcomeKind::QueuedTurnBoundary) && r.queued_count > 0 => r,
-            Err(peer_core_rpc::LocalCoreError::Protocol { message }) if message == "UPGRADE_REQUIRED" =>
-                return WorkerReply::Unsupported,
+            Ok(r)
+                if r.delivery_id == req.operation_id
+                    && r.target_id == req.target_id
+                    && r.target_kind == req.target_kind
+                    && Some(r.target_epoch) == req.expected_epoch
+                    && r.ok
+                    && !r.deduped
+                    && r.error_code.is_none()
+                    && matches!(
+                        r.outcome,
+                        WorkerDeliveryOutcomeKind::QueuedForNextTurn
+                            | WorkerDeliveryOutcomeKind::QueuedTurnBoundary
+                    )
+                    && r.queued_count > 0 =>
+            {
+                r
+            }
+            Err(peer_core_rpc::LocalCoreError::Protocol { message })
+                if message == "UPGRADE_REQUIRED" =>
+            {
+                return WorkerReply::Unsupported;
+            }
             _ => return WorkerReply::Unknown,
         };
         if let Some(mid) = req.matter_id.clone() {

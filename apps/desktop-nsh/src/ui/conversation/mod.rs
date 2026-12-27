@@ -370,7 +370,9 @@ pub fn bot_conversation_view(
         on_retry_input: callbacks.on_retry_input.clone(),
         on_quote: Rc::new(move |q: QuoteReference| {
             if let Some(owner) = &quote_owner
-                && !owner.point().is_some_and(|point| owner.bridge.select_quote(point, &q))
+                && !owner
+                    .point()
+                    .is_some_and(|point| owner.bridge.select_quote(point, &q))
             {
                 return;
             }

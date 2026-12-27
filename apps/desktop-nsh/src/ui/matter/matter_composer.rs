@@ -1,6 +1,5 @@
 use super::*;
 mod submission;
-use submission::WorkerEditor;
 use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
     state::{
@@ -20,6 +19,7 @@ use nsh_core::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
+use submission::WorkerEditor;
 
 #[derive(Clone, Copy)]
 struct Drafts(Signal<BTreeMap<String, Draft>>);
