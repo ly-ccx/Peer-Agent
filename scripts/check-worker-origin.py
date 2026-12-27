@@ -52,8 +52,11 @@ ordered(RUNTIME / "harness/process.rs", "fn live_worker_pipe", "Arc::ptr_eq", "l
 ordered(RUNTIME / "harness/worker.rs", "fn run_with_steer", "if steer_rx.is_some()",
         'return Err("worker_delivery_unconfirmed")', "self.codex(",
         absent=("deferred_steers", "CodexOperation::Steer", "cmd.ack_tx.send("))
-ordered(AGENT / "delivery.rs", "fn dispatch_steer_ticket", "false", "fn deliver_worker_message",
-        'get("origin").is_some()', "worker_delivery_unconfirmed", "fn n5_current_writer_claim",
+ordered(AGENT / "delivery.rs", "fn dispatch_steer_ticket", "false", "fn reject_unbound_worker_write",
+        "requires_worker_origin()", "fn deliver_worker_message", "self.reject_unbound_worker_write(",
+        "validate_delivery_security(", 'get("origin").is_some()', "worker_delivery_unconfirmed",
+        "fn execute_worker_queue_action", "self.reject_unbound_worker_write(", "let row_version",
+        "fn n5_current_writer_claim",
         "initialize_workspace(", "steer_live_ticket: true", "DeliveryStatus::Claimed",
         "SteerReceipt::NotDispatched", "DeliveryStatus::Queued", "SteerReceipt::Accepted")
 ordered(STORE / "v11/delivery/main_chat_tests.rs", "fn r02_active_turn_claim",

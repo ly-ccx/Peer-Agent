@@ -118,7 +118,7 @@ impl RuntimeInstanceStore {
             }
             _ => return Err(InstanceStoreError::new("RUNTIME_INSTANCE_STORE_UNREADABLE")),
         }
-        let file = fs::File::open(&self.path)
+        let file = peer_store::open_readonly_nofollow(&self.path)
             .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_UNREADABLE"))?;
         let mut bytes = Vec::new();
         file.take(MAX_STORE_BYTES + 1)

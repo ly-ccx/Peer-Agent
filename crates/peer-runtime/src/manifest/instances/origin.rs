@@ -219,6 +219,12 @@ impl RuntimeInstanceStore {
         Ok(())
     }
 
+    /// Decide before touching a payload or a queue, including for an unknown
+    /// target with no readable Plan. This does not grant the old route authority.
+    pub fn requires_worker_origin(&self) -> Result<bool, InstanceStoreError> {
+        self.read_catalog().map(|(_, origins)| origins.is_some())
+    }
+
     pub fn bind_worker_origin(
         &self,
         frozen: &FrozenRuntimeInstance,

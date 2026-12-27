@@ -433,6 +433,17 @@ pub fn validate_delivery_security(
 }
 
 impl SessionSupervisor {
+    fn reject_unbound_worker_write(&self, kind: WorkerDeliveryTargetKind) -> Result<(), ProjectError> {
+        if kind != WorkerDeliveryTargetKind::MainChat
+            && peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                .requires_worker_origin()
+                .map_err(|error| ProjectError::code(error.code))?
+        {
+            return Err(ProjectError::code("worker_delivery_unconfirmed"));
+        }
+        Ok(())
+    }
+
     /// Unified single delivery kernel for all 4 callers (built-in lead, MCP `worker_send`,
     /// CLI `peer worker send`, desktop `worker.delivery.send`).
     pub fn deliver_worker_message(
@@ -445,6 +456,7 @@ impl SessionSupervisor {
         if req.operation_id.trim().is_empty() || req.interrupt_current == Some(true) {
             return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
+        self.reject_unbound_worker_write(req.target_kind)?;
         let trimmed = req.text.trim();
         if trimmed.is_empty() && req.attachments.is_empty() {
             return Err(ProjectError::code("invalid_input"));
@@ -778,6 +790,7 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
+        self.reject_unbound_worker_write(req.target_kind)?;
         let row_version = || req.expected_version
             .and_then(|v| i64::try_from(v).ok()).filter(|v| *v > 0)
             .ok_or_else(|| ProjectError::code("UPGRADE_REQUIRED"));
@@ -1702,6 +1715,48 @@ mod u13_settlement {
         assert_eq!(view(&actor, "uncertain"), blocked);
         assert!(rx.try_recv().is_err());
         peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    #[test]
+    fn isolated_catalog_rejects_both_worker_routes_before_plan_or_queue_creation() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("new");
+        let store = peer_runtime::manifest::RuntimeInstanceStore::create_isolated_worker_root(&root)
+            .unwrap();
+        let supervisor = SessionSupervisor::new(&root, None);
+        let before = store.list().unwrap().revision;
+        let database = root.join(peer_store::matter::MATTER_DATABASE);
+        assert!(!database.exists());
+        for target_kind in [WorkerDeliveryTargetKind::StandaloneWorker, WorkerDeliveryTargetKind::MatterRun] {
+            for intent in [WorkerDeliveryIntent::Followup, WorkerDeliveryIntent::Steer] {
+                let request = WorkerSendRequest {
+                    workspace_id: "ws".into(), target_id: "missing".into(), target_kind,
+                    operation_id: "same".into(), text: "  original  ".into(), intent: Some(intent),
+                    attachments: ["first", "next"].map(|id| QueuedAttachmentMeta {
+                        id: id.into(), name: "same.png".into(), kind: "image".into(),
+                        ..Default::default()
+                    }).to_vec(),
+                    ..Default::default()
+                };
+                for _ in 0..2 {
+                    let error = supervisor.deliver_worker_message(&request, DeliverySenderKind::User,
+                        "owner:desktop", false).unwrap_err();
+                    assert_eq!(error.code, "worker_delivery_unconfirmed");
+                }
+            }
+            use WorkerQueueActionKind::*;
+            for action in [SendNow, SendAll, Cancel, Edit, WithdrawToEdit, ResumeQueue] {
+                let request = QueueActionRequest {
+                    workspace_id: "ws".into(), target_id: "missing".into(), target_kind, action,
+                    queue_id: Some("same".into()), operation_id: Some("control".into()),
+                    expected_version: Some(1), ..Default::default()
+                };
+                assert_eq!(supervisor.execute_worker_queue_action(&request, "owner:desktop")
+                    .unwrap_err().code, "worker_delivery_unconfirmed");
+            }
+            assert!(!database.exists());
+            assert_eq!(store.list().unwrap().revision, before);
+        }
     }
 
     #[test]
