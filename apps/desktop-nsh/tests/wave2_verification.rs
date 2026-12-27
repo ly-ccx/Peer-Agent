@@ -308,13 +308,14 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
         // The process inspector belongs to the shell's shared right column.
         peer_shell(ShellProps {
             initial_theme: FrostTheme::Paper,
-            initial_snapshot: Some(RuntimeSnapshot {
-                ready: true,
-                connected: true,
-                locale: "zh-CN".into(),
-                bots: vec![sample_bot("ws-quiet", "Peer")],
-                conversations: [("ws-quiet".into(), thread)].into_iter().collect(),
-                ..RuntimeSnapshot::default()
+            initial_snapshot: Some({
+                let mut snap = RuntimeSnapshot::default();
+                snap.ready = true;
+                snap.connected = true;
+                snap.locale = "zh-CN".into();
+                snap.bots = vec![sample_bot("ws-quiet", "Peer")];
+                snap.conversations = [("ws-quiet".into(), thread)].into_iter().collect();
+                snap
             }),
             initial_view_mode: ShellViewMode::Main,
             initial_work_panel_open: false,
@@ -1225,15 +1226,13 @@ fn group_chat_thread_mention_picker_airspace_and_editor_2_to_6_validation() {
 fn wave2_shell_renders_conversation_decision_card_mermaid_and_composer_in_both_themes() {
     #[component]
     fn Wave2ShellPaper() -> impl IntoElement {
-        let mut snap = RuntimeSnapshot {
-            connected: true,
-            generation: 4,
-            server_version: "0.2.0-rc.1".to_owned(),
-            daemon_pid: 4242,
-            locale: "zh-CN".to_owned(),
-            ready: true,
-            ..RuntimeSnapshot::default()
-        };
+        let mut snap = RuntimeSnapshot::default();
+        snap.connected = true;
+        snap.generation = 4;
+        snap.server_version = "0.2.0-rc.1".to_owned();
+        snap.daemon_pid = 4242;
+        snap.locale = "zh-CN".to_owned();
+        snap.ready = true;
         apply_wave2_verification_fixture(&mut snap);
         peer_shell(ShellProps {
             initial_theme: FrostTheme::Paper,

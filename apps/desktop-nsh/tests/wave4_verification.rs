@@ -76,15 +76,13 @@ fn desktop_config(root: nsh_core::element::Root, os: Os) -> nsh_engine::EngineCo
 }
 
 fn wave4_snapshot() -> RuntimeSnapshot {
-    let mut snap = RuntimeSnapshot {
-        connected: true,
-        generation: 4,
-        server_version: "0.2.0-rc.1".to_owned(),
-        daemon_pid: 4242,
-        locale: "zh-CN".to_owned(),
-        ready: true,
-        ..RuntimeSnapshot::default()
-    };
+    let mut snap = RuntimeSnapshot::default();
+    snap.connected = true;
+    snap.generation = 4;
+    snap.server_version = "0.2.0-rc.1".to_owned();
+    snap.daemon_pid = 4242;
+    snap.locale = "zh-CN".to_owned();
+    snap.ready = true;
     apply_wave4_verification_fixture(&mut snap);
     snap
 }

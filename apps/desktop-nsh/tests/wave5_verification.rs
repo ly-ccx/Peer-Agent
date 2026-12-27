@@ -1994,15 +1994,13 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
 
     #[component]
     fn Wave5TrayShellRoot() -> impl IntoElement {
-        let mut snap = RuntimeSnapshot {
-            connected: true,
-            generation: 5,
-            server_version: "0.2.0-rc.1".to_owned(),
-            daemon_pid: 5500,
-            locale: "zh-CN".to_owned(),
-            ready: true,
-            ..RuntimeSnapshot::default()
-        };
+        let mut snap = RuntimeSnapshot::default();
+        snap.connected = true;
+        snap.generation = 5;
+        snap.server_version = "0.2.0-rc.1".to_owned();
+        snap.daemon_pid = 5500;
+        snap.locale = "zh-CN".to_owned();
+        snap.ready = true;
         apply_wave5_downloading_fixture(&mut snap);
         peer_shell(ShellProps {
             initial_theme: FrostTheme::Paper,
@@ -2017,15 +2015,13 @@ fn headless_wave5_tray_popover_sidebar_ring_and_updates_fda_across_three_oses() 
 
     #[component]
     fn Wave5UpdatesFdaRoot() -> impl IntoElement {
-        let mut snap = RuntimeSnapshot {
-            connected: true,
-            generation: 5,
-            server_version: "0.2.0-rc.1".to_owned(),
-            daemon_pid: 5500,
-            locale: "zh-CN".to_owned(),
-            ready: true,
-            ..RuntimeSnapshot::default()
-        };
+        let mut snap = RuntimeSnapshot::default();
+        snap.connected = true;
+        snap.generation = 5;
+        snap.server_version = "0.2.0-rc.1".to_owned();
+        snap.daemon_pid = 5500;
+        snap.locale = "zh-CN".to_owned();
+        snap.ready = true;
         apply_wave5_verification_fixture(&mut snap);
         peer_shell(ShellProps {
             initial_theme: FrostTheme::Obsidian,

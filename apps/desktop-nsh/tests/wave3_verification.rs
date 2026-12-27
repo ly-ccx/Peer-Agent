@@ -983,12 +983,10 @@ fn multi_window_native_resource_window_history_focus_and_close_keeps_core_alive(
     #[component]
     fn MultiWindowRoot() -> impl IntoElement {
         let bridge = RuntimeBridge::global();
-        let mut snap = RuntimeSnapshot {
-            connected: true,
-            ready: true,
-            locale: "zh-CN".to_owned(),
-            ..RuntimeSnapshot::default()
-        };
+        let mut snap = RuntimeSnapshot::default();
+        snap.connected = true;
+        snap.ready = true;
+        snap.locale = "zh-CN".to_owned();
         apply_wave3_verification_fixture(&mut snap);
         snap.resource_windows.open_window(
             "ws-global",
