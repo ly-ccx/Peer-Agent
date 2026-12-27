@@ -810,11 +810,12 @@ mod draftguard {
         let mut app = nsh_testing::Headless::start(cfg).unwrap();
         app.first_render().unwrap();
         app.wait_for("id:queued-row-0-edit").unwrap();
-        app.press("id:frozen-editor").unwrap();
+        // Empty typing steps move Input focus without dispatching character edits.
+        app.type_text("id:frozen-editor", "").unwrap();
         app.wait_for("editor entered").unwrap();
-        app.press("id:other-editor").unwrap();
+        app.type_text("id:other-editor", "").unwrap();
         app.wait_for("editor blurred").unwrap();
-        app.press("id:frozen-editor").unwrap();
+        app.type_text("id:frozen-editor", "").unwrap();
         app.wait_for("editor reentered").unwrap();
         app.press("id:queued-row-0-edit").unwrap();
         app.wait_for("stale edit stopped").unwrap();

@@ -209,7 +209,8 @@ fn bind744_shell_focus_only_then_remount_cannot_clear() {
     let cmd = one(&mut rx);
     let (id, source, _) = parts(&cmd);
     assert!(send_check::claim(&b, &cmd));
-    app.press(EDIT).unwrap();
+    // NSH focuses the Input before iterating characters. Leave the draft untouched.
+    app.type_text(EDIT, "").unwrap();
     app.press_key("mod+a").unwrap();
     let binding = source.binding.as_ref().unwrap();
     assert_eq!(
