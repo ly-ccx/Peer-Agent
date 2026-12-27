@@ -26,6 +26,7 @@ pub(super) fn editor(
     let Some(memory) = use_context::<ComposerMemory>() else {
         return guard.track(input());
     };
+    let bound = use_context::<crate::state::drafts::Key>().is_some();
     let state = {
         let mut drafts = memory.0.borrow_mut();
         for (other, draft) in drafts.iter() {
@@ -38,8 +39,12 @@ pub(super) fn editor(
             .or_insert_with(|| {
                 Rc::new(RefCell::new(Draft {
                     text: text.get_untracked(),
-                    quote: quote.get_untracked(),
-                    attachments: attachments.get_untracked(),
+                    quote: if bound { None } else { quote.get_untracked() },
+                    attachments: if bound {
+                        Vec::new()
+                    } else {
+                        attachments.get_untracked()
+                    },
                     ..Draft::default()
                 }))
             })
@@ -50,7 +55,7 @@ pub(super) fn editor(
         let saved = state.borrow();
         // A bound editor was already hydrated by Book. Cached focus and
         // selection may not restore a submitted draft on a later mount.
-        if use_context::<crate::state::drafts::Key>().is_none() {
+        if !bound {
             text.set(saved.text.clone());
             quote.set(saved.quote.clone());
             attachments.set(saved.attachments.clone());
@@ -66,8 +71,10 @@ pub(super) fn editor(
     effect(move || {
         let mut saved = draft.borrow_mut();
         saved.text = text.get();
-        saved.quote = quote.get();
-        saved.attachments = attachments.get();
+        if !bound {
+            saved.quote = quote.get();
+            saved.attachments = attachments.get();
+        }
         if saved.text.is_empty() {
             saved.selection = None;
         }

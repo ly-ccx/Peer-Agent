@@ -28,7 +28,7 @@ pub(super) struct Handoff {
 }
 
 #[derive(PartialEq, Eq)]
-enum Phase {
+pub(in crate::state) enum Phase {
     Reserved,
     Submitted,
     Consuming,
@@ -47,6 +47,14 @@ impl Book {
         self.composing = false;
         self.staging.clear();
         editor
+    }
+
+    pub(crate) fn unmount(&mut self, editor: &Editor) {
+        if self.owns(editor) {
+            self.active = None;
+            self.staging.clear();
+            self.edited(&editor.key);
+        }
     }
 
     pub(crate) fn owns(&self, editor: &Editor) -> bool {
@@ -92,8 +100,8 @@ impl Book {
             || needs_staging(&draft.files)
             || (draft.quote.is_some() && self.quotes.get(&editor.key) != Some(&source))
             || draft.files.iter().any(|file| {
-                file.text.is_none()
-                    && file.data_url.is_none()
+                (file.kind == AttachmentKind::File
+                    || (file.kind == AttachmentKind::Image && file.data_url.is_none()))
                     && self
                         .managed
                         .get(&editor.key)
@@ -101,20 +109,30 @@ impl Book {
                         != Some(&source)
             })
             || (draft.text.trim().is_empty() && draft.files.is_empty())
-            || !self.begin(editor.key.clone(), id, draft)
+            || id.is_empty()
+            || self.submissions.contains_key(id)
+            || self.blocked(&editor.key, &draft)
         {
             return None;
         }
-        let item = self.submissions.get_mut(id)?;
         source.binding = Some(Binding {
             editor: editor.clone(),
-            revision: item.revision,
+            revision,
             operation: id.to_owned(),
         });
-        item.handoff = Some(Handoff {
-            source: source.clone(),
-            phase: Phase::Reserved,
-        });
+        self.submissions.insert(
+            id.into(),
+            Submission {
+                key: editor.key,
+                draft,
+                revision,
+                refused: false,
+                handoff: Some(Handoff {
+                    source: source.clone(),
+                    phase: Phase::Reserved,
+                }),
+            },
+        );
         Some(source)
     }
 
@@ -170,23 +188,16 @@ impl Book {
         ws: &str,
         id: &str,
         source: Option<&ClickSource>,
-        consumed: bool,
+        expected: Phase,
     ) -> bool {
         if !self.awaiting_bot(ws, id) {
             return source.is_none_or(|s| s.binding.is_none());
         }
         let item = &self.submissions[id];
-        if let Some(h) = &item.handoff {
-            if source != Some(&h.source)
-                || h.source.origin.workspace != ws
-                || if consumed {
-                    h.phase != Phase::Consuming
-                } else {
-                    h.phase == Phase::Consuming || h.phase == Phase::Queued
-                }
-            {
-                return false;
-            }
+        if let Some(h) = &item.handoff
+            && (source != Some(&h.source) || h.source.origin.workspace != ws || h.phase != expected)
+        {
+            return false;
         }
         self.finish(id, false, source.filter(|s| s.binding.is_some()));
         true

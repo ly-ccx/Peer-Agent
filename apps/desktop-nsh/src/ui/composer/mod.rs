@@ -292,7 +292,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         let bridge_send = std::sync::Arc::clone(&bridge_for_send);
         let owner = owner.clone();
 
-
         Rc::new(move || {
             if composing.get_untracked() {
                 return;

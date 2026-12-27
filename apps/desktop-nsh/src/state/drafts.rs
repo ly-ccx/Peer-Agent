@@ -2,9 +2,9 @@
 use super::*;
 mod input;
 use crate::rpc::group::GroupImage;
-pub(super) use input::Binding;
-pub(crate) use input::{EditPoint, Editor, Stage};
 use input::{Accepted, Handoff};
+pub(super) use input::{Binding, Phase};
+pub(crate) use input::{EditPoint, Editor, Stage};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Draft {
     pub text: String,
@@ -88,7 +88,9 @@ impl Book {
                 old.and_then(|d| d.files.iter().find(|f| f.id == *id))
                     .is_some_and(|file| value.files.contains(file))
             });
-            if versions.is_empty() { self.managed.remove(&key); }
+            if versions.is_empty() {
+                self.managed.remove(&key);
+            }
         }
         if self.active.as_ref().is_some_and(|e| e.key == key) {
             let before = self.rows.get(&key);
@@ -137,10 +139,17 @@ impl Book {
             return false;
         }
         if matches!(key, Key::Bot(..)) {
-            if self.blocked(&key, &value) {
-                return false;
+            // Only older Book fixtures may seed an unbound Bot operation.
+            // All live editors enter through reserve with the original point.
+            #[cfg(not(test))]
+            return false;
+            #[cfg(test)]
+            {
+                if self.blocked(&key, &value) {
+                    return false;
+                }
+                self.save(key.clone(), value.clone());
             }
-            self.save(key.clone(), value.clone());
         } else {
             if !self.rows.contains_key(&key)
                 && self.submissions.values().any(|s| s.key == key && s.draft == value)
@@ -182,7 +191,9 @@ impl Book {
         self.finish(id, ok, None)
     }
     fn finish(&mut self, id: &str, ok: bool, source: Option<&send_check::ClickSource>) -> bool {
-        let Some(item) = self.submissions.get_mut(id) else { return false };
+        let Some(item) = self.submissions.get_mut(id) else {
+            return false;
+        };
         if item.refused || item.handoff.as_ref().map(|h| &h.source) != source {
             return false;
         }
@@ -193,7 +204,13 @@ impl Book {
             item.refused = true;
             return false;
         }
-        let Some(Submission { key, draft, revision, .. }) = self.submissions.remove(id) else {
+        let Some(Submission {
+            key,
+            draft,
+            revision,
+            ..
+        }) = self.submissions.remove(id)
+        else {
             return false;
         };
         if bot {

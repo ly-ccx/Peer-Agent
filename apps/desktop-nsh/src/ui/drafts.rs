@@ -41,8 +41,13 @@ pub(super) fn bind(key: Key, initial: Draft) -> Editor {
             book.read(&key)
         })
         .unwrap_or(initial);
-    if let Some(editor) = owner.clone() {
-        provide_context(editor);
+    if let (Some(editor), Some(runtime)) = (owner.clone(), bridge.clone()) {
+        provide_context(editor.clone());
+        cleanup(move || {
+            if let Ok(mut book) = runtime.drafts.lock() {
+                book.unmount(&editor);
+            }
+        });
     }
     let text = signal(d.text);
     let quote = signal(d.quote);

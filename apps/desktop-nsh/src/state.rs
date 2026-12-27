@@ -1804,7 +1804,13 @@ impl RuntimeBridge {
                     || tx.send(cmd.clone()).is_err()
                 {
                     drop(s);
-                    send_check::withheld(self, workspace_id, input_id, source.as_ref(), false);
+                    send_check::withheld(
+                        self,
+                        workspace_id,
+                        input_id,
+                        source.as_ref(),
+                        drafts::Phase::Submitted,
+                    );
                     return;
                 }
                 optimistic_input(
@@ -1815,6 +1821,7 @@ impl RuntimeBridge {
                     quote.clone(),
                     attachments,
                 );
+                s.revision = s.revision.saturating_add(1);
                 drop(s);
                 self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
@@ -1900,7 +1907,13 @@ impl RuntimeBridge {
         {
             // There was no sender. Do not leave a nonexistent operation
             // holding the draft as if its outcome were unknown.
-            send_check::withheld(self, workspace_id, input_id, source.as_ref(), false);
+            send_check::withheld(
+                self,
+                workspace_id,
+                input_id,
+                source.as_ref(),
+                drafts::Phase::Reserved,
+            );
             return;
         }
         if pick {
@@ -2174,7 +2187,7 @@ impl RuntimeBridge {
                                             let Some(scope) = send_check::identity(&snap_now, &workspace_id, &input_id)
                                                 .filter(|_| send_check::admissible(&bridge_c, &rpc_c, &snap_now, &source, &workspace_id, &input_id))
                                             else {
-                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), true);
+                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), drafts::Phase::Consuming);
                                                 return;
                                             };
                                             let need_host_ensure = snap_now.host_activating
@@ -2231,7 +2244,7 @@ impl RuntimeBridge {
                                                 input: req,
                                             };
                                             if !send_check::admissible(&bridge_c, &rpc_c, &bridge_c.snapshot(), &source, &workspace_id, &input_id) {
-                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), true);
+                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), drafts::Phase::Consuming);
                                                 return;
                                             }
                                             let response = tokio::time::timeout(deadline,

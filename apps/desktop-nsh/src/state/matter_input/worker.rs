@@ -53,7 +53,9 @@ impl Target {
                 .iter()
                 .filter(|w| w.session_id == self.session);
             active.next().is_some_and(|w| {
-                w.matter_id.as_deref().is_none_or(str::is_empty) && w.follow_up_epoch == self.epoch
+                w.is_standalone
+                    && w.matter_id.as_deref().is_none_or(str::is_empty)
+                    && w.follow_up_epoch == self.epoch
             }) && active.next().is_none()
         }
     }

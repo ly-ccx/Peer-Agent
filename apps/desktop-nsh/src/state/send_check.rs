@@ -58,28 +58,36 @@ impl Origin {
 // A revoked then restored policy, or L -> sibling -> L, must not make an
 // outstanding callback current again. Unrelated publications do not age it.
 pub(super) fn invalidate(old: &RuntimeSnapshot, now: &mut RuntimeSnapshot) {
-    if old.bots == now.bots
-        && old.access_revisions == now.access_revisions
-        && old.access_policies == now.access_policies
-        && old.reconnecting == now.reconnecting
-        && old.conversations == now.conversations
-    {
-        return;
+    let changed = old.bots != now.bots;
+    // Streaming conversation updates must not rescan the directory for each bot.
+    let mut directory = HashMap::new();
+    if changed {
+        for bot in &now.bots {
+            directory
+                .entry(&bot.workspace_id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(bot));
+        }
     }
     for bot in &old.bots {
         let ws = &bot.workspace_id;
         if old.access_revisions.get(ws) != now.access_revisions.get(ws)
             || old.access_policies.get(ws) != now.access_policies.get(ws)
             || old.reconnecting != now.reconnecting
-            || old.main_runtime_conversation_id(ws) != now.main_runtime_conversation_id(ws)
-            || now
-                .bots
-                .iter()
-                .find(|b| b.workspace_id == *ws)
-                .is_none_or(|b| {
+            || old
+                .conversations
+                .get(ws)
+                .map(|c| &c.logical_conversation_id)
+                != now
+                    .conversations
+                    .get(ws)
+                    .map(|c| &c.logical_conversation_id)
+            || (changed
+                && directory.get(ws).copied().flatten().is_none_or(|b| {
                     bot.profile.registration_id != b.profile.registration_id
+                        || bot.logical_conversation_id != b.logical_conversation_id
                         || bot.effective_bot_id() != b.effective_bot_id()
-                })
+                }))
         {
             now.input_origins
                 .insert(ws.clone(), old.revision.saturating_add(1));
@@ -118,7 +126,7 @@ impl ClickSource {
 pub(crate) struct Check {
     workspace: String,
     query: Option<ReceiptQuery>,
-    generation: Option<(u64, u64)>,
+    reader: Option<Origin>,
     recovered_attempt: Option<String>,
     waiting: bool,
     recorded: bool,
@@ -180,7 +188,8 @@ pub(crate) fn label(s: &RuntimeSnapshot, ws: &str, id: &str, zh: bool) -> Option
         return None;
     }
     if !s.connected
-        || check.generation != Some((s.generation, s.edits.source.attachment))
+        || check.reader.is_none()
+        || check.reader != Origin::capture(s, ws)
         || check.query.is_none()
         || check.query != identity(s, ws, id)
     {
@@ -222,14 +231,14 @@ pub(super) fn withheld(
     ws: &str,
     id: &str,
     source: Option<&ClickSource>,
-    consumed: bool,
+    expected: drafts::Phase,
 ) {
     bridge.update_snapshot(|s| {
         if s.send_checks.contains_key(id)
             || !bridge
                 .drafts
                 .lock()
-                .is_ok_and(|mut book| book.withheld(ws, id, source, consumed))
+                .is_ok_and(|mut book| book.withheld(ws, id, source, expected))
         {
             return;
         }
@@ -246,7 +255,7 @@ pub(super) fn withheld(
 
 #[cfg(test)]
 pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
-    withheld(bridge, ws, id, None, false);
+    withheld(bridge, ws, id, None, drafts::Phase::Reserved);
 }
 
 pub(super) fn claim(bridge: &RuntimeBridge, command: &AppCommand) -> bool {
@@ -273,7 +282,13 @@ pub(super) fn claim(bridge: &RuntimeBridge, command: &AppCommand) -> bool {
                 .is_some_and(|src| src.matches(&s, workspace_id))
     });
     if !valid {
-        withheld(bridge, workspace_id, input_id, source.as_ref(), true);
+        withheld(
+            bridge,
+            workspace_id,
+            input_id,
+            source.as_ref(),
+            drafts::Phase::Consuming,
+        );
     }
     valid
 }
@@ -377,7 +392,7 @@ pub(super) async fn unanswered(
         s.send_checks.entry(id.into()).or_insert(Check {
             workspace: ws.into(),
             query,
-            generation: None,
+            reader: None,
             recovered_attempt: None,
             waiting: false,
             recorded: false,
@@ -432,7 +447,7 @@ pub(super) fn restore(s: &mut RuntimeSnapshot, ws: &str) -> bool {
             Check {
                 workspace: ws.into(),
                 query: Some(query),
-                generation: None,
+                reader: None,
                 recovered_attempt: Some(attempt),
                 waiting: false,
                 recorded: false,
@@ -492,36 +507,37 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
         }
         for (id, check) in &s.send_checks {
             if let Some(q) = &check.query
-                && check.generation != Some((s.generation, s.edits.source.attachment))
+                && let Some(reader) = Origin::capture(s, &check.workspace)
+                && reader.current(s, rpc)
+                && !check.reader.as_ref().is_some_and(|prior| {
+                    prior.generation == s.generation
+                        && prior.mount.attachment == s.edits.source.attachment
+                })
                 && identity(s, &check.workspace, id).as_ref() == Some(q)
                 && still_pending(s, q, check.recovered_attempt.as_deref())
             {
-                work.push((
-                    (s.generation, s.edits.source.attachment),
-                    q.clone(),
-                    check.recovered_attempt.clone(),
-                ));
+                work.push((reader, q.clone(), check.recovered_attempt.clone()));
             }
         }
-        for (generation, q, _) in &work {
+        for (reader, q, _) in &work {
             if let Some(check) = s.send_checks.get_mut(&q.operation_id) {
-                check.generation = Some(*generation);
+                check.reader = Some(reader.clone());
                 check.waiting = false;
                 check.recorded = false;
             }
         }
     });
-    for (generation, q, attempt) in work {
+    for (reader, q, attempt) in work {
         let publish = |waiting, recorded| {
             bridge.update_snapshot(|s| {
                 if s.connected
                     && !s.reconnecting
-                    && generation == (s.generation, s.edits.source.attachment)
+                    && reader.current(s, rpc)
                     && identity(s, &q.workspace_id, &q.operation_id).as_ref() == Some(&q)
                     && still_pending(s, &q, attempt.as_deref())
                     && let Some(c) = s.send_checks.get_mut(&q.operation_id)
                     && c.query.as_ref() == Some(&q)
-                    && c.generation == Some(generation)
+                    && c.reader.as_ref() == Some(&reader)
                 {
                     c.waiting = waiting;
                     c.recorded = recorded;
@@ -530,7 +546,7 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
         };
         let s = bridge.snapshot();
         if !bridge.current_reader(rpc)
-            || (s.generation, s.edits.source.attachment) != generation
+            || !reader.current(&s, rpc)
             || !s.connected
             || !still_pending(&s, &q, attempt.as_deref())
             || identity(&s, &q.workspace_id, &q.operation_id).as_ref() != Some(&q)
@@ -570,6 +586,10 @@ fn only_a_current_scoped_wait_can_show_checking() {
     s.bots.push(bot);
     s.connected = true;
     s.generation = 2;
+    s.access_policies
+        .insert("w".into(), WorkspaceAccessLevel::AskBeforeLocal);
+    s.access_revisions.insert("w".into(), 1);
+    let reader = Origin::capture(&s, "w");
     let original = identity(&s, "w", "op").unwrap();
     s.send_checks.insert(
         "op".into(),
@@ -577,7 +597,7 @@ fn only_a_current_scoped_wait_can_show_checking() {
             workspace: "w".into(),
             query: Some(original),
             recovered_attempt: None,
-            generation: Some((2, s.edits.source.attachment)),
+            reader,
             waiting: true,
             recorded: false,
         },
@@ -654,9 +674,10 @@ fn cold_original_only_tracks_the_projected_unsuperseded_attempt() {
     assert_eq!(s.send_checks.len(), 1);
     assert!(owns_attempt(&s, "w", "a"));
     assert!(!owns_attempt(&s, "w", "b"));
+    let reader = Origin::capture(&s, "w");
     let check = s.send_checks.get_mut("first").unwrap();
     assert_eq!(check.recovered_attempt.as_deref(), Some("a"));
-    check.generation = Some((3, s.edits.source.attachment));
+    check.reader = reader;
     check.recorded = true;
     assert_eq!(
         label(&s, "w", "first", true),
@@ -700,7 +721,7 @@ fn guard744_unknown_stays_a_check_even_after_refusal_callback() {
     drop(book);
     b.update_snapshot(|s| {
         s.send_checks.insert("op".into(), Check {
-            workspace: "w".into(), query: None, generation: None,
+            workspace: "w".into(), query: None, reader: None,
             recovered_attempt: None, waiting: false, recorded: false,
         });
     });
