@@ -204,3 +204,6 @@ impl Draft {
         self.status = reply.label(zh);
     }
 }
+
+#[cfg(test)]
+mod tests;

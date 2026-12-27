@@ -535,3 +535,6 @@ impl RuntimeBridge {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

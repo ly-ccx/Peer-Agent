@@ -332,3 +332,36 @@ fn guard744_task_body_files() {
 fn guard744_direct_body_files() {
     local_case(true, " 原文 ", pieces(), "");
 }
+
+fn missing_worker_reader(standalone: bool) {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let bridge = RuntimeBridge::new_isolated();
+    let (target, editor, send) = parts(standalone);
+    let before = bridge.worker_queues.get(&target);
+    let mut app = mount(&bridge, standalone);
+    let text = "  keep the whole edit  ";
+    app.type_text(editor, text).unwrap();
+    app.wait_for(send).unwrap();
+    let zh = standalone || bridge.snapshot().locale.starts_with("zh");
+    let label = crate::state::send_check::unsupported(zh);
+    assert!(!app.shows(label));
+    if standalone {
+        app.press_key("Enter").unwrap();
+    } else {
+        app.press(send).unwrap();
+    }
+    app.wait_for(label).unwrap();
+    assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
+    assert!(!bridge.has_rpc_client());
+    assert_eq!(bridge.worker_queues.get(&target), before);
+}
+
+#[test]
+fn bind744_task_button_missing_owner_keeps_text() {
+    missing_worker_reader(false);
+}
+
+#[test]
+fn bind744_standalone_enter_missing_owner_keeps_text() {
+    missing_worker_reader(true);
+}
