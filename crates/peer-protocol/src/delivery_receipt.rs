@@ -75,8 +75,9 @@ fn admission_read_intersection_never_upgrades_an_incomplete_write() {
 
 pub fn desktop_input(method: &str, value: &Value) -> bool {
     method == peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT
-        && (value["surface"] == "desktop" || value.get("registrationId").is_some())
-        && value["answerTo"].is_null()
+        && (value["surface"].as_str().unwrap_or("desktop") == "desktop"
+            || value.get("registrationId").is_some())
+        && value["answerTo"].as_str().is_none_or(|id| id.trim().is_empty())
         && value.get("browserSelection").is_none()
 }
 
@@ -104,6 +105,14 @@ fn authenticated_input_needs_the_original_target_and_preserves_the_ordinary_rout
         "inputId":"op","surface":"desktop","text":"  first  ","quoteRefs":["q","excerpt"]});
     assert!(desktop_input(peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT, &p));
     assert!(valid_input(&p));
+    let mut implicit = p.clone();
+    implicit.as_object_mut().unwrap().remove("surface");
+    implicit["answerTo"] = serde_json::json!(" ");
+    assert!(desktop_input(peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT, &implicit));
+    assert!(!valid_input(&implicit));
+    implicit["surface"] = serde_json::json!("tui");
+    implicit.as_object_mut().unwrap().remove("registrationId");
+    assert!(!desktop_input(peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT, &implicit));
     for k in ["registrationId", "conversationId", "inputId"] {
         let mut missing = p.clone();
         missing.as_object_mut().unwrap().remove(k);

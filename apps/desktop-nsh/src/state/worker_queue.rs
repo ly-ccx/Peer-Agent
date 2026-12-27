@@ -76,6 +76,8 @@ pub struct QueueTargetState {
     pub state_revision: u64,
     pub background: BackgroundCoordSummaryWire,
     pub needs_refresh: bool,
+    // A late list must cover every observed gap before counts are usable.
+    pub refresh_floor: u64,
 }
 
 impl QueueTargetState {
@@ -241,14 +243,19 @@ impl WorkerQueueStore {
             state_revision: revision,
             background: delta.background.unwrap_or_default(),
             needs_refresh: false,
+            refresh_floor: 0,
         };
         let gap = !full && (current.needs_refresh || (current.state_revision > 0
             && revision > current.state_revision.saturating_add(1)));
         let mut previous = current.clone();
         previous.needs_refresh = false;
+        previous.refresh_floor = 0;
         let conflict = revision == current.state_revision && previous != next;
-        let refresh = !complete || gap || conflict;
+        let refresh = !complete || gap || conflict || revision < current.refresh_floor;
         if refresh {
+            if revision <= i64::MAX as u64 {
+                current.refresh_floor = current.refresh_floor.max(revision);
+            }
             if current.needs_refresh {
                 return false;
             }
@@ -676,9 +683,16 @@ fn queued_only_and_incomplete_snapshots_cannot_replace_the_last_complete_view() 
         assert!(!store.reduce(bad.clone(), false));
         assert_eq!(store.get(&key).items, original.items);
         assert_eq!(store.get(&key).queued_count(), None);
-        assert!(!store.reduce(original.clone(), true));
+        let mut restored = original.clone();
+        if version == Some(7) {
+            assert!(!store.reduce(original.clone(), true));
+            assert_eq!(store.get(&key).queued_count(), None);
+            restored.state_revision = Some(7);
+        }
+        assert!(!store.reduce(restored, true));
         assert_eq!(store.get(&key).queued_count(), Some(1));
     }
+    bad.state_revision = Some(8);
     assert!(!store.reduce(bad, true));
     assert_eq!(store.get(&key).queued_count(), Some(0));
 }
