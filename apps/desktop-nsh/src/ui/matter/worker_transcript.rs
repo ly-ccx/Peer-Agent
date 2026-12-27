@@ -807,3 +807,111 @@ pub(super) fn failure_view(
             },
         ))
 }
+
+#[test]
+fn r46_worker_preview_checks_object_number_and_keeps_meaningful_digits() {
+    use super::worker_stream::DispatchSpecContext;
+    for (first, expected) in [
+        ("# #92 修正排序", "目标：保留原顺序"),
+        ("## #92 修正排序", "目标：保留原顺序"),
+        ("# 修正排序", "目标：保留原顺序"),
+        ("# #93 修正排序", "#93 修正排序"),
+        ("# 92 修正排序", "92 修正排序"),
+        ("# #92 修正排序及索引", "#92 修正排序及索引"),
+        ("2026 年数据", "2026 年数据"),
+    ] {
+        let ctx = DispatchSpecContext {
+            number: 92,
+            title: "修正排序".into(),
+            spec_markdown: format!(
+                "\n{first}\r\n\n## 目标\n\n- [ ] 保留原顺序\n\n## 验收\n1. 核对两端\n2. 保留末段"
+            ),
+            ..Default::default()
+        };
+        let (full, _) =
+            resolve_brief_spec_and_badge("Delegated Task: 修正排序\nObjective:", Some(&ctx));
+        let (summary, folded) = preview(&full, "");
+        assert!(
+            folded && summary.starts_with(expected),
+            "{first} -> {summary}"
+        );
+        assert!(full.ends_with("2. 保留末段") && !summary.contains("保留末段"));
+        assert!(summary.contains("保留原顺序"));
+    }
+    let ctx = DispatchSpecContext {
+        number: 7,
+        title: "92 修正排序".into(),
+        ..Default::default()
+    };
+    assert_eq!(visible("# #7 92 修正排序\n改稿", Some(&ctx)), "改稿");
+    assert_eq!(
+        visible("# #92 修正排序\n改稿", Some(&ctx)),
+        "# #92 修正排序\n改稿"
+    );
+}
+
+#[test]
+fn r46_worker_preview_skips_fences_without_losing_expansion_or_graphemes() {
+    let long = "长正文👩🏽‍💻e\u{301}".repeat(140);
+    let md = format!("## 目标\n````md\n# 伪标题\n```\n忽略\n````\n\n1) {long}\n~~~\n忽略\n~~~");
+    let full = visible(&md, None);
+    assert_eq!(full, md);
+    assert_eq!(preview(&full, ""), (format!("目标：{long}…"), true));
+    assert_eq!(preview(&long, "").0, long); // NSH wraps at the measured width.
+    assert_eq!(preview("核验。", ""), ("核验。".into(), false));
+    assert_eq!(preview("## 目标\n\n## 验收", "复核读位").0, "复核读位…");
+    assert!(!preview("```\n不作摘要", "").0.contains("不作摘要"));
+}
+
+#[test]
+fn r46_worker_filtered_spec_never_revives_bootstrap_or_raw_template() {
+    let mut ctx = super::worker_stream::DispatchSpecContext {
+        number: 8, title: "标题".into(), goal: "核对恢复".into(),
+        spec_markdown: "deliveryContract: code_patch\nWrite report.md in clear, concise Markdown.\ncommit_task_changes\n\n# #8 标题".into(),
+        ..Default::default()
+    };
+    let raw = "Delegated Task: 标题\nObjective:\nCarry out the Matter goal.\nAuthoritative specification: /private/spec.md\nprivate notes";
+    assert_eq!(resolve_brief_spec_and_badge(raw, Some(&ctx)).0, "核对恢复");
+    ctx.goal = "absolutePath=/private/spec.md".into();
+    ctx.done_means = "验收完成".into();
+    assert_eq!(
+        resolve_brief_spec_and_badge(
+            "Continue from the stored Matter files. {\"brief\":\".peer-agent\"}",
+            Some(&ctx)
+        )
+        .0,
+        "完成标准：验收完成"
+    );
+    ctx.done_means.clear();
+    assert_eq!(
+        resolve_brief_spec_and_badge("请查看任务书详情", Some(&ctx)).0,
+        "标题"
+    );
+    assert_eq!(preview("WAITING_FOR_USER", "").0, "等待你确认");
+}
+
+#[test]
+fn r46_worker_time_moves_once_per_turn_from_process_to_visible_prose() {
+    use serde_json::json;
+    let mut t = crate::state::worker_transcript::Transcript::default();
+    let stamp = "2026-12-25T12:20:00Z";
+    let formatted = crate::local_time::display(stamp);
+    assert!(!formatted.is_empty());
+    let steps = json!({"id":"a","turnId":"t","role":"assistant","createdAt":stamp,"segments":[
+        {"type":"thinking","content":"公开说明"}, {"type":"tool-call","tool":"read_file","toolCallId":"1"}]});
+    t.apply(json!({"window":[steps]}), Value::Null, false);
+    let times = |row: &Value| reply_times(row, &super::worker_tool::message(row).content);
+    assert_eq!(times(&t.turns()[0]), (formatted.clone(), String::new()));
+    let next = json!({"id":"b","turnId":"t","role":"assistant","live":true,"createdAt":"2026-12-25T12:24:00Z",
+        "segments":[{"type":"text","content":"第一段"},{"type":"text","content":"第二段"}]});
+    t.apply(json!({"window":[steps,next]}), Value::Null, false);
+    let turns = t.turns();
+    assert_eq!(turns.len(), 1);
+    let msg = super::worker_tool::message(&turns[0]);
+    assert_eq!(msg.content, "第一段\n\n第二段");
+    assert_eq!(times(&turns[0]), (String::new(), formatted.clone()));
+    assert_eq!(reply_times(&steps, " \n"), (formatted, String::new()));
+    for row in [json!({}), json!({"createdAt":"invalid"})] {
+        assert_eq!(reply_times(&row, "正文"), (String::new(), String::new()));
+    }
+}

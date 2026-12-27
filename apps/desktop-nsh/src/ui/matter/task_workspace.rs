@@ -1093,6 +1093,95 @@ fn r41_status_capsule_and_subbar_matrix() {
     );
 }
 
+#[cfg(test)]
+fn check_worker_columns(app: &mut nsh_testing::Headless, dock: &str, height: f32) {
+    for width in [
+        1100., 960., 959., 768., 713., 712., 711., 600., 426., 961., 1100.,
+    ] {
+        app.set_viewport(nsh_core::geometry::size(px(width), px(height)))
+            .unwrap();
+        app.wait(std::time::Duration::from_millis(80)).unwrap();
+        let nodes = app.screen().layout_nodes();
+        let bounds = |id: &str| {
+            nodes
+                .iter()
+                .find(|n| n.test_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing {id} at {width}"))
+                .bounds
+        };
+        let card = bounds(dock);
+        let expected = (width - 32_f32).min(680.);
+        assert!(
+            (card.size.width.0 - expected).abs() <= 0.5,
+            "{dock} at {width}"
+        );
+        assert!((card.origin.x.0 - (width - expected) / 2.).abs() <= 0.5);
+        for id in ["worker-header", "worker-brief-spec-card"] {
+            let rect = bounds(id);
+            assert!(
+                (rect.origin.x.0 - card.origin.x.0).abs() <= 0.5,
+                "{id} left at {width}"
+            );
+            assert!(
+                (rect.size.width.0 - card.size.width.0).abs() <= 0.5,
+                "{id} width at {width}"
+            );
+        }
+        if dock == "worker-composer-card" {
+            let summary = bounds("worker-brief-spec-collapsed");
+            assert!(summary.size.height.0 > 0. && summary.size.height.0 <= 36.5);
+        }
+    }
+}
+
+#[test]
+fn r46_worker_single_paragraph_uses_layout_and_retains_editor_across_resize() {
+    #[component]
+    fn SingleParagraph() -> impl IntoElement {
+        provide_context(crate::state::RuntimeBridge::new_isolated());
+        super::matter_composer::provide();
+        let mut t = crate::state::worker_transcript::Transcript::default();
+        t.apply(
+            serde_json::json!({"window":[{"id":"brief-resize","role":"user",
+            "senderKind":"task_brief","content":"核验目标👩🏽‍💻e\u{301}".repeat(64)}]}),
+            serde_json::Value::Null,
+            false,
+        );
+        provide_context(super::TestTranscriptOverride(signal(t)));
+        standalone_worker_workspace_card(
+            signal(FrostTheme::Obsidian),
+            Locale::ZhCn,
+            "ws",
+            "session",
+            0,
+            Some("wc"),
+            "独立核验",
+            "peer",
+            None,
+            "running",
+            "大皮".into(),
+            Rc::new(|| {}),
+        )
+    }
+    let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<SingleParagraph>());
+    config.viewport = nsh_core::geometry::size(px(426.), px(860.));
+    let mut app = nsh_testing::Headless::start(config).unwrap();
+    app.wait_for("id:worker-brief-spec-collapsed").unwrap();
+    app.press("id:worker-brief-spec-toggle").unwrap();
+    app.wait_for("id:worker-brief-spec-expanded").unwrap();
+    app.press("id:worker-brief-spec-toggle").unwrap();
+    app.wait_for("id:worker-brief-spec-collapsed").unwrap();
+    app.type_text("id:standalone-worker-draft", "保留此稿")
+        .unwrap();
+    check_worker_columns(&mut app, "standalone-worker-composer", 860.);
+    assert_eq!(
+        app.screen()
+            .input_text("id:standalone-worker-draft")
+            .unwrap(),
+        Some("保留此稿")
+    );
+}
+
 #[test]
 fn r45f_subworker_step_progression_zero_remount_and_zero_flicker() {
     use serde_json::json;
@@ -1354,6 +1443,17 @@ fn r45f_subworker_step_progression_zero_remount_and_zero_flicker() {
         );
     }
 
+    let stamp = crate::local_time::display("2026-12-25T07:38:00Z");
+    assert!(!stamp.is_empty());
+    assert_eq!(
+        app.screen()
+            .layout_nodes()
+            .iter()
+            .filter(|n| n.text.as_ref().is_some_and(|t| t.text.text == stamp))
+            .count(),
+        1
+    );
+    check_worker_columns(&mut app, "worker-composer-card", 860.);
     assert_eq!(
         probe.task_workspace_root_mounts.load(Ordering::Relaxed),
         1,
@@ -1388,6 +1488,14 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
     #[component]
     fn SubWorkerFollowupHarness() -> impl IntoElement {
         let bridge = TEST_SW_BRIDGE.lock().unwrap().clone().expect("bridge");
+        let mut t = crate::state::worker_transcript::Transcript::default();
+        t.apply(
+            serde_json::json!({"window":[{"id":"brief-sw","role":"user",
+            "senderKind":"task_brief","content":"检查短稿。"}]}),
+            serde_json::Value::Null,
+            false,
+        );
+        provide_context(super::TestTranscriptOverride(signal(t)));
         let tick = signal(bridge.worker_queues.version());
         provide_context(crate::state::worker_queue::WorkerQueueTick(tick));
         {
@@ -1472,6 +1580,10 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
         app.screen().layout(id).unwrap().is_some_and(|l| !l.hidden)
     };
 
+    app.wait_for("id:worker-brief-spec-inline").unwrap();
+    check_worker_columns(&mut app, "standalone-worker-composer", 900.);
+    assert!(!app.shows("id:worker-brief-spec-toggle"));
+    app.set_viewport(Size::new(px(900.), px(900.))).unwrap();
     // Matter sub-Worker dock defaults to `发给此子线程` with L3 switcher!
     assert!(has_id(&app, "id:worker-mode-worker"));
     assert!(has_id(&app, "id:worker-mode-bot"));

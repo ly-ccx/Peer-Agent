@@ -3846,3 +3846,51 @@ fn prepare_r45e_first_run_onboarding(s: &mut crate::state::RuntimeSnapshot) {
         ..Default::default()
     };
 }
+
+#[test]
+fn r46_paused_capture_pairs_missing_and_confirmed_cancellation_without_changing_tray() {
+    use crate::rpc::DeliveryReceiptState::{Received, Stopped};
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = RuntimeBridge::new_isolated();
+    let mut scene = crate::state::RuntimeSnapshot::default();
+    prepare_r46_paused_queue_after_stop(&mut scene, dir.path());
+    let ws = scene.bots[1].workspace_id.clone();
+    let logical = scene.conversations[&ws].logical_conversation_id.clone();
+    assert!(!logical.is_empty());
+    let key = crate::state::worker_queue::QueueTargetKey::main_chat(
+        &ws,
+        scene.bots[1].effective_conversation_id(),
+    );
+    prepare_queues(&bridge, &scene, "r46-paused-queue-after-stop");
+    let tray = bridge.worker_queues.get(&key);
+    assert!(tray.is_paused() && tray.items.len() == 1 && tray.state_revision == 12);
+    bridge.update_snapshot(|s| *s = scene.clone());
+    let before = bridge.presentation_snapshot();
+    assert_eq!(
+        before.conversations[&ws].messages[0].input_id.as_deref(),
+        Some("r46-p-u1")
+    );
+    assert!(before.conversations[&ws].messages[1].reply_to.is_empty());
+    assert_eq!(
+        before.conversations[&ws].messages[0].delivery_state,
+        Received
+    );
+
+    scene.projections.insert(
+        ws.clone(),
+        serde_json::from_value(json!({
+            "schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":logical,
+            "segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[
+                {"inputId":"r46-p-u1","attemptId":"r46-attempt-1","state":"cancelled",
+                 "version":1,"retryable":false,"actionIds":[]}],
+            "rail":[],"actions":[],"tombstones":[],"resetRequired":false
+        }))
+        .unwrap(),
+    );
+    bridge.update_snapshot(|s| *s = scene);
+    assert_eq!(
+        bridge.presentation_snapshot().conversations[&ws].messages[0].delivery_state,
+        Stopped
+    );
+    assert_eq!(bridge.worker_queues.get(&key), tray);
+}

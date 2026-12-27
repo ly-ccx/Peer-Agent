@@ -612,6 +612,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn r46_stale_stop_cannot_displace_successor_or_restore_old_tray() {
+        for key in [
+            QueueTargetKey::main_chat("ws", "logical"),
+            QueueTargetKey::matter_run("ws", "run"),
+            QueueTargetKey::standalone_worker("ws", "session"),
+        ] {
+            let store = WorkerQueueStore::new();
+            let stopped = QueueDeltaNotification {
+                workspace_id: key.workspace_id.clone(),
+                target_kind: key.target_kind,
+                target_id: key.target_id.clone(),
+                slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+                drain_policy: Some(QueueDrainPolicyWire::PausedAfterStop),
+                state_revision: Some(12),
+                items: vec![QueuedMessageItem {
+                    queue_id: "remaining".into(),
+                    target_kind: key.target_kind,
+                    target_id: key.target_id.clone(),
+                    version: 1,
+                    status: "queued".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            store.apply_delta(stopped.clone());
+            let paused = store.get(&key);
+            assert!(
+                paused.is_paused()
+                    && !paused.show_processing_indicator()
+                    && !paused.show_stop_button()
+            );
+            assert_eq!(paused.items, stopped.items);
+            store.apply_delta(QueueDeltaNotification {
+                slot_phase: Some(ExecutionSlotPhaseWire::Preparing),
+                active_turn_id: Some("successor".into()),
+                items: vec![],
+                state_revision: Some(13),
+                drain_policy: Some(QueueDrainPolicyWire::Auto),
+                ..stopped.clone()
+            });
+            let running = store.get(&key);
+            assert!(running.show_stop_button() && running.show_processing_indicator());
+            assert_eq!(running.active_turn_id.as_deref(), Some("successor"));
+            for rev in [Some(12), Some(13), None, Some(0)] {
+                store.apply_delta(QueueDeltaNotification {
+                    state_revision: rev,
+                    ..stopped.clone()
+                });
+                assert_eq!(store.get(&key), running);
+                store.apply_list_response(QueueListResponse {
+                    ok: true,
+                    workspace_id: key.workspace_id.clone(),
+                    target_kind: key.target_kind,
+                    target_id: key.target_id.clone(),
+                    state_revision: rev,
+                    items: stopped.items.clone(),
+                    slot_phase: stopped.slot_phase,
+                    drain_policy: stopped.drain_policy,
+                    ..Default::default()
+                });
+                assert_eq!(store.get(&key), running);
+                store.apply_action_response(
+                    &key,
+                    &QueueActionResponse {
+                        ok: true,
+                        state_revision: rev,
+                        items: stopped.items.clone(),
+                        remaining_count: 1,
+                        drain_policy: stopped.drain_policy,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(store.get(&key), running);
+            }
+        }
+    }
+
+    #[test]
     fn merge_restored_draft_preserves_existing_typed_text() {
         assert_eq!(merge_restored_draft("", "queued msg"), "queued msg");
         assert_eq!(
