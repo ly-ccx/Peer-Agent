@@ -1723,7 +1723,7 @@ mod u13_settlement {
         let before = cold(&actor, "first");
         let claim = actor.apply_queue_action(QueueActionCmd {
             scope: "u13".into(), target_kind: KIND, target_id: "active".into(),
-            claim_owner: "supervisor:original".into(), claim_ttl_ms: 120_000,
+            claim_owner: format!("supervisor:{}", std::process::id()), claim_ttl_ms: 120_000,
             now_ms: chrono::Utc::now().timestamp_millis(),
             action: QueueActionKind::SendNow {
                 delivery_id: before.delivery_id.clone(), expected_version: before.version,
