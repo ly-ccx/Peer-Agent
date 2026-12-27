@@ -942,3 +942,51 @@ mod tests {
         assert_eq!(items[1].name, "notes.md");
     }
 }
+
+#[cfg(test)]
+mod draftguard {
+    use super::*;
+    use crate::state::drafts::unique_files;
+
+    fn piece(id: &str, text: &str) -> ComposerAttachmentPayload {
+        ComposerAttachmentPayload {
+            id: id.into(), name: "same.txt".into(), mime_type: "text/plain".into(),
+            size_bytes: peer_contract::AttachmentByteSize(Some(1)), text: Some(text.into()),
+            kind: AttachmentKind::Text, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn guard744_distinct_same_name_and_size() {
+        let a = piece("a", "x");
+        let b = piece("b", "y");
+        let mut files = vec![a.clone()];
+        merge_native_files(&mut files, vec![b.clone()]);
+        assert_eq!(files, [a, b]);
+        assert!(unique_files(&files));
+    }
+
+    #[test]
+    fn guard744_repeated_ids_stop_intact() {
+        let a = piece("a", "x");
+        let b = piece("b", "y");
+        let mut files = vec![a.clone()];
+        merge_native_files(&mut files, vec![b.clone(), a.clone()]);
+        assert!(!unique_files(&files));
+        assert!(staging_slot(&mut files, &a).is_none());
+        assert_eq!(files, [a.clone(), b.clone(), a.clone()]);
+        files.swap(0, 1);
+        assert!(!unique_files(&files));
+        assert_eq!(files, [b, a.clone(), a]);
+    }
+
+    #[test]
+    fn guard744_staging_same_id_new_content() {
+        let original = piece("a", "x");
+        let changed = piece("a", "y");
+        let mut files = vec![changed.clone()];
+        assert!(staging_slot(&mut files, &original).is_none());
+        assert_eq!(files, [changed.clone()]);
+        assert_eq!(staging_slot(&mut files, &changed).as_deref(), Some(&changed));
+    }
+}

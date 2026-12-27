@@ -730,3 +730,95 @@ fn queued_attachment_placeholder(theme: Signal<FrostTheme>, total_count: u32) ->
     }
     box_view
 }
+
+#[cfg(test)]
+mod draftguard {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ROOT: Mutex<Option<Arc<RuntimeBridge>>> = Mutex::new(None);
+
+    #[component]
+    fn FrozenEdit() -> impl IntoElement {
+        let bridge = ROOT.lock().unwrap().take().unwrap();
+        let key = QueueTargetKey::main_chat("w", "L");
+        let row = bridge.worker_queues.get(&key).items.remove(0);
+        let guard = EditorGuard::new();
+        let blocked = signal(false);
+        let theme = signal(FrostTheme::Paper);
+        let first = guard.revision.get_untracked();
+        let entered = signal(0u32);
+        let left = signal(false);
+        let editor = nsh_core::element::input()
+            .test_id("frozen-editor")
+            .on_focus(move || {
+                entered.update(|n| *n += 1);
+                guard.changed();
+            })
+            .on_blur(move || {
+                left.set(true);
+                guard.changed();
+            })
+            .on_selection_change(move |s| guard.selection(s))
+            .on_change(move |_: &str| guard.changed());
+        view().w_full().flex_col()
+            .child(editor)
+            .child(nsh_core::element::input().test_id("other-editor"))
+            .child(queued_message_row(
+                theme, true, 0, row, &key, bridge, None, signal(None),
+                QueueStripCallbacks {
+                    editor: "L".into(), guard,
+                    accept_text: Rc::new(|_| panic!("old editor was used")),
+                },
+                blocked,
+            ))
+            .child(text(move || {
+                if blocked.get() && guard.revision.get() != first {
+                    "stale edit stopped"
+                } else if entered.get() >= 2 && left.get() {
+                    "editor reentered"
+                } else if left.get() {
+                    "editor blurred"
+                } else if entered.get() == 1 {
+                    "editor entered"
+                } else {
+                    "initial"
+                }
+            }))
+    }
+
+    #[test]
+    fn guard744_focus_aba_rejects_frozen_callback() {
+        let b = RuntimeBridge::new_isolated();
+        b.update_snapshot(|s| {
+            let mut bot = crate::rpc::BotListItem {
+                workspace_id: "w".into(), logical_conversation_id: "L".into(),
+                ..Default::default()
+            };
+            bot.profile.registration_id = Some("r".into());
+            s.bots.push(bot);
+            s.access_revisions.insert("w".into(), 1);
+            s.access_policies.insert("w".into(), crate::rpc::WorkspaceAccessLevel::FullAccess);
+        });
+        let k = QueueTargetKey::main_chat("w", "L");
+        b.seed_unsent_draft(&k, "L", "original", vec![]);
+        let before = b.worker_queues.get(&k);
+        *ROOT.lock().unwrap() = Some(b.clone());
+        let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<FrozenEdit>());
+        cfg.environment.os = nsh_core::platform::Os::MacOs;
+        cfg.viewport = nsh_core::geometry::Size::new(px(850.), px(420.));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.first_render().unwrap();
+        app.wait_for("id:queued-row-0-edit").unwrap();
+        app.press("id:frozen-editor").unwrap();
+        app.wait_for("editor entered").unwrap();
+        app.press("id:other-editor").unwrap();
+        app.wait_for("editor blurred").unwrap();
+        app.press("id:frozen-editor").unwrap();
+        app.wait_for("editor reentered").unwrap();
+        app.press("id:queued-row-0-edit").unwrap();
+        app.wait_for("stale edit stopped").unwrap();
+        assert_eq!(b.worker_queues.get(&k), before);
+        assert_eq!(app.screen().input_text("id:frozen-editor").unwrap(), Some(""));
+    }
+}

@@ -457,3 +457,25 @@ fn cold_original_only_tracks_the_projected_unsuperseded_attempt() {
     s.projections.insert("w".into(), projection("answered"));
     assert_eq!(label(&s, "w", "first", false), None);
 }
+
+#[test]
+fn guard744_unknown_stays_a_check_even_after_refusal_callback() {
+    let b = RuntimeBridge::new_isolated();
+    let mut book = b.drafts.lock().unwrap();
+    let key = book.bot("w", "r", Some("L".into()));
+    let material = drafts::Draft { text: "original".into(), ..Default::default() };
+    assert!(book.begin(key.clone(), "op", material.clone()));
+    drop(book);
+    b.update_snapshot(|s| {
+        s.send_checks.insert("op".into(), Check {
+            workspace: "w".into(), query: None, generation: None,
+            recovered_attempt: None, waiting: false, recorded: false,
+        });
+    });
+    refused(&b, "w", "op");
+    assert_eq!(label(&b.snapshot(), "w", "op", false), Some(unknown(false)));
+    let mut book = b.drafts.lock().unwrap();
+    assert!(book.awaiting_bot("w", "op"));
+    assert!(!book.begin(key.clone(), "new", material.clone()));
+    assert_eq!(book.read(&key), Some(material));
+}

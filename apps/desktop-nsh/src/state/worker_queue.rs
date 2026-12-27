@@ -836,3 +836,160 @@ fn failed_queue_read_keeps_rows_without_invalidating_a_newer_projection() {
     store.reduce(full, true);
     assert_eq!(store.get(&key).queued_count(), Some(1));
 }
+
+#[cfg(test)]
+mod draftguard {
+    use super::*;
+    use crate::state::RuntimeBridge;
+    use crate::rpc::{BotListItem, WorkspaceAccessLevel};
+    use std::cell::Cell;
+
+    fn setup() -> (Arc<RuntimeBridge>, QueueTargetKey) {
+        let b = RuntimeBridge::new_isolated();
+        b.update_snapshot(|s| {
+            let mut bot = BotListItem {
+                workspace_id: "w".into(), logical_conversation_id: "L".into(),
+                ..Default::default()
+            };
+            bot.profile.registration_id = Some("r".into());
+            s.bots.push(bot);
+            s.access_revisions.insert("w".into(), 1);
+            s.access_policies.insert("w".into(), WorkspaceAccessLevel::FullAccess);
+        });
+        (b, QueueTargetKey::main_chat("w", "L"))
+    }
+
+    fn refuses(b: &RuntimeBridge, key: &QueueTargetKey, old: &QueuedMessageItem) {
+        let before = b.worker_queues.get(key);
+        assert_eq!(before.items.len(), 1);
+        let accept = |_: &str| -> bool { panic!("stale material reached editor") };
+        assert!(!b.take_local_row(key, "L", old, LocalAction::Withdraw(&accept)));
+        assert!(!b.take_local_row(key, "L", old, LocalAction::Delete));
+        assert_eq!(b.worker_queues.get(key), before);
+    }
+
+    #[test]
+    fn guard744_transfer_is_once_and_conditional() {
+        let (b, k) = setup();
+        b.seed_unsent_draft(&k, "L", "  原 文\n", vec![]);
+        let before = b.worker_queues.get(&k);
+        let row = &before.items[0];
+        let calls = Cell::new(0);
+        let accept = |text: &str| {
+            assert_eq!(text, "  原 文\n");
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert!(!b.take_local_row(&k, "other", row, LocalAction::Withdraw(&accept)));
+        assert_eq!(calls.get(), 0);
+        assert!(!b.take_local_row(&k, "L", row, LocalAction::Withdraw(&accept)));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(b.worker_queues.get(&k), before);
+        assert!(b.take_local_row(&k, "L", row, LocalAction::Withdraw(&accept)));
+        assert!(!b.take_local_row(&k, "L", row, LocalAction::Withdraw(&accept)));
+        assert_eq!(calls.get(), 2);
+        assert!(b.worker_queues.get(&k).items.is_empty());
+    }
+
+    #[test]
+    fn guard744_zero_alone_never_proves_unsent() {
+        let (b, k) = setup();
+        b.worker_queues.optimistic_enqueue(
+            &k, "op".into(), "text".into(), vec![], WorkerDeliveryEngineKind::Peer, false, 1,
+        );
+        let row = &b.worker_queues.get(&k).items[0];
+        assert_eq!(row.version, 0);
+        refuses(&b, &k, row);
+    }
+
+    #[test]
+    fn guard744_read_only_then_new_grant() {
+        let (b, k) = setup();
+        b.seed_unsent_draft(&k, "L", "draft", vec![]);
+        let row = &b.worker_queues.get(&k).items[0];
+        b.update_snapshot(|s| {
+            s.access_policies.insert("w".into(), WorkspaceAccessLevel::ReadOnly);
+        });
+        refuses(&b, &k, row);
+        b.update_snapshot(|s| {
+            s.access_revisions.insert("w".into(), 2);
+            s.access_policies.insert("w".into(), WorkspaceAccessLevel::FullAccess);
+        });
+        refuses(&b, &k, row);
+    }
+
+    #[test]
+    fn guard744_revoked_scope() {
+        let (b, k) = setup();
+        b.seed_unsent_draft(&k, "L", "draft", vec![]);
+        let row = &b.worker_queues.get(&k).items[0];
+        b.update_snapshot(|s| { s.access_policies.remove("w"); });
+        refuses(&b, &k, row);
+    }
+
+    #[test]
+    fn guard744_exact_row_before_delete_or_edit() {
+        let (b, k) = setup();
+        b.seed_unsent_draft(&k, "L", " A ", vec![]);
+        let row = &b.worker_queues.get(&k).items[0];
+        let mut stale = row.clone();
+        stale.full_text = "A".into();
+        refuses(&b, &k, &stale);
+        stale = row.clone();
+        stale.seq += 1;
+        refuses(&b, &k, &stale);
+        assert!(b.take_local_row(&k, "L", row, LocalAction::Delete));
+        assert!(b.worker_queues.get(&k).items.is_empty());
+    }
+
+    #[test]
+    fn guard744_same_id_and_reordered_occurrences() {
+        let (b, k) = setup();
+        let file = |id: &str, data: &str| QueuedAttachmentMeta {
+            id: id.into(), name: "same".into(), size_bytes: Some(1), data_url: Some(data.into()),
+            ..Default::default()
+        };
+        let a = file("a", "x");
+        let original = vec![a.clone(), file("b", "y"), a];
+        b.seed_unsent_draft(&k, "L", " A ", original.clone());
+        let row = &b.worker_queues.get(&k).items[0];
+        assert_eq!(row.attachments, original);
+        let mut stale = row.clone();
+        stale.attachments[1] = file("b", "z");
+        refuses(&b, &k, &stale);
+        stale = row.clone();
+        stale.attachments.swap(0, 1);
+        refuses(&b, &k, &stale);
+        stale = row.clone();
+        stale.attachments.pop();
+        refuses(&b, &k, &stale);
+        // A correct delete is separate from the unsupported withdrawal.
+        assert!(b.take_local_row(&k, "L", row, LocalAction::Delete));
+    }
+
+    #[test]
+    fn guard744_zero_to_positive_and_claimed() {
+        let (b, k) = setup();
+        b.seed_unsent_draft(&k, "L", "draft", vec![]);
+        let old = &b.worker_queues.get(&k).items[0];
+        for (version, status) in [(1, "queued"), (2, "claimed")] {
+            let mut row = old.clone();
+            row.version = version;
+            row.status = status.into();
+            b.worker_queues.apply_delta(QueueDeltaNotification {
+                workspace_id: k.workspace_id.clone(), target_kind: k.target_kind,
+                target_id: k.target_id.clone(), state_revision: Some(version),
+                items: vec![row.clone()], slot_phase: Some(ExecutionSlotPhaseWire::Preparing),
+                has_visible_text: Some(false), drain_policy: Some(QueueDrainPolicyWire::Auto),
+                background: Some(Default::default()), ..Default::default()
+            });
+            let before = b.worker_queues.get(&k);
+            assert!(before.has_authoritative_projection());
+            assert_eq!(before.items, vec![row.clone()]);
+            refuses(&b, &k, old);
+            refuses(&b, &k, &row);
+            assert!(b.worker_queues.pop_next_fifo(&k).is_none());
+            assert_eq!(b.worker_queues.get(&k), before);
+        }
+    }
+}

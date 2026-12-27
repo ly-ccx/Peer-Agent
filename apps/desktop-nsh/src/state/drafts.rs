@@ -247,3 +247,150 @@ fn unanswered_attachment_is_locked_but_independent_edits_survive_late_answers() 
     assert!(b.take_accepted(&k, &next));
     assert!(!b.take_accepted(&k, &next));
 }
+
+#[cfg(test)]
+mod draftguard {
+    use super::*;
+
+    fn original(body: &str) -> Draft {
+        let file = |id: &str, tag: &str| ComposerAttachmentPayload {
+            id: id.into(), name: "same.bin".into(), mime_type: "application/octet-stream".into(),
+            size_bytes: peer_contract::AttachmentByteSize(Some(1)),
+            blob_digest: Some(tag.repeat(64)), draft_blob_digest: Some(tag.repeat(64)),
+            ..Default::default()
+        };
+        Draft {
+            text: body.into(),
+            files: vec![file("a", "1"), file("b", "2")],
+            quote: (!body.is_empty()).then(|| QuoteReference {
+                message_id: "q".into(), excerpt: " quote ".into(), ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn late(body: &str, accepted: bool) {
+        let b = RuntimeBridge::new_isolated();
+        let old = original(body);
+        let mut later = old.clone();
+        later.files[1].blob_digest = Some("3".repeat(64));
+        later.files[1].draft_blob_digest = Some("4".repeat(64));
+        let sibling = original("other");
+        let (key, other) = {
+            let mut book = b.drafts.lock().unwrap();
+            let k = book.bot("w", "r", Some("L".into()));
+            assert!(book.begin(k.clone(), "operation", old.clone()));
+            assert_eq!(book.submissions["operation"].draft, old);
+            let other = book.bot("w", "r", Some("sibling".into()));
+            book.save(other.clone(), sibling.clone());
+            assert_eq!(book.bot("w", "r", Some("L".into())), k);
+            book.save(k.clone(), later.clone());
+            (k, other)
+        };
+        if accepted {
+            b.settle_draft("operation", true);
+        } else {
+            crate::state::send_check::refused(&b, "w", "operation");
+        }
+        let mut book = b.drafts.lock().unwrap();
+        assert!(!book.settle("operation", accepted));
+        assert!(!book.settle("operation", !accepted));
+        assert_eq!(book.read(&key), Some(later));
+        assert_eq!(book.read(&other), Some(sibling));
+        assert!(!book.accepted.contains_key(&key));
+        if accepted {
+            assert!(!book.submissions.contains_key("operation"));
+        } else {
+            let held = &book.submissions["operation"];
+            assert_eq!(held.key, key);
+            assert_eq!(held.draft, old);
+            assert!(held.refused);
+            assert!(!book.awaiting_bot("w", "operation"));
+        }
+    }
+
+    #[test]
+    fn guard744_existing_repeated_material_late_refusal() {
+        // An already held operation may predate the editor's strict file
+        // admission check. Never collapse occurrences when settling it.
+        let mut book = Book::default();
+        let key = book.bot("w", "r", Some("L".into()));
+        let mut old = original("");
+        old.files.push(old.files[0].clone());
+        assert!(!unique_files(&old.files));
+        assert!(book.begin(key.clone(), "existing", old.clone()));
+        let mut later = old.clone();
+        later.files.swap(0, 1);
+        book.save(key.clone(), later.clone());
+        assert!(!book.settle("existing", false));
+        assert_eq!(book.read(&key), Some(later));
+        assert_eq!(book.submissions["existing"].draft, old);
+        assert!(book.submissions["existing"].refused);
+    }
+
+    #[test]
+    fn guard744_late_refusal_quote() {
+        late("  first\n", false);
+    }
+
+    #[test]
+    fn guard744_late_refusal_files_only() {
+        late("", false);
+    }
+
+    #[test]
+    fn guard744_late_success() {
+        late("  first\n", true);
+    }
+
+    #[test]
+    fn guard744_unknown_then_independent_edit() {
+        let mut book = Book::default();
+        let k = book.bot("w", "r", Some("L".into()));
+        let old = original("A");
+        assert!(book.begin(k.clone(), "original", old.clone()));
+        book.save(k.clone(), original("next"));
+        assert!(book.awaiting_bot("w", "original"));
+        assert!(!book.begin(k.clone(), "duplicate", old.clone()));
+        assert_eq!(book.submissions["original"].draft, old);
+        assert!(book.begin(k.clone(), "independent", original("next")));
+        assert!(book.settle("independent", true));
+        assert!(book.take_accepted(&k, &original("next")));
+        assert!(!book.take_accepted(&k, &original("next")));
+        assert!(book.awaiting_bot("w", "original"));
+        assert_eq!(book.submissions["original"].draft, old);
+    }
+
+    #[test]
+    fn guard744_bound_before_third_conflict() {
+        let mut book = Book::default();
+        let k = book.bot("w", "r", Some("L".into()));
+        assert!(book.begin(k.clone(), "1", original("one")));
+        assert!(book.begin(k.clone(), "2", original("two")));
+        book.save(k.clone(), original("editing"));
+        assert!(!book.settle("1", false));
+        assert!(!book.settle("2", false));
+        assert!(!book.begin(k.clone(), "3", original("third")));
+        assert_eq!(book.read(&k), Some(original("editing")));
+        assert_eq!(book.submissions["1"].draft, original("one"));
+        assert_eq!(book.submissions["2"].draft, original("two"));
+        assert!(!book.submissions.contains_key("3"));
+        let other = book.bot("w", "r", Some("other".into()));
+        assert!(book.begin(other, "sibling", original("other")));
+    }
+
+    #[test]
+    fn guard744_same_content_new_edit_or_mount() {
+        let mut book = Book::default();
+        let k = book.bot("w", "r", Some("L".into()));
+        let value = original("same");
+        assert!(book.begin(k.clone(), "old", value.clone()));
+        book.edited(&k);
+        book.save(k.clone(), value.clone());
+        assert!(!book.settle("old", true));
+        assert!(!book.take_accepted(&k, &value));
+        assert_eq!(book.read(&k), Some(value));
+        let unknown = book.bot("w", "r", None);
+        assert!(book.read(&unknown).is_none());
+    }
+}

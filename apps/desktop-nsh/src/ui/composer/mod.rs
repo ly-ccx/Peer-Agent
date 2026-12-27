@@ -1001,3 +1001,6 @@ fn focus_feedback_belongs_to_the_rounded_composer_only() {
         assert!(!editor.contains(property), "inner editor paints {property}");
     }
 }
+
+#[cfg(test)]
+mod draftguard;

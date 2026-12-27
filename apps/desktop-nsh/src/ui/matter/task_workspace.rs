@@ -1511,3 +1511,7 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
     app.wait_for("独立线程追问一").unwrap();
     assert!(app.shows("排队消息"));
 }
+
+#[cfg(test)]
+#[path = "draftguard.rs"]
+mod draftguard;

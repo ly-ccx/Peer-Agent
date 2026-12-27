@@ -5309,28 +5309,21 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
     assert_eq!(probe.center_scroll_mounts.load(Ordering::SeqCst), 1);
     assert_eq!(probe.composer_mounts.load(Ordering::SeqCst), 1);
 
-    // Action `✎` Edit on row 2 while user already has unsent draft text -> lossless append, tray becomes 2!
+    // Keep the old three-row setup as a prerequisite. No append or local
+    // delete of an unproven optimistic entry, even without a reader.
     app.type_text("id:message-editor", "草稿不丢").unwrap();
+    let before = bridge.worker_queues.get(&qkey);
+    assert_eq!(before.items.len(), 3);
+    assert_eq!(before.items[1].full_text, "第二条准备编辑");
+    assert_eq!(before.items[2].full_text, "第三条准备删除");
+    assert!(!has_id(&app, "id:queue-draft-blocked"));
     app.press("id:queued-row-1-edit").unwrap();
-    app.wait(std::time::Duration::from_millis(80)).unwrap();
-    let draft_after_edit = app
-        .screen()
-        .input_text("id:message-editor")
-        .unwrap()
-        .unwrap_or_default()
-        .to_owned();
-    assert!(
-        draft_after_edit.contains("草稿不丢") && draft_after_edit.contains("第二条准备编辑"),
-        "edit restore must preserve existing draft and append withdrawn text, got: {draft_after_edit:?}"
-    );
-    assert!(!has_id(&app, "id:queued-row-2"));
-    assert!(has_id(&app, "id:queued-row-1"));
-
-    // Action `🗑` Delete on remaining row 2 (`第三条准备删除`) -> tray count becomes 1!
-    app.press("id:queued-row-1-delete").unwrap();
-    app.wait(std::time::Duration::from_millis(80)).unwrap();
-    assert!(!has_id(&app, "id:queued-row-1"));
-    assert!(has_id(&app, "id:queued-row-0"));
+    app.wait_for("id:queue-draft-blocked").unwrap();
+    assert_eq!(bridge.worker_queues.get(&qkey), before);
+    assert_eq!(app.screen().input_text("id:message-editor").unwrap(), Some("草稿不丢"));
+    app.press("id:queued-row-2-delete").unwrap();
+    assert_eq!(bridge.worker_queues.get(&qkey), before);
+    assert_eq!(app.screen().input_text("id:message-editor").unwrap(), Some("草稿不丢"));
 
     // Send Now must not synthesize an ordinary send or acceptance before a receipt.
     app.press("id:queued-row-0-send-now").unwrap();
