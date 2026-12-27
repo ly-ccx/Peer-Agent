@@ -45,6 +45,7 @@ struct Start {
     execution: String,
     key: WorkerKey,
     workspace: String,
+    parent_conversation: String,
 }
 
 /// Only a reference, never authority to dispatch. A connection cannot be
@@ -232,6 +233,7 @@ impl RuntimeInstanceStore {
         chosen: Option<&WorkerOrigin>,
         key: &WorkerKey,
         workspace: &str,
+        parent_conversation: &str,
         bot: &str,
         instance: &str,
     ) -> Result<Option<WorkerStart>, InstanceStoreError> {
@@ -246,6 +248,7 @@ impl RuntimeInstanceStore {
         if chosen.instance != instance
             || [
                 workspace,
+                parent_conversation,
                 &key.run_id,
                 &key.session_id,
                 &key.attempt_id,
@@ -274,6 +277,7 @@ impl RuntimeInstanceStore {
                 execution: execution.clone(),
                 key: key.clone(),
                 workspace: workspace.into(),
+                parent_conversation: parent_conversation.into(),
             });
             Ok(WorkerStart {
                 session: key.session_id.clone(),
@@ -350,13 +354,14 @@ mod tests {
                 Some(&chosen),
                 key,
                 "ws",
+                "L",
                 "bot",
                 BUILTIN_RUNTIME_INSTANCE_ID,
             )
         };
         assert!(
             store
-                .register_worker_start(None, &key(), "ws", "bot", BUILTIN_RUNTIME_INSTANCE_ID)
+                .register_worker_start(None, &key(), "ws", "L", "bot", BUILTIN_RUNTIME_INSTANCE_ID)
                 .is_err()
         );
         assert!(
@@ -365,6 +370,7 @@ mod tests {
                     Some(&chosen),
                     &key(),
                     "ws",
+                    "L",
                     "bot",
                     BUILTIN_RUNTIME_INSTANCE_ID
                 )
@@ -418,6 +424,7 @@ mod tests {
                 Some(&selected),
                 &key(),
                 "ws",
+                "L",
                 "bot",
                 BUILTIN_RUNTIME_INSTANCE_ID,
             )

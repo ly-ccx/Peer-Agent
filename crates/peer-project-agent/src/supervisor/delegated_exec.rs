@@ -108,6 +108,11 @@ impl SessionSupervisor {
             let _transition = self.transition_lock()?;
             let latest = self.read_plan(&plan_id)?;
             Self::check_episode_generation(&plan, &latest)?;
+            if plan["delegationOrigin"]["workerRuntimeSelection"]
+                != latest["delegationOrigin"]["workerRuntimeSelection"]
+            {
+                return Err(ProjectError::code("session_state_changed"));
+            }
             self.authorize_plan(&latest)?;
             self.register_episode(&latest, cancel)?
         };
@@ -143,6 +148,11 @@ impl SessionSupervisor {
         if !owns_lease() {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
+        let start = self.begin_worker_start(&plan, &episode.0.key, workspace_id)?;
+        if cancel.is_cancelled() || !owns_lease() {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
+        let isolated_start = start.is_some();
         use peer_runtime::sandbox_runtime::{
             Action, HookPhase, LifecycleIdentity, RuntimeSandboxFacade, digest,
         };
@@ -174,6 +184,7 @@ impl SessionSupervisor {
             let outcome = Box::pin(self.run_external_worker(
                 &plan,
                 (workspace_id, session_id),
+                start.as_ref(),
                 &mut worker_lease,
                 permission,
                 output.as_mut().map(|port| {
@@ -293,6 +304,7 @@ impl SessionSupervisor {
                 &owns_lease,
             ))
             .await?;
+            self.recheck_worker_start(start.as_ref(), workspace_id, &frozen_runtime.runtime_instance_id)?;
             let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,
@@ -655,6 +667,11 @@ impl SessionSupervisor {
                         return Err(peer_runtime::capability::CapabilityError(
                             "session_state_changed",
                         ));
+                    }
+                    // A registration is not an authenticated receiver. Never claim a
+                    // legacy boundary item for the isolated command protocol.
+                    if isolated_start {
+                        return Ok(Vec::new());
                     }
                     if origin["pendingSteerEpoch"]
                         .as_u64()
@@ -1054,7 +1071,7 @@ impl SessionSupervisor {
                 } else {
                     peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
                 };
-                if let Some(
+                if !isolated_start && let Some(
                     peer_store::matter::v11::SettleOrContinueOutcome::ContinueWithClaimed {
                         claimed,
                         ..

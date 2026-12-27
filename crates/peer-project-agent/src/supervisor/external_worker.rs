@@ -58,6 +58,7 @@ impl SessionSupervisor {
         &self,
         plan: &Value,
         binding_ids: (&str, &str),
+        start: Option<&peer_runtime::manifest::WorkerStart>,
         held_lease: &mut Option<WorkerRunLease>,
         permission: &mut impl PermissionInput,
         output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
@@ -99,6 +100,7 @@ impl SessionSupervisor {
         let instance = RuntimeInstanceStore::new(&self.data_home)
             .freeze(Some(&selection.binding))
             .map_err(|error| ProjectError::code(error.code))?;
+        self.recheck_worker_start(start, workspace, &instance.instance.settings.instance_id)?;
         if crate::sha256_json(&json!(instance.instance.settings)) != selection.fingerprint {
             return Err(ProjectError::code("frozen_runtime_unavailable"));
         }
@@ -155,7 +157,12 @@ impl SessionSupervisor {
                 ..Default::default()
             });
         let runtime = exec.apply_scope_and_read_roots(runtime, binding)?;
-        let check_bot_authority = || exec.check_authority(self, Some(host_epoch.as_str()), owns);
+        let check_bot_authority = || {
+            if self.recheck_worker_start(start, workspace, &instance.instance.settings.instance_id).is_err() {
+                return peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced("runtime_authority_changed");
+            }
+            exec.check_authority(self, Some(host_epoch.as_str()), owns)
+        };
         let authority = || {
             !matches!(
                 check_bot_authority(),

@@ -4,7 +4,7 @@ use peer_protocol::runtime_harness::{
     ContextHandoffPack, RuntimeBinding, RuntimeFrozenIdentity, RuntimeKind, WorkerRuntimeSpec,
 };
 use peer_runtime::{
-    manifest::RuntimeInstanceStore,
+    manifest::{RuntimeInstanceStore, WorkerOrigin, WorkerStart},
     model_catalog::{RoutedRoleTarget, resolve_worker_role_target},
 };
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,8 @@ pub(crate) struct WorkerSelection {
     pub binding: RuntimeBinding,
     pub manifest_id: String,
     pub fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<WorkerOrigin>,
     pub model_selection: Option<Value>,
 }
 
@@ -87,6 +89,12 @@ impl WorkerSelection {
                     .map_err(|error| ProjectError::code(error.code))?
             }
         };
+        let origin = RuntimeInstanceStore::new(home)
+            .bind_worker_origin(
+                &instance,
+                profile.and_then(|p| p.registration_id.as_deref()),
+            )
+            .map_err(|error| ProjectError::code(error.code))?;
         if binding.kind != RuntimeKind::Peer {
             let probe_instance = instance.clone();
             let probe_binding = binding.clone();
@@ -114,6 +122,7 @@ impl WorkerSelection {
         .map_err(|error| ProjectError::new(error.code, error.detail))?
         .map(|candidate| candidate.selection);
         Ok(Self {
+            origin,
             binding,
             manifest_id: instance.manifest().id.clone(),
             fingerprint: crate::sha256_json(&json!(instance.instance.settings)),
@@ -123,6 +132,72 @@ impl WorkerSelection {
 }
 
 impl SessionSupervisor {
+    // This runs after host admission, with no plan lock or Actor transaction held.
+    // A committed registration is spent even if the launch subsequently fails.
+    pub(super) fn begin_worker_start(
+        &self,
+        plan: &Value,
+        key: &peer_store::matter::worktree_fences::WorkerKey,
+        workspace: &str,
+    ) -> Result<Option<WorkerStart>, ProjectError> {
+        let source = &plan["delegationOrigin"];
+        let selection = &source["workerRuntimeSelection"];
+        let origin = selection
+            .get("origin")
+            .cloned()
+            .map(serde_json::from_value::<WorkerOrigin>)
+            .transpose()
+            .map_err(|_| ProjectError::code("invalid_runtime_binding"))?;
+        let bot = if origin.is_some() {
+            if source["workspaceId"] != workspace
+                || source["sessionId"] != key.session_id
+                || source["initialAttemptId"] != key.attempt_id
+                || !source["followUpPrompt"].is_null()
+                || key.follow_up_epoch != 0
+                || source["coordinationBinding"].is_object()
+            {
+                return Err(ProjectError::code("worker_delivery_unconfirmed"));
+            }
+            self.active_worker_bot(workspace)?
+        } else {
+            String::new()
+        };
+        RuntimeInstanceStore::new(&self.data_home)
+            .register_worker_start(
+                origin.as_ref(),
+                key,
+                workspace,
+                source["parentConversationId"].as_str().unwrap_or_default(),
+                &bot,
+                selection["binding"]["instanceId"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+            .map_err(|e| ProjectError::code(e.code))
+    }
+
+    fn active_worker_bot(&self, workspace: &str) -> Result<String, ProjectError> {
+        self.profiles
+            .read_strict(workspace)?
+            .filter(|profile| profile.workspace_id == workspace && profile.is_active())
+            .and_then(|profile| profile.registration_id)
+            .ok_or_else(|| ProjectError::code("runtime_authority_changed"))
+    }
+
+    pub(super) fn recheck_worker_start(
+        &self,
+        start: Option<&WorkerStart>,
+        workspace: &str,
+        instance: &str,
+    ) -> Result<(), ProjectError> {
+        if let Some(start) = start {
+            RuntimeInstanceStore::new(&self.data_home)
+                .check_worker_start(start, instance, &self.active_worker_bot(workspace)?)
+                .map_err(|error| ProjectError::code(error.code))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare_session_runtime_handoff(
         &self,
         workspace: &str,

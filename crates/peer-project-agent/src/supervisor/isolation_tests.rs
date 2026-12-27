@@ -15,8 +15,13 @@ pub(super) struct Fixture {
 impl Fixture {
     pub(super) fn new() -> Self {
         let home = tempdir().unwrap();
+        let root = home.path().to_owned();
+        Self::at_root(home, &root)
+    }
+
+    fn at_root(home: TempDir, root: &std::path::Path) -> Self {
         let workspace = tempdir().unwrap();
-        let host = NativeProjectHost::new(home.path(), "test", Some(4)).unwrap();
+        let host = NativeProjectHost::new(root, "test", Some(4)).unwrap();
         let (entry, profile) = host
             .bind_workspace(workspace.path(), Some("Worktrees"))
             .unwrap();
@@ -624,4 +629,43 @@ async fn worktree_generation_changes_between_grant_and_dispatch_preserve_the_new
         "new-worktree-owner"
     );
     assert!(plan["delegationOrigin"]["terminalEvent"].is_null());
+}
+
+#[test]
+fn original_worker_plan_binds_one_catalog_start_before_transport() {
+    use peer_runtime::manifest::RuntimeInstanceStore;
+    let home = tempdir().unwrap();
+    let root = home.path().join("new");
+    let store = RuntimeInstanceStore::create_isolated_worker_root(&root).unwrap();
+    let f = Fixture::at_root(home, &root);
+    init(f.workspace.path());
+    let (_, plan) = f.spawn("worktree", None, None);
+    let supervisor = f.host.supervisor();
+    let episode = supervisor
+        .register_episode(&plan, &tokio_util::sync::CancellationToken::new())
+        .unwrap();
+    let source = &plan["delegationOrigin"];
+    let instance = source["workerRuntimeSelection"]["binding"]["instanceId"]
+        .as_str()
+        .unwrap();
+    assert!(source["workerRuntimeSelection"]["origin"].is_object());
+    let begin = |plan: &Value| supervisor.begin_worker_start(plan, &episode.0.key, &f.scope);
+    let mut missing = plan.clone();
+    missing["delegationOrigin"]["workerRuntimeSelection"]
+        .as_object_mut()
+        .unwrap()
+        .remove("origin");
+    assert!(begin(&missing).is_err());
+    let start = begin(&plan).unwrap().unwrap();
+    supervisor
+        .recheck_worker_start(Some(&start), &f.scope, instance)
+        .unwrap();
+    assert!(begin(&plan).is_err());
+    let version = store.list().unwrap().revision;
+    store.begin_login(instance, version).unwrap();
+    assert!(
+        supervisor
+            .recheck_worker_start(Some(&start), &f.scope, instance)
+            .is_err()
+    );
 }

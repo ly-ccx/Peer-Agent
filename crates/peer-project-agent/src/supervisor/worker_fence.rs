@@ -13,7 +13,7 @@ pub(super) struct Episode {
     pub(super) cancel: CancellationToken,
     pub(super) closed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) processes: WorkerProcesses,
-    key: WorkerKey,
+    pub(super) key: WorkerKey,
     effects_settled: Arc<std::sync::atomic::AtomicBool>,
     done: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }

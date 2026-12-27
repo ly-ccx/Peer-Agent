@@ -489,6 +489,10 @@ impl SessionSupervisor {
                         })
                 });
             if let Some(p) = plan {
+                if p["delegationOrigin"]["workerRuntimeSelection"].get("origin").is_some() {
+                    // No legacy enqueue, resume or plan mutation for an isolated launch.
+                    return Err(ProjectError::code("worker_delivery_unconfirmed"));
+                }
                 if let Some(superseded) = p["delegationOrigin"]["supersededBy"].as_str() {
                     return Ok(WorkerSendResponse {
                         ok: false,
