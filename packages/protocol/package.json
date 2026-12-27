@@ -3,7 +3,7 @@
   "version": "0.2.0-rc.1",
   "description": "Shared host-neutral protocol contracts for Peer Agent runtimes and clients.",
   "type": "module",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "sideEffects": false,
   "engines": {
     "node": ">=20"
@@ -31,7 +31,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
     "test": "node --test src/*.test.ts",

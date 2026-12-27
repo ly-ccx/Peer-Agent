@@ -24,6 +24,15 @@ import {
   writeSha256Sums,
 } from './package-desktop-nsh.mjs';
 
+function assertLicenseNotices(dir) {
+  for (const source of ['LICENSE', 'NOTICE', 'apps/desktop-nsh/assets/LUCIDE-LICENSE']) {
+    assert.deepEqual(
+      readFileSync(path.join(dir, path.basename(source))),
+      readFileSync(path.join(REPOSITORY_ROOT, source)),
+    );
+  }
+}
+
 test('macOS Info.plist carries exact CFBundleIdentifier, LSMinimumSystemVersion=14.0, peer:// scheme, and version', () => {
   const xml = renderMacInfoPlist({ version: '0.2.0-rc.1' });
   assert.match(xml, new RegExp(`<key>CFBundleIdentifier</key>\\s*<string>${BUNDLE_ID}</string>`));
@@ -112,6 +121,7 @@ test('macOS stages only the bundle icon and restricts exports on final binaries'
   }), (error) => error === staged);
 
   const resources = path.join(dir, 'Peer Agent.app/Contents/Resources');
+  assertLicenseNotices(resources);
   assert.ok(existsSync(path.join(resources, 'icon.icns')));
   assert.ok(!existsSync(path.join(resources, 'app-icons')));
   assert.ok(existsSync(path.join(resources, 'bin', 'peer-native')));
@@ -167,6 +177,7 @@ test('Windows transition NSIS template & cross-platform packaging cover /S, --up
     assert.equal(existsSync(path.join(receipt.stageDir, 'resources/bin/peer-native.exe')), true);
     assert.equal(existsSync(path.join(receipt.stageDir, 'resources/bin/peer-credential-helper.exe')), true);
     assert.equal(existsSync(path.join(receipt.stageDir, 'resources/marketplace/catalog.json')), true);
+    assertLicenseNotices(path.join(receipt.stageDir, 'resources'));
     assert.equal(existsSync(receipt.artifacts.zip), true);
 
     const nsi = readFileSync(receipt.renderedNsiPath, 'utf8');
@@ -224,6 +235,8 @@ test('Linux AppDir, .desktop, DEBIAN/control GTK4 dependencies, and tar.gz packa
     assert.equal(existsSync(path.join(receipt.appDir, 'usr/lib/peer-agent/bin/peer-native')), true);
     assert.equal(existsSync(path.join(receipt.appDir, 'usr/lib/peer-agent/bin/peer-credential-helper')), true);
     assert.equal(existsSync(path.join(receipt.appDir, 'usr/lib/peer-agent/marketplace/catalog.json')), true);
+    assertLicenseNotices(path.join(receipt.appDir, 'usr/lib/peer-agent'));
+    assertLicenseNotices(path.join(receipt.debStage, 'usr/lib/peer-agent'));
     assert.equal(existsSync(path.join(receipt.appDir, 'peer-agent.png')), true);
     assert.equal(existsSync(path.join(receipt.appDir, 'AppRun')), true);
     if (process.platform !== 'win32') {

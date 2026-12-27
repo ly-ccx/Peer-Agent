@@ -25,6 +25,7 @@ exclude = [
 resolver = "3"
 
 [workspace.package]
+license-file = "LICENSE"
 edition = "2024"
 rust-version = "1.88"
 

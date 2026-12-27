@@ -53,4 +53,6 @@ cargo build --release --locked -p peer-cli -p peer-credential-helper
 node scripts/package-cli-archive.mjs --native
 ```
 
-The first command builds `peer-native` and the credential helper. The archive script packages the supported local target and names the runnable CLI `peer`. [MIT License](../../LICENSE)
+The first command builds `peer-native` and the credential helper. The archive script packages the supported local target and names the runnable CLI `peer`.
+
+Peer Agent’s own material is source-available under the [MIT + No Capture License (MITNC-1.1)](LICENSE). See [NOTICE](NOTICE) for scope and retained notices.
