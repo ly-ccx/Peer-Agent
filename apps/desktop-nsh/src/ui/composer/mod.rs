@@ -238,7 +238,20 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let bridge_for_send = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         .unwrap_or_else(crate::state::RuntimeBridge::global);
 
-    if let Some(key) = use_context::<crate::state::drafts::Key>()
+    let draft_key = use_context::<crate::state::drafts::Key>();
+    let mark_edit = {
+        let key = draft_key.clone();
+        let bridge = bridge_for_send.clone();
+        Rc::new(move || {
+            if let Some(key) = &key
+                && let Ok(mut book) = bridge.drafts.lock()
+            {
+                book.edited(key);
+            }
+        })
+    };
+    let mark_composition = mark_edit.clone();
+    if let Some(key) = draft_key.clone()
         && let Some(fields) = use_context::<crate::ui::runtime_fields::RuntimeFields>()
     {
         let bridge = std::sync::Arc::clone(&bridge_for_send);
@@ -264,6 +277,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         });
     }
 
+    let tray_key = draft_key.clone();
     let send_action = {
         let on_send = Rc::clone(&callbacks.on_send);
         let cancel_pred = Rc::clone(&callbacks.on_cancel_prediction);
@@ -283,7 +297,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 attachment_notice.set(Some(if strings.locale.is_zh() {
                     "会话尚未就绪，草稿已保留"
                 } else {
-                    "Conversation not ready. Your draft is saved."
+                    "Conversation not ready. Your draft is unchanged."
                 }));
                 return;
             }
@@ -293,11 +307,35 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 return;
             }
             let q = quote.get_untracked();
+            if !crate::state::drafts::unique_files(&atts) {
+                attachment_notice.set(Some(if strings.locale.is_zh() {
+                    "部分附件无法区分，请核对后再发送。"
+                } else {
+                    "Some attachments can’t be distinguished. Review them before sending."
+                }));
+                return;
+            }
+            let value = crate::state::drafts::Draft {
+                text: text_val,
+                quote: q,
+                files: atts,
+                ..Default::default()
+            };
+            if let Some(key) = &draft_key
+                && !bridge_send.drafts.lock().is_ok_and(|book| !book.blocked(key, &value))
+            {
+                attachment_notice.set(Some(if strings.locale.is_zh() {
+                    "未发送。请先核对之前的消息，当前草稿未改动。"
+                } else {
+                    "Not sent. Check the earlier messages. Your draft is unchanged."
+                }));
+                return;
+            }
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
             // Core decides direct versus queued in its writer. A busy
             // editor must keep exactly the same quote, files and operation.
-            on_send(text_val, q, atts);
+            on_send(value.text, value.quote, value.files);
         })
     };
 
@@ -368,8 +406,12 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 composer_attachments_strip(
                     theme,
                     &list,
-                    Rc::new(move |aid: String| {
-                        attachments.update(|items| items.retain(|it| it.id != aid));
+                    Rc::new(move |index, expected| {
+                        attachments.update(|items| {
+                            if items.get(index) == Some(expected) {
+                                items.remove(index);
+                            }
+                        });
                     }),
                 )
             })
@@ -443,6 +485,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .value(move || draft.get())
                     .on_composition_change(move |comp: &Composition| {
                         editor_guard.changed();
+                        if comp.composing || !comp.text.is_empty() {
+                            mark_composition();
+                        }
                         composing.set(comp.composing || !comp.text.is_empty());
                         ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
                     })
@@ -470,6 +515,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     })
                     .on_change(move |next: &str| {
                         editor_guard.changed();
+                        mark_edit();
                         let next_owned = next.to_owned();
                         crate::state::reads::trace("editor-change");
                         draft.set(next_owned.clone());
@@ -912,6 +958,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let queue_tray = dynamic(move || {
         let key = queue_target_key.get();
         let target = key.clone();
+        let owner = tray_key.clone();
+        let bridge = bridge_for_send.clone();
         queue_strip::queue_strip_slot(theme, strings, key, queue_strip::QueueStripCallbacks {
             editor: target.target_id.clone(),
             guard: editor_guard,
@@ -920,6 +968,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     || !draft.with_untracked(String::is_empty)
                     || quote.with_untracked(Option::is_some)
                     || !attachments.with_untracked(Vec::is_empty)
+                    || owner.as_ref().is_some_and(|k| {
+                        !bridge.drafts.lock().is_ok_and(|book| !book.occupied(k))
+                    })
                     || composing.get_untracked() || airspace.is_active()
                     || !ime_guard.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
                 {

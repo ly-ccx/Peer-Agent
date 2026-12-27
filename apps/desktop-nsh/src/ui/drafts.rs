@@ -29,7 +29,13 @@ pub(super) fn bind(key: Key, initial: Draft) -> Editor {
     let bridge = use_context::<Arc<RuntimeBridge>>();
     let d = bridge
         .as_ref()
-        .and_then(|b| b.drafts.lock().ok()?.read(&key))
+        .and_then(|b| {
+            let mut book = b.drafts.lock().ok()?;
+            if matches!(key, Key::Bot(..)) {
+                book.edited(&key);
+            }
+            book.read(&key)
+        })
         .unwrap_or(initial);
     let text = signal(d.text);
     let quote = signal(d.quote);

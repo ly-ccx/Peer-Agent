@@ -1878,6 +1878,12 @@ impl RuntimeBridge {
                 return;
             }
         }
+        if let AppCommand::SendBotMessage { workspace_id, input_id, .. } = &cmd {
+            // There was no sender. Do not leave a nonexistent operation
+            // holding the draft as if its outcome were unknown.
+            send_check::refused(self, workspace_id, input_id);
+            return;
+        }
         if pick {
             self.update_snapshot(|s| {
                 s.command_error = Some(
@@ -2233,7 +2239,10 @@ impl RuntimeBridge {
                                                 Ok(r) if r.ok => r.input_id.as_deref() != Some(input_id.as_str())
                                                     || r.code.is_some() || !bridge_c.current_reader(&rpc_c)
                                                     || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id),
-                                                Ok(r) => !matches!(r.code.as_deref(), Some(
+                                                Ok(r) => r.input_id.as_ref().is_some_and(|id| id != &input_id)
+                                                    || !bridge_c.current_reader(&rpc_c)
+                                                    || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id)
+                                                    || !matches!(r.code.as_deref(), Some(
                                                     "INVALID_INPUT" | "INVALID_INPUT_ID" | "INPUT_TOO_LARGE"
                                                     | "EMPTY_INPUT" | "RUNTIME_ATTACHMENT_UNSUPPORTED" | "UPGRADE_REQUIRED"
                                                 )),

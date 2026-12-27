@@ -48,10 +48,16 @@ pub(super) fn editor(
     let mut field = input();
     {
         let saved = state.borrow();
-        text.set(saved.text.clone());
-        quote.set(saved.quote.clone());
-        attachments.set(saved.attachments.clone());
-        if let Some(range) = saved.selection {
+        // A bound editor was already hydrated by Book. Cached focus and
+        // selection may not restore a submitted draft on a later mount.
+        if use_context::<crate::state::drafts::Key>().is_none() {
+            text.set(saved.text.clone());
+            quote.set(saved.quote.clone());
+            attachments.set(saved.attachments.clone());
+        }
+        if let Some(range) = saved.selection
+            && text.get_untracked() == saved.text
+        {
             field = field.selected_range(range);
         }
         field = field.auto_focus(saved.focused);

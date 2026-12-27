@@ -61,9 +61,9 @@ pub(crate) fn unknown(zh: bool) -> &'static str {
 
 pub(crate) fn unsupported(zh: bool) -> &'static str {
     if zh {
-        "当前版本无法安全发送。原稿和附件已保留。"
+        "当前版本无法安全发送，未更改当前草稿。"
     } else {
-        "This version can’t send the message safely. Your draft and attachments are saved."
+        "This version can’t send safely. Your current draft is unchanged."
     }
 }
 
@@ -142,8 +142,15 @@ pub(crate) fn label(s: &RuntimeSnapshot, ws: &str, id: &str, zh: bool) -> Option
 /// The local transport has not sent a frame. Release only that pending
 /// editor lock and retire its provisional bubble. The draft stays in place.
 pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
-    bridge.settle_draft(id, false);
     bridge.update_snapshot(|s| {
+        if s.send_checks.contains_key(id) {
+            return;
+        }
+        if let Ok(mut book) = bridge.drafts.lock()
+            && book.awaiting_bot(ws, id)
+        {
+            book.settle(id, false);
+        }
         if let Some(c) = s.conversations.get_mut(ws) {
             c.messages
                 .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));

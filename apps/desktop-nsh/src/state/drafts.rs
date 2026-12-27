@@ -19,10 +19,19 @@ pub(crate) struct Book {
     topics: HashMap<String, u64>,
     bots: HashMap<(String, String), Option<String>>,
     rows: HashMap<Key, Draft>,
-    pending: HashMap<String, (Key, Draft, u64)>,
+    submissions: HashMap<String, Submission>,
     revisions: HashMap<Key, u64>,
     accepted: HashMap<Key, (Draft, u64)>,
 }
+// The original operation owns its immutable material. A refusal after an
+// edit leaves that material here, without a pending lock or a send right.
+struct Submission {
+    key: Key,
+    draft: Draft,
+    revision: u64,
+    refused: bool,
+}
+
 impl Book {
     // A provisional editor belongs to one registration. Resolving its first
     // logical ID binds the SAME key, including pending receipts and revisions.
@@ -35,9 +44,11 @@ impl Book {
         // Always derive the same key when revisiting the first resolved
         // conversation after another logical thread in the same workspace.
         let suffix = if *bound == cid {
-            ""
+            String::new()
         } else {
-            cid.as_deref().unwrap_or_default()
+            // Losing a resolved identity cannot expose its draft in an
+            // unrelated provisional editor.
+            cid.map_or_else(|| "?".into(), |id| format!("={id}"))
         };
         Key::Bot(
             ws.into(),
@@ -57,39 +68,60 @@ impl Book {
         if self.rows.get(&key).cloned().unwrap_or_default() == value {
             return;
         }
-        self.accepted.remove(&key);
-        *self.revisions.entry(key.clone()).or_default() += 1;
+        self.edited(&key);
         if value == Draft::default() {
             self.rows.remove(&key);
         } else {
             self.rows.insert(key, value);
         }
     }
+    pub(crate) fn edited(&mut self, key: &Key) {
+        self.accepted.remove(key);
+        *self.revisions.entry(key.clone()).or_default() += 1;
+    }
+
+    pub(crate) fn occupied(&self, key: &Key) -> bool {
+        self.rows.contains_key(key) || self.submissions.values().any(|s| &s.key == key && !s.refused)
+    }
+
+    pub(crate) fn blocked(&self, key: &Key, value: &Draft) -> bool {
+        if self.accepted.get(key).is_some_and(|(d, _)| d == value) {
+            return true;
+        }
+        let mut held = 0;
+        for item in self.submissions.values().filter(|s| &s.key == key) {
+            if !item.refused && &item.draft == value {
+                return true;
+            }
+            held += 1;
+        }
+        // Reserve room before dispatch for the original and one independent
+        // follow-up. Neither can be evicted to admit a third conflicting send.
+        held >= 2
+    }
+
     pub fn begin(&mut self, key: Key, id: &str, value: Draft) -> bool {
-        if self.pending.contains_key(id) {
+        if id.is_empty() || self.submissions.contains_key(id) {
             return false;
         }
         if matches!(key, Key::Bot(..)) {
-            if self.pending.values().any(|(k,d,_)| k == &key && d == &value) {
+            if self.blocked(&key, &value) {
                 return false;
             }
             self.save(key.clone(), value.clone());
-            let rev = *self.revisions.entry(key.clone()).or_default();
-            self.pending.insert(id.into(), (key, value, rev));
-            return true;
+        } else {
+            if !self.rows.contains_key(&key)
+                && self.submissions.values().any(|s| s.key == key && s.draft == value)
+            {
+                return false;
+            }
+            self.rows.remove(&key);
+            *self.revisions.entry(key.clone()).or_default() += 1;
         }
-        if self
-            .pending
-            .values()
-            .any(|(k, d, _)| k == &key && d == &value)
-            && !self.rows.contains_key(&key)
-        {
-            return false;
-        }
-        self.rows.remove(&key);
-        let revision = self.revisions.entry(key.clone()).or_default();
-        *revision += 1;
-        self.pending.insert(id.into(), (key, value, *revision));
+        let revision = *self.revisions.entry(key.clone()).or_default();
+        self.submissions.insert(id.into(), Submission {
+            key, draft: value, revision, refused: false,
+        });
         true
     }
     pub(crate) fn take_accepted(&mut self, key: &Key, draft: &Draft) -> bool {
@@ -99,16 +131,33 @@ impl Book {
         }
         false
     }
+    pub(super) fn awaiting_bot(&self, ws: &str, id: &str) -> bool {
+        self.submissions.get(id).is_some_and(|s| {
+            !s.refused && matches!(&s.key, Key::Bot(owner, _) if owner == ws)
+        })
+    }
     pub fn settle(&mut self, id: &str, ok: bool) -> bool {
-        let Some((key, draft, revision)) = self.pending.remove(id) else {
+        let Some(item) = self.submissions.get_mut(id) else { return false };
+        if item.refused {
+            return false;
+        }
+        let bot = matches!(item.key, Key::Bot(..));
+        let unchanged = self.revisions.get(&item.key) == Some(&item.revision)
+            && self.rows.get(&item.key) == Some(&item.draft);
+        if bot && !ok && !unchanged {
+            item.refused = true;
+            return false;
+        }
+        let Some(Submission { key, draft, revision, .. }) = self.submissions.remove(id) else {
             return false;
         };
-        if matches!(key, Key::Bot(..)) {
-            if ok && self.revisions.get(&key) == Some(&revision) && self.rows.get(&key) == Some(&draft) {
+        if bot {
+            if ok && unchanged {
                 self.rows.remove(&key);
                 self.accepted.insert(key, (draft, revision));
                 return true;
             }
+            // Unchanged refusal leaves the original in the current editor.
             return false;
         }
         if ok || self.revisions.get(&key) != Some(&revision) || self.rows.contains_key(&key) {
@@ -118,6 +167,11 @@ impl Book {
         true
     }
 }
+pub(crate) fn unique_files(files: &[ComposerAttachmentPayload]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    files.iter().all(|file| !file.id.trim().is_empty() && seen.insert(file.id.as_str()))
+}
+
 impl RuntimeBridge {
     pub(super) fn settle_draft(&self, id: &str, ok: bool) {
         if self.drafts.lock().is_ok_and(|mut d| d.settle(id, ok)) {

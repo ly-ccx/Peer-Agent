@@ -2995,7 +2995,8 @@ fn center_paper_card(
                           quote: Option<QuoteReference>,
                           attachments: Vec<ComposerAttachmentPayload>| {
                         let input_id = next_op_id("inp");
-                        if !b_send.drafts.lock().is_ok_and(|mut book| book.begin(
+                        if !crate::state::drafts::unique_files(&attachments)
+                            || !b_send.drafts.lock().is_ok_and(|mut book| book.begin(
                                 draft_key.clone(),
                                 &input_id,
                                 crate::state::drafts::Draft {
@@ -3005,6 +3006,13 @@ fn center_paper_card(
                                     ..Default::default()
                                 },
                             )) {
+                            b_send.update_snapshot(|s| {
+                                s.command_error = Some(if s.locale.starts_with("zh") {
+                                    "未发送，请核对原消息和当前草稿。"
+                                } else {
+                                    "Not sent. Check the original message and your draft."
+                                }.into());
+                            });
                             return;
                         }
                         b_send.send_worker_command(AppCommand::SendBotMessage {

@@ -290,16 +290,12 @@ pub fn paste_text(ev: &PasteEvent, items: &[ComposerAttachmentPayload]) -> Strin
         .collect()
 }
 
-// Native pasteboards can advertise both the file URL and its byte payload.
+// A URL and bytes can describe different selections with identical names
+// and lengths. Preserve each occurrence in the order provided.
 pub(super) fn merge_native_files(
     items: &mut Vec<ComposerAttachmentPayload>,
-    mut more: Vec<ComposerAttachmentPayload>,
+    more: Vec<ComposerAttachmentPayload>,
 ) {
-    more.retain(|a| {
-        !items
-            .iter()
-            .any(|b| b.name == a.name && a.size_bytes == b.size_bytes)
-    });
     items.extend(more);
 }
 
@@ -396,6 +392,7 @@ pub(crate) fn stage_local_attachments(
         };
         let bridge = std::sync::Arc::clone(&bridge);
         let ws = ws.clone();
+        let original = item.clone();
         let id = item.id.clone();
         let name = item.name.clone();
         let mime = item.mime_type.clone();
@@ -406,28 +403,17 @@ pub(crate) fn stage_local_attachments(
             else {
                 return;
             };
+            let Some(mut list) = attachments.try_get() else { return };
+            let Some(slot) = staging_slot(&mut list, &original) else { return };
             match result {
-                Ok(staged) => {
-                    if let Some(mut list) = attachments.try_get() {
-                        if let Some(slot) = list.iter_mut().find(|it| it.id == id) {
-                            slot.kind = staged.kind;
-                            slot.name = staged.name;
-                            slot.mime_type = staged.mime_type;
-                            slot.size_bytes = staged.size_bytes;
-                            slot.blob_digest = staged.blob_digest;
-                            slot.draft_blob_digest = staged.draft_blob_digest;
-                            slot.local_path = None;
-                            slot.data_url = None;
-                            slot.text = None;
-                        }
-                        let _ = attachments.try_set(list);
-                    }
+                Ok(staged) if staged.id == id && staged.draft_blob_digest.is_some()
+                    && staged.size_bytes == original.size_bytes =>
+                {
+                    *slot = staged;
+                    let _ = attachments.try_set(list);
                 }
-                Err(code) => {
-                    if let Some(mut list) = attachments.try_get() {
-                        list.retain(|it| it.id != id);
-                        let _ = attachments.try_set(list);
-                    }
+                result => {
+                    let code = result.err().unwrap_or_default();
                     let _ = notice.try_set(Some(attachment_error_message(&code, strings)));
                 }
             }
@@ -759,20 +745,22 @@ pub fn composer_quote_bar(
 pub fn composer_attachments_strip(
     theme: Signal<FrostTheme>,
     attachments: &[ComposerAttachmentPayload],
-    on_remove: Rc<dyn Fn(String)>,
+    on_remove: Rc<dyn Fn(usize, &ComposerAttachmentPayload)>,
 ) -> View {
     if attachments.is_empty() {
         return view();
     }
     let p = theme.get().palette();
     let mut row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
-    for att in attachments {
-        if let Some(tile) = thumbnail(theme, att, Some(on_remove.clone())) {
+    for (index, att) in attachments.iter().enumerate() {
+        let expected = att.clone();
+        let remove = on_remove.clone();
+        let remove_cb: Rc<dyn Fn(String)> = Rc::new(move |_| remove(index, &expected));
+        if let Some(tile) = thumbnail(theme, att, Some(remove_cb.clone())) {
             row = row.child(tile);
             continue;
         }
         let icon = attachment_icon(att);
-        let remove_cb = Rc::clone(&on_remove);
         let aid = att.id.clone();
         let size_str = if let Some(bytes) = att.size_bytes.0 {
             format_attachment_size(bytes)
@@ -816,6 +804,15 @@ pub fn composer_attachments_strip(
         );
     }
     row
+}
+
+fn staging_slot<'a>(
+    files: &'a mut [ComposerAttachmentPayload],
+    original: &ComposerAttachmentPayload,
+) -> Option<&'a mut ComposerAttachmentPayload> {
+    let mut matching = files.iter_mut().filter(|f| f.id == original.id);
+    let slot = matching.next()?;
+    (matching.next().is_none() && slot == original).then_some(slot)
 }
 
 #[cfg(test)]
