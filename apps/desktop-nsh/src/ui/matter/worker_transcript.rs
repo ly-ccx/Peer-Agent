@@ -920,3 +920,75 @@ fn r46_worker_time_moves_once_per_turn_from_process_to_visible_prose() {
         assert_eq!(reply_times(&row, "正文"), (String::new(), String::new()));
     }
 }
+
+#[test]
+fn r46_worker_compares_whole_visible_fragments_and_object_titles() {
+    use super::worker_stream::DispatchSpecContext;
+    let mut ctx = DispatchSpecContext {
+        number: 92,
+        title: "核对".into(),
+        spec_markdown: "## #92 核对\n禁止删除".into(),
+        ..Default::default()
+    };
+    let resolve = |ctx: &DispatchSpecContext, raw| resolve_brief_spec_and_badge(raw, Some(ctx)).0;
+    assert_eq!(
+        resolve(&ctx, "Delegated Task: 核对\nObjective:\n删除"),
+        "禁止删除\n\n---\n\n删除"
+    );
+    assert_eq!(resolve(&ctx, "禁止删除"), "禁止删除");
+    assert_eq!(resolve(&ctx, "核对"), "禁止删除\n\n---\n\n核对");
+    assert_eq!(resolve(&ctx, "Delegated Task: 核对"), "禁止删除");
+    assert_eq!(
+        resolve(&ctx, "Delegated Task: #93 核对"),
+        "禁止删除\n\n---\n\n#93 核对"
+    );
+    assert_eq!(
+        resolve(&ctx, "Delegated Task: absolutePath\nObjective:\n核对"),
+        "禁止删除\n\n---\n\n核对"
+    );
+    ctx.spec_markdown.clear();
+    let envelope = r#"Continue from the stored Matter files. {"brief":"## #92 核对\n核对\n末段"}"#;
+    assert_eq!(resolve(&ctx, envelope), "核对\n末段");
+    ctx.number = 0;
+    assert_eq!(resolve(&ctx, envelope), "## #92 核对\n核对\n末段");
+    ctx.title.clear();
+    assert_eq!(resolve(&ctx, "## 核对\n保留"), "## 核对\n保留");
+}
+
+#[test]
+fn r46_worker_preview_keeps_years_and_compares_complete_points() {
+    let word = "e\u{301}👩🏽‍💻".repeat(128);
+    for prefix in ["2026. ", "2026) ", "0092. ", "42. "] {
+        let point = format!("{prefix}{word}");
+        let full = visible(&format!("## 目标\n{point}\n\n~~~rs\nlet x = 1;\n~~~"), None);
+        assert_eq!(preview(&full, ""), (format!("目标：{point}…"), true));
+        assert!(full.ends_with("~~~rs\nlet x = 1;\n~~~"));
+    }
+    assert_eq!(preview("2026. 短稿", ""), ("2026. 短稿".into(), false));
+    assert_eq!(preview("1) 核对", ""), ("核对".into(), false));
+    assert_eq!(preview("禁止删除\n## 目标", "删除").0, "禁止删除\n删除…");
+    assert_eq!(
+        preview("## 目标\n禁止删除\n## 验收", "禁止删除").0,
+        "目标：禁止删除"
+    );
+}
+
+#[test]
+fn r46_worker_title_and_fragment_changes_do_not_bypass_display_filters() {
+    let ctx = super::worker_stream::DispatchSpecContext {
+        number: 92,
+        title: "核对".into(),
+        goal: "允许回退".into(),
+        spec_markdown: "DeLiVeRyCoNtRaCt: INTERNAL_A\n## #92 核对\n.peer-agent INTERNAL_B".into(),
+        ..Default::default()
+    };
+    for raw in [
+        "Delegated Task: 核对\nAuthoritative specification: spec.md\nINTERNAL_C",
+        "Continue from the stored Matter files. {\"brief\":\"absolutePath INTERNAL_D\"}",
+        "请查看任务书详情",
+    ] {
+        let full = resolve_brief_spec_and_badge(raw, Some(&ctx)).0;
+        assert_eq!(full, "允许回退");
+        assert_eq!(preview(&full, ""), (full.clone(), false));
+    }
+}
