@@ -4,6 +4,9 @@
 //! - `Mode::Bot`: queued for the hosting Bot's main chat (`project.bot.submitInput`).
 //! - `Mode::Note` / `Mode::Revision` / `Mode::Decision`: Matter comment, revision, or gate answer.
 use super::{AppCommand, RuntimeBridge};
+use std::sync::Arc;
+mod worker;
+pub(crate) use worker::{Target, WorkerInput};
 use peer_contract::worker_delivery::{
     WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryOutcomeKind,
     WorkerDeliveryTargetKind, WorkerSendRequest, WorkerSendResponse,
@@ -46,6 +49,9 @@ pub(crate) fn engine_delivery_hint(engine: WorkerDeliveryEngineKind, zh: bool) -
 }
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct Draft {
+    pub instance: u64,
+    pub revision: u64,
+    pub originals: Vec<Arc<WorkerInput>>,
     pub mode: Mode,
     pub text: String,
     pub expanded: bool,
@@ -56,6 +62,7 @@ pub(crate) struct Draft {
 impl Draft {
     pub fn edit(&mut self, text: String) {
         if self.text != text {
+            self.revision += 1;
             self.text = text;
             self.pending = false;
             self.op.clear();
@@ -117,31 +124,18 @@ impl RuntimeBridge {
         self.read_client.get().is_some_and(|(rpc, _)| rpc.supports_scoped_input())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn worker_direct_submit(
-        &self,
-        ws: String,
-        target_kind: WorkerDeliveryTargetKind,
-        target_id: String,
-        matter_id: Option<String>,
-        operation_id: String,
-        text: String,
-        expected_epoch: Option<u64>,
+        self: &Arc<Self>,
+        original: Arc<WorkerInput>,
     ) -> WorkerReply {
-        let req = WorkerSendRequest {
-            workspace_id: ws.clone(),
-            target_kind,
-            target_id,
-            matter_id: matter_id.clone(),
-            operation_id,
-            text,
-            intent: Some(WorkerDeliveryIntent::Followup),
-            attachments: Vec::new(),
-            expected_epoch,
-            ack_unknown_risk: None,
-            interrupt_current: None,
-        };
-        let result = self.worker_delivery_send_rpc(req.clone()).await;
+        if !original.current(self) {
+            return WorkerReply::Unsupported;
+        }
+        let req = &original.request;
+        let result = self.worker_delivery_send_rpc(original.clone()).await;
+        if !original.current(self) {
+            return WorkerReply::Unknown;
+        }
         let resp: WorkerSendResponse = match result {
             Ok(r) if r.delivery_id == req.operation_id && r.target_id == req.target_id
                 && r.target_kind == req.target_kind && r.ok && !r.deduped && r.error_code.is_none()
@@ -151,9 +145,9 @@ impl RuntimeBridge {
                 return WorkerReply::Unsupported,
             _ => return WorkerReply::Unknown,
         };
-        if let Some(mid) = matter_id {
+        if let Some(mid) = req.matter_id.clone() {
             self.send_worker_command(AppCommand::LoadMatterDetail {
-                workspace_id: ws,
+                workspace_id: req.workspace_id.clone(),
                 matter_id: mid,
             });
         }

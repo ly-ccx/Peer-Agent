@@ -1,9 +1,11 @@
 use super::*;
+mod submission;
+use submission::WorkerEditor;
 use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
     state::{
         AppCommand, RuntimeBridge,
-        matter_input::{Draft, Mode, WorkerReply},
+        matter_input::{Draft, Mode, Target, WorkerReply},
     },
     ui::{
         composer::{ime::ImeCompositionGuard, now_ms, queue_strip::EditorGuard},
@@ -99,9 +101,16 @@ pub(super) fn composer(
         expanded: true,
         ..Default::default()
     };
-    let worker_run_meta = task.map(|(r, _)| (r.run_id.clone(), r.follow_up_epoch));
-    let worker_queue_key = worker_run_meta.as_ref().map(|(rid, _)| {
-        crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), rid.clone())
+    let worker_editor = WorkerEditor::mount(drafts, k.clone(), initial.clone());
+    let instance = worker_editor.instance;
+    let worker_target = task.map(|(r, _)| Target {
+        workspace: ws.clone(),
+        session: r.session_id.clone(),
+        epoch: r.follow_up_epoch,
+        task: Some((mid.clone(), r.run_id.clone())),
+    });
+    let worker_queue_key = task.map(|(r, _)| {
+        crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), r.run_id.clone())
     });
     let zh = bridge.snapshot().locale.starts_with("zh");
     let ime = signal(ImeCompositionGuard::new());
@@ -124,18 +133,22 @@ pub(super) fn composer(
             next.op.clear();
         }
         drafts.update(|map| {
-            map.insert(k.clone(), next);
+            if next.instance == instance && map.get(&k).is_some_and(|d| d.instance == instance) {
+                map.insert(k.clone(), next);
+            }
         });
     });
     let change_send = change.clone();
     let b = bridge.clone();
     let w = ws.clone();
     let m = mid.clone();
-    let send_worker_meta = worker_run_meta.clone();
+    let worker_submit = worker_editor.clone();
 
     let send = Rc::new(move || {
         let mut current = draft.get_untracked();
-        if current.pending || current.text.trim().is_empty()
+        if current.instance != instance
+            || current.pending
+            || current.text.trim().is_empty()
             || ime.with_untracked(|g| g.is_composing())
             || (matches!(current.mode, Mode::Worker | Mode::Bot) && !current.op.is_empty())
         {
@@ -143,35 +156,9 @@ pub(super) fn composer(
         }
         let s = session.map(|s| s.get_untracked()).unwrap_or_default();
         if current.mode == Mode::Worker {
-            let Some((run_id, epoch)) = send_worker_meta.clone() else { return };
-            let op_id = crate::ui::shell::next_op_id("wk-send");
-            current.op = op_id.clone();
-            current.pending = true;
-            current.status = if zh { "正在提交…" } else { "Submitting…" }.into();
-            change_send(current.clone());
-            let b = b.clone();
-            let w = w.clone();
-            let m = m.clone();
-            let update = change_send.clone();
-            let key = receipt_key.clone();
-            let _job = spawn(async move {
-                let reply = b.worker_direct_submit(
-                    w, peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun,
-                    run_id, Some(m), op_id.clone(), current.text, Some(epoch),
-                ).await;
-                if let Some(mut now) = drafts.try_get().and_then(|mut all| all.remove(&key))
-                    && now.op == op_id && now.mode == Mode::Worker
-                {
-                    now.pending = false;
-                    if matches!(reply, WorkerReply::Queued(_)) && !ime.with_untracked(|g| g.is_composing()) {
-                        now.edit(String::new());
-                    } else if matches!(reply, WorkerReply::Unsupported) {
-                        now.op.clear();
-                    }
-                    now.status = reply.label(zh);
-                    update(now);
-                }
-            });
+            if let Some(target) = &worker_target {
+                worker_submit.submit(target, &b, session, ime, zh);
+            }
             return;
         }
         if current.mode == Mode::Bot && (revision == 0 || !b.supports_bound_submission()) {
@@ -206,7 +193,11 @@ pub(super) fn composer(
                 )
                 .await;
             if let Some(mut now) = drafts.try_get().and_then(|mut all| all.remove(&key))
+                && now.instance == instance
+                && now.revision == current.revision
                 && now.op == current.op
+                && now.mode == current.mode
+                && now.text == current.text
             {
                 now.pending = false;
                 if ok && !ime.with_untracked(|g| g.is_composing()) {
@@ -266,6 +257,7 @@ pub(super) fn composer(
                     .child(dynamic(move || {
                         let enter = enter.clone();
                         let change = input_change.clone();
+                        let composition = worker_editor.clone();
                         let hint = match mode.get() {
                             Mode::Note => "记一条仅自己可见的静默备注…".to_owned(),
                             Mode::Revision => "列出需要追改的内容…".into(),
@@ -302,6 +294,7 @@ pub(super) fn composer(
                             .label(hint)
                             .value(move || draft.with(|d| d.text.clone()))
                             .on_composition_change(move |c: &Composition| {
+                                composition.composition(c);
                                 ime.update(|g| g.on_composition_change(c, now_ms()))
                             })
                             .on_change(move |s: &str| {
@@ -558,6 +551,7 @@ pub(super) fn composer(
                 .value(move || draft.with(|d| d.text.clone()))
                 .on_composition_change(move |c: &Composition| {
                     editor_guard.changed();
+                    worker_editor.composition(c);
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
                 .on_change(move |s: &str| {
@@ -691,8 +685,14 @@ pub(super) fn composer(
                 guard: editor_guard,
                 accept_text: Rc::new(move |text| {
                     let mut current = draft.get_untracked();
-                    if read_only || current.mode != Mode::Worker || !current.expanded
-                        || !current.text.is_empty() || current.pending || !current.op.is_empty()
+                    if read_only
+                        || current.instance != instance
+                        || !current.originals.is_empty()
+                        || current.mode != Mode::Worker
+                        || !current.expanded
+                        || !current.text.is_empty()
+                        || current.pending
+                        || !current.op.is_empty()
                         || !ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
                         || !session.with_untracked(|s| {
                             s["workspaceId"].as_str() == Some(workspace.as_str())
@@ -757,49 +757,35 @@ pub(super) fn standalone_worker_composer(
     let read = key.clone();
     let editor_guard = EditorGuard::new();
     let editor_key = key.clone();
-    let initial = drafts.with_untracked(|all| all.get(&read).cloned().unwrap_or_default());
-    let draft = signal(initial.text);
-    let status = signal(initial.status);
-    let op = signal(initial.op);
+    let worker_editor = WorkerEditor::mount(
+        drafts,
+        key,
+        Draft {
+            mode: Mode::Worker,
+            expanded: true,
+            ..Default::default()
+        },
+    );
+    let current = computed(move || drafts.with(|all| all.get(&read).cloned().unwrap_or_default()));
+    let draft = computed(move || current.with(|d| d.text.clone()));
+    let status = computed(move || current.with(|d| d.status.clone()));
     let ime = signal(ImeCompositionGuard::new());
     effect(move || {
+        current.with(|_| ());
         editor_guard.changed();
-        let value = Draft { mode: Mode::Worker, text: draft.get(), op: op.get(),
-            status: status.get(), ..Default::default() };
-        drafts.update(|all| { all.insert(key.clone(), value); });
     });
-
-    let send_action = {
-        let b = Arc::clone(&bridge);
-        Rc::new(move || {
-            let text = draft.get_untracked();
-            if text.trim().is_empty() || !op.get_untracked().is_empty()
-                || ime.with_untracked(|g| g.is_composing()) {
-                return;
-            }
-            let id = crate::ui::shell::next_op_id("sw-send");
-            op.set(id.clone());
-            status.set(if zh { "正在提交…" } else { "Submitting…" }.into());
-            let b = Arc::clone(&b);
-            let ws = workspace_id.clone();
-            let sid = session_id.clone();
-            let _job = spawn(async move {
-                let reply = b.worker_direct_submit(ws,
-                    peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker,
-                    sid, None, id.clone(), text.clone(), Some(follow_up_epoch)).await;
-                if op.try_get().as_ref() != Some(&id) || draft.try_get().as_ref() != Some(&text) {
-                    return;
-                }
-                if matches!(reply, WorkerReply::Queued(_)) && !ime.with_untracked(|g| g.is_composing()) {
-                    draft.set(String::new());
-                    op.set(String::new());
-                } else if matches!(reply, WorkerReply::Unsupported) {
-                    op.set(String::new());
-                }
-                status.set(reply.label(zh));
-            });
-        })
+    let target = Target {
+        workspace: workspace_id,
+        session: session_id,
+        epoch: follow_up_epoch,
+        task: None,
     };
+    let send_action = {
+        let submit = worker_editor.clone();
+        Rc::new(move || submit.submit(&target, &bridge, None, ime, zh))
+    };
+    let restore = worker_editor.clone();
+    let composition = worker_editor.clone();
 
     let queue_tray = crate::ui::composer::queue_strip::queue_strip_slot(
         theme,
@@ -809,10 +795,17 @@ pub(super) fn standalone_worker_composer(
             editor: editor_key,
             guard: editor_guard,
             accept_text: Rc::new(move |text| {
-                draft.with_untracked(String::is_empty)
-                    && op.with_untracked(String::is_empty)
-                    && ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
-                    && draft.try_set(text.to_owned())
+                let row = current.get_untracked();
+                if row.instance != restore.instance
+                    || !row.text.is_empty()
+                    || !row.op.is_empty()
+                    || !row.originals.is_empty()
+                    || !ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
+                {
+                    return false;
+                }
+                restore.edit(text);
+                true
             }),
         },
     );
@@ -844,15 +837,10 @@ pub(super) fn standalone_worker_composer(
                 .value(move || draft.get())
                 .on_composition_change(move |c: &Composition| {
                     editor_guard.changed();
+                    composition.composition(c);
                     ime.update(|g| g.on_composition_change(c, now_ms()))
                 })
-                .on_change(move |s: &str| {
-                    if draft.get_untracked() != s {
-                        op.set(String::new());
-                        status.set(String::new());
-                        draft.set(s.to_owned());
-                    }
-                })
+                .on_change(move |s: &str| worker_editor.edit(s))
                 .on_submit(move |_: &str| {
                     if ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms())) {
                         enter_send();

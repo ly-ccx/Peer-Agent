@@ -13,7 +13,7 @@ use peer_contract::worker_delivery::{
     BackgroundCoordSummaryWire, ExecutionSlotPhaseWire, QueueActionRequest, QueueActionResponse,
     QueueDeltaNotification, QueueDrainPolicyWire, QueueListRequest, QueueListResponse,
     QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryTargetKind,
-    WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
+    WorkerQueueActionKind, WorkerSendResponse,
 };
 use std::{
     collections::HashMap,
@@ -624,16 +624,24 @@ impl crate::state::RuntimeBridge {
     }
 
     pub(crate) async fn worker_delivery_send_rpc(
-        &self,
-        req: WorkerSendRequest,
+        self: &Arc<Self>,
+        original: Arc<super::matter_input::WorkerInput>,
     ) -> Result<WorkerSendResponse, peer_core_rpc::LocalCoreError> {
         let disconnected = || peer_core_rpc::LocalCoreError::Disconnected {
             reason: "Worker connection unavailable".into(),
         };
         let (rpc, worker) = self.read_client.get().ok_or_else(disconnected)?;
         let rpc = rpc.clone();
-        worker.spawn(async move { rpc.worker_delivery_send(&req).await })
-            .await.map_err(|_| disconnected())?
+        let bridge = self.clone();
+        worker
+            .spawn(async move {
+                if !original.current(&bridge) {
+                    return Err(disconnected());
+                }
+                rpc.worker_delivery_send(&original.request).await
+            })
+            .await
+            .map_err(|_| disconnected())?
     }
 
     pub(crate) async fn worker_queue_action_rpc(
