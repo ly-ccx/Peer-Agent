@@ -7,11 +7,84 @@ use peer_contract::worker_delivery::WorkerDeliveryTargetKind;
 /// workspace selected later by the async command loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClickSource {
-    workspace: String,
-    registration: String,
-    logical: String,
+    pub(super) origin: Origin,
+    pub(super) logical: String,
+    pub(super) binding: Option<drafts::Binding>,
+}
+
+/// Workspace permission is a condition on a local handoff, never a grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub(super) workspace: String,
+    pub(super) registration: String,
+    bot: String,
     generation: u64,
     mount: crate::state_wave4::edits::Source,
+    access: WorkspaceAccessLevel,
+    access_revision: u64,
+    incarnation: u64,
+}
+
+impl Origin {
+    pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
+        let mut bots = s.bots.iter().filter(|b| b.workspace_id == ws);
+        let bot = bots.next()?;
+        let registration = bot.profile.registration_id.as_ref()?;
+        if !s.connected
+            || s.reconnecting
+            || bots.next().is_some()
+            || registration.trim().is_empty()
+            || registration.trim() != registration
+        {
+            return None;
+        }
+        Some(Self {
+            workspace: ws.into(),
+            registration: registration.clone(),
+            bot: bot.effective_bot_id().to_owned(),
+            generation: s.generation,
+            mount: s.edits.source,
+            access: *s.access_policies.get(ws)?,
+            access_revision: *s.access_revisions.get(ws)?,
+            incarnation: s.input_origins.get(ws).copied().unwrap_or_default(),
+        })
+    }
+
+    pub(super) fn current(&self, s: &RuntimeSnapshot, rpc: &PeerRpcClient) -> bool {
+        self.mount.valid(rpc, s) && Self::capture(s, &self.workspace).as_ref() == Some(self)
+    }
+}
+
+// A revoked then restored policy, or L -> sibling -> L, must not make an
+// outstanding callback current again. Unrelated publications do not age it.
+pub(super) fn invalidate(old: &RuntimeSnapshot, now: &mut RuntimeSnapshot) {
+    if old.bots == now.bots
+        && old.access_revisions == now.access_revisions
+        && old.access_policies == now.access_policies
+        && old.reconnecting == now.reconnecting
+        && old.conversations == now.conversations
+    {
+        return;
+    }
+    for bot in &old.bots {
+        let ws = &bot.workspace_id;
+        if old.access_revisions.get(ws) != now.access_revisions.get(ws)
+            || old.access_policies.get(ws) != now.access_policies.get(ws)
+            || old.reconnecting != now.reconnecting
+            || old.main_runtime_conversation_id(ws) != now.main_runtime_conversation_id(ws)
+            || now
+                .bots
+                .iter()
+                .find(|b| b.workspace_id == *ws)
+                .is_none_or(|b| {
+                    bot.profile.registration_id != b.profile.registration_id
+                        || bot.effective_bot_id() != b.effective_bot_id()
+                })
+        {
+            now.input_origins
+                .insert(ws.clone(), old.revision.saturating_add(1));
+        }
+    }
 }
 
 impl RuntimeSnapshot {
@@ -22,22 +95,22 @@ impl RuntimeSnapshot {
 
 impl ClickSource {
     pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
-        if !s.connected || s.reconnecting {
+        let logical = s.main_runtime_conversation_id(ws)?;
+        if s.conversations.get(ws).is_some_and(|c| {
+            !c.logical_conversation_id.is_empty() && c.logical_conversation_id != logical
+        }) {
             return None;
         }
         Some(Self {
-            registration: s
-                .bots
-                .iter()
-                .find(|b| b.workspace_id == ws)?
-                .profile
-                .registration_id
-                .clone()?,
-            logical: s.main_runtime_conversation_id(ws)?,
-            generation: s.generation,
-            mount: s.edits.source,
-            workspace: ws.into(),
+            origin: Origin::capture(s, ws)?,
+            logical,
+            binding: None,
         })
+    }
+
+    pub(super) fn matches(&self, s: &RuntimeSnapshot, ws: &str) -> bool {
+        Self::capture(s, ws)
+            .is_some_and(|now| now.origin == self.origin && now.logical == self.logical)
     }
 }
 
@@ -79,6 +152,9 @@ pub(super) fn same_source(before: &RuntimeSnapshot, now: &RuntimeSnapshot, ws: &
         && !now.reconnecting
         && now.generation == before.generation
         && before.edits.source == now.edits.source
+        && before.input_origins.get(ws) == now.input_origins.get(ws)
+        && before.access_revisions.get(ws) == now.access_revisions.get(ws)
+        && before.access_policies.get(ws) == now.access_policies.get(ws)
         && original.is_some()
         && registration(now) == original
         && before.main_runtime_conversation_id(ws).is_some()
@@ -139,25 +215,154 @@ pub(crate) fn label(s: &RuntimeSnapshot, ws: &str, id: &str, zh: bool) -> Option
     })
 }
 
-/// The local transport has not sent a frame. Release only that pending
-/// editor lock and retire its provisional bubble. The draft stays in place.
-pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
+/// Only the original lane may report a local pre-frame exit. This is not
+/// evidence of a durable negative answer for the operation.
+pub(super) fn withheld(
+    bridge: &RuntimeBridge,
+    ws: &str,
+    id: &str,
+    source: Option<&ClickSource>,
+    consumed: bool,
+) {
     bridge.update_snapshot(|s| {
-        if s.send_checks.contains_key(id) {
+        if s.send_checks.contains_key(id)
+            || !bridge
+                .drafts
+                .lock()
+                .is_ok_and(|mut book| book.withheld(ws, id, source, consumed))
+        {
             return;
         }
-        if let Ok(mut book) = bridge.drafts.lock()
-            && book.awaiting_bot(ws, id)
+        if let Some(c) = s.conversations.get_mut(ws)
+            && source.is_none_or(|src| src.logical == c.logical_conversation_id)
         {
-            book.settle(id, false);
-        }
-        if let Some(c) = s.conversations.get_mut(ws) {
             c.messages
                 .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
             c.local_failed_anchors.remove(id);
         }
         s.command_error = Some(unsupported(s.locale.starts_with("zh")).into());
     });
+}
+
+#[cfg(test)]
+pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
+    withheld(bridge, ws, id, None, false);
+}
+
+pub(super) fn claim(bridge: &RuntimeBridge, command: &AppCommand) -> bool {
+    let AppCommand::SendBotMessage {
+        source,
+        workspace_id,
+        input_id,
+        ..
+    } = command
+    else {
+        return false;
+    };
+    if !bridge
+        .drafts
+        .lock()
+        .is_ok_and(|mut book| book.transfer(command, true))
+    {
+        return false;
+    }
+    let valid = bridge.snapshot.lock().is_ok_and(|s| {
+        !s.send_checks.contains_key(input_id)
+            && source
+                .as_ref()
+                .is_some_and(|src| src.matches(&s, workspace_id))
+    });
+    if !valid {
+        withheld(bridge, workspace_id, input_id, source.as_ref(), true);
+    }
+    valid
+}
+
+pub(super) fn admissible(
+    bridge: &RuntimeBridge,
+    rpc: &PeerRpcClient,
+    s: &RuntimeSnapshot,
+    source: &ClickSource,
+    ws: &str,
+    id: &str,
+) -> bool {
+    bridge
+        .read_client
+        .get()
+        .is_some_and(|(r, _)| r.instance() == rpc.instance())
+        && rpc.supports_scoped_input()
+        && source.matches(s, ws)
+        && source.origin.current(s, rpc)
+        && !s.send_checks.contains_key(id)
+}
+
+// Even a matching legacy error cannot rule out an older admission or a
+// deliverable duplicate. Only these two positive shapes have a known meaning.
+pub(super) fn accepted(reply: &crate::rpc::SubmitInputResponse, id: &str) -> Option<bool> {
+    if !reply.ok || reply.input_id.as_deref() != Some(id) || reply.code.is_some() {
+        return None;
+    }
+    match reply.status.as_deref() {
+        None => Some(false),
+        Some("queued_for_next_turn") => Some(true),
+        _ => None,
+    }
+}
+
+pub(super) fn publish(
+    bridge: &RuntimeBridge,
+    rpc: &PeerRpcClient,
+    source: &ClickSource,
+    id: &str,
+    reply: &crate::rpc::SubmitInputResponse,
+    host_active: bool,
+) -> Option<bool> {
+    let queued = accepted(reply, id)?;
+    let ws = &source.origin.workspace;
+    let mut published = false;
+    bridge.update_snapshot(|s| {
+        if !admissible(bridge, rpc, s, source, ws, id) {
+            return;
+        }
+        let Some(clear) = bridge
+            .drafts
+            .lock()
+            .ok()
+            .and_then(|mut book| book.receipt(source, id, queued))
+        else {
+            return;
+        };
+        published = true;
+        if clear {
+            s.draft_epoch = s.draft_epoch.wrapping_add(1);
+        }
+        let Some(conv) = s.conversations.get_mut(ws) else {
+            return;
+        };
+        conv.local_failed_anchors.remove(id);
+        if queued {
+            conv.messages
+                .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
+        } else if let Some(msg) = conv
+            .messages
+            .find_mut(|m| m.id == id || m.input_id.as_deref() == Some(id))
+        {
+            if !matches!(
+                msg.delivery_state,
+                DeliveryReceiptState::Responding | DeliveryReceiptState::Replied
+            ) {
+                msg.delivery_state = if host_active {
+                    DeliveryReceiptState::Queued
+                } else {
+                    DeliveryReceiptState::Blocked
+                };
+            }
+            msg.cards
+                .retain(|c| !matches!(c, ConversationCard::Failure(_)));
+            msg.turn_id = reply.turn_id.clone();
+        }
+    });
+    published.then_some(queued)
 }
 
 pub(super) async fn unanswered(
@@ -413,6 +618,9 @@ fn cold_original_only_tracks_the_projected_unsuperseded_attempt() {
     };
     bot.profile.registration_id = Some("registration".into());
     s.bots.push(bot);
+    s.access_policies
+        .insert("w".into(), WorkspaceAccessLevel::AskBeforeLocal);
+    s.access_revisions.insert("w".into(), 1);
     let click = ClickSource::capture(&s, "w").unwrap();
     s.edits.source.attachment += 1;
     assert_ne!(ClickSource::capture(&s, "w").as_ref(), Some(&click));

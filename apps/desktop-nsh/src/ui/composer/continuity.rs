@@ -156,10 +156,16 @@ pub(crate) mod tests {
                 runtime_popover_open: runtime_pop,
                 airspace,
                 callbacks: ComposerCallbacks {
-                    on_send: Rc::new(|txt, q, a| {
+                    on_send: Rc::new(|click| {
+                        let d = click.draft;
                         if let Ok(mut guard) = SENT_TEXTS.lock() {
-                            guard.push((txt, q.unwrap().message_id, a[0].id.clone()));
+                            guard.push((
+                                d.text,
+                                d.quote.unwrap().message_id,
+                                d.files[0].id.clone(),
+                            ));
                         }
+                        true
                     }),
                     on_stop: Rc::new(|| {}),
                     on_locate_quote: Rc::new(|_| {}),

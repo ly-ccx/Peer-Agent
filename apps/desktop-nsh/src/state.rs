@@ -247,6 +247,7 @@ pub struct GroupThreadState {
 pub struct RuntimeSnapshot {
     pub revision: u64,
     pub draft_epoch: u64,
+    pub(crate) input_origins: HashMap<String, u64>,
     pub(crate) send_checks: HashMap<String, send_check::Check>,
     pub connection_label: String,
     pub connected: bool,
@@ -453,6 +454,7 @@ impl Default for RuntimeSnapshot {
             runtime_directory: RuntimeDirectoryState::default(),
             revision: 0,
             draft_epoch: 0,
+            input_origins: HashMap::new(),
             send_checks: HashMap::new(),
             install_log: Default::default(),
             installation: None,
@@ -1402,7 +1404,8 @@ impl RuntimeBridge {
             .filter(|v| !v.is_empty())
     }
     pub(crate) async fn ingest_attachment_path(
-        &self,
+        self: &Arc<Self>,
+        stage: Arc<drafts::Stage>,
         ws: String,
         path: String,
         id: Option<String>,
@@ -1411,8 +1414,12 @@ impl RuntimeBridge {
     ) -> Option<Result<ComposerAttachmentPayload, String>> {
         let (rpc, worker) = self.read_client.get()?;
         let rpc = rpc.clone();
+        let bridge = self.clone();
         worker
             .spawn(async move {
+                if !bridge.stage_current(&stage) {
+                    return Err("ATTACHMENT_UNAVAILABLE".into());
+                }
                 rpc.ingest_attachment_path(
                     &ws,
                     &path,
@@ -1773,39 +1780,42 @@ impl RuntimeBridge {
             if let AppCommand::SendBotMessage {
                 workspace_id,
                 input_id,
+                source,
                 text,
                 quote,
                 attachments,
                 ..
             } = &cmd
             {
-                if let Ok(mut s) = self.snapshot.lock() {
-                    if tx.send(cmd.clone()).is_ok() {
-                        optimistic_input(
-                            &mut s,
-                            workspace_id,
-                            input_id,
-                            text,
-                            quote.clone(),
-                            attachments,
-                        );
-                    } else {
-                        if !s.send_checks.contains_key(input_id)
-                            && let Ok(mut book) = self.drafts.lock()
-                            && book.awaiting_bot(workspace_id, input_id)
-                        {
-                            book.settle(input_id, false);
-                        }
-                        s.command_error = Some(
-                            if s.locale.starts_with("zh") {
-                                "发送失败，连接已断开"
-                            } else {
-                                "Send failed. Disconnected."
-                            }
-                            .into(),
-                        );
-                    }
+                let Ok(mut s) = self.snapshot.lock() else {
+                    return;
+                };
+                if s.send_checks.contains_key(input_id)
+                    || !self
+                        .drafts
+                        .lock()
+                        .is_ok_and(|mut book| book.transfer(&cmd, false))
+                {
+                    return;
                 }
+                if source
+                    .as_ref()
+                    .is_some_and(|src| !src.matches(&s, workspace_id))
+                    || tx.send(cmd.clone()).is_err()
+                {
+                    drop(s);
+                    send_check::withheld(self, workspace_id, input_id, source.as_ref(), false);
+                    return;
+                }
+                optimistic_input(
+                    &mut s,
+                    workspace_id,
+                    input_id,
+                    text,
+                    quote.clone(),
+                    attachments,
+                );
+                drop(s);
                 self.snapshot_version.fetch_add(1, Ordering::Release);
                 self.ui_wake.notify_waiters();
                 return;
@@ -1881,10 +1891,16 @@ impl RuntimeBridge {
                 return;
             }
         }
-        if let AppCommand::SendBotMessage { workspace_id, input_id, .. } = &cmd {
+        if let AppCommand::SendBotMessage {
+            workspace_id,
+            input_id,
+            source,
+            ..
+        } = &cmd
+        {
             // There was no sender. Do not leave a nonexistent operation
             // holding the draft as if its outcome were unknown.
-            send_check::refused(self, workspace_id, input_id);
+            send_check::withheld(self, workspace_id, input_id, source.as_ref(), false);
             return;
         }
         if pick {
@@ -2140,15 +2156,14 @@ impl RuntimeBridge {
                                             if before.is_none(){hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;}
                                         });
                                     }
-                                    Some(AppCommand::SendBotMessage {
-                                        source,
-                                        workspace_id,
-                                        input_id,
-                                        text,
-                                        quote,
-                                        attachments,
-                                        runtime_override,
-                                    }) => {
+                                    Some(command @ AppCommand::SendBotMessage { .. }) => {
+                                        if !send_check::claim(&bridge, &command) {
+                                            continue;
+                                        }
+                                        let AppCommand::SendBotMessage {
+                                            source: Some(source), workspace_id, input_id, text,
+                                            quote, attachments, runtime_override,
+                                        } = command else { continue };
                                         // Concurrent high-priority send dispatch (r45f Fix 16A):
                                         // NEVER queue behind slow projections/hydrations or block `events.recv()`.
                                         let rpc_c = rpc.clone();
@@ -2157,11 +2172,9 @@ impl RuntimeBridge {
                                         tokio::spawn(async move {
                                             let snap_now = bridge_c.snapshot();
                                             let Some(scope) = send_check::identity(&snap_now, &workspace_id, &input_id)
-                                                .filter(|_| source.is_some()
-                                                    && source == send_check::ClickSource::capture(&snap_now, &workspace_id)
-                                                    && rpc_c.supports_scoped_input())
+                                                .filter(|_| send_check::admissible(&bridge_c, &rpc_c, &snap_now, &source, &workspace_id, &input_id))
                                             else {
-                                                send_check::refused(&bridge_c, &workspace_id, &input_id);
+                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), true);
                                                 return;
                                             };
                                             let need_host_ensure = snap_now.host_activating
@@ -2217,10 +2230,8 @@ impl RuntimeBridge {
                                                 conversation_id: scope.target_id,
                                                 input: req,
                                             };
-                                            if !bridge_c.current_reader(&rpc_c)
-                                                || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id)
-                                            {
-                                                send_check::refused(&bridge_c, &workspace_id, &input_id);
+                                            if !send_check::admissible(&bridge_c, &rpc_c, &bridge_c.snapshot(), &source, &workspace_id, &input_id) {
+                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), true);
                                                 return;
                                             }
                                             let response = tokio::time::timeout(deadline,
@@ -2230,125 +2241,18 @@ impl RuntimeBridge {
                                                     method: "project.bot.submitInput".into(),
                                                     timeout: deadline,
                                                 }));
-                                            if matches!(&response, Err(peer_core_rpc::LocalCoreError::Protocol { message })
-                                                if message == "UPGRADE_REQUIRED")
-                                            {
-                                                send_check::refused(&bridge_c, &workspace_id, &input_id);
-                                                return;
-                                            }
-                                            // A lost answer is not evidence that the writer rolled back.
-                                            let ambiguous = match &response {
-                                                Err(_) => true,
-                                                Ok(r) if r.ok => r.input_id.as_deref() != Some(input_id.as_str())
-                                                    || r.code.is_some() || !bridge_c.current_reader(&rpc_c)
-                                                    || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id),
-                                                Ok(r) => r.input_id.as_deref() != Some(input_id.as_str())
-                                                    || !bridge_c.current_reader(&rpc_c)
-                                                    || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id)
-                                                    || !matches!(r.code.as_deref(), Some(
-                                                    "INVALID_INPUT" | "INVALID_INPUT_ID" | "INPUT_TOO_LARGE"
-                                                    | "EMPTY_INPUT" | "RUNTIME_ATTACHMENT_UNSUPPORTED" | "UPGRADE_REQUIRED"
-                                                )),
-                                            };
-                                            if ambiguous {
-                                                send_check::unanswered(&rpc_c, &bridge_c, &snap_now, &workspace_id, &input_id).await;
-                                                return;
-                                            }
-                                            bridge_c.settle_draft(&input_id, response.as_ref().is_ok_and(|v| v.ok));
-                                            match response {
-                                                Ok(resp) if resp.ok && resp.status.as_deref() == Some("queued_for_next_turn") => {
-                                                    let target_conv_id = request.conversation_id;
-                                                    bridge_c.update_snapshot(|s| {
-                                                        if let Some(conv) = s.conversations.get_mut(&workspace_id) {
-                                                            conv.local_failed_anchors.remove(&input_id);
-                                                            conv.messages.retain(|m| {
-                                                                m.id != input_id && m.input_id.as_deref() != Some(input_id.as_str())
-                                                            });
-                                                        }
-                                                    });
-                                                    bridge_c.hydrate_worker_queue(
-                                                        crate::state::worker_queue::QueueTargetKey::main_chat(
-                                                            workspace_id.clone(),
-                                                            target_conv_id,
-                                                        ),
-                                                    );
+                                            let published = response.as_ref().ok().and_then(|reply| {
+                                                send_check::publish(&bridge_c, &rpc_c, &source, &input_id, reply, host_active)
+                                            });
+                                            match published {
+                                                None => send_check::unanswered(&rpc_c, &bridge_c, &snap_now, &workspace_id, &input_id).await,
+                                                Some(true) => bridge_c.hydrate_worker_queue(
+                                                    worker_queue::QueueTargetKey::main_chat(workspace_id, request.conversation_id),
+                                                ),
+                                                Some(false) if !bridge_c.subscribed(&workspace_id) => {
+                                                    hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;
                                                 }
-                                                Ok(resp) if resp.ok => {
-                                                    bridge_c.update_snapshot(|s| {
-                                                        if let Some(conv) = s.conversations.get_mut(&workspace_id) {
-                                                            conv.local_failed_anchors.remove(&input_id);
-                                                            if let Some(msg) = conv.messages.find_mut(|m| {
-                                                                m.id == input_id || m.input_id.as_deref() == Some(input_id.as_str())
-                                                            }) {
-                                                                if !matches!(
-                                                                    msg.delivery_state,
-                                                                    DeliveryReceiptState::Responding
-                                                                        | DeliveryReceiptState::Replied
-                                                                ) {
-                                                                    msg.delivery_state = if host_active {
-                                                                        DeliveryReceiptState::Queued
-                                                                    } else {
-                                                                        DeliveryReceiptState::Blocked
-                                                                    };
-                                                                }
-                                                                msg.cards.retain(|c| !matches!(c, ConversationCard::Failure(_)));
-                                                                msg.turn_id = resp.turn_id.clone();
-                                                            }
-                                                        }
-                                                    });
-                                                    if !bridge_c.subscribed(&workspace_id) {
-                                                        hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;
-                                                    }
-                                                }
-                                                other => {
-                                                    bridge_c.update_snapshot(|s| {
-                                                        use peer_core_rpc::LocalCoreError as E;
-                                                        let code = match &other {
-                                                            Err(E::Rpc(r)) => format!("SUBMIT_RPC_{}", r.code),
-                                                            Err(E::Timeout { .. }) => "SUBMIT_TIMEOUT".into(),
-                                                            Err(E::Protocol { .. }) => "SUBMIT_PROTOCOL_ERROR".into(),
-                                                            Err(E::Backpressure { .. }) => "SUBMIT_BACKPRESSURE".into(),
-                                                            Err(_) => "SUBMIT_DISCONNECTED".into(),
-                                                            Ok(v) => v.code.as_deref()
-                                                                .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                                                                .unwrap_or("SUBMIT_FAILED")
-                                                                .to_owned(),
-                                                        };
-                                                        if let Some(conv) = s.conversations.get_mut(&workspace_id) {
-                                                            // If Core already accepted/started this turn via live event or refresh,
-                                                            // never regress it back into a local failure card.
-                                                            let already_live = conv.live_turn.as_ref().is_some_and(|t| {
-                                                                t.reply_to.iter().any(|r| r == &input_id)
-                                                            });
-                                                            if already_live {
-                                                                return;
-                                                            }
-                                                            if let Some(msg) = conv.messages.find_mut(|m| {
-                                                                m.id == input_id || m.input_id.as_deref() == Some(input_id.as_str())
-                                                            }) {
-                                                                if matches!(
-                                                                    msg.delivery_state,
-                                                                    DeliveryReceiptState::Queued
-                                                                        | DeliveryReceiptState::WaitingForTurn
-                                                                        | DeliveryReceiptState::Responding
-                                                                        | DeliveryReceiptState::Replied
-                                                                ) {
-                                                                    return;
-                                                                }
-                                                                let retryable = code=="SUBMIT_BACKPRESSURE";
-                                                                msg.delivery_state = DeliveryReceiptState::NeedsRecovery;
-                                                                msg.cards = vec![ConversationCard::Failure(
-                                                                    crate::rpc::FailureCardModel {
-                                                                        cause_code: code,
-                                                                        stage_label: "submit".into(),
-                                                                        retryable,
-                                                                        ..Default::default()
-                                                                    },
-                                                                )];
-                                                            }
-                                                        }
-                                                    });
-                                                }
+                                                Some(false) => {}
                                             }
                                         });
                                     }

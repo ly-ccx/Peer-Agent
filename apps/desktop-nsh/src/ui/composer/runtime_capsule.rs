@@ -1586,7 +1586,7 @@ mod tests {
                     runtime_popover_open: open,
                     airspace,
                     callbacks: crate::ui::composer::ComposerCallbacks {
-                        on_send: Rc::new(|_, _, _| {}),
+                        on_send: Rc::new(|_| true),
                         on_stop: Rc::new(|| {}),
                         on_locate_quote: Rc::new(|_| {}),
                         on_switch_runtime: Rc::new(move |b, _| picked.set(Some(b))),

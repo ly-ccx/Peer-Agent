@@ -117,7 +117,7 @@ pub fn bot_conversation_view(
     provide_context(scrubber::ScrubberVisible(scrubber_visible));
     let floating_header = use_context::<FloatingHeaderOverlay>().is_some_and(|f| f.0);
 
-    let key = super::drafts::bot_key(bot);
+    let key = super::drafts::bot_key(bot, &thread.logical_conversation_id);
     provide_context(key.clone());
     let stored = super::drafts::bind(
         key,
@@ -134,7 +134,7 @@ pub fn bot_conversation_view(
         messages_sig,
         draft,
         attachments,
-        editor,
+        quote,
     );
     let bridge_q = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
         .unwrap_or_else(crate::state::RuntimeBridge::global);
@@ -143,17 +143,14 @@ pub fn bot_conversation_view(
         .unwrap_or_else(|| signal(0));
     let qkey =
         super::composer::queue_key(bot.workspace_id.clone(), bot.effective_conversation_id());
-    let binding = bridge_q.clone();
-    let registration = crate::state::reads::registration(bot).to_owned();
-    effect(move || {
-        let key = qkey.get();
-        if !key.target_id.is_empty()
-            && !key.target_id.starts_with("bot:")
-            && let Ok(mut book) = binding.drafts.lock()
-        {
-            book.bot(&key.workspace_id, &registration, Some(key.target_id));
-        }
-    });
+    // Resolve the first logical target while the provisional editor remains
+    // mounted. A stale projected id cannot rebind a newer editor.
+    if let Some(owner) = super::drafts::Resident::current(&bot.workspace_id) {
+        effect(move || {
+            let _ = qkey.get();
+            let _ = owner.point();
+        });
+    }
     let queue_state = computed(move || {
         let _ = queue_tick.get();
         bridge_q.worker_queues.get(&qkey.get())
@@ -366,11 +363,17 @@ pub fn bot_conversation_view(
             }
         });
     }
+    let quote_owner = super::drafts::Resident::current(&bot.workspace_id);
     let row_callbacks = MessageRowCallbacks {
         on_retry_delivery: callbacks.on_retry_delivery.clone(),
         on_check_status: callbacks.on_check_status.clone(),
         on_retry_input: callbacks.on_retry_input.clone(),
         on_quote: Rc::new(move |q: QuoteReference| {
+            if let Some(owner) = &quote_owner
+                && !owner.point().is_some_and(|point| owner.bridge.select_quote(point, &q))
+            {
+                return;
+            }
             quote.set(Some(q));
             editor.focus();
         }),

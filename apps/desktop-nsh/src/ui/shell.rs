@@ -34,10 +34,9 @@ use crate::{
         editors::reveal_in_file_manager,
     },
     rpc::{
-        BotListItem, CapabilityWorkbenchTab, ComposerAttachmentPayload, GroupChatView,
-        GroupMentionSpan, InputPredictionRequest, ProjectionSnapshot, QuoteReference,
-        RuntimeBinding, SelectionFeedbackItem, SettingsSection, WorkbenchWorkspaceState,
-        WorkspaceAccessLevel,
+        BotListItem, CapabilityWorkbenchTab, GroupChatView, GroupMentionSpan,
+        InputPredictionRequest, ProjectionSnapshot, RuntimeBinding, SelectionFeedbackItem,
+        SettingsSection, WorkbenchWorkspaceState, WorkspaceAccessLevel,
     },
     state::{
         AppCommand, CapturePopoverMode, GroupThreadState, RightPanelRoute, RuntimeBridge,
@@ -2941,7 +2940,6 @@ fn center_paper_card(
         let prediction = snap.input_predictions.get(&ws_id).cloned();
 
         let b_send = bridge.clone();
-        let ws_send = ws_id.clone();
         let b_stop = bridge.clone();
         let ws_stop = ws_id.clone();
         let b_older = bridge.clone();
@@ -2975,8 +2973,6 @@ fn center_paper_card(
         let b_canvas = bridge.clone();
         let ws_canvas = ws_id.clone();
 
-        let draft_key = super::drafts::bot_key(bot);
-        let send_source = snap.capture_input_source(&ws_send);
         bot_conversation_view(
             theme,
             strings,
@@ -2990,43 +2986,12 @@ fn center_paper_card(
             runtime_popover_open,
             airspace,
             BotConversationCallbacks {
-                on_send_message: Rc::new(
-                    move |text_val: String,
-                          quote: Option<QuoteReference>,
-                          attachments: Vec<ComposerAttachmentPayload>| {
-                        let input_id = next_op_id("inp");
-                        if crate::state::drafts::needs_staging(&attachments)
-                            || !crate::state::drafts::unique_files(&attachments)
-                            || !b_send.drafts.lock().is_ok_and(|mut book| book.begin(
-                                draft_key.clone(),
-                                &input_id,
-                                crate::state::drafts::Draft {
-                                    text: text_val.clone(),
-                                    files: attachments.clone(),
-                                    quote: quote.clone(),
-                                    ..Default::default()
-                                },
-                            )) {
-                            b_send.update_snapshot(|s| {
-                                s.command_error = Some(if s.locale.starts_with("zh") {
-                                    "未发送，请核对原消息和当前草稿。"
-                                } else {
-                                    "Not sent. Check the original message and your draft."
-                                }.into());
-                            });
-                            return;
-                        }
-                        b_send.send_worker_command(AppCommand::SendBotMessage {
-                            source: send_source.clone(),
-                            workspace_id: ws_send.clone(),
-                            input_id,
-                            text: text_val,
-                            quote,
-                            attachments,
-                            runtime_override: None,
-                        });
-                    },
-                ),
+                on_send_message: Rc::new(move |click| {
+                    let Some(point) = click.point else {
+                        return false;
+                    };
+                    b_send.submit_editor(point, next_op_id("inp"), click.draft)
+                }),
                 on_stop_response: Rc::new(move |turn_id: Option<String>| {
                     b_stop.send_worker_command(AppCommand::StopBotResponse {
                         workspace_id: ws_stop.clone(),

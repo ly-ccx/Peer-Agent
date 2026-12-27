@@ -368,21 +368,25 @@ pub(crate) fn attachments_from_drop_uris_checked(
 /// and updates each chip in-place with Core's canonical `kind`, `blobDigest`, `mimeType`,
 /// `size`, and sanitized `name`, clearing raw `local_path` once staged.
 pub(crate) fn stage_local_attachments(
-    ws: String,
+    owner: Option<&crate::ui::drafts::Resident>,
     added: &[ComposerAttachmentPayload],
     attachments: Signal<Vec<ComposerAttachmentPayload>>,
     notice: Signal<Option<&'static str>>,
     strings: UiStrings,
 ) {
-    if ws.is_empty() {
+    let Some(before) = attachments.try_get() else {
         return;
-    }
-    let bridge = use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()
-        .unwrap_or_else(crate::state::RuntimeBridge::global);
-    for item in added {
-        if item.kind == AttachmentKind::Folder || item.blob_digest.is_some() {
-            continue;
-        }
+    };
+    let start = before.len();
+    let stages = owner.and_then(|o| o.bridge.append_files(o.point()?, &before, added));
+    // Even an offline selection remains editable. It cannot be sent by path.
+    attachments.update(|items| items.extend_from_slice(added));
+    let (Some(owner), Some(stages)) = (owner, stages) else {
+        return;
+    };
+    let bridge = &owner.bridge;
+    for (offset, (item, stage)) in added.iter().zip(stages).enumerate() {
+        let Some(stage) = stage else { continue };
         let Some(path) = item
             .local_path
             .clone()
@@ -390,26 +394,27 @@ pub(crate) fn stage_local_attachments(
         else {
             continue;
         };
-        let bridge = std::sync::Arc::clone(&bridge);
-        let ws = ws.clone();
+        let bridge = bridge.clone();
+        let ws = owner.workspace.clone();
         let original = item.clone();
         let id = item.id.clone();
         let name = item.name.clone();
         let mime = item.mime_type.clone();
         let _stage = spawn(async move {
+            let stage = std::sync::Arc::new(stage);
             let Some(result) = bridge
-                .ingest_attachment_path(ws, path, Some(id.clone()), Some(name), Some(mime))
+                .ingest_attachment_path(stage.clone(), ws, path, Some(id), Some(name), Some(mime))
                 .await
             else {
                 return;
             };
             let Some(mut list) = attachments.try_get() else { return };
-            let Some(slot) = staging_slot(&mut list, &original) else { return };
+            if !bridge.stage_current(&stage) || staging_slot(&mut list, &original).is_none() {
+                return;
+            }
             match result {
-                Ok(staged) if staged.id == id && staged.draft_blob_digest.is_some()
-                    && staged.size_bytes == original.size_bytes =>
-                {
-                    *slot = staged;
+                Ok(staged) if bridge.finish_stage(&stage, &list, &staged) => {
+                    list[start + offset] = staged;
                     let _ = attachments.try_set(list);
                 }
                 result => {

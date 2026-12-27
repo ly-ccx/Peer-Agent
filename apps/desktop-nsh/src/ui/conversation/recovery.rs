@@ -144,7 +144,7 @@ pub(super) fn install(
     messages: Signal<crate::state::History<ConversationMessage>>,
     draft: Signal<String>,
     attachments: Signal<Vec<ComposerAttachmentPayload>>,
-    editor: ElementRef,
+    quote: Signal<Option<crate::rpc::QuoteReference>>,
 ) {
     let bridge = use_context::<Arc<RuntimeBridge>>();
     let notice = signal(None);
@@ -179,6 +179,7 @@ pub(super) fn install(
         failed_count,
     });
 
+    let resident = crate::ui::drafts::Resident::current(&ws);
     provide_context(Restore(
         Rc::new(move |id| {
             if pending.get_untracked() {
@@ -202,6 +203,13 @@ pub(super) fn install(
                 ));
                 return;
             };
+            let Some(owner) = resident.clone() else {
+                return;
+            };
+            let Some(point) = owner.point() else {
+                notice.set(Some(crate::state::send_check::unsupported(zh).into()));
+                return;
+            };
             let ws = ws.clone();
             let bridge = bridge.clone();
             pending.set(true);
@@ -210,6 +218,9 @@ pub(super) fn install(
                 let mut ready = Vec::new();
                 let count = input.attachments.len();
                 for mut a in input.attachments {
+                    if !owner.bridge.unchanged(&point, true) {
+                        break;
+                    }
                     a.local_path = None;
                     if a.kind == AttachmentKind::Image {
                         if a.data_url.is_none()
@@ -246,7 +257,11 @@ pub(super) fn install(
                 if !pending.try_set(false) {
                     return;
                 }
-                if !draft.get_untracked().is_empty() || !attachments.with_untracked(Vec::is_empty) {
+                if !draft.get_untracked().is_empty()
+                    || !attachments.with_untracked(Vec::is_empty)
+                    || quote.get_untracked().is_some()
+                    || !owner.bridge.unchanged(&point, true)
+                {
                     notice.set(Some(
                         if zh {
                             "请先保存或清空当前草稿。"
@@ -272,7 +287,6 @@ pub(super) fn install(
                     draft.set(input.content);
                     attachments.set(ready);
                 });
-                editor.focus();
             });
         }),
         notice,

@@ -65,8 +65,11 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// Typed callback emitted when the user submits text, an optional quote, and attachments.
-pub type SendMessageCallback =
-    Rc<dyn Fn(String, Option<QuoteReference>, Vec<ComposerAttachmentPayload>)>;
+pub struct ComposerSubmission {
+    pub(crate) point: Option<crate::state::drafts::EditPoint>,
+    pub(crate) draft: crate::state::drafts::Draft,
+}
+pub type SendMessageCallback = Rc<dyn Fn(ComposerSubmission) -> bool>;
 
 /// Callback bundle wired into [`bot_composer_view`].
 #[derive(Clone)]
@@ -239,20 +242,23 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         .unwrap_or_else(crate::state::RuntimeBridge::global);
 
     let draft_key = use_context::<crate::state::drafts::Key>();
+    let owner = use_context::<crate::state::drafts::Editor>();
+    let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let mark_edit = {
-        let key = draft_key.clone();
+        let owner = owner.clone();
         let bridge = bridge_for_send.clone();
         Rc::new(move || {
-            if let Some(key) = &key
+            if let Some(editor) = &owner
                 && let Ok(mut book) = bridge.drafts.lock()
             {
-                book.edited(key);
+                book.change(editor);
             }
         })
     };
-    let mark_composition = mark_edit.clone();
-    if let Some(key) = draft_key.clone()
-        && let Some(fields) = use_context::<crate::ui::runtime_fields::RuntimeFields>()
+    let composition_owner = owner.clone();
+    let composition_bridge = bridge_for_send.clone();
+    if let Some(editor) = owner.clone()
+        && let Some(fields) = fields
     {
         let bridge = std::sync::Arc::clone(&bridge_for_send);
         effect(move || {
@@ -266,7 +272,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 files: attachments.get_untracked(),
                 ..Default::default()
             };
-            if bridge.drafts.lock().is_ok_and(|mut book| book.take_accepted(&key, &sent)) {
+            if bridge.clear_editor(&editor, &sent) {
                 batch(|| {
                     draft.set(String::new());
                     quote.set(None);
@@ -284,6 +290,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         let cid = composer_instance_id.clone();
 
         let bridge_send = std::sync::Arc::clone(&bridge_for_send);
+        let owner = owner.clone();
 
 
         Rc::new(move || {
@@ -307,7 +314,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 return;
             }
             let q = quote.get_untracked();
-            if crate::state::drafts::needs_staging(&atts) {
+            if draft_key.is_some() && crate::state::drafts::needs_staging(&atts) {
                 attachment_notice.set(Some(if strings.locale.is_zh() {
                     "附件尚未就绪。请稍候或重新选择文件。"
                 } else {
@@ -339,11 +346,30 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 }));
                 return;
             }
+            let source = fields.and_then(|fields| {
+                fields.live.with_untracked(|s| {
+                    (s.main_runtime_conversation_id(&qkey.workspace_id).as_ref()
+                        == Some(&qkey.target_id))
+                    .then(|| s.capture_input_source(&qkey.workspace_id))
+                    .flatten()
+                })
+            });
+            let point = owner
+                .as_ref()
+                .zip(source)
+                .and_then(|(editor, source)| bridge_send.edit_point(editor, source));
+            if !on_send(ComposerSubmission {
+                point,
+                draft: value,
+            }) {
+                attachment_notice.set(Some(crate::state::send_check::unsupported(
+                    strings.locale.is_zh(),
+                )));
+                return;
+            }
+            attachment_notice.set(None);
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
-            // Core decides direct versus queued in its writer. A busy
-            // editor must keep exactly the same quote, files and operation.
-            on_send(value.text, value.quote, value.files);
         })
     };
 
@@ -356,9 +382,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     // One-shot debounced ADR 115 input prediction trigger (ZERO idle polling timers).
     let ws_for_pred = workspace_id.clone();
-    let ws_for_drop = workspace_id.clone();
-    let ws_for_paste = workspace_id.clone();
-    let ws_for_pick = workspace_id.clone();
+    let drop_owner = crate::ui::drafts::Resident::current(&workspace_id);
+    let paste_owner = drop_owner.clone();
+    let pick_owner = drop_owner.clone();
 
     let cid_for_pred = composer_instance_id.clone();
     let req_pred_cb = Rc::clone(&callbacks.on_request_prediction);
@@ -383,9 +409,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 attachment_notice.set(None);
             }
             if !added.is_empty() {
-                attachments.update(|list| list.extend(added.clone()));
                 stage_local_attachments(
-                    ws_for_drop.clone(),
+                    drop_owner.as_ref(),
                     &added,
                     attachments,
                     attachment_notice,
@@ -493,8 +518,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     .value(move || draft.get())
                     .on_composition_change(move |comp: &Composition| {
                         editor_guard.changed();
-                        if comp.composing || !comp.text.is_empty() {
-                            mark_composition();
+                        if let Some(owner) = &composition_owner
+                            && let Ok(mut book) = composition_bridge.drafts.lock()
+                        {
+                            book.composition(owner, comp.composing || !comp.text.is_empty());
                         }
                         composing.set(comp.composing || !comp.text.is_empty());
                         ime_guard.update(|g| g.on_composition_change(comp, now_ms()));
@@ -511,9 +538,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                             attachment_notice.set(None);
                         }
                         if !pasted.is_empty() {
-                            attachments.update(|list| list.extend(pasted.clone()));
                             stage_local_attachments(
-                                ws_for_paste.clone(),
+                                paste_owner.as_ref(),
                                 &pasted,
                                 attachments,
                                 attachment_notice,
@@ -689,10 +715,22 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                 strings.composer_add_attachment,
                                 || false,
                                 move || {
-                                    let ws = ws_for_pick.clone();
+                                    let Some(owner) = pick_owner.clone() else {
+                                        return;
+                                    };
+                                    let Some(point) = owner.point() else {
+                                        attachment_notice.set(Some(
+                                            crate::state::send_check::unsupported(
+                                                strings.locale.is_zh(),
+                                            ),
+                                        ));
+                                        return;
+                                    };
                                     let _pick = spawn(async move {
                                         if let Ok(paths) = file_dialog().open_files().await
                                             && !paths.is_empty()
+                                            && attachments.try_get().is_some()
+                                            && owner.bridge.unchanged(&point, false)
                                         {
                                             let (picked, pick_err) =
                                                 attachments_from_local_paths(&paths, "pick");
@@ -704,12 +742,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                                 let _ = attachment_notice.try_set(None);
                                             }
                                             if !picked.is_empty() {
-                                                if let Some(mut list) = attachments.try_get() {
-                                                    list.extend(picked.clone());
-                                                    let _ = attachments.try_set(list);
-                                                }
                                                 stage_local_attachments(
-                                                    ws,
+                                                    Some(&owner),
                                                     &picked,
                                                     attachments,
                                                     attachment_notice,
@@ -966,27 +1000,37 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let queue_tray = dynamic(move || {
         let key = queue_target_key.get();
         let target = key.clone();
-        let owner = tray_key.clone();
+        let key_owner = tray_key.clone();
+        let mounted = owner.clone();
         let bridge = bridge_for_send.clone();
-        queue_strip::queue_strip_slot(theme, strings, key, queue_strip::QueueStripCallbacks {
-            editor: target.target_id.clone(),
-            guard: editor_guard,
-            accept_text: Rc::new(move |text| {
-                if queue_target_key.get_untracked() != target
-                    || !draft.with_untracked(String::is_empty)
-                    || quote.with_untracked(Option::is_some)
-                    || !attachments.with_untracked(Vec::is_empty)
-                    || owner.as_ref().is_some_and(|k| {
-                        !bridge.drafts.lock().is_ok_and(|book| !book.occupied(k))
-                    })
-                    || composing.get_untracked() || airspace.is_active()
-                    || !ime_guard.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
-                {
-                    return false;
-                }
-                draft.try_set(text.to_owned())
-            }),
-        })
+        queue_strip::queue_strip_slot(
+            theme,
+            strings,
+            key,
+            queue_strip::QueueStripCallbacks {
+                editor: target.target_id.clone(),
+                guard: editor_guard,
+                accept_text: Rc::new(move |text| {
+                    if queue_target_key.get_untracked() != target
+                        || !draft.with_untracked(String::is_empty)
+                        || quote.with_untracked(Option::is_some)
+                        || !attachments.with_untracked(Vec::is_empty)
+                        || key_owner.as_ref().is_some_and(|k| {
+                            !bridge.drafts.lock().is_ok_and(|book| {
+                                mounted.as_ref().is_some_and(|e| book.owns(e)) && !book.occupied(k)
+                            })
+                        })
+                        || composing.get_untracked()
+                        || airspace.is_active()
+                        || !ime_guard
+                            .with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
+                    {
+                        return false;
+                    }
+                    draft.try_set(text.to_owned())
+                }),
+            },
+        )
     });
 
     view()

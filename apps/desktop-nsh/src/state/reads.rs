@@ -142,6 +142,7 @@ pub(super) fn changed(old: &RuntimeSnapshot, s: &mut RuntimeSnapshot) {
             }
         }
     }
+    send_check::invalidate(old, s);
     if old.groups != s.groups {
         for old in &old.groups {
             if !s

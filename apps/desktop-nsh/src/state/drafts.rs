@@ -1,6 +1,10 @@
 //! In-memory only. An input receipt can retire exactly the version the user sent.
 use super::*;
+mod input;
 use crate::rpc::group::GroupImage;
+pub(super) use input::Binding;
+pub(crate) use input::{EditPoint, Editor, Stage};
+use input::{Accepted, Handoff};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Draft {
     pub text: String,
@@ -21,7 +25,13 @@ pub(crate) struct Book {
     rows: HashMap<Key, Draft>,
     submissions: HashMap<String, Submission>,
     revisions: HashMap<Key, u64>,
-    accepted: HashMap<Key, (Draft, u64)>,
+    accepted: HashMap<Key, Accepted>,
+    active: Option<Editor>,
+    composing: bool,
+    sequence: u64,
+    staging: HashMap<String, u64>,
+    managed: HashMap<Key, HashMap<String, send_check::ClickSource>>,
+    quotes: HashMap<Key, send_check::ClickSource>,
 }
 // The original operation owns its immutable material. A refusal after an
 // edit leaves that material here, without a pending lock or a send right.
@@ -30,6 +40,7 @@ struct Submission {
     draft: Draft,
     revision: u64,
     refused: bool,
+    handoff: Option<Handoff>,
 }
 
 impl Book {
@@ -68,6 +79,27 @@ impl Book {
         if self.rows.get(&key).cloned().unwrap_or_default() == value {
             return;
         }
+        if self.rows.get(&key).and_then(|d| d.quote.as_ref()) != value.quote.as_ref() {
+            self.quotes.remove(&key);
+        }
+        if let Some(versions) = self.managed.get_mut(&key) {
+            let old = self.rows.get(&key);
+            versions.retain(|id, _| {
+                old.and_then(|d| d.files.iter().find(|f| f.id == *id))
+                    .is_some_and(|file| value.files.contains(file))
+            });
+            if versions.is_empty() { self.managed.remove(&key); }
+        }
+        if self.active.as_ref().is_some_and(|e| e.key == key) {
+            let before = self.rows.get(&key);
+            self.staging.retain(|id, _| {
+                let Some(old) = before.and_then(|d| d.files.iter().position(|f| f.id == *id))
+                else {
+                    return false;
+                };
+                value.files.get(old) == before.and_then(|d| d.files.get(old))
+            });
+        }
         self.edited(&key);
         if value == Draft::default() {
             self.rows.remove(&key);
@@ -85,7 +117,7 @@ impl Book {
     }
 
     pub(crate) fn blocked(&self, key: &Key, value: &Draft) -> bool {
-        if self.accepted.get(key).is_some_and(|(d, _)| d == value) {
+        if self.accepted.get(key).is_some_and(|a| &a.draft == value) {
             return true;
         }
         let mut held = 0;
@@ -119,13 +151,23 @@ impl Book {
             *self.revisions.entry(key.clone()).or_default() += 1;
         }
         let revision = *self.revisions.entry(key.clone()).or_default();
-        self.submissions.insert(id.into(), Submission {
-            key, draft: value, revision, refused: false,
-        });
+        self.submissions.insert(
+            id.into(),
+            Submission {
+                key,
+                draft: value,
+                revision,
+                refused: false,
+                handoff: None,
+            },
+        );
         true
     }
+    #[cfg(test)]
     pub(crate) fn take_accepted(&mut self, key: &Key, draft: &Draft) -> bool {
-        if self.accepted.get(key).is_some_and(|(d,r)| d == draft && self.revisions.get(key) == Some(r)) {
+        if self.accepted.get(key).is_some_and(|a| {
+            a.source.is_none() && &a.draft == draft && self.revisions.get(key) == Some(&a.revision)
+        }) {
             self.accepted.remove(key);
             return true;
         }
@@ -137,8 +179,11 @@ impl Book {
         })
     }
     pub fn settle(&mut self, id: &str, ok: bool) -> bool {
+        self.finish(id, ok, None)
+    }
+    fn finish(&mut self, id: &str, ok: bool, source: Option<&send_check::ClickSource>) -> bool {
         let Some(item) = self.submissions.get_mut(id) else { return false };
-        if item.refused {
+        if item.refused || item.handoff.as_ref().map(|h| &h.source) != source {
             return false;
         }
         let bot = matches!(item.key, Key::Bot(..));
@@ -153,8 +198,18 @@ impl Book {
         };
         if bot {
             if ok && unchanged {
-                self.rows.remove(&key);
-                self.accepted.insert(key, (draft, revision));
+                // Bound rows remain owned until the live editor consumes the receipt.
+                if source.is_none() {
+                    self.rows.remove(&key);
+                }
+                self.accepted.insert(
+                    key,
+                    Accepted {
+                        draft,
+                        revision,
+                        source: source.cloned(),
+                    },
+                );
                 return true;
             }
             // Unchanged refusal leaves the original in the current editor.
@@ -177,14 +232,7 @@ pub(crate) fn unique_files(files: &[ComposerAttachmentPayload]) -> bool {
 // An unresolved selection is still editable, but its path alone cannot
 // stand in for the same file after a failed or outstanding ingest.
 pub(crate) fn needs_staging(files: &[ComposerAttachmentPayload]) -> bool {
-    files.iter().any(|file| {
-        file.kind != crate::rpc::AttachmentKind::Folder
-            && file.local_path.is_some()
-            && file.text.is_none()
-            && file.data_url.is_none()
-            && file.draft_blob_digest.is_none()
-            && file.blob_digest.is_none()
-    })
+    files.iter().any(|file| !input::available(file))
 }
 
 impl RuntimeBridge {

@@ -36,7 +36,7 @@ fn GuardDock() -> impl IntoElement {
         runtime_popover_open: signal(false),
         airspace: OverlayAirspaceCoordinator::new(),
         callbacks: ComposerCallbacks {
-            on_send: Rc::new(|_, _, _| panic!("withdrawal submitted a message")),
+            on_send: Rc::new(|_| panic!("withdrawal submitted a message")),
             on_stop: Rc::new(|| panic!("withdrawal stopped a turn")),
             on_locate_quote: Rc::new(|_| {}),
             on_switch_runtime: Rc::new(|_, _| {}),
