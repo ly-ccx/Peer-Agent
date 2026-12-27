@@ -134,11 +134,8 @@ pub struct SidebarFooterActions {
     pub on_open_updates: Box<dyn Fn() + 'static>,
 }
 
-/// Bottom sidebar footer (`BotSidebarTools.tsx` 1:1):
-/// `设置` (icon + label), `用量` (trend icon), `远程` (phone icon), spacer,
-/// and either the active Frost v2 update download progress ring (shown ONLY while
-/// downloading/verifying/stalled/ready, displaying MB transferred + detailed hover tooltip)
-/// or the quiet single-line version `v0.1.0-rc.55` when idle (zero visual noise, zero timers).
+/// Settings and usage precede a flexible spacer and the version or update progress.
+/// In RC1, mobile device management stays in Settings without a footer shortcut.
 pub fn sidebar_footer_tools(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -148,7 +145,6 @@ pub fn sidebar_footer_tools(
 ) -> View {
     let on_settings = actions.on_settings;
     let on_usage = actions.on_usage;
-    let on_remote = actions.on_remote;
     let on_open_updates = actions.on_open_updates;
     let version_text = format!("v{}", env!("CARGO_PKG_VERSION"));
     let hover_bg = move || theme.get().palette().chrome_hover;
@@ -231,16 +227,6 @@ pub fn sidebar_footer_tools(
             )
             .test_id("sidebar-footer-usage"),
         )
-        .child(
-            chrome_icon_button(
-                theme,
-                PeerIconName::Smartphone,
-                strings.remote,
-                || false,
-                on_remote,
-            )
-            .test_id("sidebar-footer-remote"),
-        )
         .child(view().flex_1())
         .child(trailing)
 }
@@ -274,25 +260,43 @@ mod r45_alignment_tests {
         let mut cfg = nsh_engine::EngineConfig::new(root);
         cfg.viewport = nsh_core::geometry::size(px(260.0), px(64.0));
         let mut app = nsh_testing::Headless::start(cfg).unwrap();
-        app.wait(std::time::Duration::from_millis(40)).unwrap();
-        let nodes = app.screen().layout_nodes();
-        let center_y = |tid: &str| -> f32 {
-            let n = nodes
+        app.first_render().unwrap();
+        let screen = app.screen();
+        let nodes = screen.layout_nodes();
+        let control = |tid: &str| {
+            let node = nodes
                 .iter()
                 .find(|n| n.test_id.as_deref() == Some(tid))
                 .unwrap_or_else(|| panic!("missing toolbar control: {tid}"));
-            n.bounds.origin.y.0 + n.bounds.size.height.0 * 0.5
+            assert!(!node.hidden);
+            assert_eq!(screen.press_target(&format!("id:{tid}")), Ok(Some(node.id)));
+            node
         };
-        let settings_y = center_y("sidebar-footer-settings");
-        let usage_y = center_y("sidebar-footer-usage");
-        let remote_y = center_y("sidebar-footer-remote");
+        let settings = control("sidebar-footer-settings");
+        let usage = control("sidebar-footer-usage");
+        let settings_y = settings.bounds.center().y.0;
+        let usage_y = usage.bounds.center().y.0;
         assert!(
             (settings_y - usage_y).abs() <= 1.0,
             "settings center ({settings_y}) vs usage ({usage_y}) must differ by <= 1pt"
         );
+        assert_eq!(usage.bounds.origin.x.0 - settings.bounds.right().0, 1.0);
+        assert_eq!(settings.parent, usage.parent);
+        assert_eq!(
+            nodes.iter().filter(|n| n.parent == settings.parent).count(),
+            4,
+            "idle footer must contain only settings, usage, spacer and version"
+        );
+        assert_eq!(screen.count("role:button"), Ok(2));
         assert!(
-            (settings_y - remote_y).abs() <= 1.0,
-            "settings center ({settings_y}) vs remote ({remote_y}) must differ by <= 1pt"
+            nodes
+                .iter()
+                .all(|n| n.test_id.as_deref() != Some("sidebar-footer-remote"))
+        );
+        assert!(
+            screen
+                .texts()
+                .contains(&concat!("v", env!("CARGO_PKG_VERSION")))
         );
     }
 }
