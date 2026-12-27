@@ -51,6 +51,18 @@ impl Fixture {
         }
     }
 
+    fn cold_stage(&self, op: &str, stage: i64) -> Result<QueueMeasure> {
+        let db = Connection::open_with_flags(self.actor.db_path(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        let tx = db.unchecked_transaction()?;
+        if schema_signature(&tx)? != self.signature {
+            return Err(Error::Fenced);
+        }
+        let m = lookup_stage(&tx, op, "owner:desktop", &self.logical, stage)?;
+        tx.commit()?;
+        Ok(m)
+    }
+
     fn cold(&self, op: &str, principal: &str) -> Result<(QueueMeasure, QueueMeasure)> {
         let db = Connection::open_with_flags(self.actor.db_path(),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
@@ -66,10 +78,14 @@ impl Fixture {
 }
 
 fn lookup(db: &Connection, op: &str, principal: &str, target: &str) -> Result<QueueMeasure> {
+    lookup_stage(db, op, principal, target, 0)
+}
+
+fn lookup_stage(db: &Connection, op: &str, principal: &str, target: &str, stage: i64) -> Result<QueueMeasure> {
     db.query_row("SELECT s.revision,s.queued FROM send_stage s JOIN send_operation o USING(scope,op)
          WHERE o.scope='w' AND o.op=? AND o.principal=? AND o.target=? AND o.kind='main_chat'
-         AND o.registration='bot' AND s.stage=0",
-         params![op,principal,target],
+         AND o.registration='bot' AND s.stage=?",
+         params![op,principal,target,stage],
          |r| Ok(QueueMeasure { state_revision: r.get(0)?, queued: r.get(1)? }))
         .optional()?.ok_or(Error::Fenced)
 }
@@ -380,4 +396,120 @@ fn insufficient_capacity_and_changed_material_do_not_mutate_the_first_receipt() 
     let same = f.input("key");
     assert_eq!(write(&f.actor, move |db| admit(db, &same, 1, None)).unwrap(), original);
     assert_eq!(f.cold("key","owner:desktop").unwrap(), (original,original));
+}
+
+fn send_now(
+    db: &Connection, target: &str, op: &str, row_id: &str, version: i64, expected: i64,
+) -> Result<QueueMeasure> {
+    let digest = body_sha256_hex(&serde_json::to_string(&(row_id, version, "turn", false))?);
+    if let Some(original) = begin(db, op, target, "sendNow", &digest, expected, Some((2, 1)))? {
+        return Ok(original);
+    }
+    let row = get_delivery_by_id(db, row_id)?.ok_or(Error::Conflict)?;
+    if row.version != version || row.scope != "w" || row.target_id != target
+        || row.target_kind != KIND || row.sender_ref != "owner:desktop"
+        || row.delivery_status != DeliveryStatus::Queued || row.attachments_json != "[]"
+    {
+        return Err(Error::Fenced);
+    }
+    remember_member(db, op, 0, &row)?;
+    let QueueActionOutcome::Applied {
+        affected: Some(claim), steer_live_ticket: true, expected_turn_id, ..
+    } = apply_queue_action(db, &QueueActionCmd {
+        scope: "w".into(), target_kind: KIND, target_id: target.into(),
+        claim_owner: "main_chat:epoch".into(), claim_ttl_ms: 120_000, now_ms: 1300,
+        action: QueueActionKind::SendNow {
+            delivery_id: row_id.into(), expected_version: version, interrupt_current: false,
+        },
+    })? else {
+        return Err(Error::Conflict);
+    };
+    if expected_turn_id.as_deref() != Some("turn") {
+        return Err(Error::Fenced);
+    }
+    stage(db, op, 0, &claim)
+}
+
+#[test]
+fn original_send_now_and_combined_negative_answers_are_distinct_from_claims() {
+    for combined in [false, true] {
+        let f = Fixture::fresh();
+        // Active writer, original turn and complete membership. Advance the
+        // slot once before the two inputs, matching the historical comparison.
+        f.actor.set_slot_phase(
+            "w".into(), KIND, f.logical.clone(), ExecutionSlotPhase::StreamingOrTools,
+            Some("turn".into()), Some(true), Some(QueueDrainPolicy::Auto), None,
+            Some("epoch".into()), DeliveryEngineKind::Codex, true, 1150,
+        ).unwrap();
+        for (id, expected) in [("a", 2), ("b", 3)] {
+            let c = f.input(id);
+            write(&f.actor, move |db| admit(db, &c, expected, Some((2, 1)))).unwrap();
+        }
+        let target = f.logical.clone();
+        let op = if combined { "all" } else { "now" };
+        let claim = write(&f.actor, move |db| {
+            if combined {
+                combine(db, &target, 4, &[("a".into(), 1), ("b".into(), 1)])
+            } else {
+                send_now(db, &target, op, "a", 1, 4)
+            }
+        }).unwrap();
+        assert_eq!((claim.queued, claim.state_revision), if combined { (0, 5) } else { (1, 5) });
+        let answer = write(&f.actor, move |db| never_issued(db, op)).unwrap();
+        assert_eq!((answer.queued, answer.state_revision), if combined { (1, 6) } else { (2, 6) });
+        assert_eq!(f.cold(op, "owner:desktop").unwrap(), (claim, answer));
+        let id = if combined { "all" } else { "a" };
+        let row = write(&f.actor, move |db| get_delivery_by_id(db, id)).unwrap().unwrap();
+        assert_eq!(row.delivery_status, DeliveryStatus::Queued);
+        assert_eq!(row.version, if combined { 2 } else { 3 });
+        assert!(write(&f.actor, move |db| never_issued(db, op)).is_err());
+        assert!(write(&f.actor, move |db| issue(db, op, "late")).is_err());
+    }
+}
+
+#[test]
+fn switched_turn_and_missing_authority_never_dispatch_or_settle_the_original() {
+    let f = Fixture::fresh();
+    let mut c = f.input("pending");
+    c.intent = DeliveryIntent::Steer;
+    let claim = write(&f.actor, move |db| admit(db, &c, 1, Some((2, 1)))).unwrap();
+    let issued = write(&f.actor, |db| issue(db, "pending", "d")).unwrap();
+    f.actor.set_slot_phase(
+        "w".into(), KIND, f.logical.clone(), ExecutionSlotPhase::StreamingOrTools,
+        Some("successor".into()), Some(false), Some(QueueDrainPolicy::Auto), None,
+        Some("epoch".into()), DeliveryEngineKind::Codex, true, 1450,
+    ).unwrap();
+    assert!(write(&f.actor, move |db| consume(db, issued)).is_err());
+    assert!(write(&f.actor, |db| never_issued(db, "pending")).is_err());
+    assert!(f.cold("pending", "another-principal").is_err());
+    assert_eq!(f.cold("pending", "owner:desktop").unwrap().0, claim);
+    assert_eq!(write(&f.actor, |db| get_delivery_by_id(db, "pending")).unwrap()
+        .unwrap().delivery_status, DeliveryStatus::Claimed);
+}
+
+#[test]
+fn original_requeue_answer_survives_successor_and_late_replay() {
+    let f = Fixture::fresh();
+    let q = f.input("q0");
+    let first = write(&f.actor, move |db| admit(db, &q, 1, Some((2, 1)))).unwrap();
+    let mut b = f.input("original");
+    b.intent = DeliveryIntent::Steer;
+    let retry = b.clone();
+    let claimed = write(&f.actor, move |db| admit(db, &b, first.state_revision, Some((2, 1)))).unwrap();
+    assert_eq!(claimed.queued, 1);
+    let settled = write(&f.actor, |db| never_issued(db, "original")).unwrap();
+    assert_eq!((settled.queued, settled.state_revision), (2, first.state_revision + 2));
+    let row = write(&f.actor, |db| get_delivery_by_id(db, "original")).unwrap().unwrap();
+    assert_eq!(row.delivery_status, DeliveryStatus::Queued);
+    assert_eq!(row.version, 2);
+    assert_eq!(row.delivery_mode, Some(DeliveryMode::ResumedInPlace));
+    assert!(row.claim_owner.is_none() && row.claim_lease_until.is_none());
+    let next = f.input("successor");
+    let now = write(&f.actor, move |db| admit(db, &next, settled.state_revision, Some((2, 1)))).unwrap();
+    assert_eq!(now.queued, 3);
+    let replay = write(&f.actor, move |db| admit(db, &retry, first.state_revision, None)).unwrap();
+    assert_eq!(replay, claimed);
+    assert_eq!(f.cold("original", "owner:desktop").unwrap(), (claimed, now));
+    assert_eq!(f.cold_stage("original", 1).unwrap(), settled);
+    assert!(write(&f.actor, |db| issue(db, "original", "late")).is_err());
 }

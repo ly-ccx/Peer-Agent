@@ -139,3 +139,37 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
         }
     }
 }
+
+#[test]
+fn only_a_current_scoped_wait_can_show_checking() {
+    let mut s = RuntimeSnapshot::default();
+    let mut bot = BotListItem {
+        workspace_id: "w".into(), logical_conversation_id: "L".into(), ..Default::default()
+    };
+    bot.profile.registration_id = Some("bot".into());
+    s.bots.push(bot);
+    s.connected = true;
+    s.generation = 2;
+    let original = identity(&s, "w", "op").unwrap();
+    s.send_checks.insert("op".into(), Check {
+        workspace: "w".into(), query: Some(original),
+        generation: Some((2, s.edits.source.attachment)), waiting: true, recorded: false,
+    });
+    assert_eq!(label(&s, "w", "op", true), Some("正在核对"));
+    assert_eq!(label(&s, "w", "op", false), Some("Checking delivery…"));
+    assert_eq!(label(&s, "other", "op", true), None);
+    assert_eq!(label(&s, "w", "other", true), None);
+    let prior = s.clone();
+    s.send_checks.get_mut("op").unwrap().waiting = false;
+    assert_eq!(label(&s, "w", "op", false), Some(unknown(false)));
+    s.send_checks.get_mut("op").unwrap().recorded = true;
+    assert_eq!(label(&s, "w", "op", true), Some("本机已记录，尚未确认送达。"));
+    assert!(same_source(&prior, &s, "w"));
+    s.edits.source.attachment += 1;
+    assert!(!same_source(&prior, &s, "w"));
+    assert_eq!(label(&s, "w", "op", true), Some(unknown(true)));
+    s = prior.clone();
+    s.bots[0].profile.registration_id = Some("other".into());
+    assert!(!same_source(&prior, &s, "w"));
+    assert_eq!(label(&s, "w", "op", false), Some(unknown(false)));
+}

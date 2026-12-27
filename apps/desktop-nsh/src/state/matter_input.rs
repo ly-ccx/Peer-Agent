@@ -312,3 +312,23 @@ fn bot_draft_has_no_worker_target_and_revision_has_checklist() {
         json!(["a", "b"])
     );
 }
+
+#[test]
+fn bound_submit_keeps_the_matter_version_and_its_actual_reply() {
+    use peer_contract::conversation::{BoundSubmitReply, BoundSubmitRequest};
+    let draft = Draft { mode: Mode::Bot, text: "msg".into(), op: "in".into(), ..Default::default() };
+    let (_, original) = draft.build_request("w", "m", 3, &Value::Null).unwrap();
+    let typed: BoundSubmitRequest = serde_json::from_value(original.clone()).unwrap();
+    assert_eq!(serde_json::to_value(typed).unwrap(), original);
+    let mut incomplete = original;
+    incomplete.as_object_mut().unwrap().remove("expectedVersion");
+    assert!(serde_json::from_value::<BoundSubmitRequest>(incomplete).is_err());
+    let result = json!({"ok":true,"delivery":"queued","input":{
+        "workspaceId":"w","inputId":"in","matterId":"m","logicalConversationId":"L",
+        "attemptId":"a","text":"msg","surface":"desktop","runtimeOverride":null}});
+    let receipt: BoundSubmitReply = serde_json::from_value(result).unwrap();
+    assert_eq!(receipt.input.unwrap().matter_id, "m");
+    assert_eq!(WorkerReply::Queued(2).label(true), "当时有 2 条在排队。");
+    assert_eq!(WorkerReply::Queued(1).label(false), "There was 1 message in the queue then.");
+    assert!(!WorkerReply::Unknown.label(true).contains("已确认送达"));
+}

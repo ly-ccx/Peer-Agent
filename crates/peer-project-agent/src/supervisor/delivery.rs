@@ -1315,6 +1315,43 @@ mod u13_settlement {
         .expect("original steer settlement did not finish");
     }
 
+    #[test]
+    fn rejected_unbound_live_command_preserves_the_independent_followup_and_attachment() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        let supervisor = SessionSupervisor::new(home.path(), None);
+        seed(&actor, "ordinary", "turn");
+        let (mut channel, _guard) = register_live_steer_channel("u13", "ordinary");
+        let mut request = WorkerSendRequest {
+            workspace_id: "u13".into(), target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
+            target_id: "ordinary".into(), operation_id: "bare".into(), text: " body ".into(),
+            intent: Some(WorkerDeliveryIntent::Steer), ..Default::default()
+        };
+        let submit = |r: &WorkerSendRequest| {
+            supervisor.deliver_worker_message(r, DeliverySenderKind::User, "owner:desktop", false)
+        };
+        let before = view(&actor, "ordinary");
+        assert!(submit(&request).is_err());
+        assert_eq!(view(&actor, "ordinary"), before);
+        assert!(channel.try_recv().is_err());
+        request.operation_id = "independent".into();
+        request.attachments.push(QueuedAttachmentMeta {
+            id: "doc".into(), name: "doc.txt".into(), kind: "file".into(),
+            size_bytes: Some(4), ..Default::default()
+        });
+        let first = submit(&request).unwrap();
+        assert_eq!(first.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn);
+        assert_eq!(first.queued_count, 1);
+        let row = cold(&actor, "independent");
+        assert_eq!(row.attachments_json, serde_json::to_string(&request.attachments).unwrap());
+        assert_eq!(row.body_text, request.text);
+        let next = send(home.path(), "ordinary", "successor", WorkerDeliveryIntent::Followup);
+        assert_eq!(next.queued_count, 2);
+        assert_eq!(cold(&actor, "independent"), row);
+        assert!(channel.try_recv().is_err());
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
     #[tokio::test]
     async fn item_counts_exclude_live_claim_and_preserve_attachment_and_successor() {
         let home = tempfile::tempdir().unwrap();
@@ -1660,6 +1697,102 @@ mod u13_settlement {
         assert_eq!(cold(&actor, "a"), original);
         assert_eq!(view(&actor, "uncertain"), blocked);
         assert!(rx.try_recv().is_err());
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    // N5 with the original writer precondition. Keep the original case below
+    // intact, including the assertion reached when the precondition is absent.
+    #[test]
+    fn active_writer_reclaim_rejects_old_receipt_and_expired_claim() {
+        let home = tempfile::tempdir().unwrap();
+        {
+            use peer_store::matter::v10::{Fence, MatterKernelV10};
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut kernel = MatterKernelV10::open_live(home.path()).unwrap();
+            kernel.initialize_workspace(
+                Fence { workspace: "u13", owner: "owner", generation: 1, now },
+                now + 600_000, "bot-u13",
+            ).unwrap();
+        }
+        let actor = actor_for(home.path()).unwrap();
+        let target = "reclaim";
+        seed(&actor, target, "same");
+        let first = send(home.path(), target, "row", WorkerDeliveryIntent::Followup);
+        assert_eq!(first.queued_count, 1);
+        let claim = |version| {
+            let action = QueueActionKind::SendNow {
+                delivery_id: "row".into(),
+                expected_version: version,
+                interrupt_current: false,
+            };
+            let outcome = actor
+                .apply_queue_action(QueueActionCmd {
+                    scope: "u13".into(),
+                    target_kind: KIND,
+                    target_id: target.into(),
+                    claim_owner: format!("supervisor:{}", std::process::id()),
+                    claim_ttl_ms: 120_000,
+                    now_ms: chrono::Utc::now().timestamp_millis(),
+                    action,
+                })
+                .unwrap();
+            let QueueActionOutcome::Applied {
+                affected: Some(row),
+                steer_live_ticket: true,
+                expected_turn_id,
+                ..
+            } = outcome
+            else {
+                panic!("expected fresh claim")
+            };
+            assert_eq!(expected_turn_id.as_deref(), Some("same"));
+            assert_eq!(cold(&actor, "row"), row);
+            row
+        };
+        let old = claim(cold(&actor, "row").version);
+        // The fixture owns both calls. There is no dispatch before this settlement.
+        actor
+            .settle_steer(
+                old.clone(),
+                Some("same".into()),
+                SteerReceipt::NotDispatched,
+                old.updated_at,
+            )
+            .unwrap();
+        let queued = cold(&actor, "row");
+        assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
+        let new = claim(queued.version);
+        assert_eq!(new.target_epoch, old.target_epoch);
+        assert_eq!(new.claim_owner, old.claim_owner);
+        assert_eq!(new.version, old.version + 2);
+        let before = view(&actor, target);
+        let stats = actor.stats();
+        assert!(
+            actor
+                .settle_steer(
+                    old,
+                    Some("same".into()),
+                    SteerReceipt::Accepted,
+                    new.updated_at
+                )
+                .is_err()
+        );
+        assert_eq!(cold(&actor, "row"), new);
+        let expired = actor
+            .settle_steer(
+                new.clone(),
+                Some("same".into()),
+                SteerReceipt::NotDispatched,
+                new.claim_lease_until.unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            expired.kind,
+            peer_store::matter::v10::ActorErrorKind::Fenced
+        );
+        assert_eq!(actor.stats().ops_failed, stats.ops_failed + 2);
+        assert_eq!(cold(&actor, "row"), new);
+        assert_eq!(view(&actor, target), before);
         peer_store::matter::v10::evict_actor(home.path());
     }
 

@@ -1,6 +1,6 @@
 import { equal } from 'node:assert/strict';
 import test from 'node:test';
-import { decodeAdmissionReceipt, type ReceiptQuery } from './delivery-receipt.ts';
+import { decodeAdmissionReceipt, isBoundSubmitRequest, type ReceiptQuery } from './delivery-receipt.ts';
 
 const q = { workspaceId:'w', registrationId:'bot', targetId:'l', targetKind:'main_chat',
   method:'project.bot.submitInput', operationId:'o' } as const satisfies ReceiptQuery;
@@ -15,4 +15,13 @@ test('read-only receipts require exact identity, integral count and a lossless r
   for (const revision of ['0','01','9223372036854775808']) {
     equal(decodeAdmissionReceipt(raw.replace('9007199254740993',revision),q),undefined);
   }
+});
+
+test('bound input cannot lose its original matter or version', () => {
+  const request = { workspaceId: 'w', inputId: 'op', matterId: 'm', expectedVersion: 9, text: 'a', surface: 'desktop' };
+  equal(isBoundSubmitRequest(request), true);
+  for (const expectedVersion of [undefined, null, 0, -1, 1.5, 2 ** 53]) {
+    equal(isBoundSubmitRequest({ ...request, expectedVersion }), false);
+  }
+  equal(isBoundSubmitRequest({ ...request, matterId: '' }), false);
 });

@@ -647,3 +647,38 @@ mod tests {
         assert!(store.pop_next_fifo(&key).is_none());
     }
 }
+
+#[test]
+fn queued_only_and_incomplete_snapshots_cannot_replace_the_last_complete_view() {
+    let store = WorkerQueueStore::new();
+    let key = QueueTargetKey::main_chat("w", "L");
+    let row = |id: &str, status: &str| QueuedMessageItem {
+        queue_id: id.into(), target_kind: key.target_kind, target_id: "L".into(),
+        version: 1, status: status.into(), ..Default::default()
+    };
+    let original = QueueDeltaNotification {
+        workspace_id: "w".into(), target_id: "L".into(), target_kind: key.target_kind,
+        state_revision: Some(4), slot_phase: Some(ExecutionSlotPhaseWire::Preparing),
+        has_visible_text: Some(false), drain_policy: Some(QueueDrainPolicyWire::Auto),
+        items: vec![row("a", "queued"), row("b", "claimed")],
+        background: Some(Default::default()), ..Default::default()
+    };
+    store.apply_delta(original.clone());
+    assert_eq!(store.get(&key).queued_count(), Some(1));
+    let mut bad = original.clone();
+    bad.items.clear();
+    bad.state_revision = Some(3);
+    store.apply_delta(bad.clone());
+    assert_eq!(store.get(&key).queued_count(), Some(1));
+    for version in [None, Some(0), Some(4), Some(7)] {
+        bad.state_revision = version;
+        assert!(store.reduce(bad.clone(), false));
+        assert!(!store.reduce(bad.clone(), false));
+        assert_eq!(store.get(&key).items, original.items);
+        assert_eq!(store.get(&key).queued_count(), None);
+        assert!(!store.reduce(original.clone(), true));
+        assert_eq!(store.get(&key).queued_count(), Some(1));
+    }
+    assert!(!store.reduce(bad, true));
+    assert_eq!(store.get(&key).queued_count(), Some(0));
+}

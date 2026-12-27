@@ -3032,3 +3032,74 @@ fn s1_14_four_engines_routing_and_slot_priority_preservation() {
 }
 
 mod queue_recovery;
+
+#[test]
+fn desktop_cold_lookup_preserves_original_and_independent_current_queue() {
+    use crate::matter::v10::actor::send_record::{read_current_queue, read_desktop_admission};
+    let home = tempfile::tempdir().unwrap();
+    let (actor, logical) = seed_workspace(home.path(), "w", "bot-1");
+    let admission = make_admission("bot-1", 0, "inst-1");
+    let message = make_msg("original", " first ", "2026-12-26T00:00:01.000Z");
+    let cmd = make_tray_cmd("w", &logical, "original", " first ", 2000);
+    let mut req = make_direct_req(("w", "bot-1", &logical, 0), ("original", " first ", None),
+        (Some(&admission), Some(&message)), &cmd, 2000);
+    req.occupy_slot_on_direct = Some("epoch-1");
+    let MainChatAdmissionOutcome::AdmittedDirect { attempt_id, .. } =
+        actor.with_kernel(false, |k| k.admit_main_chat(req)).unwrap()
+    else {
+        panic!("independent direct input was blocked");
+    };
+    let next = make_tray_cmd("w", &logical, "next", "second", 2200);
+    let (_, count) = actor.admit_main_chat_measured(next, true).unwrap();
+    assert_eq!(count.unwrap().queued, 1);
+    actor.shutdown();
+    drop(actor);
+    let read = |bot: &str, id: &str| read_desktop_admission(
+        home.path(), "w".into(), bot.into(), logical.clone(), id.into(),
+        crate::ReadDeadline::after(std::time::Duration::from_secs(5)),
+    ).unwrap();
+    let receipt = read("bot-1", "original").unwrap();
+    assert_eq!(receipt.attempt_id, attempt_id);
+    assert_eq!(receipt.current, count);
+    assert!(read("bot-2", "original").is_none());
+    assert!(read("bot-1", "next").is_none());
+    assert_eq!(read_current_queue(home.path(), "w".into(), DeliveryTargetKind::MainChat,
+        logical.clone()).unwrap().items.len(), 1);
+    assert_eq!(read("bot-1", "original"), Some(receipt));
+}
+
+#[test]
+fn isolated_missing_home_lookup_creates_no_writer_or_root() {
+    use crate::matter::v10::actor::send_record::read_current_queue;
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    assert!(read_current_queue(&missing, "w".into(), DeliveryTargetKind::MainChat, "L".into()).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn four_engines_accept_independent_followups_without_a_live_ticket() {
+    for engine in [DeliveryEngineKind::Peer, DeliveryEngineKind::Codex,
+        DeliveryEngineKind::ClaudeCode, DeliveryEngineKind::Acp]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let (actor, l) = seed_workspace(dir.path(), "w", "bot-1");
+        let steer = engine.default_mid_turn_steer();
+        set_slot(&actor, ("w", &l), (ExecutionSlotPhase::StreamingOrTools, QueueDrainPolicy::Auto),
+            (Some("turn"), None), (true, "epoch-1", engine, steer), 1100);
+        for (id, queued) in [("a", 1), ("next", 2)] {
+            let mut cmd = make_tray_cmd("w", &l, id, "  original  ", 1200);
+            cmd.engine_kind = engine;
+            cmd.supports_mid_turn_steer = steer;
+            let (outcome, measure) = actor.admit_main_chat_measured(cmd, true).unwrap();
+            let EnqueueDeliveryOutcome::QueuedForNextTurn { row, .. } = outcome else {
+                panic!("ordinary follow-up cannot be a live claim");
+            };
+            assert_eq!(row.body_text, "  original  ");
+            assert_eq!(row.delivery_status, DeliveryStatus::Queued);
+            assert_eq!(measure.unwrap().queued, queued);
+            assert_eq!(get_delivery_by_id(&open_cold_ro(dir.path()), id).unwrap(), Some(row));
+        }
+        actor.shutdown();
+    }
+}
