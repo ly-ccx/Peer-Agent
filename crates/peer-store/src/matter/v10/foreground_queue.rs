@@ -185,11 +185,12 @@ impl MatterKernelV10 {
         b: &str,
         l: &str,
     ) -> Result<Option<(String, Option<String>)>> {
-        Ok(self.db.query_row("SELECT a.attempt_id,o.payload_json->>'matterId' FROM turn_attempts a
-           JOIN logical_conversations c USING(logical_conversation_id)
-           JOIN timeline_outbox o ON o.deterministic_message_id=a.input_ref AND o.target_logical_conversation_id=c.logical_conversation_id
-           WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.state IN ('queued','suspended') AND a.attempt_kind='foreground'
-           ORDER BY a.created_at,o.seq,a.attempt_id LIMIT 1",params![w,b,l],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+        let guard = v11::scheduler::MainChatGuard::Input.sql(v11::has_v11_schema(&self.db)?);
+        Ok(self.db.query_row(&format!("SELECT x.attempt_id,o.payload_json->>'matterId' FROM turn_attempts x
+           JOIN logical_conversations l USING(logical_conversation_id)
+           JOIN timeline_outbox o ON o.deterministic_message_id=x.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
+           WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND x.state IN ('queued','suspended') AND x.attempt_kind='foreground'
+           AND x.superseded_by_attempt_id IS NULL AND {guard} ORDER BY x.created_at,o.seq,x.attempt_id LIMIT 1"),params![w,b,l],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
     }
 
     pub fn queued_foreground(
@@ -198,11 +199,12 @@ impl MatterKernelV10 {
         b: &str,
         l: &str,
     ) -> Result<Option<(String, InputAdmission)>> {
-        let row=self.db.query_row("SELECT a.attempt_id,i.binding_json FROM turn_attempts a JOIN logical_conversations c USING(logical_conversation_id)
+        let guard = v11::scheduler::MainChatGuard::Input.sql(v11::has_v11_schema(&self.db)?);
+        let row=self.db.query_row(&format!("SELECT x.attempt_id,i.binding_json FROM turn_attempts x JOIN logical_conversations l USING(logical_conversation_id)
          JOIN input_admissions i USING(logical_conversation_id,input_id)
-         JOIN timeline_outbox o ON o.deterministic_message_id=a.input_ref AND o.target_logical_conversation_id=c.logical_conversation_id
-         WHERE c.workspace_id=? AND c.bot_id=? AND c.logical_conversation_id=? AND a.state IN ('queued','suspended')
-         ORDER BY a.created_at,o.seq,a.attempt_id LIMIT 1",params![w,b,l],|r|Ok((r.get(0)?,r.get::<_,String>(1)?))).optional()?;
+         JOIN timeline_outbox o ON o.deterministic_message_id=x.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
+         WHERE l.workspace_id=? AND l.bot_id=? AND l.logical_conversation_id=? AND x.state IN ('queued','suspended')
+         AND x.superseded_by_attempt_id IS NULL AND {guard} ORDER BY x.created_at,o.seq,x.attempt_id LIMIT 1"),params![w,b,l],|r|Ok((r.get(0)?,r.get::<_,String>(1)?))).optional()?;
         row.map(|(id, raw)| Ok((id, serde_json::from_str(&raw)?)))
             .transpose()
     }
@@ -358,6 +360,13 @@ impl MatterKernelV10 {
         let head = v11::get_delivery_head(&tx, &row.scope, kind, &row.target_id)?
             .ok_or(Error::Conflict)?;
         if slot.slot_phase != ExecutionSlotPhase::Preparing
+            || slot.active_turn_id.is_some()
+            || head.active_turn_id.is_some()
+            || head.state != v11::DeliveryHeadState::Running
+            || row.target_kind != kind
+            || row.target_epoch != head.current_epoch
+            || row.delivery_mode == Some(v11::DeliveryMode::SteeredLive)
+            || v11::get_delivery_by_id(&tx, &row.delivery_id)?.as_ref() != Some(row)
             || row.claim_owner.as_deref()
                 != slot
                     .owner_epoch

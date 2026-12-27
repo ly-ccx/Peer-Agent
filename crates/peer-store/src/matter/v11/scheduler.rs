@@ -334,23 +334,30 @@ pub fn read_background_coord_summary(
 }
 
 pub fn has_ready_parent_wake(db: &Connection, scope: &str, now_ms: i64) -> Result<bool> {
+    ready_parent_wake(db, scope, None, now_ms)
+}
+
+fn ready_parent_wake(
+    db: &Connection,
+    scope: &str,
+    logical: Option<&str>,
+    now_ms: i64,
+) -> Result<bool> {
     version(db)?;
     if scope.is_empty() {
         return Ok(false);
     }
-    let exists: i64 = db.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM worker_mailbox wm
-             JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
-             WHERE r.scope=?1
-               AND wm.kind IN ('settled','question','escalation')
-               AND wm.state='pending'
-               AND wm.next_due_at<=?2
-         )",
-        params![scope, now_ms],
-        |r| r.get(0),
-    )?;
-    Ok(exists != 0)
+    let guard = MainChatGuard::mail_sql("wm", super::has_v11_schema(db)?);
+    Ok(db
+        .prepare(&format!(
+            "SELECT 1 FROM worker_mailbox wm
+         JOIN matter_runs r ON r.run_id=wm.run_id AND r.epoch=wm.epoch
+         JOIN matters l ON l.scope=r.scope AND l.matter_id=wm.matter_id
+         WHERE r.scope=?1 AND (?3 IS NULL OR l.logical_conversation_id=?3)
+           AND wm.kind IN ('settled','question','escalation')
+           AND wm.state='pending' AND wm.next_due_at<=?2 AND {guard}"
+        ))?
+        .exists(params![scope, now_ms, logical])?)
 }
 
 pub fn read_projected_slot_snapshot(
@@ -390,11 +397,209 @@ pub fn count_queued_for_target(
     Ok(n.max(0) as usize)
 }
 
-/// Returns `true` when the workspace's MainChat has active/queued user messages
-/// (either in `worker_deliveries(queued|claimed)` under `Auto` or a live user
-/// foreground `turn_attempts` row), so `UnifiedScheduler` strictly enforces
-/// ADR 176 §3.2 Priority 1/2 > Priority 3 and defers background child `Mail`
-/// wakes until the user queue finishes draining.
+/// Correlated with the registered conversation (Input/UserPriority) or its
+/// owning matter (Gate/ParentWake), aliased as l. Select before LIMIT, then
+/// use exactly the same predicate in the writer's conditional update.
+pub(in crate::matter) enum MainChatGuard {
+    Input,
+    UserPriority,
+    Advance,
+    ParentWake,
+    Gate,
+}
+
+impl MainChatGuard {
+    // Only settled mail enters the two-phase parent handoff. Worker
+    // questions and escalations share the recovery fence with decisions.
+    pub(in crate::matter) fn mail_sql(mail: &str, v11: bool) -> String {
+        let wake = Self::ParentWake.sql(v11);
+        let continuation = Self::Gate.sql(v11);
+        format!(
+            "(CASE WHEN {mail}.kind='settled' THEN ({wake})
+            WHEN {mail}.kind IN ('question','escalation') THEN ({continuation}) ELSE 1 END)"
+        )
+    }
+
+    // Both due-work statements bind their transaction clock at ?3.
+    // The untimed queue-head reads have no authority to issue a lease.
+    pub(in crate::matter) fn due_input_sql(v11: bool) -> String {
+        let mut guard = Self::Input.sql(v11);
+        if v11 {
+            guard.push_str(&format!(
+                " AND NOT EXISTS({PARENT_CLAIM} AND b.lease_until<=?3)"
+            ));
+        }
+        guard
+    }
+
+    pub(in crate::matter) fn sql(self, v11: bool) -> String {
+        let scope = match self {
+            Self::Input | Self::UserPriority | Self::Advance => "l.workspace_id",
+            Self::ParentWake | Self::Gate => "l.scope",
+        };
+        let mut guard = String::from(
+            "NOT EXISTS(SELECT 1 FROM turn_attempts a
+              WHERE a.logical_conversation_id=l.logical_conversation_id
+                AND a.attempt_kind='foreground' AND a.state='effect_unknown')",
+        );
+        if matches!(self, Self::Input) {
+            guard.push_str(
+                " AND NOT EXISTS(SELECT 1 FROM turn_attempts busy
+                WHERE busy.logical_conversation_id=l.logical_conversation_id
+                  AND busy.state IN ('preparing','running'))",
+            );
+        }
+        if !v11 {
+            return guard;
+        }
+        // A gate continues an independent decision. It shares the recovery
+        // fence but does not drain the user's paused queue.
+        let phase = match self {
+            Self::Gate | Self::Advance => "s.slot_phase='recovery_blocked'",
+            Self::ParentWake => "s.drain_policy!='auto' OR s.slot_phase!='idle'",
+            Self::Input => "s.drain_policy!='auto' OR s.slot_phase NOT IN ('idle','preparing')",
+            Self::UserPriority => {
+                "s.drain_policy!='auto' OR s.slot_phase IN ('stopping','recovery_blocked')"
+            }
+        };
+        guard.push_str(&format!(
+            " AND NOT EXISTS(SELECT 1 FROM worker_scheduler_slots s
+            WHERE s.scope={scope} AND s.target_kind='main_chat'
+              AND s.target_id=l.logical_conversation_id AND ({phase}))
+            AND NOT EXISTS(SELECT 1 FROM worker_delivery_heads h
+            WHERE h.scope={scope} AND h.target_kind='main_chat'
+              AND h.target_id=l.logical_conversation_id AND h.state='effect_unknown')"
+        ));
+        if matches!(self, Self::Gate) {
+            return guard;
+        }
+        guard.push_str(NO_HELD_FOREGROUND);
+        if matches!(self, Self::Input) {
+            // Only the original two-phase wake may use a reserved lane.
+            // This also covers the interval before its input is enqueued.
+            guard.push_str(&format!(
+                " AND CASE WHEN EXISTS({BOUND_WAKE})
+                THEN EXISTS({PARENT_CLAIM} AND EXISTS({BOUND_WAKE}
+                  AND o.payload_json->>'sourceMatterId'=b.matter_id
+                  AND o.payload_json->>'sourceMailboxRunId'=b.run_id
+                  AND o.payload_json->>'sourceMailboxEpoch'=b.epoch
+                  AND o.payload_json->>'sourceMailboxSeq'=b.seq
+                  AND o.payload_json->>'sourceLeaseGeneration'=b.lease_generation
+                  AND o.payload_json->>'sourceResultId'=r.result_id
+                  AND o.payload_json->>'sourceResultVersion'=r.version)
+                  AND EXISTS(SELECT 1 FROM workspace_writer w
+                    WHERE w.workspace_id=m.scope AND w.owner=b.lease_owner))
+                ELSE NOT EXISTS({PARENT_CLAIM}) END"
+            ));
+        } else {
+            guard.push_str(&format!(" AND NOT EXISTS({PARENT_CLAIM})"));
+        }
+        if matches!(self, Self::Advance) {
+            guard.push_str(
+                " AND NOT EXISTS(SELECT 1 FROM turn_attempts busy
+                WHERE busy.logical_conversation_id=l.logical_conversation_id
+                  AND busy.attempt_kind='foreground' AND busy.state IN ('preparing','running'))",
+            );
+            return guard;
+        }
+        let tray = format!("EXISTS(SELECT 1 FROM worker_deliveries d
+            WHERE d.scope={scope} AND d.target_kind='main_chat'
+              AND d.target_id=l.logical_conversation_id AND d.delivery_status IN ('queued','claimed'))");
+        let user = "EXISTS(SELECT 1 FROM turn_attempts a
+            WHERE a.logical_conversation_id=l.logical_conversation_id
+              AND a.attempt_kind='foreground' AND a.superseded_by_attempt_id IS NULL
+              AND a.state IN ('queued','suspended','preparing','running')
+              AND NOT EXISTS(SELECT 1 FROM timeline_outbox o
+                  WHERE o.deterministic_message_id=a.input_ref AND o.target_logical_conversation_id=l.logical_conversation_id
+                    AND o.payload_json->>'surface'='autonomous_wake'))";
+        match self {
+            Self::Input => guard.push_str(&format!(
+                " AND NOT EXISTS(SELECT 1 FROM worker_deliveries d
+                WHERE d.scope={scope} AND d.target_kind='main_chat'
+                  AND d.target_id=l.logical_conversation_id AND d.delivery_status='claimed')"
+            )),
+            Self::UserPriority => guard.push_str(&format!(" AND ({tray} OR {user})")),
+            Self::ParentWake => guard.push_str(&format!(" AND NOT ({tray} OR {user})")),
+            Self::Gate | Self::Advance => unreachable!(),
+        }
+        guard
+    }
+}
+
+const BOUND_WAKE: &str = "SELECT 1 FROM timeline_outbox o
+    WHERE o.target_logical_conversation_id=l.logical_conversation_id
+      AND o.deterministic_message_id=x.input_ref AND o.entity_kind='input' AND o.purpose='input'
+      AND o.payload_json->>'surface'='autonomous_wake'
+      AND (o.payload_json->>'sourceMailboxRunId' IS NOT NULL OR o.payload_json->>'sourceResultId' IS NOT NULL)";
+
+// Only the original settled task-turn lease reserves this conversation.
+// A worker notice, question or an independent finalization is not a wake.
+const PARENT_CLAIM: &str = "SELECT 1 FROM matters m
+    JOIN worker_mailbox b USING(matter_id)
+    JOIN matter_results r USING(matter_id,run_id,epoch)
+    WHERE m.logical_conversation_id=l.logical_conversation_id
+      AND r.workspace_id=m.scope AND r.finalization_status='running'
+      AND b.kind='settled' AND b.state='leased' AND EXISTS(
+        SELECT 1 FROM matter_activities a WHERE a.matter_id=m.matter_id
+          AND a.projection_kind='claim_task_turn' AND a.payload_json->>'ref'='settled'
+          AND a.payload_json->>'runId'=b.run_id AND a.payload_json->>'epoch'=b.epoch
+          AND a.payload_json->>'leaseGeneration'=b.lease_generation)";
+
+pub(super) fn has_parent_claim(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+    Ok(db
+        .prepare(&format!(
+            "SELECT 1 FROM logical_conversations l WHERE l.workspace_id=?1
+         AND l.logical_conversation_id=?2 AND EXISTS({PARENT_CLAIM})"
+        ))?
+        .exists(params![scope, logical])?)
+}
+
+// A proved child handoff releases the foreground lane (ADR 176). A lone
+// waiting_children marker without the corresponding immutable links does not.
+const NO_HELD_FOREGROUND: &str = " AND NOT EXISTS(SELECT 1 FROM turn_attempts held
+    WHERE held.logical_conversation_id=l.logical_conversation_id
+      AND held.attempt_kind='foreground' AND held.superseded_by_attempt_id IS NULL
+      AND (held.state='parked' OR (held.state='waiting_children' AND NOT EXISTS(
+        SELECT 1 FROM foreground_children fc WHERE fc.attempt_id=held.attempt_id
+          AND fc.logical_conversation_id=held.logical_conversation_id AND fc.input_id=held.input_id))))";
+
+/// Already admitted inputs retain their timeline order. They must be run
+/// before another tray handoff, and must survive a stop even with no tray.
+fn admitted_backlog(db: &Connection, kind: DeliveryTargetKind, logical: &str) -> Result<bool> {
+    Ok(kind == DeliveryTargetKind::MainChat
+        && db
+            .prepare(
+                "SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?1
+         AND attempt_kind='foreground' AND superseded_by_attempt_id IS NULL
+         AND state IN ('queued','suspended')",
+            )?
+            .exists([logical])?)
+}
+
+fn can_advance(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+    let guard = MainChatGuard::Advance.sql(true);
+    Ok(db
+        .prepare(&format!(
+            "SELECT 1 FROM logical_conversations l
+         WHERE l.workspace_id=?1 AND l.logical_conversation_id=?2 AND {guard}"
+        ))?
+        .exists(params![scope, logical])?)
+}
+
+pub(super) fn may_advance_tray(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+    Ok(can_advance(db, scope, logical)?
+        && !admitted_backlog(db, DeliveryTargetKind::MainChat, logical)?)
+}
+
+fn has_claim(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='main_chat'
+                    AND target_id=?2 AND delivery_status='claimed'",
+        )?
+        .exists(params![scope, logical])?)
+}
+
 pub fn has_auto_queued_main_chat_deliveries(db: &Connection, scope: &str) -> Result<bool> {
     version(db)?;
     if scope.is_empty() || !super::has_v11_schema(db)? {
@@ -403,29 +608,12 @@ pub fn has_auto_queued_main_chat_deliveries(db: &Connection, scope: &str) -> Res
     if !super::has_scheduler_slots_table(db)? {
         return Err(Error::Corrupt);
     }
-    let exists: i64 = db.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM worker_deliveries d
-             LEFT JOIN worker_scheduler_slots s
-               ON s.scope=d.scope AND s.target_kind=d.target_kind AND s.target_id=d.target_id
-             WHERE d.scope=?1
-               AND d.target_kind='main_chat'
-               AND d.delivery_status IN ('queued', 'claimed')
-               AND COALESCE(s.drain_policy, 'auto') = 'auto'
-         ) OR EXISTS(
-             SELECT 1 FROM turn_attempts a
-             JOIN logical_conversations c
-               ON c.logical_conversation_id=a.logical_conversation_id
-             WHERE c.workspace_id=?1
-               AND a.attempt_kind='foreground'
-               AND a.superseded_by_attempt_id IS NULL
-               AND a.state IN ('queued', 'preparing', 'running')
-               AND a.input_id NOT LIKE 'auto-wake:%'
-         )",
-        [scope],
-        |r| r.get(0),
-    )?;
-    Ok(exists != 0)
+    let guard = MainChatGuard::UserPriority.sql(true);
+    Ok(db
+        .prepare(&format!(
+            "SELECT 1 FROM logical_conversations l WHERE l.workspace_id=?1 AND {guard}"
+        ))?
+        .exists([scope])?)
 }
 
 pub fn bump_slot_revision(
@@ -495,6 +683,42 @@ pub fn set_slot_phase(
     {
         return Err(Error::Conflict);
     }
+    // A delayed activity edge can arrive after the next preparation.
+    // A terminal predecessor cannot attach itself to its successor.
+    if target_kind == DeliveryTargetKind::MainChat
+        && phase.is_busy()
+        && let Some(turn) = active_turn_id
+        && existing.active_turn_id.as_deref() != Some(turn)
+        && db
+            .prepare(
+                "SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?1
+            AND attempt_kind='foreground' AND model_turn_id=?2
+            AND state IN ('answered','failed','cancelled','effect_unknown')",
+            )?
+            .exists(params![target_id, turn])?
+    {
+        return Err(Error::Fenced);
+    }
+    if target_kind == DeliveryTargetKind::MainChat
+        && existing.slot_phase == ExecutionSlotPhase::Preparing
+        && (matches!(phase, ExecutionSlotPhase::StreamingOrTools | ExecutionSlotPhase::AwaitingApproval)
+            || (phase == ExecutionSlotPhase::Preparing && active_turn_id.is_some()))
+        && db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='main_chat'
+              AND target_id=?2 AND delivery_status='claimed' AND delivery_mode IS NOT 'steered_live'")?
+            .exists(params![scope,target_id])?
+    {
+        return Err(Error::Fenced);
+    }
+    if target_kind == DeliveryTargetKind::MainChat
+        && phase == ExecutionSlotPhase::Stopping
+        && (existing.active_turn_id.as_deref() != active_turn_id
+            || existing
+                .owner_epoch
+                .as_deref()
+                .is_some_and(|owner| Some(owner) != owner_epoch_opt))
+    {
+        return Err(Error::Fenced);
+    }
     let next_rev = existing.state_revision.saturating_add(1).max(1);
     let next_visible = has_visible_text.unwrap_or(match phase {
         ExecutionSlotPhase::Idle | ExecutionSlotPhase::Preparing => false,
@@ -507,6 +731,7 @@ pub fn set_slot_phase(
     };
     let next_turn = active_turn_id.map(str::to_owned).or_else(|| match phase {
         ExecutionSlotPhase::Idle | ExecutionSlotPhase::RecoveryBlocked => None,
+        ExecutionSlotPhase::Preparing if target_kind == DeliveryTargetKind::MainChat => None,
         _ => existing.active_turn_id.clone(),
     });
     let next_owner = owner_epoch_opt
@@ -602,7 +827,11 @@ pub fn mark_slot_visible_text(
         return Err(Error::Corrupt);
     }
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
-    if !slot.slot_phase.is_busy() || slot.has_visible_text {
+    if !slot.slot_phase.is_busy()
+        || slot.has_visible_text
+        || (target_kind == DeliveryTargetKind::MainChat
+            && (turn_id.is_none() || slot.active_turn_id.as_deref() != turn_id))
+    {
         return Ok(None);
     }
     let next_phase = if slot.slot_phase == ExecutionSlotPhase::Preparing {
@@ -664,6 +893,13 @@ pub fn reset_drain_policy_if_empty(
     let remaining = count_queued_for_target(db, scope, target_kind, target_id)?;
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
     if remaining == 0
+        && !db
+            .prepare(
+                "SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind=?2
+            AND target_id=?3 AND delivery_status='claimed'",
+            )?
+            .exists(params![scope, target_kind.as_str(), target_id])?
+        && !admitted_backlog(db, target_kind, target_id)?
         && slot.drain_policy != QueueDrainPolicy::Auto
         && slot.slot_phase != ExecutionSlotPhase::RecoveryBlocked
     {
@@ -723,7 +959,8 @@ pub(crate) fn settle_attempt_blocker(
     }
     let head = get_delivery_head(db, scope, kind, logical)?.ok_or(Error::Conflict)?;
     if db.execute("UPDATE worker_scheduler_slots SET slot_phase='idle' WHERE scope=?1 AND target_kind='main_chat' AND target_id=?2 AND state_revision=?3 AND slot_phase='recovery_blocked'",params![scope,logical,slot.state_revision])?!=1 {return Err(Error::Conflict);}
-    let empty = count_queued_for_target(db, scope, kind, logical)? == 0;
+    let empty = count_queued_for_target(db, scope, kind, logical)? == 0
+        && !admitted_backlog(db, kind, logical)?;
     set_slot_phase(
         db,
         scope,
@@ -763,6 +1000,13 @@ pub fn resume_queue_policy(
     }
     let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
     if slot.slot_phase != ExecutionSlotPhase::Idle || slot.drain_policy == QueueDrainPolicy::Auto {
+        return Err(Error::Conflict);
+    }
+    if target_kind == DeliveryTargetKind::MainChat
+        && (!can_advance(db, scope, target_id)?
+            || has_claim(db, scope, target_id)?
+            || has_unclaimed_dual_retention(db, scope, target_id)?)
+    {
         return Err(Error::Conflict);
     }
     let next_phase = slot.slot_phase;
@@ -829,12 +1073,28 @@ pub fn finalize_and_advance(
             head: get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?,
         });
     }
-    if cmd.target_kind==DeliveryTargetKind::MainChat && db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_kind='main_chat' AND target_id=? AND delivery_status='claimed'")?.exists(params![cmd.scope,cmd.target_id])? {
-        // Duplicate completion while the selected input is still probing must
-        // never select another item. Stop revokes this local claim atomically.
-        if matches!(cmd.disposition,FinalizeTurnDisposition::StoppedByUser) {
-            db.execute("UPDATE worker_deliveries SET delivery_status='queued',claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE scope=? AND target_kind='main_chat' AND target_id=? AND delivery_status='claimed' AND claim_owner=? AND ack_unknown_risk=0",params![cmd.now_ms,cmd.scope,cmd.target_id,cmd.claim_owner])?;
-        } else if !matches!(cmd.disposition,FinalizeTurnDisposition::EffectUnknown{..}){
+    let main = cmd.target_kind == DeliveryTargetKind::MainChat;
+    if main {
+        // Daemon epochs are not claim IDs. Even a stop from the same daemon
+        // cannot return a successor's claim. Only an exact ticket can do so.
+        if existing.slot_phase.is_busy()
+            && existing
+                .owner_epoch
+                .as_ref()
+                .is_some_and(|epoch| epoch != &cmd.owner_epoch)
+        {
+            return Err(Error::Fenced);
+        }
+        if cmd.owner_epoch.trim().is_empty()
+            || cmd.claim_owner != format!("main_chat:{}", cmd.owner_epoch)
+        {
+            return Err(Error::Fenced);
+        }
+        if !matches!(
+            cmd.disposition,
+            FinalizeTurnDisposition::EffectUnknown { .. }
+        ) && has_claim(db, &cmd.scope, &cmd.target_id)?
+        {
             return Err(Error::Conflict);
         }
     }
@@ -883,13 +1143,21 @@ pub fn finalize_and_advance(
         return Ok(FinalizeAndAdvanceOutcome::Idle { slot, head });
     }
 
+    let admitted = admitted_backlog(db, cmd.target_kind, &cmd.target_id)?;
+    let pending = admitted || queued_count > 0;
+    if main
+        && (!can_advance(db, &cmd.scope, &cmd.target_id)?
+            || (admitted && existing.slot_phase == ExecutionSlotPhase::Preparing))
+    {
+        return Err(Error::Conflict);
+    }
     let effective_stopped = matches!(cmd.disposition, FinalizeTurnDisposition::StoppedByUser)
         || (matches!(cmd.disposition, FinalizeTurnDisposition::Completed)
             && existing.slot_phase == ExecutionSlotPhase::Stopping);
 
     let (next_policy, next_pause_reason): (QueueDrainPolicy, Option<String>) = if effective_stopped
     {
-        if queued_count > 0 {
+        if pending {
             (
                 QueueDrainPolicy::PausedAfterStop,
                 Some("stopped_by_user".to_owned()),
@@ -898,16 +1166,40 @@ pub fn finalize_and_advance(
             (QueueDrainPolicy::Auto, None)
         }
     } else if let FinalizeTurnDisposition::Failed { code } = &cmd.disposition {
-        if queued_count > 0 {
+        if pending {
             (QueueDrainPolicy::PausedAfterFailure, Some(code.clone()))
         } else {
             (QueueDrainPolicy::Auto, None)
         }
-    } else if queued_count == 0 {
+    } else if !pending {
         (QueueDrainPolicy::Auto, None)
     } else {
         (existing.drain_policy, existing.pause_reason.clone())
     };
+
+    // An already admitted input is owned by claim_queued_attempt. Do not
+    // deduct a second ticket or wake a parent while that input is pending.
+    if admitted && next_policy == QueueDrainPolicy::Auto {
+        let slot = set_slot_phase(
+            db,
+            &cmd.scope,
+            cmd.target_kind,
+            &cmd.target_id,
+            ExecutionSlotPhase::Preparing,
+            None,
+            Some(false),
+            Some(next_policy),
+            Some(None),
+            Some(&cmd.owner_epoch),
+            cmd.engine_kind,
+            cmd.supports_mid_turn_steer,
+            cmd.now_ms,
+        )?;
+        return Ok(FinalizeAndAdvanceOutcome::Idle {
+            slot,
+            head: get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?,
+        });
+    }
 
     // Branch 1: Auto policy with queued user messages -> atomically claim next
     // directly into `Preparing` WITHOUT emitting an illegal `(Idle, Auto, Queue > 0)` state!
@@ -934,7 +1226,7 @@ pub fn finalize_and_advance(
                 },
             )?;
         }
-        if let SettleOrContinueOutcome::ContinueWithClaimed { head, claimed } =
+        if let SettleOrContinueOutcome::ContinueWithClaimed { claimed, .. } =
             try_settle_or_continue(
                 db,
                 &SettleOrContinueCmd {
@@ -963,8 +1255,8 @@ pub fn finalize_and_advance(
                 cmd.supports_mid_turn_steer,
                 cmd.now_ms,
             )?;
-            let fresh_head =
-                get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?.unwrap_or(head);
+            let fresh_head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
+                .ok_or(Error::Corrupt)?;
             return Ok(FinalizeAndAdvanceOutcome::ClaimedNextUser {
                 slot,
                 head: fresh_head,
@@ -996,7 +1288,7 @@ pub fn finalize_and_advance(
     if next_policy == QueueDrainPolicy::Auto
         && queued_count == 0
         && cmd.target_kind == DeliveryTargetKind::MainChat
-        && has_ready_parent_wake(db, &cmd.scope, cmd.now_ms)?
+        && ready_parent_wake(db, &cmd.scope, Some(&cmd.target_id), cmd.now_ms)?
     {
         return Ok(FinalizeAndAdvanceOutcome::ReadyParentWake { slot, head });
     }
@@ -1112,16 +1404,18 @@ pub fn reconcile_startup_slots(
         // and there is no live foreground attempt.
         let owned_by_current = slot.owner_epoch.as_deref() == Some(current_owner_epoch);
         let active_fg = has_active_foreground_attempt(db, &scope, Some(&target_id))?;
-        let head_stuck = head.as_ref().is_some_and(|h| {
-            matches!(
-                h.state,
-                DeliveryHeadState::Running
-                    | DeliveryHeadState::Stopping
-                    | DeliveryHeadState::WaitingQuestion
-            )
-        });
-        if owned_by_current && slot.slot_phase==ExecutionSlotPhase::Preparing && db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_kind='main_chat' AND target_id=? AND delivery_status='claimed'")?.exists(params![scope,target_id])? {continue;}
-        let updated_slot = if !active_fg && (!owned_by_current || head_stuck) {
+        if owned_by_current && (slot.slot_phase.is_busy() || has_claim(db, &scope, &target_id)?) {
+            continue;
+        }
+        let queued_count =
+            count_queued_for_target(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
+        let stopped = (slot.slot_phase == ExecutionSlotPhase::Stopping
+            || head
+                .as_ref()
+                .is_some_and(|h| h.state == DeliveryHeadState::Stopping))
+            && (queued_count > 0
+                || admitted_backlog(db, DeliveryTargetKind::MainChat, &target_id)?);
+        let updated_slot = if !active_fg && !owned_by_current {
             set_slot_phase(
                 db,
                 &scope,
@@ -1130,8 +1424,8 @@ pub fn reconcile_startup_slots(
                 ExecutionSlotPhase::Idle,
                 None,
                 Some(false),
-                None,
-                None,
+                stopped.then_some(QueueDrainPolicy::PausedAfterStop),
+                stopped.then_some(Some("stopped_by_user")),
                 Some(current_owner_epoch),
                 engine_kind,
                 supports_steer,
@@ -1141,11 +1435,10 @@ pub fn reconcile_startup_slots(
             slot
         };
 
-        let queued_count =
-            count_queued_for_target(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
         if queued_count > 0
             && updated_slot.slot_phase == ExecutionSlotPhase::Idle
             && updated_slot.drain_policy == QueueDrainPolicy::Auto
+            && may_advance_tray(db, &scope, &target_id)?
         {
             drain_targets.push(StartupReconcileTarget {
                 scope,

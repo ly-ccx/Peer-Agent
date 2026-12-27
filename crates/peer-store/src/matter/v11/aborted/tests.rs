@@ -318,3 +318,189 @@ fn even_expired_claim_is_not_evidence_of_no_effect() {
     );
     assert_eq!(before, f.snapshot());
 }
+
+impl Fixture {
+    fn prepare_empty(&self) {
+        self.actor
+            .set_slot_phase(
+                "ws".into(),
+                MAIN,
+                self.id.clone(),
+                PREPARING,
+                None,
+                Some(false),
+                None,
+                None,
+                Some("epoch".into()),
+                PEER,
+                false,
+                now(),
+            )
+            .unwrap();
+        let snap = self.snapshot();
+        assert_eq!(snap.slot.slot_phase, PREPARING);
+        assert_eq!(snap.slot.active_turn_id, None);
+        assert_eq!(snap.head.unwrap().active_turn_id, None);
+    }
+
+    fn assert_cold(&self, expected: &ProjectedSlotSnapshot) {
+        let db = rusqlite::Connection::open_with_flags(
+            self.dir.path().join(crate::matter::MATTER_DATABASE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            &read_projected_slot_snapshot(&db, "ws", MAIN, &self.id).unwrap(),
+            expected
+        );
+        assert_eq!(&self.snapshot(), expected);
+    }
+}
+
+#[test]
+fn skipped_empty_preparation_retires_once_at_observed_revision() {
+    let f = Fixture::new();
+    f.prepare_empty();
+    let before = f.snapshot();
+    let seq = f.actor.current_seq();
+    let failed = f.actor.stats().ops_failed;
+    let (first, stale) = (f.observe(), f.observe());
+    assert_eq!(f.actor.current_seq(), seq);
+    assert!(f.clear(first));
+    let after = f.snapshot();
+    assert_eq!(after.slot.slot_phase, ExecutionSlotPhase::Idle);
+    assert_eq!(after.slot.state_revision, before.slot.state_revision + 1);
+    assert_eq!(after.head.as_ref().unwrap().active_turn_id, None);
+    assert_eq!(f.actor.current_seq(), seq + 1);
+    assert_eq!(f.actor.stats().ops_failed, failed);
+    assert!(!f.clear(stale));
+    assert_eq!(f.actor.current_seq(), seq + 1);
+    assert_eq!(f.actor.stats().ops_failed, failed + 1);
+    f.assert_cold(&after);
+}
+
+#[test]
+fn empty_observation_never_cancels_replacement_or_later_claim() {
+    for replacement in ["same-phase", "new-turn", "claim"] {
+        let f = Fixture::new();
+        f.prepare_empty();
+        let seen = f.observe();
+        match replacement {
+            "same-phase" => f.prepare_empty(),
+            "new-turn" => f.prepare("turn-b"),
+            _ => {
+                f.queue();
+                f.claim();
+            }
+        }
+        let before = f.snapshot();
+        let failed = f.actor.stats().ops_failed;
+        let seq = f.actor.current_seq();
+        assert!(!f.clear(seen));
+        assert_eq!(f.actor.current_seq(), seq);
+        assert_eq!(f.actor.stats().ops_failed, failed + 1);
+        f.assert_cold(&before);
+    }
+}
+
+#[test]
+fn successor_claim_drops_predecessor_turn_and_vetoes_cleanup_without_write() {
+    let f = Fixture::new();
+    let seen = f.observe();
+    f.queue();
+    f.claim();
+    let claimed = f.snapshot();
+    assert_eq!(claimed.slot.active_turn_id, None);
+    assert_eq!(claimed.head.as_ref().unwrap().active_turn_id, None);
+    assert_eq!(claimed.items[0].delivery_status, DeliveryStatus::Claimed);
+    let seq = f.actor.current_seq();
+    let failed = f.actor.stats().ops_failed;
+    assert!(!f.clear(f.observe()));
+    assert_eq!(f.actor.stats().ops_failed, failed);
+    assert!(!f.clear(seen));
+    assert_eq!(f.actor.stats().ops_failed, failed + 1);
+    assert!(
+        f.actor
+            .set_slot_phase(
+                "ws".into(),
+                MAIN,
+                f.id.clone(),
+                ExecutionSlotPhase::Stopping,
+                Some("turn-a".into()),
+                None,
+                None,
+                None,
+                Some("epoch".into()),
+                PEER,
+                false,
+                now()
+            )
+            .is_err()
+    );
+    assert_eq!(f.actor.stats().ops_failed, failed + 2);
+    assert_eq!(f.actor.current_seq(), seq);
+    f.assert_cold(&claimed);
+}
+
+#[test]
+fn live_input_lease_vetoes_empty_slot_cleanup_before_and_after_observation() {
+    use crate::matter::v10::Operation;
+    let f = Fixture::new();
+    f.prepare_empty();
+    let seen = f.observe();
+    let fence = Fence {
+        workspace: "ws",
+        owner: "writer",
+        generation: 1,
+        now: now(),
+    };
+    let claim = f
+        .actor
+        .with_kernel(true, |k| {
+            k.enqueue_input(
+                Operation {
+                    key: "fresh",
+                    fence,
+                },
+                &f.id,
+                "new-input",
+                "hello",
+            )?;
+            k.claim_next_due_input(
+                Operation {
+                    key: "claim",
+                    fence,
+                },
+                &f.id,
+                fence.now + 60_000,
+            )
+        })
+        .unwrap()
+        .unwrap();
+    let snap = f.snapshot();
+    let failed = f.actor.stats().ops_failed;
+    let seq = f.actor.current_seq();
+    assert!(!f.clear(seen));
+    assert_eq!(f.actor.stats().ops_failed, failed + 1);
+    assert!(!f.clear(f.observe()));
+    assert_eq!(f.actor.stats().ops_failed, failed + 1);
+    assert_eq!(f.actor.current_seq(), seq);
+    f.assert_cold(&snap);
+    f.actor
+        .with_kernel(false, |k| {
+            assert!(
+                k.db_ref()
+                    .prepare(
+                        "SELECT 1 FROM turn_attempts WHERE attempt_id=?1 AND state='preparing'
+              AND lease_owner='writer' AND lease_generation=?2 AND version=?3"
+                    )?
+                    .exists(rusqlite::params![
+                        claim.attempt_id,
+                        claim.lease_generation,
+                        claim.version
+                    ])?
+            );
+            Ok(())
+        })
+        .unwrap();
+}

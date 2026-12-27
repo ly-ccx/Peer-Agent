@@ -1404,7 +1404,20 @@ pub(in crate::matter) fn decide_and_apply(
         let slot =
             read_scheduler_slot(db, scope, DeliveryTargetKind::MainChat, &canonical_logical)?;
         let expected_owner = slot.owner_epoch.as_ref().map(|e| format!("main_chat:{e}"));
-        let claim_valid = claim.delivery_id == sub.input
+        let stored = existing_delivery_atts.as_deref().unwrap_or_default();
+        let attachments_match = match message_opt.and_then(|message| message.get("attachments")) {
+            None => stored.is_empty(),
+            Some(Value::Array(items)) => {
+                items.len() == stored.len()
+                    && items
+                        .iter()
+                        .zip(stored)
+                        .all(|(item, tray)| tray_attachment_matches_ordinary(item, tray))
+            }
+            Some(_) => false,
+        };
+        let claim_valid = attachments_match
+            && claim.delivery_id == sub.input
             && claim.scope == scope
             && claim.target_kind == DeliveryTargetKind::MainChat
             && claim.target_id == canonical_logical
@@ -1417,6 +1430,7 @@ pub(in crate::matter) fn decide_and_apply(
             && claim.claim_owner == expected_owner
             && existing_delivery.as_ref() == Some(claim)
             && slot.slot_phase == ExecutionSlotPhase::Preparing
+            && slot.active_turn_id.is_none()
             && slot.drain_policy == QueueDrainPolicy::Auto
             && !has_unconfirmed_handoff(
                 db,
@@ -1425,7 +1439,16 @@ pub(in crate::matter) fn decide_and_apply(
                 &canonical_logical,
             )?
             && !has_effect_unknown_foreground(db, &canonical_logical)?
-            && !has_live_foreground_attempt(db, &canonical_logical, false)?;
+            && claim.delivery_mode != Some(super::DeliveryMode::SteeredLive)
+            && get_delivery_head(db, scope, DeliveryTargetKind::MainChat, &canonical_logical)?
+                .is_some_and(|head| {
+                    head.current_epoch == claim.target_epoch
+                        && head.active_turn_id.is_none()
+                        && head.state == DeliveryHeadState::Running
+                        && !head.pending_approval
+                        && head.superseded_by_run_id.is_none()
+                })
+            && crate::matter::v11::scheduler::may_advance_tray(db, scope, &canonical_logical)?;
         if !claim_valid {
             return Ok(MainChatAdmissionOutcome::Conflict(
                 MainChatConflictKind::ClaimMismatch,
@@ -1615,20 +1638,22 @@ pub(in crate::matter) fn decide_and_apply(
     // D12: New request — Busy / Active attempt / Backlog / Paused / Active hint
     // -------------------------------------------------------------------------
     let pending_tray = count_pending_tray_for_target(db, scope, &canonical_logical)?;
+    let reserved = crate::matter::v11::scheduler::has_parent_claim(db, scope, &canonical_logical)?;
     let live_fg_all = has_live_foreground_attempt(db, &canonical_logical, true)?;
     let live_fg_active = has_live_foreground_attempt(db, &canonical_logical, false)?;
-    let must_enqueue = if is_legacy_direct_only {
-        slot.slot_phase.is_busy()
-            || slot.drain_policy != QueueDrainPolicy::Auto
-            || pending_tray > 0
-            || live_fg_active
-    } else {
-        slot.slot_phase.is_busy()
-            || slot.drain_policy != QueueDrainPolicy::Auto
-            || pending_tray > 0
-            || live_fg_all
-            || hint_active
-    };
+    let must_enqueue = reserved
+        || if is_legacy_direct_only {
+            slot.slot_phase.is_busy()
+                || slot.drain_policy != QueueDrainPolicy::Auto
+                || pending_tray > 0
+                || live_fg_active
+        } else {
+            slot.slot_phase.is_busy()
+                || slot.drain_policy != QueueDrainPolicy::Auto
+                || pending_tray > 0
+                || live_fg_all
+                || hint_active
+        };
 
     if must_enqueue {
         if is_legacy_direct_only {
@@ -1645,8 +1670,9 @@ pub(in crate::matter) fn decide_and_apply(
         canonical_cmd.session_id = Some(canonical_logical.clone());
         let digest = body_sha256_hex(&canonical_cmd.body_text);
 
-        let is_actively_running_or_stopping =
-            slot.slot_phase.is_busy() || live_fg_all || hint_active;
+        let is_actively_running_or_stopping = !reserved
+            && (slot.slot_phase.is_busy()
+                || (slot.drain_policy == QueueDrainPolicy::Auto && (live_fg_all || hint_active)));
         let outcome = if !is_actively_running_or_stopping {
             // Idle + PausedAfterStop / PausedAfterFailure (or idle with backlog):
             // enqueue directly without flipping head to Stopping/Running and back!

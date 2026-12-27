@@ -3030,3 +3030,5 @@ fn s1_14_four_engines_routing_and_slot_priority_preservation() {
         other => panic!("expected ClaimedNextUser(p-fifo-2), got {other:?}"),
     }
 }
+
+mod queue_recovery;

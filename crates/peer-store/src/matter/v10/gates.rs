@@ -133,11 +133,13 @@ impl MatterKernelV10 {
             return Err(Error::Invalid);
         }
         let receipt=self.write_tx(op,"claim_gate",None,(bot,gate,until),|db|{
-            let row:Option<(String,String,i64)>=db.query_row("SELECT c.matter_id,c.run_id,c.gate_version FROM gate_continuation c JOIN matters m USING(matter_id)
-                WHERE m.scope=? AND m.owner_bot_id=? AND c.gate_id=? AND c.state='pending' AND c.next_due_at<=?
-                AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=m.logical_conversation_id AND busy.attempt_kind='foreground' AND busy.state='effect_unknown')
+            use crate::matter::v11::{scheduler::MainChatGuard, has_v11_schema};
+            let guard = MainChatGuard::Gate.sql(has_v11_schema(db)?);
+            let row:Option<(String,String,i64)>=db.query_row(&format!("SELECT c.matter_id,c.run_id,c.gate_version FROM gate_continuation c JOIN matters l USING(matter_id)
+                WHERE l.scope=? AND l.owner_bot_id=? AND c.gate_id=? AND c.state='pending' AND c.next_due_at<=?
+                AND {guard}
                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=c.matter_id AND b.kind IN ('question','settled') AND b.state='leased')
-                AND NOT EXISTS(SELECT 1 FROM gate_continuation b WHERE b.matter_id=c.matter_id AND b.state='leased')",
+                AND NOT EXISTS(SELECT 1 FROM gate_continuation b WHERE b.matter_id=c.matter_id AND b.state='leased')"),
                 params![f.workspace,bot,gate,f.now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
             let Some((matter,run,gate_version))=row else{return Err(Error::Conflict)};
             let epoch=db.query_row("SELECT r.epoch FROM current_gate_run g JOIN matter_runs r USING(run_id) WHERE g.gate_id=? AND g.gate_version=? AND g.run_id=?",

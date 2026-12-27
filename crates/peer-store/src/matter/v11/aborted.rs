@@ -24,6 +24,7 @@ struct Preparation {
     writer: String,
     generation: i64,
     bot: String,
+    occupied: bool,
 }
 
 fn observe(
@@ -45,7 +46,7 @@ fn observe(
         || slot
             .active_turn_id
             .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
+            .is_some_and(|id| id.trim().is_empty())
     {
         return Ok(None);
     }
@@ -65,7 +66,18 @@ fn observe(
            AND w.mode='active' AND w.lease_until>?4",
         params![scope,logical,writer,now],|row|Ok((row.get(0)?,row.get(1)?))
     ).optional()? else {return Ok(None)};
+    // Even an expired claim belongs to reconciliation. A pending user row
+    // must not transiently become Idle/Auto or be sent by a cancelled tick.
+    let occupied = super::scheduler::has_parent_claim(db, scope, logical)? || db.prepare(
+            "SELECT 1 FROM worker_deliveries
+               WHERE scope=?1 AND target_kind='main_chat' AND target_id=?2
+                 AND delivery_status IN ('queued','claimed')
+             UNION ALL SELECT 1 FROM turn_attempts
+               WHERE logical_conversation_id=?2 AND attempt_kind='foreground'
+                 AND superseded_by_attempt_id IS NULL AND state NOT IN ('answered','failed','cancelled')"
+        )?.exists(params![scope,logical])?;
     Ok(Some(Preparation {
+        occupied,
         slot,
         head,
         generation,
@@ -81,18 +93,6 @@ impl Preparation {
         let logical = &self.slot.target_id;
         let epoch = self.slot.owner_epoch.as_deref().ok_or(Error::Fenced)?;
         if observe(db, scope, logical, &self.writer, epoch, now)?.as_ref() != Some(&self) {
-            return Err(Error::Fenced);
-        }
-        // Even an expired claim belongs to reconciliation. A pending user row
-        // must not transiently become Idle/Auto or be sent by a cancelled tick.
-        if db.prepare(
-            "SELECT 1 FROM worker_deliveries
-               WHERE scope=?1 AND target_kind='main_chat' AND target_id=?2
-                 AND delivery_status IN ('queued','claimed')
-             UNION ALL SELECT 1 FROM turn_attempts
-               WHERE logical_conversation_id=?2 AND attempt_kind='foreground'
-                 AND superseded_by_attempt_id IS NULL AND state NOT IN ('answered','failed','cancelled')"
-        )?.exists(params![scope,logical])? {
             return Err(Error::Fenced);
         }
         set_slot_phase(
@@ -141,7 +141,10 @@ impl MatterActor {
         self: &Arc<Self>,
         request: AbortedPreparation,
     ) -> std::result::Result<bool, ActorError> {
-        if !request.actor.ptr_eq(&Arc::downgrade(self)) {
+        // The skipped tick is the reason for cleanup. A missing turn ID
+        // by itself never authorizes retirement. Known occupied snapshots
+        // need no write, even if that work has since moved on.
+        if request.observed.occupied || !request.actor.ptr_eq(&Arc::downgrade(self)) {
             return Ok(false);
         }
         // A successful empty write would advance the Actor sequence. Fence

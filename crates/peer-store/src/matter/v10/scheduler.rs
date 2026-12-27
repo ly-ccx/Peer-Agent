@@ -1,4 +1,5 @@
 use super::*;
+use crate::matter::v11::{has_v11_schema, scheduler::MainChatGuard};
 use std::collections::HashSet;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WorkspaceMode {
@@ -213,16 +214,18 @@ impl MatterKernelV10 {
             return Err(Error::Invalid);
         }
         let receipt = self.write_tx(op, "claim_input", None, (l, until,expected), |db| {
+            let guard = MainChatGuard::due_input_sql(has_v11_schema(db)?);
             let item = db
                 .query_row(
-                    "UPDATE turn_attempts SET
+                    &format!("UPDATE turn_attempts SET
             state='preparing',lease_owner=?1,lease_until=?2,lease_generation=lease_generation+1,version=version+1,updated_at=?3
-            WHERE attempt_id=(SELECT attempt_id FROM turn_attempts JOIN logical_conversations
-            USING(logical_conversation_id) WHERE workspace_id=?4 AND logical_conversation_id=?5 AND
-            state IN ('queued','suspended') AND created_at<=?3 AND NOT EXISTS(
-              SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=?5 AND (busy.state IN ('preparing','running') OR (busy.attempt_kind='foreground' AND busy.state='effect_unknown')))
-            ORDER BY created_at,(SELECT seq FROM timeline_outbox WHERE deterministic_message_id=turn_attempts.input_ref),attempt_id LIMIT 1) AND state IN ('queued','suspended') AND (?6 IS NULL OR attempt_id=?6)
-            RETURNING attempt_id,input_id,input_ref,lease_generation,version",
+            WHERE attempt_id=(SELECT x.attempt_id FROM turn_attempts x JOIN logical_conversations l
+            USING(logical_conversation_id) WHERE l.workspace_id=?4 AND l.logical_conversation_id=?5
+            AND x.attempt_kind='foreground' AND x.superseded_by_attempt_id IS NULL
+            AND x.state IN ('queued','suspended') AND x.created_at<=?3 AND {guard}
+            ORDER BY x.created_at,(SELECT seq FROM timeline_outbox WHERE deterministic_message_id=x.input_ref),x.attempt_id LIMIT 1)
+            AND state IN ('queued','suspended') AND (?6 IS NULL OR attempt_id=?6)
+            RETURNING attempt_id,input_id,input_ref,lease_generation,version"),
                     params![f.owner, until, f.now, f.workspace, l,expected],
                     |r| {
                         Ok(ClaimedTurnAttempt {
@@ -332,6 +335,8 @@ impl MatterKernelV10 {
     ) -> Result<DueScheduleSnapshot> {
         use DueKind::*;
         let tx = self.db.unchecked_transaction()?;
+        version(&tx)?;
+        let v11 = has_v11_schema(&tx)?;
         let mut out = DueScheduleSnapshot::default();
         let foreground = json!(filter.busy_foreground_bots).to_string();
         let background = json!(
@@ -353,7 +358,7 @@ impl MatterKernelV10 {
                 Input,
                 "turn_attempts",
                 "input_due",
-                "x.state IN ('queued','suspended') AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=x.logical_conversation_id AND (busy.state IN ('preparing','running') OR (busy.attempt_kind='foreground' AND busy.state='effect_unknown')))",
+                "x.attempt_kind='foreground' AND x.superseded_by_attempt_id IS NULL AND x.state IN ('queued','suspended')",
                 "x.created_at",
                 input,
                 "x.logical_conversation_id",
@@ -499,11 +504,14 @@ impl MatterKernelV10 {
             } else {
                 format!("AND {due} IS NOT NULL")
             };
-            let effect_guard=if matches!(kind, Mail | Gate) {
-                "AND NOT EXISTS(SELECT 1 FROM turn_attempts a WHERE a.logical_conversation_id=l.logical_conversation_id AND a.attempt_kind='foreground' AND a.state='effect_unknown')"
-            }else{""};
+            let guard = match kind {
+                Input => MainChatGuard::due_input_sql(v11),
+                Gate => MainChatGuard::Gate.sql(v11),
+                Mail => MainChatGuard::mail_sql("x",v11),
+                _ => "1".to_owned(),
+            };
             let sql = format!("SELECT {due},{w},{b},{key} FROM {table} x INDEXED BY {index} {join} JOIN workspace_writer s ON
-            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' AND (?2 IS NULL OR (s.owner=?2 AND s.lease_until>?3)) {extra} {effect_guard} AND
+            s.workspace_id={w} WHERE {condition} {deadline} AND s.mode='active' AND (?2 IS NULL OR (s.owner=?2 AND s.lease_until>?3)) {extra} AND {guard} AND
             json_array({w},{b}) NOT IN (SELECT value FROM json_each(?1)) AND {w} NOT IN (SELECT value FROM json_each(?4)) ORDER BY {due} LIMIT 1");
             let skip = match kind {
                 Input => foreground.as_str(),
@@ -567,15 +575,16 @@ impl MatterKernelV10 {
             |r| r.get(0),
         )?;
         self.write_tx(op,"claim_task_turn",Some(&matter),(bot,key,until),|db|{
-            let kind:String=db.query_row("UPDATE worker_mailbox SET state='leased',lease_owner=?1,lease_until=?2,
+            let guard = MainChatGuard::mail_sql("worker_mailbox",has_v11_schema(db)?);
+            let kind:String=db.query_row(&format!("UPDATE worker_mailbox SET state='leased',lease_owner=?1,lease_until=?2,
                 lease_generation=lease_generation+1,version=version+1,attempts=attempts+1
                 WHERE run_id=?3 AND epoch=?4 AND seq=?5 AND matter_id=?6 AND state='pending' AND next_due_at<=?7
-                AND EXISTS(SELECT 1 FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
-                  WHERE r.scope=?8 AND r.run_id=?3 AND r.epoch=?4 AND m.owner_bot_id=?9 AND m.status!='cancelled'
-                  AND NOT EXISTS(SELECT 1 FROM turn_attempts busy WHERE busy.logical_conversation_id=m.logical_conversation_id AND busy.attempt_kind='foreground' AND busy.state='effect_unknown')
+                AND EXISTS(SELECT 1 FROM authorized_run_slots r JOIN matters l USING(scope,matter_id)
+                  WHERE r.scope=?8 AND r.run_id=?3 AND r.epoch=?4 AND l.owner_bot_id=?9 AND l.status!='cancelled'
+                  AND {guard}
                   AND ((worker_mailbox.kind='question' AND r.state='waiting') OR (worker_mailbox.kind='settled' AND r.state='settled')))
                 AND NOT EXISTS(SELECT 1 FROM worker_mailbox b WHERE b.matter_id=?6 AND b.kind IN ('question','settled') AND b.state='leased')
-                AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=?6 AND c.state='leased') RETURNING kind",params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
+                AND NOT EXISTS(SELECT 1 FROM gate_continuation c WHERE c.matter_id=?6 AND c.state='leased') RETURNING kind"),params![f.owner,until,run,epoch,seq,matter,f.now,f.workspace,bot],|r|r.get(0)).optional()?.ok_or(Error::Conflict)?;
             if kind=="settled" {
                 one(db.execute("UPDATE matter_results SET finalization_status='running',version=version+1
                   WHERE workspace_id=? AND matter_id=? AND run_id=? AND epoch=? AND finalization_status IN ('pending','failed','running')",params![f.workspace,matter,run,epoch])?)?;
