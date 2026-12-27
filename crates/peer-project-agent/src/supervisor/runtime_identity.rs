@@ -16,7 +16,7 @@ pub(crate) struct WorkerSelection {
     pub manifest_id: String,
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    origin: Option<WorkerOrigin>,
+    pub(super) origin: Option<WorkerOrigin>,
     pub model_selection: Option<Value>,
 }
 
@@ -152,13 +152,27 @@ impl SessionSupervisor {
             if source["workspaceId"] != workspace
                 || source["sessionId"] != key.session_id
                 || source["initialAttemptId"] != key.attempt_id
+                || source["executionGeneration"] != key.generation
                 || !source["followUpPrompt"].is_null()
+                || !source["followUpDirectHandoff"].is_null()
+                || !source["pendingSteerSeq"].is_null()
+                || !source["pendingSteerEpoch"].is_null()
+                || !source["runtimeAdmission"].is_null()
+                || source["continueWorkerConversation"] == true
                 || key.follow_up_epoch != 0
                 || source["coordinationBinding"].is_object()
             {
                 return Err(ProjectError::code("worker_delivery_unconfirmed"));
             }
-            self.active_worker_bot(workspace)?
+            let (bot, logical) = self
+                .registered_bot_parent(workspace)?
+                .ok_or_else(|| ProjectError::code("BOT_NOT_BOUND"))?;
+            if source["parentConversationId"] != logical
+                || self.active_worker_bot(workspace)? != bot
+            {
+                return Err(ProjectError::code("session_state_changed"));
+            }
+            bot
         } else {
             String::new()
         };

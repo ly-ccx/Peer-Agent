@@ -340,6 +340,12 @@ impl SessionSupervisor {
             )
             .ok()
         });
+        if start.is_some()
+            && matter_id.is_some()
+            && !matches!(resume_choice, Some(crate::matter::ResumeChoice::Fresh))
+        {
+            return Err(ProjectError::code("worker_delivery_unconfirmed"));
+        }
         if matches!(
             resume_choice,
             Some(crate::matter::ResumeChoice::RefuseUnknown)

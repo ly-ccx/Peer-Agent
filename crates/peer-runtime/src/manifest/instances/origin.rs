@@ -462,4 +462,111 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn disabled_recreated_and_unrelated_rows_have_distinct_continuity() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeInstanceStore::create_isolated_worker_root(&temp.path().join("catalog"))
+            .unwrap();
+        let mut config = preset(ManifestCatalog::get("codex").unwrap()).settings;
+        config.instance_id = "local-worker".into();
+        let id = config.instance_id.clone();
+        let save = |instance, expected_revision| {
+            store.upsert(RuntimeInstanceUpsertInput {
+                expected_revision,
+                instance,
+            })
+        };
+        assert!(save(config.clone(), None).is_err());
+        let first = save(config.clone(), Some(1)).unwrap();
+        let spec = WorkerRuntimeSpec {
+            instance_id: id.clone(),
+            model: None,
+            effort: None,
+        };
+        let bind = || {
+            let (_, frozen) = store.freeze_worker(Some(&spec), None).unwrap();
+            store
+                .bind_worker_origin(&frozen, Some("bot"))
+                .unwrap()
+                .unwrap()
+        };
+        let a = bind();
+        let start = store
+            .register_worker_start(Some(&a), &key(), "ws", "L", "bot", &id)
+            .unwrap()
+            .unwrap();
+        assert!(save(config.clone(), Some(first.revision)).is_err());
+        let change = store
+            .begin_login(BUILTIN_RUNTIME_INSTANCE_ID, store.list().unwrap().revision)
+            .unwrap();
+        assert!(bind() == a);
+        store.check_worker_start(&start, &id, "bot").unwrap();
+        config.enabled = false;
+        let off = save(config.clone(), Some(change)).unwrap();
+        assert!(store.check_worker_start(&start, &id, "bot").is_err());
+        config.enabled = true;
+        let on = save(config.clone(), Some(off.revision)).unwrap();
+        let after = bind();
+        assert!(after != a);
+        assert!(store.check_worker_start(&start, &id, "bot").is_err());
+        let removed = store
+            .delete(RuntimeInstanceMutationInput {
+                instance_id: id.clone(),
+                expected_revision: Some(on.revision),
+            })
+            .unwrap();
+        save(config, Some(removed.revision)).unwrap();
+        assert!(bind() != after);
+        assert!(
+            store
+                .register_worker_start(Some(&after), &key(), "ws", "L", "bot", &id)
+                .is_err()
+        );
+        assert!(store.check_worker_start(&start, &id, "bot").is_err());
+    }
+
+    #[test]
+    fn capacity_refusal_preserves_source_and_a_cold_copy_cannot_reenroll() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("new");
+        let store = RuntimeInstanceStore::create_isolated_worker_root(&root).unwrap();
+        let chosen = select(&store);
+        let before = fs::read(&store.path).unwrap();
+        let oversized = "x".repeat(MAX_STORE_BYTES as usize);
+        let failed = store.register_worker_start(
+            Some(&chosen),
+            &key(),
+            "ws",
+            &oversized,
+            "bot",
+            BUILTIN_RUNTIME_INSTANCE_ID,
+        );
+        assert_eq!(failed.err().unwrap().code, "RUNTIME_INSTANCE_LIMIT");
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+        let started = store
+            .register_worker_start(
+                Some(&chosen),
+                &key(),
+                "ws",
+                "L",
+                "bot",
+                BUILTIN_RUNTIME_INSTANCE_ID,
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .check_worker_start(&started, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+            .unwrap();
+        // Drop only this fixture's in-process witness. Even byte-identical history
+        // is insufficient to infer continuity after process loss.
+        LIVE.lock().unwrap().remove(&store.path);
+        assert!(store.list().is_err());
+        assert!(
+            store
+                .check_worker_start(&started, BUILTIN_RUNTIME_INSTANCE_ID, "bot")
+                .is_err()
+        );
+        assert!(RuntimeInstanceStore::create_isolated_worker_root(&root).is_err());
+    }
 }

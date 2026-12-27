@@ -656,6 +656,17 @@ fn original_worker_plan_binds_one_catalog_start_before_transport() {
         .unwrap()
         .remove("origin");
     assert!(begin(&missing).is_err());
+    for (field, value) in [
+        ("parentConversationId", json!("other")),
+        ("executionGeneration", json!("old")),
+        ("continueWorkerConversation", json!(true)),
+        ("pendingSteerEpoch", json!(0)),
+        ("followUpPrompt", json!("legacy")),
+    ] {
+        let mut stale = plan.clone();
+        stale["delegationOrigin"][field] = value;
+        assert!(begin(&stale).is_err(), "{field}");
+    }
     let start = begin(&plan).unwrap().unwrap();
     supervisor
         .recheck_worker_start(Some(&start), &f.scope, instance)

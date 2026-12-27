@@ -213,6 +213,16 @@ impl SessionSupervisor {
             req.read_only,
             req.isolation != "none",
         )?;
+        if selection.origin.is_some()
+            && (retry.is_some()
+                || req.supersedes.is_some()
+                || fresh_followup_attachments.is_some()
+                || runtime_handoff.is_some()
+                || dispatch.is_some())
+        {
+            // A replacement plan cannot adopt a previous execution or its queued payload.
+            return Err(ProjectError::code("worker_delivery_unconfirmed"));
+        }
         let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
         let brief = if external && matter.is_some() {
             crate::matter::spec_files::specification_assignment(&req.brief)
