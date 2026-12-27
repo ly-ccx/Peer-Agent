@@ -459,6 +459,30 @@ fn cold_original_only_tracks_the_projected_unsuperseded_attempt() {
 }
 
 #[test]
+fn guard744_no_sender_is_not_unknown() {
+    let b = RuntimeBridge::new_isolated();
+    let mut book = b.drafts.lock().unwrap();
+    let key = book.bot("w", "r", Some("L".into()));
+    let original = drafts::Draft { text: "body".into(), ..Default::default() };
+    assert!(book.begin(key.clone(), "op", original.clone()));
+    drop(book);
+    refused(&b, "other", "op");
+    assert!(b.drafts.lock().unwrap().awaiting_bot("w", "op"));
+    b.send_worker_command(AppCommand::SendBotMessage {
+        source: None, workspace_id: "w".into(), input_id: "op".into(),
+        text: original.text.clone(), quote: None, attachments: vec![], runtime_override: None,
+    });
+    let snap = b.snapshot();
+    assert!(!snap.send_checks.contains_key("op"));
+    assert_eq!(snap.command_error.as_deref(), Some(unsupported(true)));
+    let mut book = b.drafts.lock().unwrap();
+    assert!(!book.awaiting_bot("w", "op"));
+    assert_eq!(book.read(&key), Some(original.clone()));
+    assert!(!book.take_accepted(&key, &original));
+    assert!(book.begin(key, "explicit-next", original));
+}
+
+#[test]
 fn guard744_unknown_stays_a_check_even_after_refusal_callback() {
     let b = RuntimeBridge::new_isolated();
     let mut book = b.drafts.lock().unwrap();

@@ -49,10 +49,16 @@ fn GuardDock() -> impl IntoElement {
 }
 
 fn check_main(current: Draft, replace: bool) {
-    check_editor(current, replace, false);
+    check_editor(current, replace, false, vec![], None);
 }
 
-fn check_editor(current: Draft, replace: bool, compose: bool) {
+fn check_editor(
+    current: Draft,
+    replace: bool,
+    compose: bool,
+    media: Vec<peer_contract::worker_delivery::QueuedAttachmentMeta>,
+    send_block: Option<&str>,
+) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let b = RuntimeBridge::new_isolated();
     b.update_snapshot(|s| {
@@ -67,7 +73,8 @@ fn check_editor(current: Draft, replace: bool, compose: bool) {
         s.access_revisions.insert("w".into(), 1);
     });
     let target = QueueTargetKey::main_chat("w", "L");
-    b.seed_unsent_draft(&target, "L", "  original  ", vec![]);
+    let body = if media.is_empty() { "  original  " } else { "" };
+    b.seed_unsent_draft(&target, "L", body, media.clone());
     *OWNER.lock().unwrap() = Some((b.clone(), current.clone()));
     let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<GuardDock>());
     cfg.environment.os = nsh_core::platform::Os::MacOs;
@@ -93,8 +100,18 @@ fn check_editor(current: Draft, replace: bool, compose: bool) {
         assert!(app.shows("original"));
     }
     let before = b.worker_queues.get(&target);
+    assert_eq!(before.items[0].attachments, media);
+    if let Some(note) = send_block {
+        app.wait_for("id:composer-send").unwrap();
+        assert!(!app.shows(note));
+        app.press("id:composer-send").unwrap();
+        app.wait_for(note).unwrap();
+        assert_eq!(read(), current);
+        assert_eq!(b.worker_queues.get(&target), before);
+        return;
+    }
     app.press("id:queued-row-0-edit").unwrap();
-    if compose || replace || current != Draft::default() {
+    if compose || replace || !media.is_empty() || current != Draft::default() {
         app.wait_for("id:queue-draft-blocked").unwrap();
         assert_eq!(read(), current);
         assert_eq!(b.worker_queues.get(&target), before);
@@ -113,7 +130,41 @@ fn guard744_main_text() {
 
 #[test]
 fn guard744_main_composition() {
-    check_editor(Draft::default(), false, true);
+    check_editor(Draft::default(), false, true, vec![], None);
+}
+
+#[test]
+fn guard744_main_files_only() {
+    let part = peer_contract::worker_delivery::QueuedAttachmentMeta {
+        id: "only".into(), name: "a.bin".into(), kind: "file".into(),
+        data_url: Some("data:application/octet-stream;base64,QQ==".into()),
+        size_bytes: Some(1), ..Default::default()
+    };
+    check_editor(Draft::default(), false, false, vec![part], None);
+}
+
+#[test]
+fn guard744_main_duplicate_file_send() {
+    let a = ComposerAttachmentPayload {
+        id: "same".into(), name: "a.txt".into(), text: Some("A".into()),
+        kind: crate::rpc::AttachmentKind::Text, ..Default::default()
+    };
+    let mut b = a.clone();
+    b.text = Some("B".into());
+    let value = Draft { files: vec![a.clone(), b, a], ..Default::default() };
+    check_editor(value, false, false, vec![],
+        Some("Some attachments can’t be distinguished. Review them before sending."));
+}
+
+#[test]
+fn guard744_main_unstaged_send() {
+    let file = ComposerAttachmentPayload {
+        id: "selected".into(), name: "a.bin".into(), local_path: Some("selection".into()),
+        kind: crate::rpc::AttachmentKind::File, ..Default::default()
+    };
+    let value = Draft { text: "keep".into(), files: vec![file], ..Default::default() };
+    check_editor(value, false, false, vec![],
+        Some("An attachment isn’t ready. Wait or select the file again."));
 }
 
 #[test]
