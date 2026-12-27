@@ -71,7 +71,7 @@ impl EditorGuard {
     pub(crate) fn track(self, field: nsh_core::element::Input) -> nsh_core::element::Input {
         field.on_focus(move || self.changed())
             .on_blur(move || self.changed())
-            .on_selection_change(move |s| self.selection(s))
+            .on_selection_change(move |s: &nsh_core::element::Selection| self.selection(s))
     }
 }
 
@@ -759,7 +759,7 @@ mod draftguard {
                 left.set(true);
                 guard.changed();
             })
-            .on_selection_change(move |s| guard.selection(s))
+            .on_selection_change(move |s: &nsh_core::element::Selection| guard.selection(s))
             .on_change(move |_: &str| guard.changed());
         view().w_full().flex_col()
             .child(editor)
