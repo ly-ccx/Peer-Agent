@@ -5960,7 +5960,7 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
         drain_policy: Some(QueueDrainPolicyWire::PausedAfterStop),
         drain_pause_reason: Some("user_stop".into()),
         state_revision: Some(10),
-        background: None,
+        background: Some(Default::default()),
     });
 
     static TEST_BRIDGE_R46_PAUSED: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
@@ -6012,7 +6012,9 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
             revision: rev,
             items,
             slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+            has_visible_text: Some(false),
             drain_policy: Some(policy),
+            background: Some(Default::default()),
             state_revision: Some(rev),
             ..Default::default()
         })
@@ -6234,6 +6236,7 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
         active_turn_id: Some("turn-rev-5".into()),
         has_visible_text: Some(false),
         drain_policy: Some(QueueDrainPolicyWire::Auto),
+        background: Some(Default::default()),
         state_revision: Some(5),
         ..Default::default()
     });
@@ -6253,6 +6256,7 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
         active_turn_id: None,
         has_visible_text: Some(false),
         drain_policy: Some(QueueDrainPolicyWire::Auto),
+        background: Some(Default::default()),
         state_revision: Some(3),
         ..Default::default()
     });
@@ -6272,6 +6276,7 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
         active_turn_id: Some("turn-rev-5".into()),
         has_visible_text: Some(true),
         drain_policy: Some(QueueDrainPolicyWire::Auto),
+        background: Some(Default::default()),
         state_revision: Some(6),
         ..Default::default()
     });
@@ -6291,6 +6296,7 @@ fn r46_monotonic_state_revision_drops_stale_deltas_and_single_processing_slot() 
         active_turn_id: None,
         has_visible_text: Some(false),
         drain_policy: Some(QueueDrainPolicyWire::Auto),
+        background: Some(Default::default()),
         state_revision: Some(7),
         ..Default::default()
     });
