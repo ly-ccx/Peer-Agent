@@ -1017,7 +1017,12 @@ pub fn enqueue_or_resume_delivery(
         return Ok(EnqueueDeliveryOutcome::EffectUnknownRequiresAck);
     }
 
-    insert_fresh_delivery_in_tx(db, cmd, &head, &attachments, &digest)
+    // Keep the target revision with the fresh insertion. Both the actor's
+    // plain command and a Strong write returning an item receipt use this
+    // path. Replays, refusals and conflicts returned above do not advance it.
+    let outcome = insert_fresh_delivery_in_tx(db, cmd, &head, &attachments, &digest)?;
+    super::bump_slot_revision(db, &cmd.scope, cmd.target_kind, &cmd.target_id, cmd.now_ms)?;
+    Ok(outcome)
 }
 
 pub(super) fn insert_fresh_delivery_in_tx(

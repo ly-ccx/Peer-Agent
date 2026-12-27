@@ -649,22 +649,6 @@ impl MatterActor {
         self.write(Durability::Strong, move |conn| {
             let out = crate::matter::v11::enqueue_or_resume_delivery(conn, &cmd)
                 .map_err(ActorError::from_kernel)?;
-            if matches!(
-                out,
-                crate::matter::v11::EnqueueDeliveryOutcome::QueuedForNextTurn { .. }
-                    | crate::matter::v11::EnqueueDeliveryOutcome::QueuedTurnBoundary { .. }
-                    | crate::matter::v11::EnqueueDeliveryOutcome::SteerLiveTicket { .. }
-                    | crate::matter::v11::EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. }
-            ) {
-                crate::matter::v11::bump_slot_revision(
-                    conn,
-                    &cmd.scope,
-                    cmd.target_kind,
-                    &cmd.target_id,
-                    cmd.now_ms,
-                )
-                .map_err(ActorError::from_kernel)?;
-            }
             Ok((out, false))
         })
     }
@@ -1587,4 +1571,213 @@ pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
         *latest = Arc::downgrade(&observed);
     }
     Ok(observed)
+}
+
+#[cfg(test)]
+mod receipt_order {
+    use super::*;
+    use crate::matter::{v10::Fence, v11::*};
+
+    // Queue both Strong items behind a single loan. No sleep, scheduling
+    // assumption or observation between the two savepoints is required.
+    #[test]
+    fn negative_settlement_and_cancel_keep_distinct_counts_in_one_commit() {
+        for cancel_first in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let mut kernel = MatterKernelV10::open_live(home.path()).unwrap();
+            let logical = kernel
+                .initialize_workspace(
+                    Fence {
+                        workspace: "w",
+                        owner: "host",
+                        generation: 1,
+                        now: 1000,
+                    },
+                    600_000,
+                    "bot",
+                )
+                .unwrap();
+            drop(kernel);
+            let actor = MatterActor::open(home.path()).unwrap();
+            let kind = DeliveryTargetKind::MainChat;
+            actor
+                .set_slot_phase(
+                    "w".into(),
+                    kind,
+                    logical.clone(),
+                    ExecutionSlotPhase::StreamingOrTools,
+                    Some("turn".into()),
+                    Some(true),
+                    Some(QueueDrainPolicy::Auto),
+                    None,
+                    Some("epoch".into()),
+                    DeliveryEngineKind::Codex,
+                    true,
+                    1100,
+                )
+                .unwrap();
+            let mut cmd = EnqueueDeliveryCmd {
+                delivery_id: "q0".into(),
+                scope: "w".into(),
+                target_kind: kind,
+                target_id: logical.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: Some(logical.clone()),
+                sender_kind: DeliverySenderKind::User,
+                sender_ref: "owner:desktop".into(),
+                intent: DeliveryIntent::Followup,
+                body_text: " first ".into(),
+                attachments_json: "[]".into(),
+                engine_kind: DeliveryEngineKind::Codex,
+                supports_mid_turn_steer: true,
+                ack_unknown_risk: false,
+                interrupt_requested: false,
+                write_mode: false,
+                claim_owner: "main_chat:epoch".into(),
+                claim_ttl_ms: 120_000,
+                now_ms: 1200,
+            };
+            let EnqueueDeliveryOutcome::QueuedForNextTurn { row: original, .. } =
+                actor.admit_main_chat_delivery(cmd.clone(), true).unwrap()
+            else {
+                panic!("first")
+            };
+            cmd.delivery_id = "live".into();
+            cmd.intent = DeliveryIntent::Steer;
+            cmd.body_text = " second ".into();
+            cmd.now_ms = 1250;
+            let EnqueueDeliveryOutcome::SteerLiveTicket { row: ticket, .. } =
+                actor.admit_main_chat_delivery(cmd.clone(), true).unwrap()
+            else {
+                panic!("claim")
+            };
+            // The harness owns the fresh ticket and never calls a dispatcher.
+            let before = actor
+                .read_projected_slot_snapshot("w", kind, &logical)
+                .unwrap();
+            let stats = actor.stats();
+            let replies = actor
+                .with_writer(None, |_| {
+                    let mut replies = Vec::new();
+                    for cancel in [cancel_first, !cancel_first] {
+                        let (reply, rx) = mpsc::sync_channel(1);
+                        let id = logical.clone();
+                        let row = ticket.clone();
+                        let version = original.version;
+                        let op: WriteBox = Box::new(move |db| {
+                            if cancel {
+                                let result = apply_queue_action(
+                                    db,
+                                    &QueueActionCmd {
+                                        scope: "w".into(),
+                                        target_kind: kind,
+                                        target_id: id.clone(),
+                                        claim_owner: "supervisor:1".into(),
+                                        claim_ttl_ms: 120_000,
+                                        now_ms: 1300,
+                                        action: QueueActionKind::Cancel {
+                                            delivery_id: "q0".into(),
+                                            expected_version: version,
+                                        },
+                                    },
+                                )
+                                .map_err(ActorError::from_kernel)?;
+                                assert!(matches!(result, QueueActionOutcome::Applied { .. }));
+                            } else {
+                                settle_steer(
+                                    db,
+                                    &row,
+                                    Some("turn"),
+                                    SteerReceipt::NotDispatched,
+                                    1300,
+                                )
+                                .map_err(ActorError::from_kernel)?;
+                            }
+                            let count = count_queued_for_target(db, "w", kind, &id)
+                                .map_err(ActorError::from_kernel)?;
+                            let snapshot = read_projected_slot_snapshot(db, "w", kind, &id)
+                                .map_err(ActorError::from_kernel)?;
+                            Ok((Box::new((count, snapshot)), false))
+                        });
+                        actor
+                            .tx
+                            .send(ActorCmd::Write {
+                                durability: Durability::Strong,
+                                op,
+                                reply,
+                            })
+                            .unwrap();
+                        replies.push(rx);
+                    }
+                    Ok((replies, false))
+                })
+                .unwrap();
+            let receipts: Vec<_> = replies
+                .into_iter()
+                .map(|rx| {
+                    *rx.recv()
+                        .unwrap()
+                        .unwrap()
+                        .downcast::<(usize, ProjectedSlotSnapshot)>()
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(actor.stats().batches_committed, stats.batches_committed + 1);
+            assert_eq!(actor.stats().ops_committed, stats.ops_committed + 2);
+            assert_eq!(receipts[0].0, if cancel_first { 0 } else { 2 });
+            assert_eq!(receipts[1].0, 1);
+            let (count, settled) = &receipts[usize::from(cancel_first)];
+            assert_eq!(*count, if cancel_first { 1 } else { 2 });
+            assert_eq!(
+                receipts[0].1.slot.state_revision,
+                before.slot.state_revision + 1
+            );
+            assert_eq!(
+                receipts[1].1.slot.state_revision,
+                before.slot.state_revision + 2
+            );
+            assert_eq!(settled.items[0].delivery_status, DeliveryStatus::Queued);
+            assert_eq!(settled.items[0].version, ticket.version + 1);
+            assert_eq!(settled.items[0].seq, ticket.seq);
+            assert_eq!(settled.items[0].body_text, ticket.body_text);
+            assert_eq!(settled.items[0].attachments_json, ticket.attachments_json);
+            if !cancel_first {
+                assert_eq!(settled.items[1], original);
+            }
+            let db = Connection::open_with_flags(actor.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+            for _ in 0..2 {
+                let tx = db.unchecked_transaction().unwrap();
+                let current = read_projected_slot_snapshot(&tx, "w", kind, &logical).unwrap();
+                assert_eq!(current, receipts[1].1);
+                assert_eq!(
+                    count_queued_for_target(&tx, "w", kind, &logical).unwrap(),
+                    1
+                );
+                assert_eq!(
+                    get_delivery_by_id(&tx, "q0")
+                        .unwrap()
+                        .unwrap()
+                        .delivery_status,
+                    DeliveryStatus::Cancelled
+                );
+                assert_eq!(
+                    get_delivery_by_id(&tx, "live").unwrap().as_ref(),
+                    Some(&settled.items[0])
+                );
+            }
+            assert!(matches!(
+                actor.admit_main_chat_delivery(cmd, true).unwrap(),
+                EnqueueDeliveryOutcome::Deduped { .. }
+            ));
+            assert_eq!(
+                actor
+                    .read_projected_slot_snapshot("w", kind, &logical)
+                    .unwrap(),
+                receipts[1].1
+            );
+            actor.shutdown();
+        }
+    }
 }

@@ -621,14 +621,22 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
             )
             .map_err(|_| RpcError::internal_error("DELIVERY_STORE_ERROR".to_owned()))?;
         let mut prepare = None;
-        let queued_count = actor
-            .list_queued_deliveries(
-                &req.workspace_id,
-                DeliveryTargetKind::MainChat,
-                &req.target_id,
-            )
-            .map(|(_, rows)| rows.len() as u32)
-            .unwrap_or(0);
+        // TrayOrClaimIdle can only create the direct Preparing claim in
+        // an empty tray. A subsequent admission cannot change its receipt.
+        let queued_count = match &outcome {
+            EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. }
+            | EnqueueDeliveryOutcome::OperationConflict
+            | EnqueueDeliveryOutcome::EffectUnknownRequiresAck
+            | EnqueueDeliveryOutcome::SessionSuperseded { .. } => 0,
+            _ => actor
+                .list_queued_deliveries(
+                    &req.workspace_id,
+                    DeliveryTargetKind::MainChat,
+                    &req.target_id,
+                )
+                .map(|(_, rows)| rows.len() as u32)
+                .unwrap_or(0),
+        };
         let resp = match outcome {
             EnqueueDeliveryOutcome::Deduped { row, head } => WorkerSendResponse {
                 ok: true,
@@ -753,11 +761,12 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
     };
 
     if resp.ok {
-        if let (
-            WorkerDeliveryTargetKind::MatterRun | WorkerDeliveryTargetKind::StandaloneWorker,
-            WorkerDeliveryOutcomeKind::ResumedInPlace
-            | WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff,
-        ) = (req.target_kind, resp.outcome)
+        if !resp.deduped
+            && let (
+                WorkerDeliveryTargetKind::MatterRun | WorkerDeliveryTargetKind::StandaloneWorker,
+                WorkerDeliveryOutcomeKind::ResumedInPlace
+                | WorkerDeliveryOutcomeKind::ContinuedWithContextHandoff,
+            ) = (req.target_kind, resp.outcome)
         {
             ctx.project_host
                 .promote_and_spawn_queued_workers(&req.workspace_id);

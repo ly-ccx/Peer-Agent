@@ -15,7 +15,8 @@ use peer_contract::worker_delivery::{
     WorkerDeliveryTargetKind, WorkerQueueActionKind, WorkerSendRequest, WorkerSendResponse,
 };
 use peer_runtime::harness::worker::WorkerSteerCommand;
-use peer_store::matter::v10::{MatterActor, actor_for};
+use peer_store::matter::v10::{ActorError, ActorErrorKind, Durability, MatterActor, actor_for};
+use peer_store::matter::v11;
 use peer_store::matter::v11::SteerReceipt;
 use peer_store::matter::v11::{
     BackgroundCoordSummary, DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode,
@@ -266,6 +267,92 @@ fn preview_for_text(text: &str, attachments: &[QueuedAttachmentMeta]) -> String 
     out
 }
 
+// MatterActor::write must see an error to roll back the item. Do not put
+// a failed receipt inside an Ok reply or turn a failed read into count zero.
+fn delivery_write_error(error: peer_store::matter::v10::Error) -> ActorError {
+    use peer_store::matter::v10::Error;
+    let (kind, message) = match error {
+        Error::Sql(sql) => {
+            let kind = match sql.sqlite_error_code() {
+                Some(rusqlite::ErrorCode::DatabaseBusy) => ActorErrorKind::Busy,
+                Some(rusqlite::ErrorCode::DatabaseLocked) => ActorErrorKind::Locked,
+                _ => ActorErrorKind::Store,
+            };
+            (kind, sql.to_string())
+        }
+        Error::Fenced => (ActorErrorKind::Fenced, "workspace_fenced".into()),
+        Error::Version(v) => (ActorErrorKind::Schema(v), format!("unsupported_schema_{v}")),
+        Error::Invalid => (ActorErrorKind::Invalid, "invalid_request".into()),
+        other => (ActorErrorKind::Store, format!("{other:?}")),
+    };
+    ActorError { kind, message }
+}
+
+fn wire_count(n: usize) -> Result<u32, ActorError> {
+    u32::try_from(n).map_err(|_| delivery_write_error(peer_store::matter::v10::Error::Corrupt))
+}
+
+// This is the count at admission. It cannot describe a later dispatch
+// settlement or reconstruct a historical count for a repeated key.
+fn enqueue_with_count(
+    db: &rusqlite::Connection,
+    cmd: &EnqueueDeliveryCmd,
+    plan_head: Option<&SyncHeadCmd>,
+) -> Result<(EnqueueDeliveryOutcome, u32), ActorError> {
+    // A repeated key (including a mismatched payload) must not refresh the
+    // head, change the active turn, or make the original receipt look new.
+    if let Some(head) = plan_head
+        && v11::get_delivery_by_id(db, &cmd.delivery_id)
+            .map_err(delivery_write_error)?
+            .is_none()
+    {
+        v11::sync_delivery_head(db, head).map_err(delivery_write_error)?;
+    }
+    let outcome = v11::enqueue_or_resume_delivery(db, cmd).map_err(delivery_write_error)?;
+    let count = match &outcome {
+        EnqueueDeliveryOutcome::OperationConflict
+        | EnqueueDeliveryOutcome::EffectUnknownRequiresAck
+        | EnqueueDeliveryOutcome::SessionSuperseded { .. } => 0,
+        _ => wire_count(
+            v11::count_queued_for_target(db, &cmd.scope, cmd.target_kind, &cmd.target_id)
+                .map_err(delivery_write_error)?,
+        )?,
+    };
+    Ok((outcome, count))
+}
+
+// Assemble the action's own view before another item in the same commit
+// can change it. A claimed item is visible but is not part of the count.
+fn action_with_view(
+    db: &rusqlite::Connection,
+    cmd: &QueueActionCmd,
+) -> Result<(QueueActionOutcome, v11::ProjectedSlotSnapshot, u32), ActorError> {
+    let action = v11::apply_queue_action(db, cmd).map_err(delivery_write_error)?;
+    let view = v11::read_projected_slot_snapshot(db, &cmd.scope, cmd.target_kind, &cmd.target_id)
+        .map_err(delivery_write_error)?;
+    if view.slot.state_revision < 0 {
+        return Err(delivery_write_error(
+            peer_store::matter::v10::Error::Corrupt,
+        ));
+    }
+    let queued = view
+        .items
+        .iter()
+        .filter(|row| row.delivery_status == v11::DeliveryStatus::Queued)
+        .count();
+    if let QueueActionOutcome::Applied {
+        remaining_count, ..
+    }
+    | QueueActionOutcome::AlreadyDispatched { remaining_count } = &action
+        && *remaining_count != queued
+    {
+        return Err(delivery_write_error(
+            peer_store::matter::v10::Error::Corrupt,
+        ));
+    }
+    Ok((action, view, wire_count(queued)?))
+}
+
 fn projected_steer_items(
     snap: &peer_store::matter::v11::ProjectedSlotSnapshot,
 ) -> (bool, Vec<QueuedMessageItem>) {
@@ -471,70 +558,63 @@ impl SessionSupervisor {
             .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
         let now_ms = chrono::Utc::now().timestamp_millis();
 
-        // Ensure delivery head reflects current plan state if head doesn't exist yet or
-        // plan state has progressed externally.
-        if let Some(ref plan) = plan_opt {
-            let derived = delivery_resume::head_state_from_plan(plan);
-            let _ = actor.sync_delivery_head(SyncHeadCmd {
-                scope: req.workspace_id.clone(),
-                target_kind,
-                target_id: resolved_target_id.clone(),
-                matter_id: if target_kind == DeliveryTargetKind::MatterRun {
-                    resolved_matter_id.clone()
-                } else {
-                    None
-                },
-                run_id: resolved_run_id.clone(),
-                session_id: resolved_session_id.clone(),
-                state: derived,
-                engine_kind,
-                supports_mid_turn_steer,
-                active_turn_id: plan["delegationOrigin"]["activeTurnId"]
-                    .as_str()
-                    .map(str::to_owned),
-                pending_approval: plan["delegationOrigin"]["phase"] == "waiting_approval",
-                superseded_by_run_id: plan["delegationOrigin"]["supersededBy"]
-                    .as_str()
-                    .map(str::to_owned),
-                now_ms,
-            });
-        }
+        let plan_head = plan_opt.as_ref().map(|plan| SyncHeadCmd {
+            scope: req.workspace_id.clone(),
+            target_kind,
+            target_id: resolved_target_id.clone(),
+            matter_id: if target_kind == DeliveryTargetKind::MatterRun {
+                resolved_matter_id.clone()
+            } else {
+                None
+            },
+            run_id: resolved_run_id.clone(),
+            session_id: resolved_session_id.clone(),
+            state: delivery_resume::head_state_from_plan(plan),
+            engine_kind,
+            supports_mid_turn_steer,
+            active_turn_id: plan["delegationOrigin"]["activeTurnId"]
+                .as_str()
+                .map(str::to_owned),
+            pending_approval: plan["delegationOrigin"]["phase"] == "waiting_approval",
+            superseded_by_run_id: plan["delegationOrigin"]["supersededBy"]
+                .as_str()
+                .map(str::to_owned),
+            now_ms,
+        });
 
         let attachments_json = serde_json::to_string(&req.attachments)
             .map_err(|_| ProjectError::code("invalid_input"))?;
-        let outcome = actor
-            .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
-                delivery_id: req.operation_id.clone(),
-                scope: req.workspace_id.clone(),
-                target_kind,
-                target_id: resolved_target_id.clone(),
-                matter_id: if target_kind == DeliveryTargetKind::MatterRun {
-                    resolved_matter_id.clone()
-                } else {
-                    None
-                },
-                run_id: resolved_run_id.clone(),
-                session_id: resolved_session_id.clone(),
-                sender_kind,
-                sender_ref: sender_ref.to_owned(),
-                intent: map_intent(req.intent),
-                body_text: req.text.clone(),
-                attachments_json,
-                engine_kind,
-                supports_mid_turn_steer,
-                ack_unknown_risk: req.ack_unknown_risk.unwrap_or(false),
-                interrupt_requested: req.interrupt_current.unwrap_or(false),
-                write_mode,
-                claim_owner: format!("supervisor:{}", std::process::id()),
-                claim_ttl_ms: 120_000,
-                now_ms,
+        let cmd = EnqueueDeliveryCmd {
+            delivery_id: req.operation_id.clone(),
+            scope: req.workspace_id.clone(),
+            target_kind,
+            target_id: resolved_target_id.clone(),
+            matter_id: if target_kind == DeliveryTargetKind::MatterRun {
+                resolved_matter_id.clone()
+            } else {
+                None
+            },
+            run_id: resolved_run_id.clone(),
+            session_id: resolved_session_id.clone(),
+            sender_kind,
+            sender_ref: sender_ref.to_owned(),
+            intent: map_intent(req.intent),
+            body_text: req.text.clone(),
+            attachments_json,
+            engine_kind,
+            supports_mid_turn_steer,
+            ack_unknown_risk: req.ack_unknown_risk.unwrap_or(false),
+            interrupt_requested: req.interrupt_current.unwrap_or(false),
+            write_mode,
+            claim_owner: format!("supervisor:{}", std::process::id()),
+            claim_ttl_ms: 120_000,
+            now_ms,
+        };
+        let (outcome, queued_count) = actor
+            .write(Durability::Strong, move |db| {
+                Ok((enqueue_with_count(db, &cmd, plan_head.as_ref())?, false))
             })
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
-
-        let queued_count = actor
-            .list_queued_deliveries(&req.workspace_id, target_kind, &resolved_target_id)
-            .map(|(_, rows)| rows.len() as u32)
-            .unwrap_or(0);
 
         match outcome {
             EnqueueDeliveryOutcome::Deduped { row, head } => Ok(WorkerSendResponse {
@@ -814,20 +894,19 @@ impl SessionSupervisor {
             WorkerQueueActionKind::ResumeQueue => QueueActionKind::ResumeQueue,
         };
 
-        let res = actor
-            .apply_queue_action(QueueActionCmd {
-                scope: req.workspace_id.clone(),
-                target_kind,
-                target_id: req.target_id.clone(),
-                claim_owner: format!("supervisor:{}", std::process::id()),
-                claim_ttl_ms: 120_000,
-                now_ms,
-                action,
+        let cmd = QueueActionCmd {
+            scope: req.workspace_id.clone(),
+            target_kind,
+            target_id: req.target_id.clone(),
+            claim_owner: format!("supervisor:{}", std::process::id()),
+            claim_ttl_ms: 120_000,
+            now_ms,
+            action,
+        };
+        let (res, snap_after, remaining_count) = actor
+            .write(Durability::Strong, move |db| {
+                Ok((action_with_view(db, &cmd)?, false))
             })
-            .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
-
-        let snap_after = actor
-            .read_projected_slot_snapshot(&req.workspace_id, target_kind, &req.target_id)
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
         let (_, items) = projected_steer_items(&snap_after);
         let slot_after = snap_after.slot;
@@ -839,7 +918,6 @@ impl SessionSupervisor {
                 expected_turn_id,
                 restored_text,
                 restored_attachments_json,
-                remaining_count,
                 ..
             } => {
                 let mut delivery_mode = affected
@@ -866,17 +944,17 @@ impl SessionSupervisor {
                     delivery_mode,
                     restored_text,
                     restored_attachments,
-                    remaining_count: remaining_count as u32,
+                    remaining_count,
                     items,
                     drain_policy: Some(unmap_drain_policy(slot_after.drain_policy)),
-                    state_revision: Some(slot_after.state_revision.max(0) as u64),
+                    state_revision: Some(slot_after.state_revision as u64),
                     ..Default::default()
                 })
             }
-            QueueActionOutcome::AlreadyDispatched { remaining_count } => Ok(QueueActionResponse {
+            QueueActionOutcome::AlreadyDispatched { .. } => Ok(QueueActionResponse {
                 ok: false,
                 status: "already_dispatched".into(),
-                remaining_count: remaining_count as u32,
+                remaining_count,
                 items,
                 error_code: Some("ALREADY_DISPATCHED".into()),
                 error_message: Some("该消息刚开始执行".into()),
@@ -885,7 +963,7 @@ impl SessionSupervisor {
             QueueActionOutcome::LimitExceeded { reason } => Ok(QueueActionResponse {
                 ok: false,
                 status: "limit_exceeded".into(),
-                remaining_count: items.len() as u32,
+                remaining_count,
                 items,
                 error_code: Some("SEND_ALL_LIMIT_EXCEEDED".into()),
                 error_message: Some(reason),
@@ -894,7 +972,7 @@ impl SessionSupervisor {
             QueueActionOutcome::NotFound => Ok(QueueActionResponse {
                 ok: false,
                 status: "not_found".into(),
-                remaining_count: items.len() as u32,
+                remaining_count,
                 items,
                 error_code: Some("NOT_FOUND".into()),
                 error_message: Some("排队消息不存在".into()),
@@ -1320,6 +1398,191 @@ mod u13_settlement {
         })
         .await
         .expect("original steer settlement did not finish");
+    }
+
+    #[tokio::test]
+    async fn item_counts_exclude_live_claim_and_preserve_attachment_and_successor() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        let target = "item-count";
+        seed(&actor, target, "turn");
+        let (mut rx, _guard) = register_live_steer_channel("u13", target);
+        let pending = send(
+            home.path(),
+            target,
+            "held-item",
+            WorkerDeliveryIntent::Steer,
+        );
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.delivery_id, pending.delivery_id);
+        let claim = cold(&actor, "held-item");
+        assert_eq!(claim.delivery_status, DeliveryStatus::Claimed);
+
+        let supervisor = SessionSupervisor::new(home.path(), None);
+        let request = WorkerSendRequest {
+            workspace_id: "u13".into(),
+            target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
+            target_id: target.into(),
+            operation_id: "with-file".into(),
+            text: " keep spaces ".into(),
+            intent: Some(WorkerDeliveryIntent::Steer),
+            attachments: vec![QueuedAttachmentMeta {
+                id: "note".into(),
+                name: "note.txt".into(),
+                kind: "file".into(),
+                size_bytes: Some(4),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let submit = |req: &WorkerSendRequest| {
+            supervisor
+                .deliver_worker_message(req, DeliverySenderKind::User, "owner:desktop", false)
+                .unwrap()
+        };
+        let first = submit(&request);
+        assert_eq!(first.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn);
+        assert_eq!(first.queued_count, 1);
+        let source = cold(&actor, "with-file");
+        assert_eq!(source.body_text, request.text);
+        assert_eq!(
+            source.attachments_json,
+            serde_json::to_string(&request.attachments).unwrap()
+        );
+        let baseline = view(&actor, target);
+        for _ in 0..2 {
+            assert!(submit(&request).deduped);
+        }
+        let mut mismatch = request.clone();
+        mismatch.attachments[0].id = "other".into();
+        assert_eq!(
+            submit(&mismatch).outcome,
+            WorkerDeliveryOutcomeKind::OperationConflict
+        );
+        assert_eq!(view(&actor, target), baseline);
+        let cancel = |id: &str| {
+            supervisor
+                .execute_worker_queue_action(
+                    &QueueActionRequest {
+                        workspace_id: "u13".into(),
+                        target_kind: request.target_kind,
+                        target_id: target.into(),
+                        action: WorkerQueueActionKind::Cancel,
+                        expected_version: Some(source.version as u64),
+                        queue_id: Some(id.into()),
+                        ..Default::default()
+                    },
+                    "owner:desktop",
+                )
+                .unwrap()
+        };
+        let missing = cancel("absent");
+        assert_eq!(missing.status, "not_found");
+        assert_eq!(missing.items.len(), 2);
+        assert_eq!(missing.remaining_count, 1);
+        let successor = send(home.path(), target, "after", WorkerDeliveryIntent::Followup);
+        assert_eq!(successor.queued_count, 2);
+        let removed = cancel("after");
+        assert!(removed.ok);
+        assert_eq!(removed.remaining_count, 1);
+        assert_eq!(
+            removed.state_revision,
+            Some(baseline.slot.state_revision as u64 + 2)
+        );
+        assert_eq!(removed.items.len(), 2);
+        assert_eq!(removed.items[1].attachments, request.attachments);
+        assert_eq!(cold(&actor, "held-item"), claim);
+        assert_eq!(cold(&actor, "with-file"), source);
+        assert_eq!(first.queued_count, 1);
+        assert!(rx.try_recv().is_err());
+        let stats = actor.stats();
+        cmd.ack_tx.send(Ok(())).unwrap();
+        wait_for_reply(&actor, &stats).await;
+        assert_eq!(
+            cold(&actor, "held-item").delivery_status,
+            DeliveryStatus::SteeredLive
+        );
+        assert_eq!(view(&actor, target).items, [source]);
+        assert!(rx.try_recv().is_err());
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    #[test]
+    fn replay_and_payload_conflict_cannot_refresh_the_head_or_advance_the_slot() {
+        let home = tempfile::tempdir().unwrap();
+        let actor = actor_for(home.path()).unwrap();
+        let target = "plan-replay";
+        seed(&actor, target, "original-turn");
+        let first = send(
+            home.path(),
+            target,
+            "original",
+            WorkerDeliveryIntent::Followup,
+        );
+        let before = view(&actor, target);
+        let source = cold(&actor, "original");
+        let now_ms = source.updated_at + 1;
+        let plan = SyncHeadCmd {
+            scope: source.scope.clone(),
+            target_kind: KIND,
+            target_id: target.into(),
+            matter_id: None,
+            run_id: Some(target.into()),
+            session_id: Some(target.into()),
+            state: DeliveryHeadState::Settled,
+            engine_kind: DeliveryEngineKind::Codex,
+            supports_mid_turn_steer: true,
+            active_turn_id: None,
+            pending_approval: false,
+            superseded_by_run_id: None,
+            now_ms,
+        };
+        let mut cmd = EnqueueDeliveryCmd {
+            delivery_id: source.delivery_id.clone(),
+            scope: source.scope.clone(),
+            target_kind: KIND,
+            target_id: target.into(),
+            matter_id: None,
+            run_id: source.run_id.clone(),
+            session_id: Some(target.into()),
+            sender_kind: source.sender_kind,
+            sender_ref: source.sender_ref.clone(),
+            intent: source.intent,
+            body_text: source.body_text.clone(),
+            attachments_json: source.attachments_json.clone(),
+            engine_kind: plan.engine_kind,
+            supports_mid_turn_steer: true,
+            ack_unknown_risk: false,
+            interrupt_requested: false,
+            write_mode: false,
+            claim_owner: "supervisor:1".into(),
+            claim_ttl_ms: 120_000,
+            now_ms,
+        };
+        let submit = |cmd: EnqueueDeliveryCmd| {
+            let head = plan.clone();
+            actor
+                .write(Durability::Strong, move |db| {
+                    Ok((enqueue_with_count(db, &cmd, Some(&head))?, false))
+                })
+                .unwrap()
+        };
+        let (same, count) = submit(cmd.clone());
+        assert!(matches!(same, EnqueueDeliveryOutcome::Deduped { .. }));
+        assert_eq!(first.queued_count, count);
+        cmd.body_text.push('!');
+        assert_eq!(submit(cmd).0, EnqueueDeliveryOutcome::OperationConflict);
+        assert_eq!(view(&actor, target), before);
+        assert_eq!(cold(&actor, "original"), source);
+        peer_store::matter::v10::evict_actor(home.path());
+    }
+
+    #[test]
+    fn item_count_overflow_is_not_zero_or_truncated() {
+        assert_eq!(wire_count(u32::MAX as usize).unwrap(), u32::MAX);
+        if let Some(overflow) = (u32::MAX as usize).checked_add(1) {
+            assert!(wire_count(overflow).is_err());
+        }
     }
 
     #[tokio::test]
