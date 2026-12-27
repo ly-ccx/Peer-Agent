@@ -33,7 +33,7 @@ pub(super) fn same_source(before: &RuntimeSnapshot, now: &RuntimeSnapshot, ws: &
         && before.main_runtime_conversation_id(ws) == now.main_runtime_conversation_id(ws)
 }
 
-fn identity(s: &RuntimeSnapshot, ws: &str, id: &str) -> Option<ReceiptQuery> {
+pub(super) fn identity(s: &RuntimeSnapshot, ws: &str, id: &str) -> Option<ReceiptQuery> {
     let bot = s.bots.iter().find(|b| b.workspace_id == ws)?;
     let q = ReceiptQuery {
         workspace_id: ws.into(),
@@ -62,6 +62,19 @@ pub(crate) fn label(s: &RuntimeSnapshot, ws: &str, id: &str, zh: bool) -> Option
         if zh { "本机已记录，尚未确认送达。" }
         else { "Recorded locally. Delivery is still unconfirmed." }
     } else { unknown(zh) })
+}
+
+/// The local transport has not sent a frame. Release only that pending
+/// editor lock and retire its provisional bubble. The draft stays in place.
+pub(super) fn refused(bridge: &RuntimeBridge, ws: &str, id: &str) {
+    bridge.settle_draft(id, false);
+    bridge.update_snapshot(|s| {
+        if let Some(c) = s.conversations.get_mut(ws) {
+            c.messages.retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
+            c.local_failed_anchors.remove(id);
+        }
+        s.command_error = Some(unsupported(s.locale.starts_with("zh")).into());
+    });
 }
 
 pub(super) async fn unanswered(

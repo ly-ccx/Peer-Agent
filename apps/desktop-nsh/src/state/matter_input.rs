@@ -113,6 +113,10 @@ impl WorkerReply {
 }
 
 impl RuntimeBridge {
+    pub(crate) fn supports_bound_submission(&self) -> bool {
+        self.read_client.get().is_some_and(|(rpc, _)| rpc.supports_scoped_input())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn worker_direct_submit(
         &self,
@@ -171,6 +175,7 @@ impl RuntimeBridge {
             return false;
         };
         let rpc = rpc.clone();
+        let before = self.snapshot();
         let result = worker
             .spawn(async move {
                 match method {
@@ -229,6 +234,9 @@ impl RuntimeBridge {
                 }
             })
             .await;
+        if d.mode == Mode::Bot && !super::send_check::same_source(&before, &self.snapshot(), &ws) {
+            return false;
+        }
         let ok = result.is_ok_and(|r| {
             r.is_ok_and(|v| {
                 v["ok"] == true
@@ -238,7 +246,8 @@ impl RuntimeBridge {
                                 && v["code"].is_null()
                                 && v["input"]["surface"] == "desktop"
                                 && v["input"]["runtimeOverride"].is_null()
-                                && v["input"]["logicalConversationId"].as_str().is_some_and(|v| !v.is_empty())
+                                && v["input"]["logicalConversationId"].as_str()
+                                    == before.main_runtime_conversation_id(&ws).as_deref()
                                 && v["input"]["attemptId"].as_str().is_some_and(|v| !v.is_empty())
                                 && v["input"]["inputId"] == d.op
                                 && v["input"]["matterId"] == mid

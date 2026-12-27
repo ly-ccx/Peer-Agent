@@ -91,3 +91,23 @@ impl AdmissionReceipt {
         }
     }
 }
+
+/// The offered old method now names the original registration and logical
+/// thread. This selects its payload format, never its execution authority.
+pub const SCOPED_INPUT: &str = "deliveryReceipt.scopedInput";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedInputRequest {
+    pub registration_id: String,
+    pub conversation_id: String,
+    #[serde(flatten)]
+    pub input: crate::conversation::SubmitInputRequest,
+}
+
+pub struct ScopedInput;
+impl crate::RpcEndpoint for ScopedInput {
+    const METHOD: &'static str = crate::registry::PROJECT_BOT_SUBMIT_INPUT;
+    type Request = ScopedInputRequest;
+    type Response = crate::conversation::SubmitInputResponse;
+}

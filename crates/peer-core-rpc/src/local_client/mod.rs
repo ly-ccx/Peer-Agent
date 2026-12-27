@@ -849,6 +849,7 @@ impl LocalCoreClient {
             "params": params,
         });
         if peer_protocol::delivery_receipt::legacy_write(method)
+            || peer_protocol::delivery_receipt::desktop_input(method, &payload["params"])
             || peer_protocol::directory::handles(method)
             || method == peer_contract::registry::READ_DELIVERY_RECEIPT
         {
@@ -1434,13 +1435,31 @@ async fn send_request_on_connection(
     if peer_protocol::delivery_receipt::legacy_write(method) {
         return Err(LocalCoreError::Protocol { message: "UPGRADE_REQUIRED".into() });
     }
+    if method == "core.rebindBundle"
+        && let Ok(mut s) = inner.session.lock()
+        && s.active.as_ref().is_some_and(|active| active.generation == conn.generation)
+        && let Some(init) = s.initialize_result.as_mut()
+    {
+        init.capabilities.domains.retain(|domain| {
+            domain != peer_contract::delivery_receipt::SCOPED_INPUT
+                && domain != peer_contract::delivery_receipt::ADMISSION_QUERY
+        });
+    }
     let receipt = method == peer_contract::registry::READ_DELIVERY_RECEIPT;
-    let negotiated = || inner.session.lock().ok().is_some_and(|s| {
+    let negotiated = |domain: &str| inner.session.lock().ok().is_some_and(|s| {
         s.active.as_ref().is_some_and(|active| active.generation == conn.generation)
             && s.initialize_result.as_ref().is_some_and(|i| i.capabilities.domains.iter()
-                .any(|d| d == peer_contract::delivery_receipt::ADMISSION_QUERY))
+                .any(|d| d == domain))
     });
-    if receipt && (!negotiated() || peer_protocol::delivery_receipt::request(&params).is_none()) {
+    let input = peer_protocol::delivery_receipt::desktop_input(method, &params);
+    if input && (!negotiated(peer_contract::delivery_receipt::SCOPED_INPUT)
+        || !negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY)
+        || !peer_protocol::delivery_receipt::valid_input(&params))
+    {
+        return Err(LocalCoreError::Protocol { message: "UPGRADE_REQUIRED".into() });
+    }
+    if receipt && (!negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY)
+        || peer_protocol::delivery_receipt::request(&params).is_none()) {
         return Err(LocalCoreError::Protocol { message: "Receipt lookup unavailable".into() });
     }
     let directory = peer_protocol::directory::handles(method);
@@ -1470,7 +1489,7 @@ async fn send_request_on_connection(
         let mut guard = conn.pending.lock().map_err(|_| LocalCoreError::Protocol {
             message: "pending request table poisoned".to_owned(),
         })?;
-        guard.insert(req_id, (strict, tx));
+        guard.insert(req_id, (strict || input, tx));
     }
 
     let mut slot_guard = PendingSlotGuard {
@@ -1527,7 +1546,9 @@ async fn send_request_on_connection(
             slot_guard.disarm();
             if read_until.is_some_and(|d|tokio::time::Instant::now()>=d){return Err(timed_out());}
             match reply {
-                Ok(Ok(value)) if receipt && (!negotiated() || !peer_protocol::delivery_receipt::matches_reply(&params,&value)) =>
+                Ok(Ok(_)) if input && !negotiated(peer_contract::delivery_receipt::SCOPED_INPUT) =>
+                    Err(LocalCoreError::Protocol { message: "Input confirmation unavailable".into() }),
+                Ok(Ok(value)) if receipt && (!negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY) || !peer_protocol::delivery_receipt::matches_reply(&params,&value)) =>
                     Err(LocalCoreError::Protocol { message: "Unconfirmed delivery receipt".into() }),
                 Ok(Ok(value)) if directory && !peer_protocol::directory::matches_reply(method,&params,&value)=>Err(LocalCoreError::Protocol{message:"Unconfirmed directory response".into()}),
                 Ok(res) => res,

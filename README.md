@@ -76,6 +76,10 @@ flowchart LR
 | **Windows** | x64 installer `.exe` & portable `.zip` (Windows 10/11) | [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) |
 | **Linux x64** | `Peer-Agent-<ver>-x64.AppImage` or `.deb` (GTK 4.14+, Ed25519-verified updates via `latest.json` / `beta.json`) | [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) |
 
+**If the connection drops during a send**
+
+“Checking delivery…” means the desktop is looking up the original message. It won’t send it again automatically. “Recorded locally” only confirms a local record. If the result remains uncertain, keep the draft and attachments in this window and check the original conversation before starting a new message. A queue count marked “now” excludes messages already being prepared. If the app says it can’t send safely, use matching desktop and Core versions.
+
 ### Native CLI & TUI
 
 ```sh

@@ -1285,5 +1285,5 @@ export * from './runtime-manifest.ts';
 export * from './quiet-feed.js';
 export * from './projection.ts';
 export type * from './model-directory.js'
-export { desktopAdmission, readDeliveryReceipt, isReceiptQuery, isBoundSubmitRequest, decodeAdmissionReceipt } from './delivery-receipt.ts';
-export type { ReceiptQuery, QueueObservation, AdmissionReceipt, BoundSubmitRequest } from './delivery-receipt.ts';
+export { desktopAdmission, scopedInput, readDeliveryReceipt, isReceiptQuery, isBoundSubmitRequest, decodeAdmissionReceipt } from './delivery-receipt.ts';
+export type { ReceiptQuery, QueueObservation, AdmissionReceipt, BoundSubmitRequest, ScopedInputRequest } from './delivery-receipt.ts';

@@ -19,7 +19,7 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
             return None;
         }
         let (p, revision) = host.profiles().read_strict_with_revision(&original.workspace_id).ok()??;
-        (p.is_active() && p.registration_id.as_ref() == Some(&original.registration_id))
+        (p.is_active() && p.workspace_id == original.workspace_id && p.registration_id.as_ref() == Some(&original.registration_id))
             .then_some(revision)
     };
     let evidence = (|| {

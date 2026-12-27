@@ -92,3 +92,16 @@ export function isBoundSubmitRequest(v: unknown): v is BoundSubmitRequest {
     typeof v.text === 'string' && v.text.trim().length > 0 &&
     typeof v.expectedVersion === 'number' && Number.isSafeInteger(v.expectedVersion) && v.expectedVersion > 0;
 }
+
+/** Offer independently as core.initialize.desktopInput. Both domains must
+ * be echoed by the same authenticated connection before submitting. */
+export const scopedInput = 'deliveryReceipt.scopedInput' as const;
+export type ScopedInputRequest<T extends {
+  workspaceId: string;
+  inputId: string;
+  surface: 'desktop';
+  text: string;
+}> = T & {
+  readonly registrationId: string;
+  readonly conversationId: string;
+};

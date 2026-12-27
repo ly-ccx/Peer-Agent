@@ -165,6 +165,11 @@ pub(super) fn composer(
             });
             return;
         }
+        if current.mode == Mode::Bot && (revision == 0 || !b.supports_bound_submission()) {
+            current.status = crate::state::send_check::unsupported(zh).into();
+            change_send(current);
+            return;
+        }
         if session.is_some() && s.is_null() {
             current.status = "该轮会话暂不可用，草稿已保留".into();
             change_send(current);

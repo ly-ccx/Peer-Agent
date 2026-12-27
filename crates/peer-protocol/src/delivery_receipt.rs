@@ -72,3 +72,43 @@ fn admission_read_intersection_never_upgrades_an_incomplete_write() {
     }
     assert!(!select(Some("worker"), true));
 }
+
+pub fn desktop_input(method: &str, value: &Value) -> bool {
+    method == peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT
+        && (value["surface"] == "desktop" || value.get("registrationId").is_some())
+        && value["answerTo"].is_null()
+        && value.get("browserSelection").is_none()
+}
+
+pub fn valid_input(value: &Value) -> bool {
+    use peer_contract::{conversation::BoundSubmitRequest, delivery_receipt::ScopedInputRequest};
+    let valid = |s: &str| !s.is_empty() && s.trim() == s && !s.chars().any(char::is_control);
+    if value.get("matterId").is_some() {
+        return serde_json::from_value::<BoundSubmitRequest>(value.clone()).is_ok_and(|r| {
+            valid(&r.workspace_id) && valid(&r.input_id) && valid(&r.matter_id)
+                && r.expected_version > 0 && r.surface == "desktop" && !r.text.trim().is_empty()
+        });
+    }
+    serde_json::from_value::<ScopedInputRequest>(value.clone()).is_ok_and(|r| {
+        let i = &r.input;
+        valid(&r.registration_id) && valid(&r.conversation_id) && !r.conversation_id.starts_with("bot:")
+            && valid(&i.workspace_id) && valid(&i.input_id) && i.surface == "desktop"
+            && i.answer_to.is_none() && (!i.text.trim().is_empty() || !i.attachments.is_empty())
+            && serde_json::to_value(&r).is_ok_and(|canonical| canonical == *value)
+    })
+}
+
+#[test]
+fn authenticated_input_needs_the_original_target_and_preserves_the_ordinary_route() {
+    let mut p = serde_json::json!({"workspaceId":"w","registrationId":"bot","conversationId":"L",
+        "inputId":"op","surface":"desktop","text":"  first  ","quoteRefs":["q","excerpt"]});
+    assert!(desktop_input(peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT, &p));
+    assert!(valid_input(&p));
+    for k in ["registrationId", "conversationId", "inputId"] {
+        let mut missing = p.clone();
+        missing.as_object_mut().unwrap().remove(k);
+        assert!(!valid_input(&missing));
+    }
+    p["unknown"] = serde_json::json!(true);
+    assert!(!valid_input(&p));
+}

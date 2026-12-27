@@ -904,7 +904,14 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     };
     let host = ctx.project_host.host();
     match host.profiles().read_strict(workspace_id) {
-        Ok(Some(profile)) if profile.is_active() => (),
+        Ok(Some(profile)) if profile.is_active() => {
+            if params.get("registrationId").is_some()
+                && (!ctx.input_negotiated() || profile.registration_id.is_none()
+                    || params["registrationId"].as_str() != profile.registration_id.as_deref())
+            {
+                return Ok(ok_fail("UPGRADE_REQUIRED"));
+            }
+        }
         Ok(_) => return Ok(ok_fail("NOT_FOUND")),
         Err(error) => return Ok(ok_fail(error.code)),
     }
@@ -1268,7 +1275,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         .emit_conversation_changed(workspace_id, matter_id);
     ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
     let mut reply = json!({"ok": true, "input": input, "delivery": delivery});
-    if ctx.receipt_negotiated() {
+    if ctx.input_negotiated() {
         reply["inputId"] = json!(input.input_id);
     }
     Ok(reply)

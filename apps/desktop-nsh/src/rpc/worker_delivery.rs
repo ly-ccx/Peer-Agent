@@ -14,6 +14,15 @@ use peer_contract::{
 use peer_core_rpc::LocalCoreError;
 
 impl PeerRpcClient {
+    pub(crate) fn supports_scoped_input(&self) -> bool {
+        use peer_contract::delivery_receipt::{ADMISSION_QUERY, SCOPED_INPUT};
+        matches!(self.inner.state(), peer_core_rpc::ConnectionState::Connected { .. })
+            && self.inner.initialize_result().is_some_and(|i| {
+                [ADMISSION_QUERY, SCOPED_INPUT].iter().all(|name|
+                    i.capabilities.domains.iter().any(|d| d == *name))
+            })
+    }
+
     pub(crate) async fn read_delivery_receipt(
         &self,
         req: &peer_contract::delivery_receipt::ReceiptQuery,

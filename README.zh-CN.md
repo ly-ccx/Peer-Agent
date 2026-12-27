@@ -76,6 +76,10 @@ flowchart LR
 | **Windows** | x64 安装包 `.exe` 与便携 `.zip`（Windows 10/11） | [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) |
 | **Linux x64** | `Peer-Agent-<ver>-x64.AppImage` 或 `.deb`（GTK 4.14+，通过 `latest.json` / `beta.json` 进行 Ed25519 签名更新） | [GitHub Releases](https://github.com/ly-ccx/Peer-Agent/releases) |
 
+**发送时断线怎么办**
+
+「正在核对」表示桌面正在查询原消息，不会自动再发。「本机已记录」只能确认本地有记录。结果仍不明时，先在当前窗口保留原稿和附件，查看原会话再决定是否另写新消息。「现在」的排队条数不含已在准备的消息。如果提示当前版本无法安全发送，请使用版本配套的桌面端和 Core。
+
 ### 原生 CLI 与 TUI
 
 ```sh

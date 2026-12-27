@@ -2139,6 +2139,12 @@ impl RuntimeBridge {
                                         let host_c = Arc::clone(&host);
                                         tokio::spawn(async move {
                                             let snap_now = bridge_c.snapshot();
+                                            let Some(scope) = send_check::identity(&snap_now, &workspace_id, &input_id)
+                                                .filter(|_| rpc_c.supports_scoped_input())
+                                            else {
+                                                send_check::refused(&bridge_c, &workspace_id, &input_id);
+                                                return;
+                                            };
                                             let need_host_ensure = snap_now.host_activating
                                                 || snap_now.host_error.is_some()
                                                 || snap_now
@@ -2187,12 +2193,30 @@ impl RuntimeBridge {
                                                 answer_to: None,
                                             };
                                             let deadline = std::time::Duration::from_secs(25);
-                                            let response = tokio::time::timeout(deadline, rpc_c.submit_input(&req))
+                                            let request = peer_contract::delivery_receipt::ScopedInputRequest {
+                                                registration_id: scope.registration_id,
+                                                conversation_id: scope.target_id,
+                                                input: req,
+                                            };
+                                            if !bridge_c.current_reader(&rpc_c)
+                                                || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id)
+                                            {
+                                                send_check::refused(&bridge_c, &workspace_id, &input_id);
+                                                return;
+                                            }
+                                            let response = tokio::time::timeout(deadline,
+                                                rpc_c.call::<peer_contract::delivery_receipt::ScopedInput>(&request))
                                                 .await
                                                 .unwrap_or_else(|_| Err(peer_core_rpc::LocalCoreError::Timeout {
                                                     method: "project.bot.submitInput".into(),
                                                     timeout: deadline,
                                                 }));
+                                            if matches!(&response, Err(peer_core_rpc::LocalCoreError::Protocol { message })
+                                                if message == "UPGRADE_REQUIRED")
+                                            {
+                                                send_check::refused(&bridge_c, &workspace_id, &input_id);
+                                                return;
+                                            }
                                             // A lost answer is not evidence that the writer rolled back.
                                             let ambiguous = match &response {
                                                 Err(_) => true,
@@ -2211,10 +2235,7 @@ impl RuntimeBridge {
                                             bridge_c.settle_draft(&input_id, response.as_ref().is_ok_and(|v| v.ok));
                                             match response {
                                                 Ok(resp) if resp.ok && resp.status.as_deref() == Some("queued_for_next_turn") => {
-                                                    let target_conv_id = bridge_c.snapshot().bots.iter()
-                                                        .find(|b| b.workspace_id == workspace_id)
-                                                        .map(|b| b.effective_conversation_id())
-                                                        .unwrap_or_else(|| workspace_id.clone());
+                                                    let target_conv_id = request.conversation_id;
                                                     bridge_c.update_snapshot(|s| {
                                                         if let Some(conv) = s.conversations.get_mut(&workspace_id) {
                                                             conv.local_failed_anchors.remove(&input_id);

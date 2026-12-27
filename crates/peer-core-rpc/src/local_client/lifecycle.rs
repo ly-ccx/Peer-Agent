@@ -487,6 +487,7 @@ pub(super) async fn handshake_initialize(
     })?;
     if config.client_name == "peer-desktop" {
         params_val["deliveryReceipt"] = json!(peer_contract::delivery_receipt::ADMISSION_QUERY);
+        params_val["desktopInput"] = json!(peer_contract::delivery_receipt::SCOPED_INPUT);
     }
     let req_id: u64 = 0;
     let payload = json!({
