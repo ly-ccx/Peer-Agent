@@ -2976,7 +2976,7 @@ fn center_paper_card(
         let ws_canvas = ws_id.clone();
 
         let draft_key = super::drafts::bot_key(bot);
-        let send_source = crate::state::send_check::ClickSource::capture(&snap, &ws_send);
+        let send_source = snap.capture_input_source(&ws_send);
         bot_conversation_view(
             theme,
             strings,

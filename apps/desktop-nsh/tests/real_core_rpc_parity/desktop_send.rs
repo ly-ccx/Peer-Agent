@@ -323,6 +323,7 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
         let (attachments, _) =
             peer_desktop_nsh::ui::composer::attachments::attachments_from_paste(&event, "fixture");
         bridge.send_worker_command(AppCommand::SendBotMessage {
+            source: bridge.snapshot().capture_input_source(&ws),
             workspace_id: ws.clone(),
             input_id: id.clone(),
             text: text.into(),

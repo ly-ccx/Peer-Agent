@@ -7,10 +7,17 @@ use peer_contract::worker_delivery::WorkerDeliveryTargetKind;
 /// workspace selected later by the async command loop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClickSource {
+    workspace: String,
     registration: String,
     logical: String,
     generation: u64,
-    attachment: u64,
+    mount: crate::state_wave4::edits::Source,
+}
+
+impl RuntimeSnapshot {
+    pub fn capture_input_source(&self, workspace: &str) -> Option<ClickSource> {
+        ClickSource::capture(self, workspace)
+    }
 }
 
 impl ClickSource {
@@ -28,7 +35,8 @@ impl ClickSource {
                 .clone()?,
             logical: s.main_runtime_conversation_id(ws)?,
             generation: s.generation,
-            attachment: s.edits.source.attachment,
+            mount: s.edits.source,
+            workspace: ws.into(),
         })
     }
 }
@@ -70,7 +78,7 @@ pub(super) fn same_source(before: &RuntimeSnapshot, now: &RuntimeSnapshot, ws: &
     now.connected
         && !now.reconnecting
         && now.generation == before.generation
-        && before.edits.source.attachment == now.edits.source.attachment
+        && before.edits.source == now.edits.source
         && original.is_some()
         && registration(now) == original
         && before.main_runtime_conversation_id(ws).is_some()
@@ -177,8 +185,17 @@ pub(super) fn restore(s: &mut RuntimeSnapshot, ws: &str) -> bool {
     let Some(page) = s.projections.get(ws) else {
         return false;
     };
-    if s.main_runtime_conversation_id(ws).as_ref() != Some(&page.logical_conversation_id) {
+    if page.reset_required
+        || s.main_runtime_conversation_id(ws).as_ref() != Some(&page.logical_conversation_id)
+    {
         return false;
+    }
+    let mut keys = std::collections::HashSet::new();
+    let mut ambiguous = std::collections::HashSet::new();
+    for a in &page.attempts {
+        if !keys.insert(&a.input_id) {
+            ambiguous.insert(&a.input_id);
+        }
     }
     let mut pending = Vec::new();
     for a in &page.attempts {
@@ -187,12 +204,7 @@ pub(super) fn restore(s: &mut RuntimeSnapshot, ws: &str) -> bool {
             || a.attempt_id.is_empty()
             || a.parent_attempt_id.is_some()
             || a.superseded_by_attempt_id.is_some()
-            || page
-                .attempts
-                .iter()
-                .filter(|other| other.input_id == a.input_id)
-                .count()
-                != 1
+            || ambiguous.contains(&a.input_id)
             || s.send_checks.contains_key(&a.input_id)
         {
             continue;
@@ -222,9 +234,16 @@ fn still_pending(s: &RuntimeSnapshot, q: &ReceiptQuery, attempt: Option<&str>) -
     let Some(attempt) = attempt else { return true };
     s.projection_reads.get(&q.workspace_id) == Some(&reads::Read::Confirmed)
         && s.projections.get(&q.workspace_id).is_some_and(|p| {
-            p.logical_conversation_id == q.target_id
+            !p.reset_required
+                && p.logical_conversation_id == q.target_id
+                && p.attempts
+                    .iter()
+                    .filter(|a| a.input_id == q.operation_id)
+                    .count()
+                    == 1
                 && p.attempts.iter().any(|a| {
-                    a.attempt_id == attempt
+                    a.version > 0
+                        && a.attempt_id == attempt
                         && a.input_id == q.operation_id
                         && a.parent_attempt_id.is_none()
                         && a.superseded_by_attempt_id.is_none()
@@ -237,6 +256,10 @@ pub(super) fn owns_attempt(s: &RuntimeSnapshot, ws: &str, attempt: &str) -> bool
     s.send_checks.values().any(|check| {
         check.workspace == ws
             && check.recovered_attempt.as_deref() == Some(attempt)
+            && check
+                .query
+                .as_ref()
+                .is_some_and(|q| still_pending(s, q, Some(attempt)))
             && check
                 .query
                 .as_ref()
@@ -400,6 +423,17 @@ fn cold_original_only_tracks_the_projected_unsuperseded_attempt() {
     assert!(!restore(&mut s, "w"));
     s.projection_reads
         .insert("w".into(), reads::Read::Confirmed);
+    let mut reset = projection("effect_unknown");
+    reset.wire.reset_required = true;
+    s.projections.insert("w".into(), reset);
+    assert!(!restore(&mut s, "w"));
+    let mut multiple = projection("effect_unknown");
+    let copy = multiple.wire.attempts[0].clone();
+    multiple.wire.attempts.push(copy);
+    s.projections.insert("w".into(), multiple);
+    assert!(!restore(&mut s, "w"));
+    s.projections
+        .insert("w".into(), projection("effect_unknown"));
     assert!(restore(&mut s, "w"));
     assert!(!restore(&mut s, "w"));
     assert_eq!(s.send_checks.len(), 1);
