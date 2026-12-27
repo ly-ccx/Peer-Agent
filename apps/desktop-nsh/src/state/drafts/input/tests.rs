@@ -415,6 +415,7 @@ fn bind744_stage_occurrence_survives_typing_not_removal_and_reselection() {
     let raw = ComposerAttachmentPayload {
         id: "one".into(),
         name: "same.bin".into(),
+        kind: AttachmentKind::File,
         size_bytes: peer_contract::AttachmentByteSize(Some(1)),
         local_path: Some("selection".into()),
         ..Default::default()
@@ -520,4 +521,29 @@ fn bind744_unmounted_stage_and_callback_have_no_successor_right() {
     assert_eq!(book.read(&next.key).unwrap().files, vec![stage.original]);
     drop(book);
     assert!(!b.unchanged(&stale, false));
+}
+
+#[test]
+fn bind744_stale_layout_must_not_resolve_a_provisional_editor() {
+    let b = bridge();
+    let bot = b.snapshot().bots[0].clone();
+    let provisional = b.drafts.lock().unwrap().bot("w", "r", None);
+    b.drafts
+        .lock()
+        .unwrap()
+        .save(provisional.clone(), body("first"));
+    let mut stale = bot.clone();
+    stale.logical_conversation_id = "other".into();
+    let sibling = b.layout_key(&stale, Some("other".into())).unwrap();
+    assert_ne!(sibling, provisional);
+    assert_eq!(b.drafts.lock().unwrap().read(&sibling), None);
+    assert_eq!(
+        b.layout_key(&bot, Some("L".into())),
+        Some(provisional.clone())
+    );
+    assert_eq!(
+        b.drafts.lock().unwrap().read(&provisional),
+        Some(body("first"))
+    );
+    assert_ne!(b.layout_key(&bot, None), Some(provisional));
 }
