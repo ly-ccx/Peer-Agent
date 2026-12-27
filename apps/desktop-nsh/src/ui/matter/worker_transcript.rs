@@ -947,7 +947,8 @@ fn r46_worker_compares_whole_visible_fragments_and_object_titles() {
         "禁止删除\n\n---\n\n核对"
     );
     ctx.spec_markdown.clear();
-    let envelope = r###"Continue from the stored Matter files. {"brief":"## #92 核对\n核对\n末段"}"###;
+    let envelope =
+        r###"Continue from the stored Matter files. {"brief":"## #92 核对\n核对\n末段"}"###;
     assert_eq!(resolve(&ctx, envelope), "核对\n末段");
     ctx.number = 0;
     assert_eq!(resolve(&ctx, envelope), "## #92 核对\n核对\n末段");
