@@ -299,6 +299,7 @@ impl SessionSupervisor {
             let profile = self.profiles.read_strict(workspace_id)?;
             let frozen_runtime = Box::pin(self.worker_runtime_identity(
                 &plan,
+                start.as_ref(),
                 profile.as_ref(),
                 worker_model,
                 &owns_lease,

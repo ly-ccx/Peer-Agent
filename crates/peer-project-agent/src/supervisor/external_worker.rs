@@ -158,10 +158,23 @@ impl SessionSupervisor {
             });
         let runtime = exec.apply_scope_and_read_roots(runtime, binding)?;
         let check_bot_authority = || {
-            if self.recheck_worker_start(start, workspace, &instance.instance.settings.instance_id).is_err() {
-                return peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced("runtime_authority_changed");
+            let verdict = exec.check_authority(self, Some(host_epoch.as_str()), owns);
+            if matches!(verdict, peer_runtime::harness::AuthorityCheck::Valid)
+                && let Err(error) = self.recheck_worker_start(
+                    start,
+                    workspace,
+                    &instance.instance.settings.instance_id,
+                )
+            {
+                use peer_runtime::harness::AuthorityCheck;
+                return match error.code {
+                    "RUNTIME_INSTANCE_CONTINUITY_UNKNOWN" | "runtime_authority_changed" => {
+                        AuthorityCheck::DowngradedOrReplaced("runtime_authority_changed")
+                    }
+                    _ => AuthorityCheck::TransientError("authority_check_unavailable"),
+                };
             }
-            exec.check_authority(self, Some(host_epoch.as_str()), owns)
+            verdict
         };
         let authority = || {
             !matches!(
@@ -522,9 +535,41 @@ impl SessionSupervisor {
                 local_cancel.cancel();
                 return Err("runtime_checkout_unverified");
             }
-            latest["delegationOrigin"]["runtimeAdmission"] = json!({
+            let mut admission = json!({
                 "identity": identity, "generation": generation, "epoch": epoch,
             });
+            if let Some(start) = start {
+                if !owns()
+                    || session_ref.trim().is_empty()
+                    || latest["delegationOrigin"]["workerRuntimeSelection"]
+                        != origin["workerRuntimeSelection"]
+                    || crate::session_projection::frozen_runtime_identity(&latest).is_some()
+                    || identity.attempt_id != frozen.attempt_id
+                    || identity.turn_id != frozen.turn_id
+                    || identity.run_id != frozen.run_id
+                    || identity.run_runtime_kind != frozen.run_runtime_kind
+                    || identity.runtime_instance_id != frozen.runtime_instance_id
+                    || identity.instance_config_fingerprint != frozen.instance_config_fingerprint
+                    || identity.control_fingerprint != frozen.control_fingerprint
+                    || (frozen.model.is_some() && identity.model != frozen.model)
+                    || (frozen.effort.is_some() && identity.effort != frozen.effort)
+                {
+                    return Err("frozen_runtime_unavailable");
+                }
+                self.recheck_worker_start(Some(start), workspace, &identity.runtime_instance_id)
+                    .map_err(|error| error.code)?;
+                let pipe = observer
+                    .live_worker_pipe()
+                    .ok_or("runtime_checkout_unverified")?;
+                admission["launchRef"] = json!(start.execution_ref());
+                admission["localPipeRef"] = json!(crate::sha256_json(&json!([
+                    start.execution_ref(),
+                    pipe,
+                    identity,
+                    session_ref
+                ]),));
+            }
+            latest["delegationOrigin"]["runtimeAdmission"] = admission;
             latest["delegationOrigin"]["workerConversationId"] = json!(session);
             self.write_plan(&latest).map_err(|error| error.code)?;
             if let Some(matter) = matter_id {

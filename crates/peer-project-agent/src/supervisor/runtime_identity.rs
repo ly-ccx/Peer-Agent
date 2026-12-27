@@ -354,6 +354,7 @@ impl SessionSupervisor {
     pub(super) async fn worker_runtime_identity(
         &self,
         plan: &Value,
+        start: Option<&WorkerStart>,
         profile: Option<&BotProfile>,
         model: &NativeModel,
         owns: &(dyn Fn() -> bool + Send + Sync),
@@ -369,7 +370,10 @@ impl SessionSupervisor {
             let frozen: RuntimeFrozenIdentity =
                 serde_json::from_value(entry["identity"].clone())
                     .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
-            if frozen.run_id != plan_id {
+            if frozen.run_id != plan_id
+                || entry["launchRef"].as_str() != start.map(WorkerStart::execution_ref)
+                || (start.is_some() && origin["initialAttemptId"] != frozen.attempt_id)
+            {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
             crate::runtime_binding::validate_frozen(&self.data_home, &frozen, model)?;
@@ -431,6 +435,8 @@ impl SessionSupervisor {
         if !owns()
             || latest["delegationOrigin"]["executionGeneration"] != origin["executionGeneration"]
             || latest["delegationOrigin"]["followUpEpoch"] != origin["followUpEpoch"]
+            || latest["delegationOrigin"]["workerRuntimeSelection"]
+                != origin["workerRuntimeSelection"]
             || latest["deliveryBinding"] != *isolation
         {
             return Err(ProjectError::code("session_state_changed"));
@@ -440,6 +446,10 @@ impl SessionSupervisor {
         }
         latest["delegationOrigin"]["runtimeAdmission"] =
             json!({"generation":generation,"epoch":epoch,"identity":frozen});
+        if let Some(start) = start {
+            latest["delegationOrigin"]["runtimeAdmission"]["launchRef"] =
+                json!(start.execution_ref());
+        }
         self.write_plan(&latest)?;
         Ok(frozen)
     }

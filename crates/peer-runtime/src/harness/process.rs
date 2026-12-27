@@ -922,6 +922,7 @@ fn worker_boot_id() -> Option<String> {
     (!id.trim().is_empty()).then(|| id.trim().to_owned())
 }
 struct ManagedRoot {
+    pipe: Option<[u8; 16]>,
     boot: Option<String>,
     pid: u32,
     start: Option<u64>,
@@ -937,7 +938,9 @@ impl WorkerProcesses {
             .try_with(|observer| {
                 let mut roots = observer.0.lock().ok()?;
                 let index = roots.len();
+                let mut pipe = [0; 16];
                 roots.push(ManagedRoot {
+                    pipe: getrandom::fill(&mut pipe).ok().map(|()| pipe),
                     boot: worker_boot_id(),
                     pid,
                     start: worker_process_identity(pid).map(|i| i.0),
@@ -948,6 +951,29 @@ impl WorkerProcesses {
             .ok()
             .flatten()
     }
+    /// Local ManagedCli pipe observation, valid only inside its launch scope.
+    /// A second spawn, even after reap, cannot inherit the first observation.
+    /// This says nothing about remote accounts, native turns or acceptance.
+    pub fn live_worker_pipe(&self) -> Option<[u8; 16]> {
+        if !WORKER_PROCESSES
+            .try_with(|active| std::sync::Arc::ptr_eq(&active.0, &self.0))
+            .ok()?
+        {
+            return None;
+        }
+        let roots = self.0.lock().ok()?;
+        let [root] = roots.as_slice() else {
+            return None;
+        };
+        if root.reaped
+            || root.boot.as_ref()? != &worker_boot_id()?
+            || root.start? != worker_process_identity(root.pid)?.0
+        {
+            return None;
+        }
+        root.pipe
+    }
+
     pub fn receipt(&self) -> Option<Vec<(u32, u64)>> {
         let roots = self.0.lock().ok()?;
         if roots.is_empty() {
@@ -1059,13 +1085,26 @@ async fn adr160_reaping_requires_the_same_managed_handle() {
             .iter()
             .any(|(p, _)| *p == child)
     );
+    assert!(observation.live_worker_pipe().is_none());
+    let pipe = || observation.observe(async { observation.live_worker_pipe() });
+    let active = pipe().await.unwrap();
+    assert_eq!(pipe().await, Some(active));
+    assert!(
+        WorkerProcesses::default()
+            .observe(async { observation.live_worker_pipe() })
+            .await
+            .is_none()
+    );
     observation.0.lock().unwrap()[0].boot = Some("another boot".into());
+    assert!(pipe().await.is_none());
     assert!(observation.members().is_none());
     observation.0.lock().unwrap()[0].boot = worker_boot_id();
     observation.0.lock().unwrap()[0].start = Some(start + 1);
+    assert!(pipe().await.is_none());
     assert!(observation.members().is_none());
     observation.0.lock().unwrap()[0].start = Some(start);
     cli.stop().await.unwrap();
+    assert!(pipe().await.is_none());
     assert_eq!(observation.receipt(), Some(vec![(pid, start)]));
     assert!(observation.members().unwrap().is_empty());
     assert!(WorkerProcesses::default().receipt().is_none());

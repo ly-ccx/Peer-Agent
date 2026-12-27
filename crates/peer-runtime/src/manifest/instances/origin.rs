@@ -56,6 +56,13 @@ pub struct WorkerStart {
     execution: String,
 }
 
+impl WorkerStart {
+    /// Correlation only. Neither an authority token nor a delivery receipt.
+    pub fn execution_ref(&self) -> &str {
+        &self.execution
+    }
+}
+
 // A live process can reject an old copy. It cannot attest a cold boot. This
 // witness is deliberately neither persisted nor reconstructed from the file.
 #[derive(PartialEq)]
