@@ -890,6 +890,10 @@ fn bind744_waiting_and_recorded_cannot_borrow_restored_access() {
         label(&b.snapshot(), "w", "original", true),
         Some("正在核对")
     );
+    let prior = b.snapshot();
+    let old = &prior.send_checks["original"];
+    assert!(old.query.is_some() && old.reader.is_some());
+    assert!(next_reader(&prior, "original", old).is_none());
     b.update_snapshot(|s| {
         s.access_revisions.remove("w");
     });
@@ -897,6 +901,8 @@ fn bind744_waiting_and_recorded_cannot_borrow_restored_access() {
         label(&b.snapshot(), "w", "original", true),
         Some(unknown(true))
     );
+    let revoked = b.snapshot();
+    assert!(next_reader(&revoked, "original", &revoked.send_checks["original"]).is_none());
     b.update_snapshot(|s| {
         s.access_revisions.insert("w".into(), 2);
         let check = s.send_checks.get_mut("original").unwrap();
@@ -908,4 +914,74 @@ fn bind744_waiting_and_recorded_cannot_borrow_restored_access() {
         Some(unknown(false))
     );
     assert!(b.snapshot().send_checks.contains_key("original"));
+    let mut restored = b.snapshot();
+    let check = &restored.send_checks["original"];
+    let next = next_reader(&restored, "original", check).expect("new access needs a new read");
+    let prior = old.reader.as_ref().unwrap();
+    assert_eq!(next.mount, prior.mount);
+    assert_eq!(next.generation, prior.generation);
+    assert_ne!(next.incarnation, prior.incarnation);
+    assert_eq!(check.query, old.query);
+    restored.send_checks.get_mut("original").unwrap().reader = Some(next);
+    assert!(next_reader(&restored, "original", &restored.send_checks["original"]).is_none());
+}
+
+#[cfg(test)]
+impl Check {
+    pub(super) fn tracks(&self, query: &ReceiptQuery) -> bool {
+        self.query.as_ref() == Some(query) && !self.recorded && !self.waiting
+    }
+}
+
+#[test]
+fn proof744_readback_requires_one_exact_plain_user_input() {
+    let mut s = RuntimeSnapshot {
+        connected: true,
+        ..Default::default()
+    };
+    let mut bot = BotListItem {
+        workspace_id: "w".into(),
+        logical_conversation_id: "L".into(),
+        ..Default::default()
+    };
+    bot.profile.registration_id = Some("registration".into());
+    s.bots.push(bot);
+    s.access_policies
+        .insert("w".into(), WorkspaceAccessLevel::AskBeforeLocal);
+    s.access_revisions.insert("w".into(), 1);
+    let source = s.capture_input_source("w").unwrap();
+    let mut page = ReadConversationResponse {
+        ok: true,
+        logical_conversation_id: Some("L".into()),
+        messages: vec![ConversationMessage {
+            id: "m".into(),
+            input_id: Some("input".into()),
+            role: ConversationRole::User,
+            content: " raw ".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let exact = |p: &ReadConversationResponse| received_text(p, &source, "input", " raw ");
+    assert!(exact(&page));
+    assert!(!received_text(&page, &source, "input", "raw"));
+    assert!(!received_text(&page, &source, "other", " raw "));
+    for change in 0..7 {
+        let mut wrong = page.clone();
+        match change {
+            0 => wrong.logical_conversation_id = Some("sibling".into()),
+            1 => wrong.messages[0].role = ConversationRole::Assistant,
+            2 => wrong.messages[0].quote = Some(Default::default()),
+            3 => wrong.messages[0].attachments.push(Default::default()),
+            4 => wrong.messages.clear(),
+            5 => wrong.ok = false,
+            _ => wrong.messages.push(page.messages[0].clone()),
+        }
+        assert!(!exact(&wrong), "case {change}");
+    }
+    let mut answer = page.messages[0].clone();
+    answer.role = ConversationRole::Assistant;
+    answer.id = "assistant".into();
+    page.messages.push(answer);
+    assert!(exact(&page));
 }

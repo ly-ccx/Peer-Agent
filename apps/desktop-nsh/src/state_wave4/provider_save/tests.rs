@@ -167,7 +167,7 @@ struct Fixture {
     bridge: Arc<RuntimeBridge>,
     peer: Arc<Mutex<Peer>>,
     events: peer_core_rpc::FilteredEventReceiver,
-    worker: tokio::sync::mpsc::UnboundedReceiver<AppCommand>,
+    worker: crate::state::send_check::Inbox,
     _home: tempfile::TempDir,
 }
 

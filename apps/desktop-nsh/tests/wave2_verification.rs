@@ -100,7 +100,7 @@ fn build_synthetic_messages(count: usize) -> Vec<ConversationMessage> {
 
 fn noop_conversation_callbacks() -> BotConversationCallbacks {
     BotConversationCallbacks {
-        on_send_message: Rc::new(|_, _, _| {}),
+        on_send_message: Rc::new(|_| false),
         on_stop_response: Rc::new(|_| {}),
         on_load_older: Rc::new(|_| {}),
         on_open_matter: Rc::new(|_| {}),
@@ -954,7 +954,7 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                 runtime_popover_open,
                 airspace,
                 callbacks: ComposerCallbacks {
-                    on_send: Rc::new(|_, _, _| {}),
+                    on_send: Rc::new(|_| false),
                     on_stop: Rc::new(|| {}),
                     on_locate_quote: Rc::new(|id| *LOCATED.lock().unwrap() = Some(id)),
                     on_switch_runtime: Rc::new(move |b, _| {
@@ -1053,10 +1053,11 @@ fn composer_cjk_ime_composition_guard_blocks_enter_during_preedit_in_headless() 
             runtime_popover_open: runtime_pop,
             airspace,
             callbacks: ComposerCallbacks {
-                on_send: Rc::new(|txt, _, _| {
-                    if let Ok(mut guard) = SENT_TEXTS.lock() {
-                        guard.push(txt);
-                    }
+                // Observe the editor at the callback. The paired shell test
+                // proof744_ime_command_preserves_text checks the private payload.
+                on_send: Rc::new(move |_| {
+                    SENT_TEXTS.lock().unwrap().push(draft.get_untracked());
+                    true
                 }),
                 on_stop: Rc::new(|| {}),
                 on_locate_quote: Rc::new(|_| {}),
@@ -1085,7 +1086,7 @@ fn composer_cjk_ime_composition_guard_blocks_enter_during_preedit_in_headless() 
         "Enter during or immediately ending CJK IME composition MUST NEVER submit"
     );
 
-    // Wait past the 60ms NSTextInputClient post-composition guard, then commit text & press Enter.
+    // Wait past the NSTextInputClient post-composition guard, then commit text & press Enter.
     std::thread::sleep(Duration::from_millis(80));
     app.type_text(sel, "你好，验证 IME 护栏")
         .expect("type committed CJK text");

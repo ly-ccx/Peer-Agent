@@ -100,6 +100,62 @@ fn rejected<T>(reply: Result<T, LocalCoreError>) -> bool {
     matches!(reply, Err(LocalCoreError::Protocol { message }) if message == "UPGRADE_REQUIRED")
 }
 
+fn worker_source(bridge: &RuntimeBridge, standalone: bool) -> crate::state::matter_input::Target {
+    let target = crate::state::matter_input::Target {
+        workspace: "ws".into(),
+        session: if standalone { "direct" } else { "task-session" }.into(),
+        epoch: 0,
+        task: (!standalone).then(|| ("matter".into(), "run".into())),
+    };
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+        let mut bot = crate::rpc::BotListItem {
+            workspace_id: "ws".into(),
+            ..Default::default()
+        };
+        bot.profile.registration_id = Some("registration".into());
+        if standalone {
+            bot.active_workers
+                .push(peer_contract::common::ActiveWorkerRow {
+                    session_id: target.session.clone(),
+                    is_standalone: true,
+                    follow_up_epoch: target.epoch,
+                    ..Default::default()
+                });
+        } else {
+            s.matter_details.insert(
+                "matter".into(),
+                MatterDetailSnapshot {
+                    workspace_id: "ws".into(),
+                    matter_id: "matter".into(),
+                    status: "in_progress".into(),
+                    revision: 1,
+                    runs: vec![MatterRunItem {
+                        run_id: "run".into(),
+                        session_id: target.session.clone(),
+                        follow_up_epoch: target.epoch,
+                        state: "running".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+        }
+        s.bots.push(bot);
+        s.access_policies.insert(
+            "ws".into(),
+            crate::rpc::WorkspaceAccessLevel::AskBeforeLocal,
+        );
+        s.access_revisions.insert("ws".into(), 1);
+    });
+    assert!(crate::state::send_check::Origin::capture(&bridge.snapshot(), "ws").is_some());
+    assert!(target.session_matches(&serde_json::json!({
+        "workspaceId":"ws","sessionId":"task-session","followUpEpoch":0
+    })));
+    target
+}
+
 fn exercise(standalone: bool) {
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let home = tempfile::tempdir().unwrap().keep();
@@ -108,6 +164,7 @@ fn exercise(standalone: bool) {
         .worker_threads(2).enable_all().build().unwrap();
     let bridge = RuntimeBridge::new_isolated();
     let (key, editor, send) = parts(standalone);
+    let source = worker_source(&bridge, standalone);
     // Only the desktop read model is seeded. No corresponding Core record.
     let files = pieces();
     let row = QueuedMessageItem {
@@ -163,6 +220,8 @@ fn exercise(standalone: bool) {
         (engine, server, observer, rpc)
     });
     assert!(bridge.has_rpc_client() && bridge.current_reader(&rpc));
+    bridge.update_snapshot(|s| s.edits.source = crate::state_wave4::edits::Source::of(&rpc, s));
+    assert!(source.ready(&bridge.snapshot(), &bridge));
     let _events = rpc.subscribe_events();
     let req = WorkerSendRequest {
         workspace_id: key.workspace_id.clone(), target_kind: key.target_kind,
@@ -337,6 +396,9 @@ fn missing_worker_reader(standalone: bool) {
     let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let bridge = RuntimeBridge::new_isolated();
     let (target, editor, send) = parts(standalone);
+    let source = worker_source(&bridge, standalone);
+    assert!(!bridge.has_rpc_client());
+    assert!(!source.ready(&bridge.snapshot(), &bridge));
     let before = bridge.worker_queues.get(&target);
     let mut app = mount(&bridge, standalone);
     let text = "  keep the whole edit  ";

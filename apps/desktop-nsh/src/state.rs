@@ -1458,10 +1458,8 @@ impl RuntimeBridge {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_worker(&self) -> tokio::sync::mpsc::UnboundedReceiver<AppCommand> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        *self.worker_tx.lock().unwrap() = Some(tx);
-        rx
+    pub(crate) fn test_worker(&self) -> send_check::Inbox {
+        self.worker_inbox()
     }
 
     pub(crate) fn load_persisted_dismissals(&self, data_home: &std::path::Path) {

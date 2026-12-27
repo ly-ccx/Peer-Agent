@@ -5153,6 +5153,12 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
             ..Default::default()
         },
     );
+    snap.bots[0].profile.registration_id = Some("fixture-registration".into());
+    snap.access_revisions.insert(ws.clone(), 1);
+    snap.access_policies
+        .insert(ws.clone(), crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
+    let _inbox = bridge.test_worker();
+    assert!(snap.capture_input_source(&ws).is_some());
     bridge.update_snapshot(|s| *s = snap.clone());
 
     static TEST_BRIDGE_R45G: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
@@ -5724,6 +5730,12 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
             ..Default::default()
         },
     );
+    snap.bots[0].profile.registration_id = Some("fixture-registration".into());
+    snap.access_revisions.insert(ws.clone(), 1);
+    snap.access_policies
+        .insert(ws.clone(), crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
+    let _inbox = bridge.test_worker();
+    assert!(snap.capture_input_source(&ws).is_some());
     bridge.update_snapshot(|s| *s = snap.clone());
 
     static TEST_BRIDGE_R45H_Q: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =

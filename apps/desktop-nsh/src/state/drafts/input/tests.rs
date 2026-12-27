@@ -146,6 +146,7 @@ fn bind744_shell_enter_button_two_late_preflights_keep_c() {
                 .any(|m| m.id == id)
         );
         let book = b.drafts.lock().unwrap();
+        assert!(book.submissions[id].handoff.as_ref().unwrap().phase == Phase::Consuming);
         assert_eq!(book.submissions[id].draft, body(text));
         assert!(book.submissions[id].refused);
         assert_eq!(book.read(&key).as_ref(), Some(&current));
@@ -174,7 +175,12 @@ fn bind744_shell_missing_then_closed_sender_keep_same_edit() {
         if closed {
             drop(b.test_worker());
         }
+        b.update_snapshot(|s| s.command_error = None);
         app.press(SEND).unwrap();
+        assert_eq!(
+            b.snapshot().command_error.as_deref(),
+            Some(send_check::unsupported(true))
+        );
         assert_eq!(app.screen().input_text(EDIT).unwrap(), Some(" original "));
         assert!(b.snapshot().send_checks.is_empty());
         let book = b.drafts.lock().unwrap();
@@ -211,12 +217,21 @@ fn bind744_shell_focus_only_then_remount_cannot_clear() {
         binding.revision
     );
     drop(app);
-    let next = shell(&b);
+    let mut next = shell(&b);
     let mut book = b.drafts.lock().unwrap();
     assert!(!book.owns(&binding.editor));
     assert_eq!(book.receipt(source, id, false), Some(false));
     assert!(!book.clear(&binding.editor, &body("unchanged"), source));
     assert_eq!(next.screen().input_text(EDIT).unwrap(), Some("unchanged"));
+    let active = book.active.clone().unwrap();
+    assert_eq!(active.key, binding.editor.key);
+    assert_eq!(book.revisions[&active.key], binding.revision);
+    assert!(!book.clear(&active, &body("unchanged"), source));
+    assert!(book.blocked(&active.key, &body("unchanged")));
+    drop(book);
+    next.wait_for(SEND).unwrap();
+    next.press(SEND).unwrap();
+    assert!(drain(&mut rx).is_empty());
 }
 
 fn mounted(b: &RuntimeBridge) -> Editor {
@@ -285,6 +300,10 @@ fn bind744_edit_back_ime_and_stale_point_are_not_current() {
             Some(false)
         );
         assert!(!b.submit_editor(stale, "stale".into(), body("same")));
+        let mut book = b.drafts.lock().unwrap();
+        assert!(!book.clear(&e, &body("same"), src));
+        assert!(book.blocked(&e.key, &body("same")));
+        drop(book);
         assert_eq!(b.drafts.lock().unwrap().read(&e.key), Some(body("same")));
     }
 }
@@ -462,6 +481,7 @@ fn bind744_first_rejected_before_second_and_then_full() {
         assert!(!send_check::claim(&b, &command));
         let book = b.drafts.lock().unwrap();
         assert!(book.submissions[id].refused);
+        assert!(book.submissions[id].handoff.as_ref().unwrap().phase == Phase::Consuming);
         assert_eq!(book.submissions[id].draft, body(original));
         assert_eq!(book.read(&e.key), Some(body(later)));
     }
@@ -546,4 +566,233 @@ fn bind744_stale_layout_must_not_resolve_a_provisional_editor() {
         Some(body("first"))
     );
     assert_ne!(b.layout_key(&bot, None), Some(provisional));
+}
+
+#[test]
+fn proof744_receipt_before_remount_does_not_rearm_unchanged_row() {
+    let b = bridge();
+    let e = mounted(&b);
+    let cmd = send(&b, &e, "a", " same ");
+    assert!(send_check::claim(&b, &cmd));
+    let (id, src, _) = parts(&cmd);
+    let mut book = b.drafts.lock().unwrap();
+    assert_eq!(book.receipt(src, id, false), Some(true));
+    assert!(book.blocked(&e.key, &body(" same ")));
+    book.unmount(&e);
+    let next = book.mount(&e.key);
+    assert!(book.owns(&next));
+    assert!(!book.clear(&e, &body(" same "), src));
+    assert_eq!(book.read(&next.key), Some(body(" same ")));
+    assert!(book.blocked(&next.key, &body(" same ")));
+    assert!(!book.clear(&next, &body(" same "), src));
+    drop(book);
+    let mut rx = b.test_worker();
+    assert!(!b.submit_editor(point(&b, &next), "repeat".into(), body(" same ")));
+    b.send_worker_command(cmd.clone());
+    assert!(drain(&mut rx).is_empty());
+}
+
+#[test]
+fn proof744_unrelated_text_cannot_replace_binary_slot() {
+    let b = bridge();
+    let e = mounted(&b);
+    let raw = ComposerAttachmentPayload {
+        id: "one".into(),
+        name: "one.bin".into(),
+        kind: AttachmentKind::File,
+        mime_type: "application/octet-stream".into(),
+        size_bytes: peer_contract::AttachmentByteSize(Some(1)),
+        local_path: Some("/fixture/one.bin".into()),
+        ..Default::default()
+    };
+    let stage = b
+        .append_files(point(&b, &e), &[], std::slice::from_ref(&raw))
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let mut other = file("one", "z");
+    other.draft_blob_digest = Some("a".repeat(64));
+    let mut book = b.drafts.lock().unwrap();
+    assert!(book.pending(&stage));
+    assert!(!book.staged(&stage, std::slice::from_ref(&raw), &other));
+    assert_eq!(book.read(&e.key).unwrap().files, vec![raw]);
+}
+
+#[test]
+fn proof744_closed_after_enqueue_needs_reconciliation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let b = bridge();
+    let mut app = shell(&b);
+    let rx = b.test_worker();
+    assert!(rx.is_empty());
+    app.type_text(EDIT, "A").unwrap();
+    app.wait_for(SEND).unwrap();
+    app.press(SEND).unwrap();
+    // Prediction cancellation shares this lane. Count submissions and
+    // checks, leaving the actual command in the inbox until Drop.
+    assert!(!rx.is_empty());
+    assert!(b.snapshot().send_checks.is_empty());
+    let id = {
+        let book = b.drafts.lock().unwrap();
+        assert_eq!(book.submissions.len(), 1);
+        let (id, item) = book.submissions.iter().next().unwrap();
+        assert!(item.handoff.as_ref().unwrap().phase == Phase::Submitted);
+        assert!(!item.refused);
+        id.clone()
+    };
+    drop(rx);
+    let mut next = b.test_worker();
+    app.press(SEND).unwrap();
+    assert!(drain(&mut next).is_empty());
+    assert_eq!(app.screen().input_text(EDIT).unwrap(), Some("A"));
+    let s = b.snapshot();
+    assert!(s.send_checks.contains_key(&id));
+    assert_eq!(s.send_checks.len(), 1);
+    assert_eq!(
+        send_check::label(&s, "w", &id, false),
+        Some(send_check::unknown(false))
+    );
+    assert!(b.drafts.lock().unwrap().awaiting_bot("w", &id));
+}
+
+#[test]
+fn proof744_unclaimed_command_keeps_original_scope_after_switch() {
+    let b = bridge();
+    let e = mounted(&b);
+    let rx = b.test_worker();
+    edit(&b, &e, body("before"));
+    let original = b.snapshot();
+    let query = send_check::identity(&original, "w", "one").unwrap();
+    assert!(b.submit_editor(point(&b, &e), "one".into(), body("before")));
+    assert_eq!(rx.len(), 1);
+    b.update_snapshot(|s| s.bots[0].logical_conversation_id = "sibling".into());
+    drop(rx);
+    let now = b.snapshot();
+    assert_ne!(send_check::identity(&now, "w", "one"), Some(query.clone()));
+    assert!(now.send_checks["one"].tracks(&query));
+    assert!(b.drafts.lock().unwrap().awaiting_bot("w", "one"));
+}
+
+#[test]
+fn proof744_ime_command_preserves_text() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let b = bridge();
+    let mut app = shell(&b);
+    let mut rx = b.test_worker();
+    app.compose(EDIT, "nihao").unwrap();
+    app.submit(EDIT).unwrap();
+    assert!(drain(&mut rx).is_empty());
+    assert!(b.drafts.lock().unwrap().submissions.is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let text = "你好，验证 IME 护栏";
+    app.type_text(EDIT, text).unwrap();
+    app.submit(EDIT).unwrap();
+    let command = one(&mut rx);
+    assert_eq!(parts(&command).2, text);
+    assert!(send_check::claim(&b, &command));
+    assert!(!send_check::claim(&b, &command));
+    assert!(drain(&mut rx).is_empty());
+}
+
+#[test]
+fn proof744_edited_after_receipt_can_start_new_intent() {
+    let b = bridge();
+    let e = mounted(&b);
+    let command = send(&b, &e, "one", " raw ");
+    assert!(send_check::claim(&b, &command));
+    let (id, source, _) = parts(&command);
+    let mut book = b.drafts.lock().unwrap();
+    assert_eq!(book.receipt(source, id, false), Some(true));
+    book.composition(&e, true);
+    assert!(!book.clear(&e, &body(" raw "), source));
+    book.composition(&e, false);
+    assert!(book.blocked(&e.key, &body(" raw ")));
+    drop(book);
+    let mut rx = b.test_worker();
+    edit(&b, &e, body(" "));
+    assert!(!b.submit_editor(point(&b, &e), "space".into(), body(" ")));
+    assert!(!b.unchanged(&point(&b, &e), true));
+    edit(&b, &e, body(" raw "));
+    assert!(!b.drafts.lock().unwrap().clear(&e, &body(" raw "), source));
+    assert!(b.submit_editor(point(&b, &e), "two".into(), body(" raw ")));
+    let next = one(&mut rx);
+    assert_eq!(parts(&next).0, "two");
+    assert_ne!(parts(&next).1.binding, source.binding);
+    assert!(send_check::claim(&b, &next));
+}
+
+#[test]
+fn proof744_partial_positive_retains_each_original() {
+    for kind in ["unread", "quote", "inline"] {
+        let b = bridge();
+        let e = mounted(&b);
+        let mut d = body(" raw ");
+        if kind == "inline" {
+            d.files.push(file("x", "A"));
+        }
+        edit(&b, &e, d.clone());
+        if kind == "quote" {
+            let q = QuoteReference {
+                message_id: "q".into(),
+                excerpt: " text ".into(),
+                ..Default::default()
+            };
+            assert!(b.select_quote(point(&b, &e), &q));
+            assert!(b.selected_quote(&point(&b, &e), &q));
+            d.quote = Some(q);
+        }
+        let mut rx = b.test_worker();
+        assert!(b.submit_editor(point(&b, &e), "one".into(), d.clone()));
+        let cmd = one(&mut rx);
+        assert!(send_check::claim(&b, &cmd));
+        let (id, source, _) = parts(&cmd);
+        let mut book = b.drafts.lock().unwrap();
+        assert_eq!(book.receipt(source, id, kind == "unread"), Some(false));
+        assert!(book.submissions[id].handoff.as_ref().unwrap().phase == Phase::Retained);
+        assert!(!book.clear(&e, &d, source));
+        assert_eq!(book.receipt(source, id, false), None);
+        assert!(book.blocked(&e.key, &d));
+        assert_eq!(book.read(&e.key), Some(d));
+    }
+}
+
+#[test]
+fn proof744_revoked_shell_masks_then_rebinds_without_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let b = bridge();
+    let mut app = shell(&b);
+    let mut rx = b.test_worker();
+    app.type_text(EDIT, "sensitive").unwrap();
+    app.wait_for(SEND).unwrap();
+    let editor = b.drafts.lock().unwrap().active.clone().unwrap();
+    let stale = point(&b, &editor);
+    let generation = b.snapshot().generation;
+    b.update_snapshot(|s| {
+        s.access_revisions.remove("w");
+    });
+    app.wait_for_gone(SEND, std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        app.screen()
+            .layout(EDIT)
+            .unwrap()
+            .is_none_or(|field| field.hidden)
+    );
+    assert_eq!(
+        b.drafts.lock().unwrap().read(&editor.key),
+        Some(body("sensitive"))
+    );
+    b.update_snapshot(|s| {
+        s.access_revisions.insert("w".into(), 1);
+    });
+    app.wait_for(SEND).unwrap();
+    assert_eq!(b.snapshot().generation, generation);
+    assert_eq!(app.screen().input_text(EDIT).unwrap(), Some("sensitive"));
+    assert!(!b.submit_editor(stale, "old".into(), body("sensitive")));
+    assert!(drain(&mut rx).is_empty());
+    app.press(SEND).unwrap();
+    let cmd = one(&mut rx);
+    assert_eq!(parts(&cmd).2, "sensitive");
+    assert!(send_check::claim(&b, &cmd));
 }

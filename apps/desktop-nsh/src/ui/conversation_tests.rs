@@ -43,6 +43,30 @@ fn mount_motion(
     b: Arc<RuntimeBridge>,
     reduced: bool,
 ) -> (Headless, Arc<RuntimeBridge>, String) {
+    mount_source(raw, height, b, reduced, None)
+}
+
+fn mount_registered(
+    logical: &str,
+    raw: serde_json::Value,
+    height: f32,
+) -> (Headless, Arc<RuntimeBridge>, String) {
+    mount_source(
+        raw,
+        height,
+        RuntimeBridge::new_isolated(),
+        true,
+        Some(logical),
+    )
+}
+
+fn mount_source(
+    raw: serde_json::Value,
+    height: f32,
+    b: Arc<RuntimeBridge>,
+    reduced: bool,
+    logical: Option<&str>,
+) -> (Headless, Arc<RuntimeBridge>, String) {
     *BRIDGE.lock().unwrap() = Some(b.clone());
     b.set_embedded_capture(true);
     b.update_snapshot(|s| {
@@ -50,9 +74,20 @@ fn mount_motion(
         s.ready = true;
         s.connected = true;
         let id = default_bot(&s.bots).unwrap().workspace_id.clone();
+        if logical.is_some() {
+            let bot = s
+                .bots
+                .iter_mut()
+                .find(|bot| bot.workspace_id == id)
+                .unwrap();
+            bot.profile.registration_id = Some("fixture-registration".into());
+            assert!(s.access_policies.contains_key(&id));
+            s.access_revisions.insert(id.clone(), 1);
+        }
         s.conversations.insert(
             id,
             ConversationThreadState {
+                logical_conversation_id: logical.unwrap_or_default().into(),
                 read: crate::state::reads::Window::ready(),
                 messages: decode_read_conversation(
                     serde_json::from_value(raw.clone()).unwrap_or_else(|_| {
@@ -95,7 +130,8 @@ fn mount_motion(
 fn reply_copy_quote_code_and_details() {
     let body = "示例代码\n\n```rust\nfn answer() {}\n```";
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut app, b, ws) = mount(
+    let (mut app, b, ws) = mount_registered(
+        "conversation",
         json!({"messages":[{"id":"r","kind":"agent_reply","content":body,"createdAt":"2026-12-21T07:16:22Z","meta":{"modelId":"gpt-6.3-astra","runtimeKind":"codex","effort":"high","usage":{"inputTokens":1234,"outputTokens":36}}}]}),
         860.,
     );
@@ -146,6 +182,7 @@ fn reply_copy_quote_code_and_details() {
             ..
         } = cmd
         {
+            assert!(!sent, "quote submitted more than once");
             let quote = quote.unwrap();
             assert_eq!(workspace_id, ws);
             assert_eq!(text, "x");
@@ -159,7 +196,8 @@ fn reply_copy_quote_code_and_details() {
 #[test]
 fn user_copy_and_quote() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut app, _, _) = mount(
+    let (mut app, _, _) = mount_registered(
+        "conversation",
         json!({"messages":[{"id":"u","role":"user","content":"原始消息"}]}),
         860.,
     );
@@ -1486,7 +1524,8 @@ fn bot_name_debounces_and_flushes_on_tab_change() {
 }
 
 fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
-    let (mut app, bridge, ws) = mount(
+    let (mut app, bridge, ws) = mount_registered(
+        "conversation",
         json!({"messages":[{"id":"first","role":"user","content":"第一条"}]}),
         860.,
     );
@@ -1500,7 +1539,7 @@ fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
                 "status": "active",
                 "activity": {
                     "turnId": "running",
-                    "conversationId": "",
+                    "conversationId": "conversation",
                     "revision": 1,
                     "phase": "responding",
                     "replyText": "",
@@ -1534,6 +1573,8 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
     let (mut app, b, ws) = busy_composer();
     let mut worker = b.test_worker();
     let mut ids = Vec::new();
+    let mut submitted = std::collections::HashSet::new();
+    assert!(b.snapshot().capture_input_source(&ws).is_some());
     for (i, body) in ["第二条", "第三条"].into_iter().enumerate() {
         paste_image(&mut app);
         app.type_text("id:message-editor", body).unwrap();
@@ -1550,6 +1591,30 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
         } else {
             app.press("id:composer-send").unwrap();
         }
+        while let Ok(cmd) = worker.try_recv() {
+            match cmd {
+                AppCommand::SendBotMessage {
+                    source,
+                    input_id,
+                    workspace_id,
+                    text,
+                    attachments,
+                    ..
+                } => {
+                    assert!(source.is_some());
+                    assert!(!input_id.is_empty() && submitted.insert(input_id));
+                    assert_eq!(workspace_id, ws);
+                    assert_eq!(text, body);
+                    assert_eq!(attachments.len(), 1);
+                    assert_eq!(attachments[0].name, "clip.png");
+                }
+                AppCommand::StopBotResponse { .. } => panic!("sending stopped the active reply"),
+                _ => {}
+            }
+        }
+        assert_eq!(submitted.len(), i + 1);
+        // Keep the original tray and clearing assertions. A command observer
+        // alone cannot supply a Core receipt or a projected queue.
         app.wait_for_gone("id:composer-send", Duration::from_secs(1))
             .unwrap();
         app.wait_for("排队消息").unwrap();
@@ -1561,13 +1626,7 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
                 panic!("sending stopped the active reply");
             }
         }
-        let conv_id = b
-            .snapshot()
-            .bots
-            .iter()
-            .find(|bot| bot.workspace_id == ws)
-            .map(crate::rpc::BotListItem::effective_conversation_id)
-            .unwrap_or_default();
+        let conv_id = b.snapshot().main_runtime_conversation_id(&ws).unwrap();
         let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv_id);
         let qstate = b.worker_queues.get(&qkey);
         assert_eq!(qstate.items.len(), i + 1);
@@ -2143,7 +2202,7 @@ fn r20_restores_failure_without_sending_or_overwriting() {
     let raw = std::env::var_os("PEER_TEST_FROZEN_FAILURE").map_or(raw, |path| {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     });
-    let (mut app, b, ws) = mount(raw, 860.);
+    let (mut app, b, ws) = mount_registered("", raw, 860.);
     b.update_snapshot(|s|{
         s.conversations.get_mut(&ws).unwrap().logical_conversation_id="conversation".into();
         let p=s.projections.entry(ws.clone()).or_default();
@@ -3065,7 +3124,8 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
     use crate::state::{AppCommand, merge_conversation_page, optimistic_input};
 
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut app, b, ws) = mount(
+    let (mut app, b, ws) = mount_registered(
+        "conversation",
         json!({"messages":[{"id":"u0","role":"user","content":"正常历史消息"}]}),
         900.,
     );
