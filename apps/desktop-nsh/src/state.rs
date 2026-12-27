@@ -1790,7 +1790,10 @@ impl RuntimeBridge {
                             attachments,
                         );
                     } else {
-                        if let Ok(mut book) = self.drafts.lock() {
+                        if !s.send_checks.contains_key(input_id)
+                            && let Ok(mut book) = self.drafts.lock()
+                            && book.awaiting_bot(workspace_id, input_id)
+                        {
                             book.settle(input_id, false);
                         }
                         s.command_error = Some(
@@ -2239,7 +2242,7 @@ impl RuntimeBridge {
                                                 Ok(r) if r.ok => r.input_id.as_deref() != Some(input_id.as_str())
                                                     || r.code.is_some() || !bridge_c.current_reader(&rpc_c)
                                                     || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id),
-                                                Ok(r) => r.input_id.as_ref().is_some_and(|id| id != &input_id)
+                                                Ok(r) => r.input_id.as_deref() != Some(input_id.as_str())
                                                     || !bridge_c.current_reader(&rpc_c)
                                                     || !send_check::same_source(&snap_now, &bridge_c.snapshot(), &workspace_id)
                                                     || !matches!(r.code.as_deref(), Some(

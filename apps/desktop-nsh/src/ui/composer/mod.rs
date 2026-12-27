@@ -307,6 +307,14 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 return;
             }
             let q = quote.get_untracked();
+            if crate::state::drafts::needs_staging(&atts) {
+                attachment_notice.set(Some(if strings.locale.is_zh() {
+                    "附件尚未就绪。请稍候或重新选择文件。"
+                } else {
+                    "An attachment isn’t ready. Wait or select the file again."
+                }));
+                return;
+            }
             if !crate::state::drafts::unique_files(&atts) {
                 attachment_notice.set(Some(if strings.locale.is_zh() {
                     "部分附件无法区分，请核对后再发送。"

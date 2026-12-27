@@ -2995,7 +2995,8 @@ fn center_paper_card(
                           quote: Option<QuoteReference>,
                           attachments: Vec<ComposerAttachmentPayload>| {
                         let input_id = next_op_id("inp");
-                        if !crate::state::drafts::unique_files(&attachments)
+                        if crate::state::drafts::needs_staging(&attachments)
+                            || !crate::state::drafts::unique_files(&attachments)
                             || !b_send.drafts.lock().is_ok_and(|mut book| book.begin(
                                 draft_key.clone(),
                                 &input_id,

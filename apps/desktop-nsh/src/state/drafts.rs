@@ -169,7 +169,22 @@ impl Book {
 }
 pub(crate) fn unique_files(files: &[ComposerAttachmentPayload]) -> bool {
     let mut seen = std::collections::HashSet::new();
-    files.iter().all(|file| !file.id.trim().is_empty() && seen.insert(file.id.as_str()))
+    files.iter().all(|file| {
+        !file.id.is_empty() && file.id.trim() == file.id && seen.insert(file.id.as_str())
+    })
+}
+
+// An unresolved selection is still editable, but its path alone cannot
+// stand in for the same file after a failed or outstanding ingest.
+pub(crate) fn needs_staging(files: &[ComposerAttachmentPayload]) -> bool {
+    files.iter().any(|file| {
+        file.kind != crate::rpc::AttachmentKind::Folder
+            && file.local_path.is_some()
+            && file.text.is_none()
+            && file.data_url.is_none()
+            && file.draft_blob_digest.is_none()
+            && file.blob_digest.is_none()
+    })
 }
 
 impl RuntimeBridge {

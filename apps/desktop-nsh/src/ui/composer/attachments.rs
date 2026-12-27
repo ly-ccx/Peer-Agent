@@ -812,7 +812,7 @@ fn staging_slot<'a>(
 ) -> Option<&'a mut ComposerAttachmentPayload> {
     let mut matching = files.iter_mut().filter(|f| f.id == original.id);
     let slot = matching.next()?;
-    (matching.next().is_none() && slot == original).then_some(slot)
+    (matching.next().is_none() && *slot == *original).then_some(slot)
 }
 
 #[cfg(test)]
