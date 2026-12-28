@@ -680,3 +680,138 @@ fn original_worker_plan_binds_one_catalog_start_before_transport() {
             .is_err()
     );
 }
+
+#[test]
+fn standalone_followup_holds_original_plan_and_index_but_not_a_receiver() {
+    use peer_contract::worker_delivery::{WorkerDeliveryTargetKind, WorkerSendRequest};
+    use peer_store::matter::{
+        v10::actor::send_record::read_current_queue,
+        v11::{DeliverySenderKind, DeliveryTargetKind},
+    };
+    let home = tempdir().unwrap();
+    let root = home.path().join("isolated");
+    let catalog =
+        peer_runtime::manifest::RuntimeInstanceStore::create_isolated_worker_root(&root).unwrap();
+    let f = Fixture::at_root(home, &root);
+    let supervisor = f.host.supervisor();
+    let mut request = f.request("none", None, None);
+    request.read_only = true;
+    request.kind = "research".into();
+    request.required_capabilities = vec!["local.file.read".into()];
+    let session = supervisor.spawn_session(request, true).unwrap();
+    let plan = supervisor.read_plan(&session.plan_id).unwrap();
+    let target = &session.session_id;
+    let observe = || supervisor.standalone_followup(&f.scope, target, 0);
+    let original = observe().unwrap();
+    assert!(supervisor.standalone_followup("other", target, 0).is_none());
+    assert!(
+        supervisor
+            .standalone_followup(&f.scope, target, 1)
+            .is_none()
+    );
+    let episode = supervisor
+        .register_episode(&plan, &CancellationToken::new())
+        .unwrap();
+    assert!(original.matches_episode(&episode.0.key));
+    let start = supervisor
+        .begin_worker_start(&plan, &episode.0.key, &f.scope)
+        .unwrap()
+        .unwrap();
+    let queue = || {
+        read_current_queue(
+            &root,
+            f.scope.clone(),
+            DeliveryTargetKind::StandaloneWorker,
+            target.clone(),
+        )
+        .unwrap()
+    };
+    let db = rusqlite::Connection::open_with_flags(
+        root.join(peer_store::matter::MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let tickets = || {
+        db.query_row("SELECT count(*) FROM control_operations", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let before = (queue(), tickets());
+    let send = || {
+        supervisor
+            .deliver_worker_message(
+                &WorkerSendRequest {
+                    workspace_id: f.scope.clone(),
+                    target_id: target.clone(),
+                    target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
+                    operation_id: "original".into(),
+                    text: "  follow up  ".into(),
+                    expected_epoch: Some(0),
+                    ..Default::default()
+                },
+                DeliverySenderKind::User,
+                "owner:desktop",
+                false,
+            )
+            .unwrap_err()
+            .code
+    };
+    let index = supervisor.index_file();
+    {
+        let _plan = supervisor.try_hold_standalone(&original).unwrap();
+        let _launch = episode.0.try_hold_start(&root, &f.scope).unwrap();
+        assert!(supervisor.transitions.try_lock().is_err());
+        assert!(DirectoryLock::acquire(&index, Duration::ZERO, None).is_err());
+        assert!(supervisor.try_hold_standalone(&original).is_none());
+    }
+    assert_eq!(send(), "worker_delivery_unconfirmed");
+    let goals = peer_store::GoalStore::new(&root);
+    let row = goals
+        .index_entries()
+        .unwrap()
+        .into_iter()
+        .find(|r| r["planId"] == session.plan_id)
+        .unwrap();
+    {
+        let lock = DirectoryLock::acquire(&index, Duration::ZERO, None).unwrap();
+        assert!(supervisor.try_hold_standalone(&original).is_none());
+        assert!(supervisor.transitions.try_lock().is_ok());
+        let mut other = row.clone();
+        other["title"] = json!("changed index");
+        goals.publish_index_entry(&other, &lock).unwrap();
+    }
+    assert!(supervisor.try_hold_standalone(&original).is_none());
+    assert!(observe().is_none());
+    assert_eq!(send(), "worker_delivery_unconfirmed");
+    {
+        let lock = DirectoryLock::acquire(&index, Duration::ZERO, None).unwrap();
+        goals.publish_index_entry(&row, &lock).unwrap();
+    }
+    assert!(supervisor.try_hold_standalone(&original).is_none());
+    let restored = observe().unwrap();
+    assert!(supervisor.try_hold_standalone(&restored).is_some());
+    let mut changed = plan.clone();
+    changed["goal"] = json!("changed body");
+    supervisor.save_plan_json(&changed).unwrap();
+    assert!(supervisor.try_hold_standalone(&restored).is_none());
+    let current = observe().unwrap();
+    assert!(supervisor.try_hold_standalone(&current).is_some());
+    assert_eq!(send(), "worker_delivery_unconfirmed");
+    let instance = plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["instanceId"]
+        .as_str()
+        .unwrap();
+    catalog
+        .begin_login(instance, catalog.list().unwrap().revision)
+        .unwrap();
+    {
+        let _plan = supervisor.try_hold_standalone(&current).unwrap();
+        assert!(episode.0.try_hold_start(&root, &f.scope).is_none());
+    }
+    assert_eq!(send(), "worker_delivery_unconfirmed");
+    drop(start);
+    assert!(supervisor.followup_episode(target, 0).is_none());
+    drop(episode);
+    assert_eq!(send(), "worker_delivery_unconfirmed");
+    assert_eq!((queue(), tickets()), before);
+}

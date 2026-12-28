@@ -456,6 +456,28 @@ impl SessionSupervisor {
         let Err(blocked) = self.reject_unbound_worker_write(kind) else {
             return Ok(());
         };
+        if kind == WorkerDeliveryTargetKind::StandaloneWorker
+            && followup
+            && matter.is_none()
+            && blocked.code == "worker_delivery_unconfirmed"
+            && let Some(epoch) = epoch
+            && let Some(original) = self.standalone_followup(workspace, target, epoch)
+        {
+            let Some(_plan) = self.try_hold_standalone(&original) else {
+                return Err(ProjectError::code("session_state_changed"));
+            };
+            let Some(episode) = self.followup_episode(target, epoch) else {
+                return Err(blocked);
+            };
+            if !original.matches_episode(&episode.key) {
+                return Err(ProjectError::code("session_state_changed"));
+            }
+            let Some(_launch) = episode.try_hold_start(&self.data_home, workspace) else {
+                return Err(blocked);
+            };
+            // Neither the plan nor this launch proves an actual receiver.
+            return Err(blocked);
+        }
         if kind == WorkerDeliveryTargetKind::MatterRun
             && followup
             && blocked.code == "worker_delivery_unconfirmed"

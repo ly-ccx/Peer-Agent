@@ -1,6 +1,103 @@
 use super::*;
 
+fn index_entry(plan: &Value) -> Value {
+    json!({
+        "planId": plan["planId"],
+        "conversationId": plan["conversationId"],
+        "title": plan["title"],
+        "status": plan["status"],
+        "createdAt": plan["createdAt"],
+        "updatedAt": plan["updatedAt"],
+    })
+}
+
+// Disposable observation. Only the plan owner's held locks exclude changes.
+pub(super) struct StandaloneFollowup {
+    plan: Value,
+    body: peer_store::SourceRevision,
+    index: peer_store::SourceRevision,
+}
+
+impl StandaloneFollowup {
+    pub(super) fn matches_episode(
+        &self,
+        key: &peer_store::matter::worktree_fences::WorkerKey,
+    ) -> bool {
+        let origin = &self.plan["delegationOrigin"];
+        key.follow_up_epoch == 0
+            && key.run_id == key.session_id
+            && origin["sessionId"] == key.session_id
+            && origin["executionGeneration"] == key.generation
+            && origin["initialAttemptId"] == key.attempt_id
+    }
+}
+
 impl SessionSupervisor {
+    pub(super) fn standalone_followup(
+        &self,
+        workspace: &str,
+        session: &str,
+        epoch: u64,
+    ) -> Option<StandaloneFollowup> {
+        if epoch != 0 || session.is_empty() || workspace.is_empty() {
+            return None;
+        }
+        let goals = peer_store::GoalStore::new(&self.data_home);
+        let index = peer_store::SourceRevision::read(&self.index_file()).ok()?;
+        let rows = goals.index_entries().ok()?;
+        let mut selected = rows.iter().filter(|row| row["conversationId"] == session);
+        let row = selected.next()?;
+        let id = row["planId"].as_str()?;
+        if selected.next().is_some()
+            || id.starts_with("plan-matter-")
+            || rows.iter().filter(|r| r["planId"] == id).count() != 1
+        {
+            return None;
+        }
+        let plan = goals.read_plan_snapshot(id).ok()??;
+        let origin = &plan["delegationOrigin"];
+        if *row != index_entry(&plan)
+            || origin["workspaceId"] != workspace
+            || origin["sessionId"] != session
+            || !origin["matterId"].is_null()
+            || !plan["checkpointRun"].is_null()
+            || origin.get("followUpEpoch").is_some_and(|e| e != epoch)
+            || !origin["workerRuntimeSelection"]["origin"].is_object()
+            || !origin["supersededBy"].is_null()
+            || !origin["workerAdmissionClosed"].is_null()
+            || !origin["cancellation"].is_null()
+        {
+            return None;
+        }
+        let body = peer_store::SourceRevision::read(&self.plan_file(id)).ok()?;
+        Some(StandaloneFollowup { plan, body, index })
+    }
+
+    /// The transition precedes the shared Goal writer lock. No Actor call,
+    /// callbacks or writer waits here. A missing owner releases both on return.
+    pub(super) fn try_hold_standalone(
+        &self,
+        original: &StandaloneFollowup,
+    ) -> Option<impl Sized + '_> {
+        let transition = self.transitions.try_lock().ok()?;
+        let path = self.index_file();
+        let index = DirectoryLock::acquire(&path, Duration::ZERO, None).ok()?;
+        let id = original.plan["planId"].as_str()?;
+        if original.index.is_missing()
+            || original.body.is_missing()
+            || peer_store::SourceRevision::read(&path).ok()? != original.index
+            || peer_store::SourceRevision::read(&self.plan_file(id)).ok()? != original.body
+            || peer_store::GoalStore::new(&self.data_home)
+                .read_plan_snapshot(id)
+                .ok()??
+                != original.plan
+        {
+            return None;
+        }
+        index.check_owned().ok()?;
+        Some((index, transition))
+    }
+
     pub fn scheduler(&self) -> &ExecutionScheduler {
         &self.scheduler
     }
@@ -107,14 +204,7 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         atomic_write(&self.plan_file(plan_id), format!("{body}\n").as_bytes())?;
 
-        let index_row = json!({
-            "planId": plan_id,
-            "conversationId": plan["conversationId"],
-            "title": plan["title"],
-            "status": plan["status"],
-            "createdAt": plan["createdAt"],
-            "updatedAt": plan["updatedAt"],
-        });
+        let index_row = index_entry(plan);
         peer_store::GoalStore::new(&self.data_home).publish_index_entry(&index_row, &_lock)?;
         if let Ok(mut cache) = self.plan_cache.lock() {
             cache.index_stamp = None;
