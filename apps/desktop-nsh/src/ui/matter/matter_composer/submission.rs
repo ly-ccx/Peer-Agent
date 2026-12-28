@@ -4,6 +4,7 @@ use super::*;
 /// synchronous press and the reply. No signal mirror to write back on remount.
 #[derive(Clone)]
 pub(super) struct WorkerEditor {
+    mount_owner: Owner,
     drafts: Signal<BTreeMap<String, Draft>>,
     key: String,
     pub(super) instance: u64,
@@ -29,6 +30,7 @@ impl WorkerEditor {
             }
         });
         Self {
+            mount_owner: Owner::current(),
             drafts,
             key,
             instance,
@@ -113,7 +115,7 @@ impl WorkerEditor {
         let owner = self.clone();
         let b = bridge.clone();
         let target = target.clone();
-        let _job = spawn(async move {
+        let submit = async move {
             let reply = b.worker_direct_submit(original.clone()).await;
             if ime.try_get().is_none_or(|g| g.is_composing()) || owner.drafts.try_get().is_none() {
                 return;
@@ -132,6 +134,9 @@ impl WorkerEditor {
                     zh,
                 );
             });
-        });
+        };
+        // Reserving the draft rebuilds the task button. Both submit gestures
+        // belong to this editor and must still be cancelled when it unmounts.
+        let _job = self.mount_owner.run(|| spawn(submit));
     }
 }
