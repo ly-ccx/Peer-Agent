@@ -241,7 +241,12 @@ async fn standalone_question_keeps_its_own_ordered_first_answer() {
     run_original(false, Stop::SoloQuestion).await;
 }
 
-pub(super) fn question(s: &SessionSupervisor, plan: &Value, db: &rusqlite::Connection) {
+pub(super) fn question(
+    s: &SessionSupervisor,
+    plan: &Value,
+    db: &rusqlite::Connection,
+    rotate: bool,
+) {
     use peer_contract::delivery_receipt::FollowupDecision;
     use peer_store::matter::v10::StandaloneQuestion;
     use sha2::{Digest, Sha256};
@@ -321,6 +326,9 @@ pub(super) fn question(s: &SessionSupervisor, plan: &Value, db: &rusqlite::Conne
     assert_eq!(s.submit_standalone_followup(&q).unwrap(), answer);
     q.attachments.reverse();
     assert!(s.submit_standalone_followup(&q).is_err());
+    if !rotate {
+        return;
+    }
     let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(&s.data_home);
     let id = o["workerRuntimeSelection"]["binding"]["instanceId"]
         .as_str()
@@ -360,4 +368,94 @@ async fn incomplete_promotion_and_changed_running_plan_lose_the_launch() {
         assert_eq!(run(&f, &item.session_id, &item.plan_id).await, (0, true));
         assert_eq!(counts(&f, &c), CLAIM);
     }
+}
+
+#[tokio::test]
+async fn completed_opening_cannot_settle_a_pending_question() {
+    run_original(false, Stop::SoloFinish).await;
+}
+
+#[tokio::test]
+async fn completed_opening_without_question_settles() {
+    run_original(false, Stop::SoloEmpty).await;
+}
+
+pub(super) fn held(output: &Observe<'_>, requests: &[Value]) {
+    let s = output.supervisor;
+    let plan = s.read_plan(&output.plan).unwrap();
+    let o = &plan["delegationOrigin"];
+    let ws = o["workspaceId"].as_str().unwrap();
+    let sid = o["sessionId"].as_str().unwrap();
+    let cid = o["workerConversationId"].as_str().unwrap();
+    let (users, _) = s
+        .conversations
+        .fold_committed(cid, Vec::new, |out, row, _| {
+            if row["role"] == "user" {
+                out.push(row.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+    let answer = s.read_standalone_followup(ws, sid, "solo-B");
+    let last: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            r["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .unwrap()
+        })
+        .collect();
+    let db = rusqlite::Connection::open_with_flags(
+        s.data_home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let row=db.query_row("SELECT delivery_status,version,body_text,attachments_json,claim_owner,acked_turn_id FROM worker_deliveries WHERE scope=? AND target_kind='standalone_worker' AND target_id=? AND delivery_id='solo-B'",[ws,sid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?))).unwrap();
+    eprintln!(
+        "session={sid} cid={cid} phase={} starts={} users={} requests={} answer={answer:?} state={} version={} claim={:?} ack={:?}",
+        o["phase"],
+        output.seen,
+        users.len(),
+        requests.len(),
+        row.0,
+        row.1,
+        row.4,
+        row.5
+    );
+    assert_ne!(o["phase"], "completed");
+    assert!(o["terminalEvent"].is_null());
+    assert_eq!((output.seen, users.len(), last.len()), (1, 1, 1));
+    assert!(
+        last[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Verify the sample file exists.")
+    );
+    assert_eq!(
+        row,
+        (
+            "queued".into(),
+            1,
+            "  original question  \n".into(),
+            serde_json::to_string(&ordered_images()).unwrap(),
+            None,
+            None
+        )
+    );
+    assert!(
+        matches!(answer.unwrap(),Some(peer_contract::delivery_receipt::FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,..}) if delivery_id=="solo-B" && version=="1" && seq=="1")
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM control_operations WHERE scope=? AND operation_id='solo-B'",
+            [ws],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
 }

@@ -1273,6 +1273,11 @@ impl SessionSupervisor {
                 } else {
                     peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
                 };
+                if isolated_start && super::standalone::isolated(&updated) {
+                    // Admission takes this same transition lock and requires the live
+                    // receiver. A completed opening cannot settle a pending question.
+                    self.require_empty_standalone_queue(origin)?;
+                }
                 if !isolated_start
                     && let Some(
                         peer_store::matter::v11::SettleOrContinueOutcome::ContinueWithClaimed {

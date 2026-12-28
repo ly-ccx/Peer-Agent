@@ -9,6 +9,8 @@ use peer_runtime::{
 enum Stop {
     During,
     SoloQuestion,
+    SoloFinish,
+    SoloEmpty,
     Followup,
     Finish,
     Incomplete,
@@ -477,8 +479,8 @@ impl ConversationOutput for Observe<'_> {
                 assert_eq!(read().unwrap(), receipt);
                 assert_eq!(snapshot(), after);
             }
-            if self.stop == Stop::SoloQuestion {
-                standalone::question(self.supervisor, &plan, &db);
+            if matches!(self.stop, Stop::SoloQuestion | Stop::SoloFinish) {
+                standalone::question(self.supervisor, &plan, &db, self.stop == Stop::SoloQuestion);
             }
             let frozen = &origin["runtimeAdmission"]["identity"];
             assert_eq!(frozen["attemptId"], origin["initialAttemptId"]);
@@ -505,6 +507,9 @@ impl ConversationOutput for Observe<'_> {
                 );
             }
             self.seen += 1;
+            if matches!(self.stop, Stop::SoloFinish | Stop::SoloEmpty) {
+                return Ok(());
+            }
             if self.stop == Stop::Rotate {
                 let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home);
                 let instance = frozen["runtimeInstanceId"].as_str().unwrap();
@@ -562,7 +567,9 @@ mod target;
 
 async fn run_original(matter: bool, stop: Stop) {
     let advancing = matches!(stop, Stop::Next | Stop::Series | Stop::Finish);
-    let finish = advancing || matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
+    let finish = matches!(stop, Stop::SoloFinish | Stop::SoloEmpty)
+        || advancing
+        || matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
     let home = tempdir().unwrap();
     let root = home.path().join("isolated");
     let _catalog =
@@ -599,6 +606,10 @@ async fn run_original(matter: bool, stop: Stop) {
         request.read_only = true;
         request.kind = "research".into();
         request.required_capabilities = vec!["local.file.read".into()];
+        if matches!(stop, Stop::SoloFinish | Stop::SoloEmpty) {
+            request.brief = "Verify the sample file exists.".into();
+            std::fs::write(f.workspace.path().join("file"), "sample").unwrap();
+        }
         let session = supervisor.spawn_session(request, true).unwrap();
         (session.session_id, session.plan_id)
     };
@@ -639,7 +650,7 @@ async fn run_original(matter: bool, stop: Stop) {
             }
         });
     }
-    let trace = (finish && (!advancing || stop == Stop::Finish))
+    let trace = (matter && finish && (!advancing || stop == Stop::Finish))
         .then(|| next_turn::observe(&root, &f.scope, &session));
     let result = f
         .host
@@ -655,6 +666,20 @@ async fn run_original(matter: bool, stop: Stop) {
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
+    if stop == Stop::SoloFinish {
+        assert_eq!(result.err().unwrap().code, "worker_delivery_unconfirmed");
+        standalone::held(&output, &requests.lock().unwrap());
+        return;
+    }
+    if stop == Stop::SoloEmpty {
+        assert_eq!(result.unwrap().status, "completed");
+        assert_eq!(
+            supervisor.read_plan(&output.plan).unwrap()["delegationOrigin"]["phase"],
+            "completed"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        return;
+    }
     if advancing && matches!(CUT.get(), Cut::LoseClaim | Cut::RotateClaim) {
         assert!(result.is_err());
         let retry = f

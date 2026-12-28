@@ -30,6 +30,24 @@ pub(super) fn isolated(plan: &Value) -> bool {
 }
 
 impl SessionSupervisor {
+    pub(super) fn require_empty_standalone_queue(&self, origin: &Value) -> Result<(), ProjectError> {
+        let workspace = origin["workspaceId"].as_str().ok_or_else(lost)?;
+        let session = origin["sessionId"].as_str().ok_or_else(lost)?;
+        let bot = origin["workerRuntimeSelection"]["origin"]["bot"]
+            .as_str()
+            .ok_or_else(lost)?;
+        let queue = checkpoint::worker_store(&self.data_home)
+            .require(
+                workspace,
+                peer_store::matter::MatterQuery::scoped_standalone_queue(bot.into(), session.into()),
+            )
+            .map_err(|_| lost())?;
+        if queue.head.is_some() || !queue.items.is_empty() {
+            return Err(lost());
+        }
+        Ok(())
+    }
+
     pub(super) fn pin_standalone_selection(&self, plan: &Value) -> Option<impl Sized + use<>> {
         let o = &plan["delegationOrigin"];
         let (bot, policy, profile) = self
