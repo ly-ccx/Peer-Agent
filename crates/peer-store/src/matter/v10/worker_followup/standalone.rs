@@ -3,7 +3,9 @@
 use super::*;
 use crate::matter::MatterStore;
 use rusqlite::OptionalExtension;
+mod next;
 mod question;
+const NEXT: &str = "standalone-next";
 pub use question::StandaloneQuestion;
 const INTENT: &str = "standalone-intent";
 const READY: &str = "standalone-ready";
@@ -12,6 +14,8 @@ const START: &str = "standalone-start";
 
 pub struct StandaloneIntent(Value);
 pub struct StandaloneWinner(Value);
+// Correlates settlement to the actual in-process start. No query can return one.
+pub struct StandaloneExit(Value);
 pub struct StandaloneStart(pub(super) Value, pub(super) Value);
 
 fn string<'a>(v: &'a Value, k: &str) -> Stored<&'a str> {
@@ -44,7 +48,7 @@ fn member(plan: &Value) -> Stored<Value> {
     Ok(
         json!({"scope":string(o,"workspaceId")?,"bot":string(&selection["origin"],"bot")?,
         "logical":string(o,"parentConversationId")?,"plan":plan["planId"],"session":string(o,"sessionId")?,
-        "attempt":string(o,"initialAttemptId")?,"execution":string(o,"executionGeneration")?,
+        "attempt":string(o,if o["continueWorkerConversation"]==true {"activeAttemptId"}else{"initialAttemptId"})?,"execution":string(o,"executionGeneration")?,
         "goalDigest":hash(string(plan,"goal")?.as_bytes()),"selection":selection,"member":1,"content":hash(serde_json::to_vec(&(string(plan,"goal")?,&plan["successCriteria"],&o["anchorMessageIds"],Vec::<Value>::new()))?.as_slice())}),
     )
 }
@@ -79,9 +83,23 @@ impl MatterRead<'_> {
         Ok(())
     }
     pub(super) fn standalone_started(&self, claim: &Value) -> Stored<()> {
+        self.confirm_start(claim)?;
+        if claim["delivery"].is_string() {
+            self.check_front(claim)?;
+        }
+        Ok(())
+    }
+    fn confirm_start(&self, claim: &Value) -> Stored<()> {
         let op = string(claim, "operation")?;
         self.current_standalone(claim)?;
-        if self.standalone_phase(op, CLAIM)? != *claim
+        if self.standalone_phase(
+            op,
+            if claim["delivery"].is_string() {
+                NEXT
+            } else {
+                CLAIM
+            },
+        )? != *claim
             || self.standalone_phase(op, START)?["claim"] != hash(claim.to_string().as_bytes())
         {
             return Err(E::OperationConflict);
@@ -216,7 +234,12 @@ impl StandaloneWinner {
             || pin().ok_or(E::SessionOwned),
             |tx| {
                 tx.current_standalone(&p)?;
-                if tx.standalone_phase(string(&p, "operation")?, CLAIM)? != p {
+                if p["delivery"].is_string() {
+                    tx.check_front(&p)?;
+                    if p["snapshot"] != next::snapshot(plan)? {
+                        return Err(E::Invalid);
+                    }
+                } else if tx.standalone_phase(string(&p, "operation")?, CLAIM)? != p {
                     return Err(E::OperationConflict);
                 }
                 save(
@@ -232,6 +255,12 @@ impl StandaloneWinner {
     }
 }
 impl StandaloneStart {
+    pub fn exit_key(&self) -> StandaloneExit {
+        StandaloneExit(self.0.clone())
+    }
+    pub fn previous(&self) -> Option<&Value> {
+        self.0.get("native")
+    }
     pub fn bind(mut self, plan: &Value) -> Stored<Self> {
         let o = &plan["delegationOrigin"];
         if !same_member(&self.0, &member(plan)?)
@@ -239,6 +268,9 @@ impl StandaloneStart {
             || o["runtimeAdmission"]["generation"] != self.0["execution"]
             || o["runtimeAdmission"]["identity"]["attemptId"] != self.0["attempt"]
         {
+            return Err(E::SessionOwned);
+        }
+        if self.previous().is_some() && self.0["snapshot"] != next::snapshot(plan)? {
             return Err(E::SessionOwned);
         }
         self.1 = json!({"admission":o["runtimeAdmission"],"conversation":string(o,"workerConversationId")?});

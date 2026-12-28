@@ -77,7 +77,7 @@ impl MatterRead<'_> {
                 .exists(params![self.scope,string(&issued.command,"logical")?])?{return Err(E::SessionOwned)}
         Ok(issued)
     }
-    fn question(
+    pub(super) fn question(
         &self,
         session: &str,
         op: &str,
@@ -185,35 +185,58 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
             let snap = v11::read_projected_slot_snapshot(r.db, r.scope, Target, &sid)
                 .map_err(|_| E::Unavailable)?;
             for row in &snap.items {
-                let raw:String=r.db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND principal=? AND operation_id=? AND method=?",params![r.scope,OWNER,row.delivery_id,METHOD],|x|x.get(0))?;
-                let source = &serde_json::from_str::<Value>(&raw)?["source"];
-                let q = StandaloneQuestion {
-                    workspace: r.scope.into(),
-                    session: sid.clone(),
-                    operation: row.delivery_id.clone(),
-                    input: string(source, "input")?.into(),
-                    draft_revision: source["revision"].as_u64().ok_or(E::Invalid)?,
-                    text: row.body_text.clone(),
-                    attachments: serde_json::from_str(&row.attachments_json)?,
-                    plan_digest: string(source, "plan")?.into(),
-                    writer: string(source, "writer")?.into(),
-                };
-                if row.version != 1
-                    || row.matter_id.is_some()
-                    || row.run_id.is_some()
-                    || row.sender_ref != v11::FOLLOWUP_OWNER
-                    || row.sender_kind != v11::DeliverySenderKind::User
-                    || row.intent != v11::DeliveryIntent::Followup
-                    || row.delivery_status != v11::DeliveryStatus::Queued
-                    || row.claim_owner.is_some()
-                    || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
-                    || !matches!(r.question(&sid,&row.delivery_id,Some(&q.fingerprint()?))?,
-                        Some(Decision::QueuedForNextTurn{seq,..}) if seq==row.seq.to_string())
-                {
-                    return Err(E::Invalid);
+                r.checked_question(&sid, row)?;
+                match row.delivery_status {
+                    v11::DeliveryStatus::Queued
+                        if row.version == 1 && row.claim_owner.is_none() => {}
+                    v11::DeliveryStatus::Claimed if row.version == 2 => {
+                        let claim = r.standalone_phase(&row.delivery_id, NEXT)?;
+                        r.check_front(&claim)?;
+                    }
+                    _ => return Err(E::Invalid),
                 }
             }
             Ok(snap)
         })
+    }
+}
+
+impl MatterRead<'_> {
+    pub(super) fn checked_question(
+        &self,
+        sid: &str,
+        row: &v11::WorkerDeliveryRow,
+    ) -> Stored<Value> {
+        let raw:String=self.db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND principal=? AND operation_id=? AND method=?",params![self.scope,OWNER,row.delivery_id,METHOD],|x|x.get(0))?;
+        let source = &serde_json::from_str::<Value>(&raw)?["source"];
+        let q = StandaloneQuestion {
+            workspace: self.scope.into(),
+            session: sid.to_owned(),
+            operation: row.delivery_id.clone(),
+            input: string(source, "input")?.into(),
+            draft_revision: source["revision"].as_u64().ok_or(E::Invalid)?,
+            text: row.body_text.clone(),
+            attachments: serde_json::from_str(&row.attachments_json)?,
+            plan_digest: string(source, "plan")?.into(),
+            writer: string(source, "writer")?.into(),
+        };
+        if row.scope != self.scope
+            || row.target_kind != Target
+            || row.target_id != sid
+            || row.ack_unknown_risk
+            || row.interrupt_requested
+            || row.coalesced_into_id.is_some()
+            || row.matter_id.is_some()
+            || row.run_id.is_some()
+            || row.sender_ref != v11::FOLLOWUP_OWNER
+            || row.sender_kind != v11::DeliverySenderKind::User
+            || row.intent != v11::DeliveryIntent::Followup
+            || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
+            || !matches!(self.question(sid,&row.delivery_id,Some(&q.fingerprint()?))?,
+                        Some(Decision::QueuedForNextTurn{seq,..}) if seq==row.seq.to_string())
+        {
+            return Err(E::Invalid);
+        }
+        Ok(source.clone())
     }
 }

@@ -43,12 +43,26 @@ impl OpeningBody {
     }
 
     pub fn claimed(
-        mut self,
+        self,
         original: &WorkerFollowup,
         store: &MatterStore,
         workspace: &str,
     ) -> Stored<Self> {
-        let claim = &original.plan["turn"];
+        self.from_queue(&original.plan["turn"], store, workspace)
+    }
+    pub fn for_standalone(
+        self,
+        start: &StandaloneStart,
+        store: &MatterStore,
+        workspace: &str,
+    ) -> Stored<Self> {
+        if start.previous().is_some() {
+            self.from_queue(&start.0, store, workspace)
+        } else {
+            Ok(self)
+        }
+    }
+    fn from_queue(mut self, claim: &Value, store: &MatterStore, workspace: &str) -> Stored<Self> {
         let id = claim["delivery"].as_str().ok_or(E::Invalid)?.to_owned();
         let row = store.require(
             workspace,
@@ -61,8 +75,10 @@ impl OpeningBody {
         if row.claim_owner.as_deref() != claim["operation"].as_str()
             || row.version != 2
             || row.delivery_status != v11::DeliveryStatus::Claimed
-            || claim["content"]
-                != hash(serde_json::to_string(&(&row.body_text, &row.attachments_json))?.as_bytes())
+            || claim.get("questionDigest").unwrap_or(&claim["content"])
+                != &hash(
+                    serde_json::to_string(&(&row.body_text, &row.attachments_json))?.as_bytes(),
+                )
         {
             return Err(E::Invalid);
         }
@@ -394,7 +410,7 @@ impl MatterStore {
             || start.1["conversation"] != native.conversation_id
             || start.1["admission"]["identity"]["runRuntimeKind"] != "peer"
             || start.0["goalDigest"] != hash(body.goal.as_bytes())
-            || body.member.is_some()
+            || body.member.as_ref().map(|m| m.0.as_str()) != start.0["delivery"].as_str()
         {
             return Err(E::SessionOwned);
         }
@@ -561,13 +577,15 @@ impl OpeningTransfer {
                     LOCAL,
                     &evidence(&self.0.record, "local-append"),
                 )?;
-                let Source::Matter(m)=&self.0.original else{return Ok(())};
-                let c=&m.plan["turn"];
-                if c.is_object(){
+                let (c,target)=match &self.0.original{
+                    Source::Matter(m)=>(&m.plan["turn"],v11::DeliveryTargetKind::MatterRun),
+                    Source::Standalone(s)=>(&s.0,v11::DeliveryTargetKind::StandaloneWorker),
+                };
+                if c["delivery"].is_string(){
                     let now=chrono::Utc::now().timestamp_millis();
                     let stream=&token.identity().stream_id;
                     if tx.db.execute("UPDATE worker_deliveries SET delivery_status='delivered',acked_turn_id=?,claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE delivery_id=? AND version=2 AND claim_owner=? AND delivery_status='claimed'",params![stream,now,c["delivery"].as_str(),c["operation"].as_str()])?!=1{return Err(E::OperationConflict)}
-                    v11::set_slot_phase(tx.db,scope,v11::DeliveryTargetKind::MatterRun,&m.session,v11::ExecutionSlotPhase::StreamingOrTools,Some(stream),Some(false),None,None,None,v11::DeliveryEngineKind::Peer,false,now).map_err(|_|E::Unavailable)?;
+                    v11::set_slot_phase(tx.db,scope,target,self.0.original.session(),v11::ExecutionSlotPhase::StreamingOrTools,Some(stream),Some(false),None,None,None,v11::DeliveryEngineKind::Peer,false,now).map_err(|_|E::Unavailable)?;
                 }
                 Ok(())
             },
