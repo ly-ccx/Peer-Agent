@@ -7,6 +7,12 @@ import { describe, it } from 'node:test';
 import { packageCliArchive, parseTargetSpec } from './package-cli-archive.mjs';
 import { prepareMacosCliHelper } from './prepare-macos-cli-helper.mjs';
 
+function stageNotices(root) {
+  for (const file of ['LICENSE', 'NOTICE']) {
+    writeFileSync(join(root, file), readFileSync(new URL(`../${file}`, import.meta.url)));
+  }
+}
+
 describe('parseTargetSpec', () => {
   it('splits linux-x64 and darwin-arm64', () => {
     assert.deepEqual(parseTargetSpec('linux-x64'), ['linux', 'x64']);
@@ -21,6 +27,7 @@ describe('parseTargetSpec', () => {
 describe('macOS CLI signed helper assembly', () => {
   function fixture(t, overrides = {}) {
     const root = mkdtempSync(join(tmpdir(), 'peer-cli-signed-'));
+    stageNotices(root);
     t.after(() => rmSync(root, { recursive: true, force: true }));
     const artifactDir = join(root, 'artifacts');
     const distDir = join(root, 'dist');
@@ -152,6 +159,7 @@ describe('macOS CLI signed helper assembly', () => {
 describe('packageCliArchive', () => {
   it('packages native Rust target/release/peer-native as peer when native:true', () => {
     const root = mkdtempSync(join(tmpdir(), 'peer-cli-native-pkg-'));
+    stageNotices(root);
     const releaseDir = join(root, 'target', 'release');
     mkdirSync(releaseDir, { recursive: true });
     writeFileSync(join(releaseDir, 'peer-native'), '#!/bin/sh\necho native-peer\n');
@@ -177,6 +185,7 @@ describe('packageCliArchive', () => {
   });
   it('builds peer-linux-x64.tar.gz with the CLI, helper and maintenance launcher', t => {
     const root = mkdtempSync(join(tmpdir(), 'peer-cli-pkg-'));
+    stageNotices(root);
     t.after(() => rmSync(root, {recursive:true,force:true}));
     const distDir = join(root, 'dist');
     mkdirSync(distDir, { recursive: true });
@@ -208,7 +217,10 @@ describe('packageCliArchive', () => {
     const unpack = spawnSync('tar', ['-xzf', result.archivePath, '-C', extracted]);
     assert.equal(unpack.status, 0);
     const folder = join(extracted, result.folder);
-    assert.deepEqual(readdirSync(folder).sort(), ['peer', 'peer-credential-helper', 'peer-interactive-maintenance']);
+    assert.deepEqual(readdirSync(folder).sort(), ['LICENSE', 'NOTICE', 'peer', 'peer-credential-helper', 'peer-interactive-maintenance']);
+    for (const file of ['LICENSE', 'NOTICE']) {
+      assert.deepEqual(readFileSync(join(folder, file)), readFileSync(join(root, file)));
+    }
     const script = join(folder, 'peer-interactive-maintenance');
     assert.deepEqual(readFileSync(script), launcher);
     assert.equal(statSync(script).mode & 0o777, 0o755);

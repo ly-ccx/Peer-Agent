@@ -25,7 +25,7 @@
   <a href="https://github.com/ly-ccx/Peer-Agent/releases"><img src="https://img.shields.io/github/v/release/ly-ccx/Peer-Agent?style=flat-square&label=release&color=111113" alt="GitHub Release"></a>
   <a href="https://www.npmjs.com/package/@peer-agent/cli"><img src="https://img.shields.io/npm/v/@peer-agent/cli?style=flat-square&label=%40peer-agent%2Fcli&color=2b2d34" alt="npm @peer-agent/cli"></a>
   <a href="https://github.com/ly-ccx/Peer-Agent"><img src="https://img.shields.io/badge/core-Rust%20Native-dea584?style=flat-square" alt="Rust Core"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4c566a?style=flat-square" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-4c566a?style=flat-square" alt="MIT + No Capture License (MITNC-1.1)"></a>
 </p>
 
 <p align="center">
@@ -114,4 +114,6 @@ pnpm install --frozen-lockfile && pnpm dev                   # 启动纯 Rust �
 cargo build --locked -p peer-cli -p peer-credential-helper   # 构建原生 CLI 与凭据助手
 ```
 
-使用 `pnpm dist:mac`、`pnpm dist:win` 或 `pnpm dist:linux` 打包各平台纯 Rust 原生桌面端；原生 CLI 压缩包构建见 [npm 安装器指南](packages/npm-cli/README.md)。贡献代码前请阅读 [AGENTS.md](AGENTS.md)，架构决策维护于 [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge)，本项目采用 [MIT 许可证](LICENSE)。
+使用 `pnpm dist:mac`、`pnpm dist:win` 或 `pnpm dist:linux` 打包各平台纯 Rust 原生桌面端；原生 CLI 压缩包构建见 [npm 安装器指南](packages/npm-cli/README.md)。贡献代码前请阅读 [AGENTS.md](AGENTS.md)，架构决策维护于 [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge)。
+
+Peer Agent 自有内容采用 [MIT + No Capture License (MITNC-1.1)](LICENSE)，源码可用。适用范围、其他贡献者的权利和历史版本许可见 [NOTICE](NOTICE)。

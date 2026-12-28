@@ -398,6 +398,13 @@ export function signMacBinary({
   }
 }
 
+function copyLicenseNotices(repoRoot, destDir) {
+  for (const file of ['LICENSE', 'NOTICE']) {
+    copyFileSync(path.join(repoRoot, file), path.join(destDir, file));
+  }
+  copyFileSync(path.join(repoRoot, 'apps/desktop-nsh/assets/LUCIDE-LICENSE'), path.join(destDir, 'LUCIDE-LICENSE'));
+}
+
 export function copyCapabilitiesResources(repoRoot, destDir) {
   const srcDir = path.join(repoRoot, 'capabilities');
   if (!existsSync(srcDir)) {
@@ -643,6 +650,7 @@ export function packageMacos({
   writeFileSync(path.join(contentsDir, 'Info.plist'), renderMacInfoPlist({ version: cleanVersion }), 'utf8');
   copyFileSync(path.join(buildDir, 'icon.icns'), path.join(resourcesDir, 'icon.icns'));
 
+  copyLicenseNotices(repoRoot, resourcesDir);
   copyCapabilitiesResources(repoRoot, path.join(resourcesDir, 'capabilities'));
   copyMarketplaceResources(repoRoot, path.join(resourcesDir, 'marketplace'), { marketplaceDir, runner });
 
@@ -845,6 +853,7 @@ export function packageWindows({
   copyFileSync(resolvedNsh, path.join(stageDir, `${PRODUCT_NAME}.exe`));
   copyFileSync(resolvedCore, path.join(binDir, 'peer-native.exe'));
   copyFileSync(resolvedHelper, path.join(binDir, 'peer-credential-helper.exe'));
+  copyLicenseNotices(repoRoot, resourcesDir);
   copyCapabilitiesResources(repoRoot, path.join(resourcesDir, 'capabilities'));
   copyMarketplaceResources(repoRoot, path.join(resourcesDir, 'marketplace'), { marketplaceDir, runner });
 
@@ -940,6 +949,7 @@ export function packageLinux({
   chmodSync(coreDest, 0o755);
   chmodSync(helperDest, 0o755);
 
+  copyLicenseNotices(repoRoot, usrLib);
   copyCapabilitiesResources(repoRoot, path.join(usrLib, 'capabilities'));
   copyMarketplaceResources(repoRoot, path.join(usrLib, 'marketplace'), { marketplaceDir, runner });
 
@@ -973,6 +983,7 @@ export function packageLinux({
   copyFileSync(resolvedNsh, path.join(debUsrLib, 'peer-agent'));
   chmodSync(path.join(debUsrLib, 'peer-agent'), 0o755);
   cpSync(usrLibBin, path.join(debUsrLib, 'bin'), { recursive: true });
+  copyLicenseNotices(repoRoot, debUsrLib);
   cpSync(path.join(usrLib, 'capabilities'), path.join(debUsrLib, 'capabilities'), { recursive: true });
   cpSync(path.join(usrLib, 'marketplace'), path.join(debUsrLib, 'marketplace'), { recursive: true });
   const debLauncher = path.join(debUsrBin, 'peer-agent');

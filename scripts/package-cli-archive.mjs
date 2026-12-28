@@ -9,7 +9,7 @@
  * Defaults to the current process.platform-process.arch pair.
  *
  * Layout (same as the existing darwin-arm64 Release asset):
- *   cli-stage/peer-<target>/{peer,peer-credential-helper}
+ *   cli-stage/peer-<target>/{peer,peer-credential-helper,LICENSE,NOTICE}
  *   cli-dist/peer-<target>.tar.gz
  */
 import {
@@ -105,6 +105,9 @@ export function packageCliArchive(options = {}) {
   const helperDest = join(stage, helperName);
   copyFileSync(peerSrc, peerDest);
   copyFileSync(helperSrc, helperDest);
+  for (const file of ['LICENSE', 'NOTICE']) {
+    copyFileSync(join(repositoryRoot, file), join(stage, file));
+  }
   if (platform === 'linux') {
     const launcher = join(stage, 'peer-interactive-maintenance');
     copyFileSync(join(repositoryRoot, 'scripts/native-cli/interactive-maintenance-linux.py'), launcher);

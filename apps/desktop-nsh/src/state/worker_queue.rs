@@ -730,18 +730,94 @@ impl crate::state::RuntimeBridge {
         let bridge = self.clone_handle();
         let _job = nsh_core::prelude::spawn(async move {
             let resp = bridge.worker_queue_action_rpc(req).await;
-            // An action response lacks complete target coverage.
-            if resp.is_some() {
-                bridge.hydrate_worker_queue(key);
-            }
-            on_done(resp);
+            bridge.finish_queue_action(key, resp, on_done);
         });
+    }
+
+    fn finish_queue_action(
+        &self,
+        key: QueueTargetKey,
+        resp: Option<QueueActionResponse>,
+        on_done: impl FnOnce(Option<QueueActionResponse>),
+    ) {
+        // An action response lacks complete target coverage.
+        if resp.is_some() {
+            self.hydrate_worker_queue(key);
+        }
+        on_done(resp);
     }
 }
 
 #[cfg(test)]
+mod stop_regression;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r46_stale_stop_cannot_displace_successor_or_restore_old_tray() {
+        use super::stop_regression::{apply, start_successor, targets};
+
+        for key in targets() {
+            for full in [false, true] {
+                for rev in [Some(12), Some(13), None, Some(0)] {
+                    let store = WorkerQueueStore::new();
+                    let (mut stopped, successor) = start_successor(&store, &key);
+                    let running = store.get(&key);
+                    apply(&store, successor.clone(), full);
+                    assert_eq!(store.get(&key), running);
+
+                    stopped.state_revision = rev;
+                    apply(&store, stopped, full);
+                    let mut expected = running.clone();
+                    if rev != Some(12) {
+                        expected.needs_refresh = true;
+                        if rev == Some(13) {
+                            expected.refresh_floor = running.refresh_floor.max(13);
+                        }
+                    }
+                    assert_eq!(store.get(&key), expected, "{key:?} full={full} rev={rev:?}");
+                }
+            }
+
+            // Keep one uninterrupted sequence too. Neither an old full read nor
+            // a matching delta can resolve a gap. An authoritative list can.
+            let store = WorkerQueueStore::new();
+            let (mut stopped, successor) = start_successor(&store, &key);
+            let running = store.get(&key);
+            let mut pending = running.clone();
+            pending.needs_refresh = true;
+            pending.refresh_floor = running.refresh_floor.max(13);
+            for rev in [Some(13), None, Some(0), Some(12)] {
+                stopped.state_revision = rev;
+                for full in [false, true] {
+                    apply(&store, stopped.clone(), full);
+                    assert_eq!(store.get(&key), pending);
+                }
+                store.apply_delta(successor.clone());
+                assert_eq!(store.get(&key), pending);
+            }
+            apply(&store, successor.clone(), true);
+            assert_eq!(store.get(&key), running);
+
+            // A later gap sets a higher floor. Older conflicting and unversioned
+            // stops must not lower it, even when delivered as full snapshots.
+            store.apply_delta(QueueDeltaNotification {
+                state_revision: Some(15),
+                ..successor
+            });
+            pending.refresh_floor = 15;
+            assert_eq!(store.get(&key), pending);
+            for rev in [Some(13), None, Some(0)] {
+                stopped.state_revision = rev;
+                for full in [false, true] {
+                    apply(&store, stopped.clone(), full);
+                    assert_eq!(store.get(&key), pending);
+                }
+            }
+        }
+    }
 
     #[test]
     fn optimistic_enqueue_promote_and_fifo_pop_keep_strict_order() {

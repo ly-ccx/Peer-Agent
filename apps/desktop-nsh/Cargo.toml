@@ -7,6 +7,7 @@ version = "0.2.0-rc.1"
 edition = "2024"
 rust-version = "1.97"
 publish = false
+license-file = "../../LICENSE"
 
 [dependencies]
 peer-contract = { path = "../../crates/peer-contract" }

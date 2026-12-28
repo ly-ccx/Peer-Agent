@@ -23,6 +23,7 @@ pub(super) struct StageHasFailure(pub bool);
 /// the internal short bootstrap hint.
 #[derive(Clone, Debug, Default)]
 pub(super) struct DispatchSpecContext {
+    pub number: u32,
     pub spec_markdown: String,
     pub goal: String,
     pub done_means: String,
@@ -240,6 +241,7 @@ pub(super) fn live(
         });
     }
     let spec_ctx = DispatchSpecContext {
+        number: detail.number,
         spec_markdown: detail.spec_markdown.clone(),
         goal: detail.goal.clone(),
         done_means: detail.done_means.join("\n"),
@@ -305,13 +307,10 @@ pub(super) fn live(
             let host = host.clone();
             let brand = brand.clone();
             let row = computed(move || turns.with(|t| t.get(pos.index()).cloned()));
-            view().w_full().items_center().px(px(24.)).py(px(5.)).child(
-                view().w_full().min_w_0().max_w(px(720.)).child(
-                    super::worker_transcript::row_reactive(
-                        theme, strings, row, label, epoch, &brand, &host,
-                    ),
-                ),
-            )
+            crate::ui::composer::aligned_with_dock(super::worker_transcript::row_reactive(
+                theme, strings, row, label, epoch, &brand, host,
+            ))
+            .py(px(5.))
         },
     )
     .key_at(move |i| {
@@ -368,42 +367,37 @@ pub(super) fn live(
             live_warning.get().map_or_else(view, |_warn| {
                 let zh = strings.locale.is_zh();
                 let p = theme.get().palette();
-                view()
-                    .test_id("worker-live-warning")
-                    .w_full()
-                    .px(px(24.))
-                    .py(px(6.))
-                    .items_center()
-                    .child(
-                        view()
-                            .w_full()
-                            .max_w(px(720.))
-                            .px(px(10.))
-                            .py(px(5.))
-                            .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                            .bg(p.state_warn_soft)
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                text(if zh {
-                                    "正在同步执行记录…"
-                                } else {
-                                    "Syncing execution history…"
-                                })
-                                .text_size(px(11.5))
-                                .text_color(p.graphite_base),
-                            )
-                            .child(crate::ui::controls::ghost_button(
-                                theme,
-                                if zh { "重试" } else { "Retry" },
-                                Some(Icon::Refresh),
-                                move || {
-                                    let _ = retry_warn.try_send(false);
-                                },
-                            )),
-                    )
+                crate::ui::composer::aligned_with_dock(
+                    view()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(crate::ui::theme::RADIUS_CHIP))
+                        .bg(p.state_warn_soft)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            text(if zh {
+                                "正在同步执行记录…"
+                            } else {
+                                "Syncing execution history…"
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.graphite_base),
+                        )
+                        .child(crate::ui::controls::ghost_button(
+                            theme,
+                            if zh { "重试" } else { "Retry" },
+                            Some(Icon::Refresh),
+                            move || {
+                                let _ = retry_warn.try_send(false);
+                            },
+                        )),
+                )
+                .test_id("worker-live-warning")
+                .py(px(6.))
             })
         }))
         .child(feed.flex_1().min_h_0().w_full().bind_opacity(&alpha))

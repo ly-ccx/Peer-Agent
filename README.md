@@ -25,7 +25,7 @@
   <a href="https://github.com/ly-ccx/Peer-Agent/releases"><img src="https://img.shields.io/github/v/release/ly-ccx/Peer-Agent?style=flat-square&label=release&color=111113" alt="GitHub Release"></a>
   <a href="https://www.npmjs.com/package/@peer-agent/cli"><img src="https://img.shields.io/npm/v/@peer-agent/cli?style=flat-square&label=%40peer-agent%2Fcli&color=2b2d34" alt="npm @peer-agent/cli"></a>
   <a href="https://github.com/ly-ccx/Peer-Agent"><img src="https://img.shields.io/badge/core-Rust%20Native-dea584?style=flat-square" alt="Rust Core"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4c566a?style=flat-square" alt="MIT License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-4c566a?style=flat-square" alt="MIT + No Capture License (MITNC-1.1)"></a>
 </p>
 
 <p align="center">
@@ -114,4 +114,6 @@ pnpm install --frozen-lockfile && pnpm dev                   # pure-Rust native 
 cargo build --locked -p peer-cli -p peer-credential-helper   # native CLI & helper
 ```
 
-Package native desktop builds with `pnpm dist:mac`, `pnpm dist:win`, or `pnpm dist:linux`; see the [npm CLI installer guide](packages/npm-cli/README.md) for archive builds. Read [AGENTS.md](AGENTS.md) before contributing, explore architecture records in [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge), and note Peer Agent is released under the [MIT License](LICENSE).
+Package native desktop builds with `pnpm dist:mac`, `pnpm dist:win`, or `pnpm dist:linux`; see the [npm CLI installer guide](packages/npm-cli/README.md) for archive builds. Read [AGENTS.md](AGENTS.md) before contributing. Architecture records live in [Peer-Knowledge](https://github.com/ly-ccx/Peer-Knowledge).
+
+Peer Agent’s own material is source-available under the [MIT + No Capture License (MITNC-1.1)](LICENSE). See [NOTICE](NOTICE) for the scope, other contributors’ rights and earlier releases.

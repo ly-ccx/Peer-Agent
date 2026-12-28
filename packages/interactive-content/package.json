@@ -2,6 +2,7 @@
   "name": "@peer-agent/interactive-content",
   "version": "0.2.0-rc.1",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -26,6 +27,7 @@
     "src",
     "README.md",
     "LICENSE",
+    "NOTICE",
     "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {

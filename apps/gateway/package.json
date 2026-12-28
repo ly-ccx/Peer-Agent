@@ -2,6 +2,7 @@
   "name": "@peer-agent/gateway",
   "version": "0.2.0-rc.1",
   "private": true,
+  "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
   "description": "Authenticated device and project relay; execution and authorization remain on the device.",
   "engines": {

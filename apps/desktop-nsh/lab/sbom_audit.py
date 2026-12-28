@@ -273,6 +273,8 @@ def check_forbidden_name(name: str) -> None:
 
 def audit_workspace(manifest: Path, out_dir: Path) -> dict:
     run_self_tests()
+    project_license = Path(__file__).resolve().parents[3] / "LICENSE"
+    project_license_name = project_license.read_text(encoding="utf-8").splitlines()[0]
     lock_path = manifest.parent / "Cargo.lock"
     if not lock_path.is_file():
         raise FileNotFoundError(f"Cargo.lock missing: {lock_path}")
@@ -338,7 +340,12 @@ def audit_workspace(manifest: Path, out_dir: Path) -> dict:
             }
 
             if is_local:
-                entry["licenses"] = [{"license": {"name": "Peer Agent First-Party"}}]
+                license_name = "Peer Agent First-Party"
+                if p.get("license_file"):
+                    declared = Path(p["manifest_path"]).parent / p["license_file"]
+                    if declared.resolve() == project_license:
+                        license_name = project_license_name
+                entry["licenses"] = [{"license": {"name": license_name}}]
             else:
                 spdx = p.get("license") or ""
                 if not spdx:

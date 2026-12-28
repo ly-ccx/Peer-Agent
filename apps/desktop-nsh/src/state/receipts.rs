@@ -431,6 +431,65 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn r46_stop_needs_this_inputs_current_attempt_and_honors_committed_replies() {
+        use DeliveryReceiptState::*;
+        let attempt = |input: &str, id: &str, state: &str| {
+            json!({
+                "inputId":input,"attemptId":id,"state":state,"version":1,"retryable":false,"actionIds":[]
+            })
+        };
+        let cancelled = attempt("r46-p-u1", "a1", "cancelled");
+        let mut stale = cancelled.clone();
+        stale["supersededByAttemptId"] = json!("a2");
+        let successor = attempt("r46-p-u1", "a2", "running");
+        for (attempts, reply, expected) in [
+            (vec![], None, Received),
+            (vec![attempt("r46-p-u2", "a1", "cancelled")], None, Received),
+            (vec![cancelled.clone()], None, Stopped),
+            (vec![cancelled.clone()], Some("r46-p-u2"), Stopped),
+            (vec![cancelled.clone()], Some("r46-p-u1"), Replied),
+            (
+                vec![attempt("r46-p-u1", "a1", "effect_unknown")],
+                None,
+                Uncertain,
+            ),
+            (vec![stale.clone(), successor.clone()], None, Responding),
+            (vec![successor, stale], None, Responding),
+        ] {
+            let mut s = RuntimeSnapshot::default();
+            let thread = s.conversations.entry("ws".into()).or_default();
+            thread.logical_conversation_id = "logical".into();
+            thread.messages = vec![
+                ConversationMessage {
+                    id: "user-row".into(),
+                    input_id: Some("r46-p-u1".into()),
+                    role: ConversationRole::User,
+                    delivery_state: Received,
+                    ..Default::default()
+                },
+                ConversationMessage {
+                    id: "r46-p-a1".into(),
+                    role: ConversationRole::Assistant,
+                    content: "已停止当前回合".into(),
+                    reply_to: reply.into_iter().map(str::to_owned).collect(),
+                    ..Default::default()
+                },
+            ]
+            .into();
+            s.projections.insert("ws".into(), serde_json::from_value(json!({
+                "schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":"logical",
+                "segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":attempts,
+                "rail":[],"actions":[],"tombstones":[],"resetRequired":false
+            })).unwrap());
+            present(&mut s);
+            assert_eq!(
+                s.conversations["ws"].messages[0].delivery_state, expected,
+                "{attempts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn historical_receipt_uses_only_matching_unsuperseded_attempt() {
         let mut s = RuntimeSnapshot::default();
         let ws = "one";

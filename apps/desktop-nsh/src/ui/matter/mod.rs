@@ -40,6 +40,7 @@ pub(crate) struct MatterDetailSignal(pub Option<Signal<Option<crate::rpc::Matter
 
 pub(crate) mod fixture;
 pub(crate) mod matter_composer;
+mod worker_brief;
 mod worker_stream;
 mod worker_tool;
 mod worker_transcript;

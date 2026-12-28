@@ -47,11 +47,35 @@ function tarballName(packageName, version) {
   return `${packageName.replace('@peer-agent/', 'peer-agent-')}-${version}.tgz`;
 }
 
+function assertProjectNotices() {
+  const packageDirs = ['packages/protocol', 'packages/npm-cli', 'packages/interactive-content'];
+  for (const file of ['LICENSE', 'NOTICE']) {
+    const original = readFileSync(join(root, file));
+    const copies = [
+      ...packageDirs.map(dir => `${dir}/${file}`),
+      `docs/${file}.txt`,
+      `apps/mobile-android/ffi/src/main/assets/peer/${file}.txt`,
+      `apps/mobile-ios/App/${file}.txt`,
+    ];
+    if (file === 'NOTICE') copies.push('crates/peer-credential-helper/NOTICE');
+    for (const copy of copies) {
+      assert.deepEqual(readFileSync(join(root, copy)), original, `${copy} differs from root ${file}`);
+    }
+  }
+  for (const dir of packageDirs) {
+    const manifest = JSON.parse(readFileSync(join(root, dir, 'package.json'), 'utf8'));
+    assert.equal(manifest.license, 'SEE LICENSE IN LICENSE', dir);
+    for (const file of ['LICENSE', 'NOTICE']) {
+      assert(manifest.files.includes(file), `${dir}: missing ${file} in files`);
+    }
+  }
+}
+
 function assertPackageManifest(manifest, expectedName) {
   assert.equal(manifest.name, expectedName);
   assert.equal(manifest.version, expectedVersion);
   assert.equal(manifest.private, undefined);
-  assert.equal(manifest.license, 'MIT');
+  assert.equal(manifest.license, 'SEE LICENSE IN LICENSE');
   assert.equal(manifest.sideEffects, false);
   assert.equal(manifest.engines?.node, '>=20');
   assert.equal(manifest.publishConfig?.access, 'public');
@@ -65,7 +89,11 @@ function assertPackageManifest(manifest, expectedName) {
 
 function assertTarballContents(tarball, packageName) {
   const entries = tarEntries(tarball);
-  assert(entries.includes('package/LICENSE'), `${packageName}: missing LICENSE`);
+  for (const file of ['LICENSE', 'NOTICE']) {
+    assert(entries.includes(`package/${file}`), `${packageName}: missing ${file}`);
+    const content = run('tar', ['-xOf', tarball, `package/${file}`], { capture: true });
+    assert.equal(content, readFileSync(join(root, file), 'utf8'), `${packageName}: stale ${file}`);
+  }
   assert(entries.includes('package/README.md'), `${packageName}: missing README.md`);
   assert(entries.includes('package/dist/index.js'), `${packageName}: missing dist/index.js`);
   assert(entries.includes('package/dist/index.d.ts'), `${packageName}: missing dist/index.d.ts`);
@@ -74,6 +102,7 @@ function assertTarballContents(tarball, packageName) {
   for (const entry of entries) {
     assert(
       entry === 'package/LICENSE'
+        || entry === 'package/NOTICE'
         || entry === 'package/README.md'
         || entry === 'package/package.json'
         || entry.startsWith('package/dist/'),
@@ -113,6 +142,7 @@ mkdirSync(packDir, { recursive: true });
 mkdirSync(consumerDir, { recursive: true });
 
 try {
+  assertProjectNotices();
   for (const pkg of privatePackages) {
     const manifest = JSON.parse(readFileSync(join(root, pkg.dir, 'package.json'), 'utf8'));
     assertPrivateManifest(manifest, pkg.name);

@@ -2,6 +2,7 @@
   "name": "@peer-agent/i18n",
   "version": "0.2.0-rc.1",
   "private": true,
+  "license": "SEE LICENSE IN ../../LICENSE",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
