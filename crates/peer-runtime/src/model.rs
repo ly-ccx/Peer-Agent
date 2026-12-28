@@ -37,8 +37,13 @@ pub use retry::{
 };
 pub mod wire;
 pub(crate) use wire::REQUEST_BYTES;
+#[cfg(feature = "test-fixtures")]
+type FixtureResponse = Arc<dyn Fn(&[u8]) -> String + Send + Sync>;
+
 #[derive(Clone)]
 pub struct NativeModel {
+    #[cfg(feature = "test-fixtures")]
+    fixture_response: Option<FixtureResponse>,
     network: Arc<crate::network::Network>,
     endpoint: reqwest::Url,
     model: String,
@@ -264,6 +269,8 @@ impl NativeModel {
         // share the same endpoint and model name with different credentials.
         let binding = uuid::Uuid::new_v4().to_string();
         Ok(Self {
+            #[cfg(feature = "test-fixtures")]
+            fixture_response: None,
             network: Arc::new(network),
             endpoint,
             model: config.model,
@@ -279,6 +286,16 @@ impl NativeModel {
             compatibility: None,
             pricing: Arc::default(),
         })
+    }
+    /// Replace only the transport. Keep the encoded bytes, admission,
+    /// cancellation, stream decoder and native turn lifecycle intact.
+    #[cfg(feature = "test-fixtures")]
+    pub fn with_fixture_stream(
+        mut self,
+        respond: impl Fn(&[u8]) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.fixture_response = Some(Arc::new(respond));
+        self
     }
     pub async fn turn(
         &self,
@@ -635,6 +652,16 @@ impl PreparedRequest<'_> {
             let mut response = loop {
                 phase = Connect;
                 let send_request = async {
+                    #[cfg(feature = "test-fixtures")]
+                    if let Some(respond) = &model.fixture_response {
+                        let _guard = admit()?;
+                        return Ok(reqwest::Response::from(
+                            http::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(respond(&outbound))
+                                .expect("static fixture headers"),
+                        ));
+                    }
                     match &model.compatibility {
                         Some(adapter) => adapter.send(model, &outbound, cancel, &admit).await,
                         None => {
