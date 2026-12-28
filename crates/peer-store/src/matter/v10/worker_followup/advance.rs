@@ -295,6 +295,56 @@ impl Advance {
 }
 
 impl MatterRead<'_> {
+    // Read the original claim in the same snapshot as the tray. A read
+    // neither needs a live execution lease nor returns a start capability.
+    pub(super) fn check_projected_claim(
+        &self,
+        row: &v11::WorkerDeliveryRow,
+        head: &v11::WorkerDeliveryHead,
+        slot: &v11::WorkerSchedulerSlot,
+        registration: &str,
+    ) -> Stored<()> {
+        let op = row.claim_owner.as_deref().ok_or(E::Invalid)?;
+        let (raw, fp): (String, String) = self.db.query_row(
+            "SELECT receipt_json,fingerprint FROM control_operations
+             WHERE scope=?1 AND principal=?2 AND method=?2 AND subject_id=?3
+               AND operation_id=?4 AND state='committed'",
+            params![self.scope, CLAIM, row.matter_id, op],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let claim: Value = serde_json::from_str(&raw)?;
+        if hash(raw.as_bytes()) != fp
+            || claim["operation"] != op
+            || claim["scope"] != self.scope
+            || claim["bot"] != registration
+            || claim["matter"].as_str() != row.matter_id.as_deref()
+            || claim["run"] != row.target_id
+            || claim["session"] != row.target_id
+            || claim["delivery"] != row.delivery_id
+            || claim["member"] != 1
+            || claim["claim"] != 2
+            || row.version != 2
+            || row.seq <= 0
+            || row.seq != head.current_epoch
+            || row.target_epoch != head.current_epoch
+            || claim["epoch"] != head.current_epoch
+            || claim["head"] != head.version
+            || claim["revision"] != slot.state_revision
+            || row.claim_lease_until.is_none()
+            || claim["until"].as_i64() != row.claim_lease_until
+            || claim["content"]
+                != hash(serde_json::to_string(&(&row.body_text, &row.attachments_json))?.as_bytes())
+            || head.state != v11::DeliveryHeadState::Running
+            || head.engine_kind != Peer
+            || slot.slot_phase != Phase::Preparing
+            || slot.active_turn_id.is_some()
+            || row.acked_turn_id.is_some()
+        {
+            return Err(E::Invalid);
+        }
+        Ok(())
+    }
+
     pub(super) fn checked_member(
         &self,
         original: &WorkerFollowup,

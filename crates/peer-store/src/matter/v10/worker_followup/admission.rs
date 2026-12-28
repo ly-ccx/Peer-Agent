@@ -382,9 +382,9 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
                     || row.sender_ref != v11::FOLLOWUP_OWNER
                     || row.sender_kind != v11::DeliverySenderKind::User
                     || row.intent != v11::DeliveryIntent::Followup
-                    || row.target_epoch != 0
-                    || row.version != 1
-                    || row.claim_owner.is_some()
+                    || row.ack_unknown_risk
+                    || row.interrupt_requested
+                    || row.coalesced_into_id.is_some()
                     || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
                     || key.operation_id != row.delivery_id
                     || key.registration_id != registration
@@ -397,6 +397,16 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
                     || r.followup_answer(key, Some(&fingerprint(&req)?))?.as_ref() != Some(&answer)
                 {
                     return Err(E::Invalid);
+                }
+                match row.delivery_status {
+                    v11::DeliveryStatus::Queued
+                        if row.target_epoch == 0
+                            && row.version == 1
+                            && row.claim_owner.is_none() => {}
+                    v11::DeliveryStatus::Claimed => {
+                        r.check_projected_claim(row, head, &snap.slot, &registration)?
+                    }
+                    _ => return Err(E::Invalid),
                 }
             }
             Ok(snap)
