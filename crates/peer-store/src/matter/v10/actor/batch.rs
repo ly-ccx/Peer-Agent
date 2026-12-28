@@ -149,7 +149,14 @@ fn apply_all(
     }
     tx.check()?;
     if out.iter().any(Result::is_ok) {
-        publisher.verify_writer_source()?;
+        let _section = publisher.readers.writer_section()?;
+        #[cfg(test)]
+        {
+            let hook = COMMIT_GUARDED_HOOK.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         tx.db
             .execute_batch("COMMIT")
             .map_err(ActorError::from_sql)?;
@@ -221,6 +228,9 @@ pub(super) fn execute(
     for (index, reply) in replies.into_iter().enumerate() {
         let result = match (results.next(), &failure) {
             (Some(r), None) => r.map(|(value, _)| value),
+            // A failed savepoint kept its own cause. A sibling's
+            // committed_unpublished receipt does not apply to this item.
+            (Some(Err(error)), Some(_)) if committed => Err(error),
             (Some(r), Some(cause)) => {
                 let effect = if committed && r.is_ok() {
                     "committed"

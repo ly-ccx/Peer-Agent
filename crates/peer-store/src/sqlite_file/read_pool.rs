@@ -1149,6 +1149,9 @@ fn trace(label: &'static str, at: Instant) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::{extract_production_code, has_pub_visibility_before};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2680,7 +2683,7 @@ mod tests {
         assert_eq!(pool.inner.lock().fg_waiters.len(), 0);
     }
 
-    fn extract_production_code(src: &str) -> String {
+    pub(crate) fn extract_production_code(src: &str) -> String {
         #[derive(Clone, Debug, PartialEq, Eq)]
         enum TokKind {
             Ident,
@@ -2953,6 +2956,14 @@ mod tests {
                 }
                 if has_path && m < toks.len() && toks[m].kind == TokKind::Punct('!') {
                     m += 1;
+                    // A macro definition has an identifier between ! and
+                    // the delimiter. Stop at its own matching delimiter.
+                    if m < toks.len()
+                        && toks[m].kind == TokKind::Ident
+                        && tok_str(norm, &toks[m - 2]) == "macro_rules"
+                    {
+                        m += 1;
+                    }
                     if m < toks.len() {
                         let after = match toks[m].kind {
                             TokKind::Punct('{') => Some(skip_balanced(toks, m, '{', '}')),
@@ -3241,7 +3252,25 @@ mod tests {
 
         let mut kept: Vec<usize> = Vec::new();
         let mut idx = 0usize;
-        while idx < toks.len() {
+        'tokens: while idx < toks.len() {
+            // An inner cfg applies to the enclosing block, not to its first item.
+            if toks[idx].kind == TokKind::Punct('{') {
+                let mut attr = idx + 1;
+                while attr + 2 < toks.len()
+                    && toks[attr].kind == TokKind::Punct('#')
+                    && toks[attr + 1].kind == TokKind::Punct('!')
+                    && toks[attr + 2].kind == TokKind::Punct('[')
+                {
+                    let after = skip_balanced(&toks, attr + 2, '[', ']');
+                    if is_test_only_attr(&toks[attr + 3..after - 1]) {
+                        attr = skip_balanced(&toks, idx, '{', '}');
+                        kept.extend([idx, attr - 1]);
+                        idx = attr;
+                        continue 'tokens;
+                    }
+                    attr = after;
+                }
+            }
             if toks[idx].kind == TokKind::Punct('#')
                 && idx + 1 < toks.len()
                 && toks[idx + 1].kind == TokKind::Punct('[')
@@ -3328,7 +3357,7 @@ mod tests {
         out
     }
 
-    fn has_pub_visibility_before(prod: &str, decl: &str) -> Result<bool, String> {
+    pub(crate) fn has_pub_visibility_before(prod: &str, decl: &str) -> Result<bool, String> {
         let mut found = false;
         for (pos, _) in prod.match_indices(decl) {
             let after = prod.as_bytes().get(pos + decl.len()).copied();
@@ -3368,8 +3397,10 @@ mod tests {
                 return Err(format!("missing required production invariant: {required}"));
             }
         }
+        let normalized = prod.split_whitespace().collect::<Vec<_>>().join(" ");
+        let compact = normalized.replace(' ', "");
         for forbidden in ["strong_count", "cfg!(test)", "pub struct ", "pub enum "] {
-            if prod.contains(forbidden) {
+            if normalized.contains(forbidden) || compact.contains(forbidden) {
                 return Err(format!("forbidden production token found: {forbidden}"));
             }
         }
@@ -3463,5 +3494,29 @@ fn r5_comment_string_control() { let _ = "strong_count cfg!(test)"; let _ = r#"p
             "pub(crate) struct SpawnReservation<",
         );
         assert!(check_read_pool_production_invariants(&leaked_vis).is_err());
+    }
+
+    #[test]
+    fn r5_accept_ce5a_read_pool_lexer_bypass_macro_rules_whitespace_and_inner_attr() {
+        let src = include_str!("read_pool.rs");
+        let macro_bypass = format!(
+            "{src}\n#[cfg(test)]\nmacro_rules! r5_dummy {{ () => {{ 1 }}; }}\nfn r5_swallowed_prod() {{ let _ = strong_count(); }}\n"
+        );
+        assert!(
+            check_read_pool_production_invariants(&macro_bypass).is_err(),
+            "G2-BUG-3 REPRODUCED: #[cfg(test)] macro_rules! caused lexer to swallow following production strong_count()"
+        );
+        let ws_bypass = format!("{src}\nfn r5_ws_bypass() {{ if cfg!( test ) {{}} }}\n");
+        assert!(
+            check_read_pool_production_invariants(&ws_bypass).is_err(),
+            "G2-BUG-3 REPRODUCED: whitespace-split `cfg!( test )` bypassed read_pool structural gate"
+        );
+        let inner_attr = format!(
+            "mod r5_inner_test {{ #![cfg(test)] fn t() {{ let _ = strong_count(); }} }}\n{src}"
+        );
+        assert!(
+            check_read_pool_production_invariants(&inner_attr).is_ok(),
+            "G2-BUG-3 REPRODUCED: inner #![cfg(test)] triggered false positive in read_pool structural gate"
+        );
     }
 }

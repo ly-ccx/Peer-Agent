@@ -181,9 +181,47 @@ enum ActorCmd {
     },
 
     ShrinkMemory {
-        reply: mpsc::SyncSender<()>,
+        reply: mpsc::SyncSender<Result<(), ActorError>>,
     },
-    Shutdown,
+}
+
+impl ActorCmd {
+    fn reject(self, cause: &ActorError) {
+        let error = ActorError {
+            kind: cause.kind,
+            message: format!("not_attempted: {}", cause.message),
+        };
+        match self {
+            Self::Write { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::BorrowWriter { reply } => {
+                let _ = reply.send(Err(error));
+            }
+            Self::ShrinkMemory { reply } => {
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+}
+
+// Taking the sole admission sender seals the FIFO. Each send already admitted
+// keeps its own sender until enqueued, so the receiver cannot miss a late
+// sender or deadlock trying to close a full queue under the admission lock.
+struct WriterQueue(Mutex<Option<mpsc::SyncSender<ActorCmd>>>);
+
+impl WriterQueue {
+    fn send(&self, cmd: ActorCmd) -> Result<(), mpsc::SendError<ActorCmd>> {
+        let sender = self.0.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match sender {
+            Some(sender) => sender.send(cmd),
+            None => Err(mpsc::SendError(cmd)),
+        }
+    }
+
+    fn close(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
 }
 
 /// Formats a signed 64-bit integer into a stack buffer with zero heap allocation.
@@ -354,7 +392,7 @@ fn load_snapshot_from_conn(
 /// Process-local handle to the single-writer WAL actor for one `data_home`.
 pub struct MatterActor {
     db_path: PathBuf,
-    tx: mpsc::SyncSender<ActorCmd>,
+    tx: Arc<WriterQueue>,
     snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
     auth_epoch_tx: watch::Sender<u64>,
     ro_pool: HeldPool,
@@ -365,19 +403,27 @@ pub struct MatterActor {
 
 impl MatterActor {
     pub fn open(data_home: &Path) -> std::result::Result<Arc<Self>, ActorError> {
+        lease::check_entry()?;
+        let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
+        let _startup = crate::ReadDeadline::enter(deadline);
+        if crate::ReadDeadline::expired() {
+            return Err(readers::unavailable(
+                crate::sqlite_file::read_pool::Failure::Busy,
+            ));
+        }
         let db_path = data_home.join(super::super::MATTER_DATABASE);
         let (conn, guard, source) = open_writer_conn(data_home, &db_path)?;
         let ro_pool = RoPool::existing(data_home)?;
         source.verify(&db_path)?;
-        let initial = load_snapshot_from_conn(&conn, 0, 0)?;
-        ro_pool.verify()?;
-        ro_pool.bind_writer_source(source, &db_path)?;
-        let snapshot = Arc::new(SnapshotSlot::new(initial));
+        let snapshot = Arc::new(SnapshotSlot::new(MatterReadModelSnapshot::default()));
         let (auth_epoch_tx, _) = watch::channel(0u64);
         let stats = Arc::new(Mutex::new(ActorStats::default()));
 
         let (tx, rx) = mpsc::sync_channel::<ActorCmd>(WRITER_QUEUE_CAPACITY);
 
+        let tx = Arc::new(WriterQueue(Mutex::new(Some(tx))));
+        let queue = tx.clone();
+        let (ready, started) = mpsc::sync_channel(0);
         let publisher = Publisher {
             readers: ro_pool.clone(),
             snapshot: snapshot.clone(),
@@ -389,12 +435,35 @@ impl MatterActor {
             .spawn(move || {
                 // Hold the shared cutover lock even while lending the writer.
                 let _version_guard = guard;
-                run_writer_loop(conn, rx, publisher);
+                // Spawn and all fallible setup precede the transfer of ownership.
+                let startup = crate::ReadDeadline::enter(deadline);
+                if let Err(err) =
+                    publisher
+                        .readers
+                        .activate_writer(source, &conn, &queue, &publisher.snapshot)
+                {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+                drop(startup);
+                if ready.send(Ok(())).is_err() {
+                    publisher.readers.release_writer();
+                    return;
+                }
+                run_writer_loop(conn, rx, publisher, queue);
             })
             .map_err(|err| ActorError {
                 kind: ActorErrorKind::Store,
                 message: err.to_string(),
             })?;
+
+        if let Err(error) = started
+            .recv()
+            .unwrap_or_else(|_| Err(store_error("writer_start_failed")))
+        {
+            let _ = thread.join();
+            return Err(error);
+        }
 
         Ok(Arc::new(Self {
             db_path,
@@ -587,15 +656,22 @@ impl MatterActor {
     /// Release idle SQLite page cache memory on both the writer connection and
     /// all currently idle connections in the RO pool.
     pub fn shrink_memory(&self) {
-        self.ro_pool.shrink_idle();
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if self
-            .tx
-            .send(ActorCmd::ShrinkMemory { reply: reply_tx })
-            .is_ok()
-        {
-            let _ = reply_rx.recv();
+        // Best-effort cache maintenance has no public business receipt.
+        if let Err(error) = self.shrink_writer() {
+            record_error_stats(&self.stats, &error, 1);
         }
+    }
+
+    fn shrink_writer(&self) -> Result<(), ActorError> {
+        lease::check_entry()?;
+        self.ro_pool.verify()?;
+        self.ro_pool.shrink_idle();
+        let (reply, rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(ActorCmd::ShrinkMemory { reply })
+            .map_err(|_| store_error("shrink_not_attempted"))?;
+        rx.recv()
+            .map_err(|_| store_error("shrink_result_unknown"))?
     }
 
     /// Submit a write closure to the single-writer group-commit loop.
@@ -631,10 +707,9 @@ impl MatterActor {
                 kind: ActorErrorKind::Shutdown,
                 message: "actor_shutdown".into(),
             })?;
-        let boxed = reply_rx.recv().map_err(|_| ActorError {
-            kind: ActorErrorKind::Shutdown,
-            message: "actor_reply_dropped".into(),
-        })??;
+        let boxed = reply_rx
+            .recv()
+            .map_err(|_| store_error("effect_unknown: actor_reply_dropped"))??;
         let value = *boxed.downcast::<T>().map_err(|_| ActorError {
             kind: ActorErrorKind::Store,
             message: "writer_reply_type_mismatch".into(),
@@ -1099,6 +1174,7 @@ impl MatterActor {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.tx.close();
         self.ro_pool.close_for_shutdown();
         #[cfg(test)]
         {
@@ -1110,13 +1186,16 @@ impl MatterActor {
                 f();
             }
         }
-        let _ = self.tx.send(ActorCmd::Shutdown);
         let handle = self
             .thread
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(handle) = handle {
+        // A closure can close its own actor. Neither the writer thread nor
+        // its borrower can join the thread that is awaiting this operation.
+        if let Some(handle) = handle
+            && !lease::owns_writer(&self.tx)
+        {
             let _ = handle.join();
         }
     }
@@ -1179,7 +1258,7 @@ impl Publisher {
                 f();
             }
         }
-        self.verify_writer_source()?;
+        let _section = self.readers.writer_section()?;
         self.snapshot.store(Arc::new(next));
         if invalidate {
             self.auth_epoch_tx.send_replace(epoch);
@@ -1212,35 +1291,87 @@ static AFTER_SHUTDOWN_CLOSE_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mute
 static BEFORE_WRITER_CMD_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 #[cfg(test)]
+static COMMIT_GUARDED_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
 static BEFORE_PUBLISH_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher: Publisher) {
-    lease::mark_actor_thread();
-    let mut durability = Durability::Transient;
-    let mut pending = None;
-    let mut writes = Vec::with_capacity(MAX_BATCH_SIZE);
-    while let Some(cmd) = pending.take().or_else(|| rx.recv().ok()) {
-        if !matches!(cmd, ActorCmd::Shutdown) {
-            #[cfg(test)]
-            {
-                let hook = BEFORE_WRITER_CMD_HOOK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take();
-                if let Some(f) = hook {
-                    f();
-                }
+// Only commands still owned by this inbox are provably unexecuted. An
+// in-flight operation which loses its reply instead reports an unknown effect.
+struct WriterInbox<'a> {
+    rx: mpsc::Receiver<ActorCmd>,
+    queue: Arc<WriterQueue>,
+    publisher: &'a Publisher,
+    pending: Option<ActorCmd>,
+    failure: Option<ActorError>,
+}
+
+impl Drop for WriterInbox<'_> {
+    fn drop(&mut self) {
+        self.queue.close();
+        let failure = self.failure.take().or_else(|| {
+            if std::thread::panicking() {
+                Some(store_error("writer_panicked"))
+            } else {
+                self.publisher.verify_writer_source().err()
             }
-            if publisher.verify_writer_source().is_err() {
-                publisher.invalidate();
-                break;
+        });
+        if let Some(error) = failure {
+            if self.publisher.snapshot.load().data_version >= 0 {
+                self.publisher.invalidate();
+            }
+            for cmd in self.pending.take().into_iter().chain(self.rx.iter()) {
+                cmd.reject(&error);
             }
         }
-        match cmd {
-            ActorCmd::Shutdown => break,
+        self.publisher.readers.release_writer();
+    }
+}
+
+fn run_writer_loop(
+    mut conn: Connection,
+    rx: mpsc::Receiver<ActorCmd>,
+    publisher: Publisher,
+    queue: Arc<WriterQueue>,
+) {
+    lease::mark_actor_thread(&queue);
+    let mut durability = Durability::Transient;
+    let mut inbox = WriterInbox {
+        rx,
+        queue,
+        publisher: &publisher,
+        pending: None,
+        failure: None,
+    };
+    let mut writes = Vec::with_capacity(MAX_BATCH_SIZE);
+    loop {
+        if inbox.pending.is_none() {
+            inbox.pending = inbox.rx.recv().ok();
+        }
+        if inbox.pending.is_none() {
+            break;
+        }
+        #[cfg(test)]
+        {
+            let hook = BEFORE_WRITER_CMD_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        if let Err(error) = publisher.verify_writer_source() {
+            inbox.failure = Some(error);
+            break;
+        }
+        match inbox.pending.take().expect("command received") {
             ActorCmd::ShrinkMemory { reply } => {
-                let _ = conn.execute_batch("PRAGMA shrink_memory;");
-                let _ = reply.send(());
+                let result = publisher.readers.writer_section().and_then(|_section| {
+                    conn.execute_batch("PRAGMA shrink_memory;")
+                        .map_err(ActorError::from_sql)
+                });
+                let _ = reply.send(result);
             }
             ActorCmd::BorrowWriter { reply } => {
                 if durability != Durability::Strong {
@@ -1252,7 +1383,10 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
                 }
                 match lease::serve(conn, reply, &publisher) {
                     Some(c) => conn = c,
-                    None => break,
+                    None => {
+                        inbox.failure = Some(store_error("writer_loan_terminated"));
+                        break;
+                    }
                 }
             }
             ActorCmd::Write {
@@ -1265,7 +1399,7 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
                 // Preserve admission order and borrow/read barriers. Promote a
                 // mixed wave to FULL so loss cannot spill into a second batch.
                 while writes.len() < MAX_BATCH_SIZE {
-                    match rx.try_recv() {
+                    match inbox.rx.try_recv() {
                         Ok(ActorCmd::Write {
                             durability,
                             op,
@@ -1275,7 +1409,7 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
                             writes.push((op, reply));
                         }
                         Ok(other) => {
-                            pending = Some(other);
+                            inbox.pending = Some(other);
                             break;
                         }
                         Err(_) => break,
@@ -1297,6 +1431,7 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
                     durability = tier;
                 }
                 if !batch::execute(&conn, &mut writes, &publisher) {
+                    inbox.failure = Some(store_error("writer_batch_terminated"));
                     break;
                 }
             }
@@ -1321,6 +1456,7 @@ static STRONG_ACTORS: LazyLock<Mutex<HashMap<PathBuf, Arc<MatterActor>>>> =
 
 /// Serialize first open per root. No shared registry lock spans SQLite or join.
 pub fn actor_for(data_home: &Path) -> Result<Arc<MatterActor>, ActorError> {
+    lease::check_entry()?;
     let home = data_home
         .canonicalize()
         .unwrap_or_else(|_| data_home.to_owned());
@@ -1397,6 +1533,8 @@ pub fn evict_actor(data_home: &Path) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    mod writer;
 
     fn seed_actor_fixture(
         dir: &Path,
@@ -1609,6 +1747,15 @@ mod tests {
             *BEFORE_WRITER_CMD_HOOK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            *COMMIT_GUARDED_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *readers::WAITING_FOR_WRITER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *readers::BEFORE_READY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             *BEFORE_PUBLISH_HOOK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
@@ -1725,8 +1872,8 @@ mod tests {
             });
             assert_eq!(w1_res, Ok(1001));
             assert_eq!(read_heartbeat_from_disk(&dir, "r-0"), 1001);
-            // If Write 2 landed before ActorCmd::Shutdown, it committed & returned Ok(1002);
-            // if Write 2's tx.send raced behind ActorCmd::Shutdown, it returned Err(Shutdown)
+            // If Write 2 landed before the admission seal, it committed & returned Ok(1002);
+            // if Write 2's tx.send raced behind the admission seal, it returned Err(Shutdown)
             // with zero partial effect on r-1!
             match w2_res {
                 Ok(1002) => assert_eq!(read_heartbeat_from_disk(&dir, "r-1"), 1002),
@@ -1741,9 +1888,9 @@ mod tests {
         }
 
         // 2. Deterministic enqueue-BEFORE-Shutdown vs enqueue-AFTER-Shutdown boundary:
-        //    - Pre-Shutdown write queued in rx BEFORE ActorCmd::Shutdown commits once & returns Ok.
+        //    - Pre-Shutdown write queued in rx BEFORE the admission seal commits once & returns Ok.
         //    - Post-Shutdown write paused after ro_pool.verify() whose tx.send lands AFTER
-        //      ActorCmd::Shutdown returns Err(Shutdown) with zero disk effect.
+        //      the admission seal returns Err(Shutdown) with zero disk effect.
         {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("enqueue_boundary");
@@ -1773,7 +1920,7 @@ mod tests {
                 w1_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
                 // Enqueue pre-Shutdown Write directly onto actor.tx so ordering ahead of
-                // ActorCmd::Shutdown is 100% deterministic.
+                // the admission seal is 100% deterministic.
                 let (pre_reply_tx, pre_reply_rx) = mpsc::sync_channel(1);
                 let pre_op: WriteBox = Box::new(|conn| {
                     conn.prepare_cached(
@@ -1802,11 +1949,11 @@ mod tests {
                 let t_late = scope.spawn(move || write_heartbeat(&a_late, "r-1", 2999));
                 late_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-                // Start shutdown (closes ro_pool & queues ActorCmd::Shutdown AFTER pre_op).
+                // Start shutdown (closes ro_pool & queues the admission seal AFTER pre_op).
                 let a_shut = Arc::clone(&actor);
                 let t_shut = scope.spawn(move || a_shut.shutdown());
 
-                // Release w1 -> writer executes w1 & pre_op, hits ActorCmd::Shutdown, exits.
+                // Release w1 -> writer executes w1 & pre_op, hits the admission seal, exits.
                 w1_go_tx.send(()).unwrap();
                 t_shut.join().unwrap();
 
@@ -2118,11 +2265,10 @@ mod tests {
                     a.loan(move |k| {
                         let _ = l_in_tx.send(());
                         l_go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                        k.db.execute(
+                        assert!(k.db.execute(
                             "UPDATE matter_run_leases SET heartbeat_at_ms=6333, updated_at='6333' WHERE run_id='r-0'",
                             [],
-                        )
-                        .unwrap();
+                        ).is_err());
                         6333i64
                     })
                 });
@@ -2135,6 +2281,7 @@ mod tests {
             assert_eq!(loan_replace_res.unwrap_err().kind, ActorErrorKind::Fenced);
             assert_eq!(actor3.snapshot().data_version, -1);
             assert_ne!(read_heartbeat_from_disk(&live3, "r-0"), 6333);
+            assert_ne!(read_heartbeat_from_disk(&old3, "r-0"), 6333);
             actor3.shutdown();
         }
     }

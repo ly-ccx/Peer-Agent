@@ -6,13 +6,11 @@ use crate::sqlite_file::{
     read_pool::{Failure, Pool, Slot, remaining},
 };
 use std::{
-    collections::HashSet,
-    sync::{Condvar, atomic::AtomicU64},
+    sync::{Condvar, OnceLock},
     time::Instant,
 };
 
 const MAX_MATTER_POOLS: usize = 64;
-const MAX_WRITER_GEN_HISTORY: usize = MAX_MATTER_POOLS * 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::matter::v10) struct Source {
@@ -245,6 +243,13 @@ impl RoutedPool {
         deadline: Instant,
         f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError> + Send + 'static,
     ) -> Result<T, ActorError> {
+        #[cfg(test)]
+        {
+            let hook = BEFORE_RUN_BUDGET_HOOK.lock().unwrap().clone();
+            if let Some(f) = hook {
+                f(self.pool.id);
+            }
+        }
         let now = Instant::now();
         let (pool, caller) = self.enter_attempt(deadline)?;
         RoPool::run_with_caller(
@@ -284,16 +289,110 @@ impl RoutedPool {
     }
 }
 
+// A generation is the identity of one activation, independent of the pool
+// and of how long clients retain a stopped actor. Only current writers and
+// in-flight sections are indexed. Never hold this mutex over SQLite or I/O.
+struct Writer {
+    path: PathBuf,
+    source: Source,
+    queue: Weak<WriterQueue>,
+}
+
+impl Writer {
+    fn conflicts(&self, other: &Self) -> bool {
+        self.source.db == other.source.db || self.path == other.path
+    }
+
+    fn current(&self) -> bool {
+        WRITERS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .current
+            .get(&self.source.db)
+            .is_some_and(|writer| std::ptr::eq(writer.as_ref(), self))
+    }
+}
+
+#[derive(Default)]
+struct Writers {
+    current: HashMap<(u64, u64), Arc<Writer>>,
+    active: Vec<Arc<Writer>>,
+}
+
+static WRITERS: LazyLock<Mutex<Writers>> = LazyLock::new(Default::default);
+static AVAILABLE: Condvar = Condvar::new();
+
+#[cfg(test)]
+type ReadyHook = Box<dyn FnOnce() -> Result<(), ActorError> + Send>;
+#[cfg(test)]
+pub(super) static BEFORE_READY: Mutex<Option<(PathBuf, ReadyHook)>> = Mutex::new(None);
+#[cfg(test)]
+pub(super) static WAITING_FOR_WRITER: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+// The guard can span SQLite's synchronous pre-commit and WAL callbacks.
+// A successor must serialize its initial snapshot and activation with
+// commit and publication separately, never the entire user closure.
+#[must_use]
+pub(super) struct WriterSection(Arc<Writer>);
+
+impl WriterSection {
+    fn enter(writer: &Arc<Writer>) -> Result<Self, ActorError> {
+        let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
+        let state = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
+        let left = remaining(deadline, Instant::now()).ok_or_else(|| unavailable(Failure::Busy))?;
+        let (mut state, timeout) = AVAILABLE
+            .wait_timeout_while(state, left, |s| {
+                let blocked = s.active.iter().any(|other| writer.conflicts(other));
+                #[cfg(test)]
+                if blocked && let Some(tx) = WAITING_FOR_WRITER.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                blocked
+            })
+            .unwrap_or_else(|p| p.into_inner());
+        if timeout.timed_out() || remaining(deadline, Instant::now()).is_none() {
+            return Err(unavailable(Failure::Busy));
+        }
+        state.active.push(writer.clone());
+        Ok(Self(writer.clone()))
+    }
+}
+
+impl Drop for WriterSection {
+    fn drop(&mut self) {
+        let mut state = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
+        state.active.retain(|w| !Arc::ptr_eq(w, &self.0));
+        AVAILABLE.notify_all();
+    }
+}
+
 /// Non-cloneable inner holder token; shared via `Arc` inside `HeldPool` so the
-/// registry entry is released exactly once when the last clone drops.
+/// reader registration is returned once on actor close or last drop.
 struct HolderHandle {
     id: u64,
     token_id: u64,
     slots: Arc<Pool<Reader>>,
-    writer_source: std::sync::OnceLock<Source>,
-    writer_gen: AtomicU64,
+    writer: OnceLock<Arc<Writer>>,
     actor_shutdown: AtomicBool,
     writer_invalidated: AtomicBool,
+}
+
+impl HolderHandle {
+    fn release_reader(&self) {
+        if !self.actor_shutdown.swap(true, Ordering::AcqRel) {
+            POOLS.return_holder(self.id, self.token_id, self.slots.clone());
+        }
+    }
+
+    fn check_reader(&self) -> Result<(), ActorError> {
+        if self.actor_shutdown.load(Ordering::Acquire) {
+            return Err(unavailable(Failure::Closed));
+        }
+        if self.writer.get().is_some_and(|writer| !writer.current()) {
+            return Err(changed());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for HolderHandle {
@@ -308,14 +407,13 @@ impl Drop for HolderHandle {
                 f(self.id);
             }
         }
-        let writer_gen = self.writer_gen.load(Ordering::Acquire);
-        POOLS.return_holder(self.id, self.token_id, writer_gen, self.slots.clone());
+        self.release_reader();
     }
 }
 
 /// Long-lived reader handle (`MatterActor`, `Publisher`, `DirectoryReader`,
 /// `ReadRequest`, `ReadReceipt`). Cloning shares a single holder registration
-/// and releases it once on last clone drop. Field order drops `pool` before `holder`.
+/// until actor close or last drop. Field order drops `pool` before `holder`.
 #[derive(Clone)]
 pub(in crate::matter) struct HeldPool {
     pool: Arc<RoPool>,
@@ -353,7 +451,13 @@ impl HeldPool {
         f: impl FnOnce(&MatterKernelV10) -> Result<T, ActorError> + Send + 'static,
     ) -> Result<T, ActorError> {
         let caller = POOLS.enter_from_holder(&self.holder, deadline)?;
-        RoPool::run_with_caller(self.pool.clone(), caller, deadline, wait_until, compat, f)
+        let value =
+            RoPool::run_with_caller(self.pool.clone(), caller, deadline, wait_until, compat, f)?;
+        self.holder.check_reader()?;
+        if remaining(deadline, Instant::now()).is_none() {
+            return Err(unavailable(Failure::Busy));
+        }
+        Ok(value)
     }
 
     pub(in crate::matter) fn bounded_hold<T: Send + 'static, X: Send + 'static>(
@@ -369,77 +473,124 @@ impl HeldPool {
         }
     }
 
-    /// Bind this holder to the exact `(source, db_path)` opened by `MatterActor::open`
-    /// and claim a unique monotonic writer generation for this actor instance.
-    pub(super) fn bind_writer_source(
+    pub(in crate::matter) fn verify(&self) -> Result<(), ActorError> {
+        self.holder.check_reader()?;
+        self.pool.verify()
+    }
+
+    pub(super) fn activate_writer(
         &self,
         source: Source,
-        db_path: &Path,
+        db: &Connection,
+        queue: &Arc<WriterQueue>,
+        snapshot: &SnapshotSlot<MatterReadModelSnapshot>,
     ) -> Result<(), ActorError> {
-        if self.pool.path != db_path {
+        let writer = Arc::new(Writer {
+            path: self.pool.path.clone(),
+            source,
+            queue: Arc::downgrade(queue),
+        });
+        let _section = WriterSection::enter(&writer)?;
+        let initial = load_snapshot_from_conn(db, 0, 0)?;
+        source.verify(&writer.path)?;
+        self.pool.verify()?;
+        if self.pool.source.get() != Some(&source) {
             return Err(changed());
         }
-        let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
-        let pool_source = self.pool.verify_source_until(deadline)?;
-        if pool_source != source {
-            return Err(changed());
+        #[cfg(test)]
+        {
+            let hook = BEFORE_READY
+                .lock()
+                .unwrap()
+                .take_if(|(path, _)| *path == writer.path);
+            if let Some((_, run)) = hook {
+                run()?;
+            }
         }
-        let writer_gen =
-            POOLS.claim_writer_generation(self.holder.id, db_path, source, &self.pool.slots)?;
-        let _ = self.holder.writer_source.set(source);
-        self.holder.writer_gen.store(writer_gen, Ordering::Release);
+        snapshot.store(Arc::new(initial));
+        self.holder
+            .writer
+            .set(writer.clone())
+            .map_err(|_| changed())?;
+        let mut state = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
+        if crate::ReadDeadline::expired() {
+            return Err(unavailable(Failure::Busy));
+        }
+        state.current.retain(|_, other| {
+            if !writer.conflicts(other) {
+                return true;
+            }
+            // Closing admission wakes an idle displaced writer as well.
+            if let Some(queue) = other.queue.upgrade() {
+                queue.close();
+            }
+            false
+        });
+        state.current.insert(source.db, writer);
         Ok(())
     }
 
-    /// Close the read-only pool during graceful `MatterActor::shutdown()` while
-    /// allowing already-accepted queued writer commands to verify the writer's
-    /// bound `(Source, db_path)` and generation without re-capturing identity.
     pub(super) fn close_for_shutdown(&self) {
-        self.holder.actor_shutdown.store(true, Ordering::Release);
-        self.pool.close();
+        self.holder.release_reader();
     }
 
-    /// Permanently invalidate this writer's generation (physical file equality
-    /// can never substitute for a valid writer).
+    pub(super) fn release_writer(&self) {
+        if let Some(writer) = self.holder.writer.get() {
+            let mut state = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
+            if state
+                .current
+                .get(&writer.source.db)
+                .is_some_and(|w| Arc::ptr_eq(w, writer))
+            {
+                state.current.remove(&writer.source.db);
+            }
+        }
+        self.close_for_shutdown();
+    }
+
     pub(super) fn invalidate_writer_source(&self) {
         self.holder
             .writer_invalidated
             .store(true, Ordering::Release);
-        let writer_gen = self.holder.writer_gen.load(Ordering::Acquire);
-        POOLS.revoke_writer_generation(writer_gen);
-        self.pool.close();
+        self.release_writer();
     }
 
-    /// Writer-thread source & generation verification. Reuses the exact `Source`
-    /// and `db_path` bound at writer open (never re-capturing by path), preserves
-    /// graceful shutdown draining of already-accepted commands, and continues to
-    /// fence real DB replacement, deletion, invalidation, and same-path/same-file
-    /// writer reopens.
+    pub(super) fn writer_section(&self) -> Result<Option<WriterSection>, ActorError> {
+        let guard = self
+            .holder
+            .writer
+            .get()
+            .map(WriterSection::enter)
+            .transpose()?;
+        self.verify_writer_source()?;
+        Ok(guard)
+    }
+
     pub(super) fn verify_writer_source(&self) -> Result<(), ActorError> {
         if self.holder.writer_invalidated.load(Ordering::Acquire) {
             return Err(store_error("writer_invalidated"));
         }
-        let writer_gen = self.holder.writer_gen.load(Ordering::Acquire);
-        if self.holder.actor_shutdown.load(Ordering::Acquire) {
-            if writer_gen == 0 {
-                return Err(unavailable(Failure::Closed));
-            }
-            let Some(&bound_src) = self.holder.writer_source.get() else {
-                return Err(unavailable(Failure::Closed));
-            };
-            if let Err(err) = bound_src.verify(&self.pool.path) {
-                POOLS.retire_if_bound(self.pool.id, bound_src);
-                return Err(err);
-            }
-            POOLS.verify_writer_generation(writer_gen, &self.pool.path, bound_src.db)?;
-            return Ok(());
+        let Some(writer) = self.holder.writer.get() else {
+            // Direct transaction fixtures have no actor thread.
+            #[cfg(test)]
+            return self.pool.verify_source();
+            #[cfg(not(test))]
+            return Err(changed());
+        };
+        if !writer.current() {
+            return Err(changed());
         }
-        self.pool.verify_source()?;
-        if writer_gen != 0 {
-            let Some(&bound_src) = self.holder.writer_source.get() else {
-                return Err(changed());
-            };
-            POOLS.verify_writer_generation(writer_gen, &self.pool.path, bound_src.db)?;
+        // Accepted work may outlive the reader reservation. If a graceful
+        // close races verification, recheck the bound source independently.
+        if !self.holder.actor_shutdown.load(Ordering::Acquire) {
+            let check = self.pool.verify_source();
+            if !self.holder.actor_shutdown.load(Ordering::Acquire) {
+                return check;
+            }
+        }
+        if let Err(err) = writer.source.verify(&writer.path) {
+            POOLS.retire_if_bound(self.pool.id, writer.source);
+            return Err(err);
         }
         Ok(())
     }
@@ -505,13 +656,9 @@ impl Drop for WorkerToken {
 struct RoPoolRegistryState {
     next_id: u64,
     next_token_id: u64,
-    next_writer_gen: u64,
     entries: HashMap<u64, PoolEntry>,
     by_logical: HashMap<PathBuf, u64>,
     by_physical: HashMap<(u64, u64), u64>,
-    live_writer_gens: HashSet<u64>,
-    latest_writer_gen_by_physical: HashMap<(u64, u64), u64>,
-    latest_writer_gen_by_path: HashMap<PathBuf, u64>,
 }
 
 struct RoPoolRegistry {
@@ -527,100 +674,14 @@ static POOLS: LazyLock<RoPoolRegistry> = LazyLock::new(|| RoPoolRegistry {
     state: Mutex::new(RoPoolRegistryState {
         next_id: 1,
         next_token_id: 1,
-        next_writer_gen: 1,
         entries: HashMap::new(),
         by_logical: HashMap::new(),
         by_physical: HashMap::new(),
-        live_writer_gens: HashSet::new(),
-        latest_writer_gen_by_physical: HashMap::new(),
-        latest_writer_gen_by_path: HashMap::new(),
     }),
     reaped: Condvar::new(),
 });
 
 impl RoPoolRegistry {
-    fn insert_bounded_writer_gen<K: Eq + std::hash::Hash + Clone>(
-        map: &mut HashMap<K, u64>,
-        live: &HashSet<u64>,
-        key: K,
-        generation: u64,
-    ) {
-        if map.contains_key(&key) {
-            map.insert(key, generation);
-            return;
-        }
-        if map.len() >= MAX_WRITER_GEN_HISTORY {
-            let victim = map
-                .iter()
-                .filter(|(_, g)| !live.contains(g))
-                .min_by_key(|(_, g)| **g)
-                .or_else(|| map.iter().min_by_key(|(_, g)| **g))
-                .map(|(k, _)| k.clone());
-            if let Some(victim_key) = victim {
-                map.remove(&victim_key);
-            }
-        }
-        map.insert(key, generation);
-    }
-
-    fn claim_writer_generation(
-        &self,
-        id: u64,
-        path: &Path,
-        source: Source,
-        slots: &Pool<Reader>,
-    ) -> Result<u64, ActorError> {
-        let mut reg = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(entry) = reg.entries.get(&id) else {
-            return Err(unavailable(Failure::Closed));
-        };
-        if entry.phase != Phase::Active(source) || reg.by_physical.get(&source.db) != Some(&id) {
-            return Err(changed());
-        }
-        slots.check().map_err(unavailable)?;
-        let reg = &mut *reg;
-        let generation = reg.next_writer_gen;
-        reg.next_writer_gen = reg.next_writer_gen.wrapping_add(1).max(1);
-        reg.live_writer_gens.insert(generation);
-        let live = &reg.live_writer_gens;
-        Self::insert_bounded_writer_gen(
-            &mut reg.latest_writer_gen_by_physical,
-            live,
-            source.db,
-            generation,
-        );
-        Self::insert_bounded_writer_gen(
-            &mut reg.latest_writer_gen_by_path,
-            live,
-            path.to_owned(),
-            generation,
-        );
-        Ok(generation)
-    }
-
-    fn verify_writer_generation(
-        &self,
-        writer_gen: u64,
-        path: &Path,
-        db: (u64, u64),
-    ) -> Result<(), ActorError> {
-        let reg = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !reg.live_writer_gens.contains(&writer_gen)
-            || reg.latest_writer_gen_by_physical.get(&db) != Some(&writer_gen)
-            || reg.latest_writer_gen_by_path.get(path) != Some(&writer_gen)
-        {
-            return Err(changed());
-        }
-        Ok(())
-    }
-
-    fn revoke_writer_generation(&self, writer_gen: u64) {
-        if writer_gen == 0 {
-            return;
-        }
-        let mut reg = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        reg.live_writer_gens.remove(&writer_gen);
-    }
     fn alloc_token(reg: &mut RoPoolRegistryState) -> u64 {
         let id = reg.next_token_id;
         reg.next_token_id = reg.next_token_id.wrapping_add(1);
@@ -748,6 +809,7 @@ impl RoPoolRegistry {
         let Some(entry) = reg.entries.get(&holder.id) else {
             return Err(unavailable(Failure::Closed));
         };
+        holder.check_reader()?;
         debug_assert!(entry.long_lived_holders.contains(holder.token_id));
         if remaining(deadline, Instant::now()).is_none() {
             return Err(unavailable(Failure::Busy));
@@ -800,12 +862,9 @@ impl RoPoolRegistry {
         drop(slots);
     }
 
-    fn return_holder(&self, id: u64, holder_id: u64, writer_gen: u64, slots: Arc<Pool<Reader>>) {
+    fn return_holder(&self, id: u64, holder_id: u64, slots: Arc<Pool<Reader>>) {
         let should_close = {
             let mut reg = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if writer_gen != 0 {
-                reg.live_writer_gens.remove(&writer_gen);
-            }
             let Some(entry) = reg.entries.get_mut(&id) else {
                 return;
             };
@@ -933,8 +992,7 @@ impl RoPoolRegistry {
                 id,
                 token_id,
                 slots: slots.clone(),
-                writer_source: std::sync::OnceLock::new(),
-                writer_gen: AtomicU64::new(0),
+                writer: OnceLock::new(),
                 actor_shutdown: AtomicBool::new(false),
                 writer_invalidated: AtomicBool::new(false),
             })
@@ -1044,6 +1102,8 @@ type PromoteDeadlineHook = Arc<dyn Fn(u64, Instant) + Send + Sync>;
 static WORKER_ATTEMPT_DROP_HOOK: Mutex<Option<PoolIdHook>> = Mutex::new(None);
 
 #[cfg(test)]
+static BEFORE_RUN_BUDGET_HOOK: Mutex<Option<PoolIdHook>> = Mutex::new(None);
+#[cfg(test)]
 static BEFORE_BEGIN_ATTEMPT_HOOK: Mutex<Option<PoolIdHook>> = Mutex::new(None);
 
 #[cfg(test)]
@@ -1075,6 +1135,7 @@ impl RoPool {
         home: &Path,
         deadline: Instant,
     ) -> Result<RoutedPool, ActorError> {
+        lease::check_entry()?;
         let entered = Instant::now();
         let wait_until = deadline.min(entered + Duration::from_millis(50));
         if remaining(wait_until, entered).is_none() {
@@ -1331,7 +1392,7 @@ impl RoPool {
             let mismatch: Option<Source>;
             {
                 let mut reg = POOLS.state.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(left) = remaining(wait_until, Instant::now()) else {
+                let Some(_) = remaining(wait_until, Instant::now()) else {
                     return Err(unavailable(Failure::Busy));
                 };
                 let Some(entry) = reg.entries.get(&self.id) else {
@@ -1405,6 +1466,7 @@ impl RoPool {
         self.slots.occupied()
     }
 
+    #[cfg(test)]
     pub(super) fn close(&self) {
         POOLS.retire_without_closing(self.id);
         self.slots.close();
@@ -1456,6 +1518,7 @@ impl RoPool {
         if remaining(deadline, Instant::now()).is_none() {
             return Err(unavailable(Failure::Busy));
         }
+        lease::check_entry()?;
         let worker_token = POOLS.begin_worker(pool.id, deadline)?;
         let background = crate::ReadDeadline::is_background();
         let worker_pool = pool.clone();
@@ -1680,6 +1743,7 @@ impl RoPool {
         if remaining(deadline, now).is_none() {
             return Err(unavailable(Failure::Busy));
         }
+        lease::check_entry()?;
         let worker_token = POOLS.begin_worker(pool.id, deadline)?;
         let wait = deadline.min(now + Duration::from_millis(50));
         let background = crate::ReadDeadline::is_background();
@@ -3285,6 +3349,9 @@ mod tests {
             *WORKER_ATTEMPT_DROP_HOOK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
+            *BEFORE_RUN_BUDGET_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             *BEFORE_BEGIN_ATTEMPT_HOOK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
@@ -3310,6 +3377,103 @@ mod tests {
     }
 
     #[test]
+    fn saturated_matter_slots_never_block_an_active_transaction_or_receipt() {
+        let _guard = POOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        seed_matter_root(home.path());
+        let actor = MatterActor::open(home.path()).unwrap();
+        actor.snapshot_checked().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let held: Vec<_> = (0..RO_POOL_SIZE)
+            .map(|_| {
+                actor
+                    .ro_pool
+                    .slots
+                    .request(deadline)
+                    .unwrap()
+                    .wait()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(actor.ro_pool.occupied(), RO_POOL_SIZE);
+        let attempt = move |db: &Connection, pool: &HeldPool| {
+            assert!(!db.is_autocommit());
+            assert_eq!(pool.occupied(), RO_POOL_SIZE);
+            let error = pool
+                .run(deadline, |_| -> Result<(), ActorError> {
+                    panic!("writer cannot enter an RO slot")
+                })
+                .unwrap_err();
+            assert_eq!(error.message, "nested_actor_write");
+            assert_eq!(db.execute("UPDATE workspace_writer SET projection_seq=projection_seq+1 WHERE workspace_id='scope'", []).unwrap(), 1);
+        };
+        let pool = actor.ro_pool.clone();
+        let batch = move |db: &Connection| {
+            attempt(db, &pool);
+            Ok(((), false))
+        };
+        actor.write(Durability::Strong, batch).unwrap();
+        actor
+            .loan(|k| {
+                k.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                attempt(&k.db, &actor.ro_pool);
+                k.db.execute_batch("COMMIT").unwrap();
+            })
+            .map(|(_, committed)| assert!(committed))
+            .unwrap();
+        assert_eq!(actor.current_seq(), 2);
+        assert_eq!(actor.ro_pool.occupied(), RO_POOL_SIZE);
+        drop(held);
+        assert!(actor.snapshot_checked().is_ok());
+        actor.shutdown();
+        POOLS.await_no_retiring();
+    }
+
+    #[test]
+    fn c01_expired_queue_budget_rejects_without_retiring_live_sibling() {
+        let _guard = POOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        seed_matter_root(root.path());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let sibling = RoPool::route_until(root.path(), deadline).unwrap();
+        let (pool, caller) = RoPool::route_until(root.path(), deadline)
+            .unwrap()
+            .enter_attempt(deadline)
+            .unwrap();
+        let id = pool.id;
+        assert_eq!(sibling.pool.id, id);
+        // Fix the same split as the old trace: D is live but the sole
+        // queue deadline has already passed. No scheduler delay required.
+        let wait_until = Instant::now();
+        let result = RoPool::run_with_caller(
+            pool,
+            caller,
+            deadline,
+            wait_until,
+            false,
+            |_| -> Result<(), ActorError> { panic!("expired work must not enter SQLite") },
+        );
+        assert!(Instant::now() < deadline);
+        assert_eq!(result.unwrap_err().kind, ActorErrorKind::Busy);
+        assert!(!POOLS.is_retiring(id));
+        sibling
+            .run(deadline, |k| {
+                assert_eq!(
+                    k.db.query_row(
+                        "SELECT workspace_id FROM workspace_writer WHERE workspace_id='scope'",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    "scope"
+                );
+                Ok(())
+            })
+            .unwrap();
+        POOLS.await_no_retiring();
+    }
+
+    #[test]
     fn sce1_reverse_drop_order_worker_gap_must_not_kill_live_sibling() {
         let _guard = POOLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _hooks = MatterProofHookGuard;
@@ -3323,6 +3487,7 @@ mod tests {
             ("directory_reader_bounded", true),
         ] {
             *BEFORE_BIND_HOOK.lock().unwrap() = None;
+            *BEFORE_RUN_BUDGET_HOOK.lock().unwrap() = None;
             *BEFORE_BEGIN_ATTEMPT_HOOK.lock().unwrap() = None;
             *WORKER_ATTEMPT_DROP_HOOK.lock().unwrap() = None;
             let home = root.path().join(format!("sce1_{label}"));
@@ -3358,7 +3523,14 @@ mod tests {
                 let tid = target_id.clone();
                 let itx = Arc::new(Mutex::new(Some(t2_pre_in_tx)));
                 let grx = Arc::new(Mutex::new(Some(t2_pre_go_rx)));
-                *BEFORE_BEGIN_ATTEMPT_HOOK.lock().unwrap() = Some(Arc::new(move |id| {
+                // Hold the sibling's real route before its 50ms slot budget
+                // starts. Both entry points retain their original parent D.
+                let hook = if use_bounded {
+                    &BEFORE_BEGIN_ATTEMPT_HOOK
+                } else {
+                    &BEFORE_RUN_BUDGET_HOOK
+                };
+                *hook.lock().unwrap() = Some(Arc::new(move |id| {
                     let seq = calls.fetch_add(1, Ordering::SeqCst);
                     if seq == 0 {
                         tid.store(id as usize, Ordering::SeqCst);
@@ -3409,9 +3581,11 @@ mod tests {
                         let _limit =
                             crate::ReadDeadline::enter(Instant::now() + Duration::from_secs(2));
                         if use_bounded {
-                            let r = DirectoryReader::open(&h2)?;
-                            let rows = r.lookup(&[("scope", BOT)], false)?;
-                            Ok::<bool, Error>(
+                            let r = DirectoryReader::open(&h2).map_err(|e| format!("{e:?}"))?;
+                            let rows = r
+                                .lookup(&[("scope", BOT)], false)
+                                .map_err(|e| format!("{e:?}"))?;
+                            Ok::<bool, String>(
                                 rows[0]
                                     .as_ref()
                                     .ok()
@@ -3423,7 +3597,7 @@ mod tests {
                             crate::matter::v10::WaitLedger::new(&h2)
                                 .armed("scope", None)
                                 .map(|_| true)
-                                .map_err(|_| Error::Fenced)
+                                .map_err(|e| format!("{e:?}"))
                         }
                     });
                     t2_pre_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -5008,681 +5182,12 @@ mod tests {
         assert_eq!(ts.overflow.capacity(), 0);
     }
 
-    fn extract_production_code(src: &str) -> String {
-        #[derive(Clone, Debug, PartialEq, Eq)]
-        enum TokKind {
-            Ident,
-            Punct(char),
-            StrLit,
-            CharLit,
-            Other,
-        }
-        #[derive(Clone, Debug)]
-        struct Tok {
-            kind: TokKind,
-            start: usize,
-            end: usize,
-        }
-
-        fn tok_str<'a>(norm: &'a str, tok: &Tok) -> &'a str {
-            &norm[tok.start..tok.end]
-        }
-
-        fn skip_balanced(toks: &[Tok], start: usize, open: char, close: char) -> usize {
-            assert_eq!(
-                toks.get(start).map(|t| &t.kind),
-                Some(&TokKind::Punct(open))
-            );
-            let mut depth = 0usize;
-            let mut k = start;
-            while k < toks.len() {
-                match toks[k].kind {
-                    TokKind::Punct(c) if c == open => depth += 1,
-                    TokKind::Punct(c) if c == close => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return k + 1;
-                        }
-                    }
-                    _ => {}
-                }
-                k += 1;
-            }
-            panic!("unbalanced delimiter '{open}' in source");
-        }
-
-        fn eval_cfg_expr(norm: &str, toks: &[Tok]) -> Option<bool> {
-            if toks.is_empty() {
-                return None;
-            }
-            if toks.len() == 1 && toks[0].kind == TokKind::Ident {
-                return if tok_str(norm, &toks[0]) == "test" {
-                    Some(false)
-                } else {
-                    None
-                };
-            }
-            if toks[0].kind == TokKind::Ident
-                && toks.get(1).map(|t| &t.kind) == Some(&TokKind::Punct('('))
-                && skip_balanced(toks, 1, '(', ')') == toks.len()
-            {
-                let name = tok_str(norm, &toks[0]);
-                let inner = &toks[2..toks.len() - 1];
-                let mut args: Vec<&[Tok]> = Vec::new();
-                let mut depth = 0usize;
-                let mut seg_start = 0usize;
-                for (idx, tok) in inner.iter().enumerate() {
-                    match tok.kind {
-                        TokKind::Punct('(' | '[' | '{') => depth += 1,
-                        TokKind::Punct(')' | ']' | '}') => depth -= 1,
-                        TokKind::Punct(',') if depth == 0 => {
-                            if seg_start < idx {
-                                args.push(&inner[seg_start..idx]);
-                            }
-                            seg_start = idx + 1;
-                        }
-                        _ => {}
-                    }
-                }
-                if seg_start < inner.len() {
-                    args.push(&inner[seg_start..]);
-                }
-                return match name {
-                    "not" if args.len() == 1 => eval_cfg_expr(norm, args[0]).map(|b| !b),
-                    "all" => {
-                        let mut all_true = true;
-                        for a in args {
-                            match eval_cfg_expr(norm, a) {
-                                Some(false) => return Some(false),
-                                Some(true) => {}
-                                None => all_true = false,
-                            }
-                        }
-                        if all_true { Some(true) } else { None }
-                    }
-                    "any" => {
-                        let mut all_false = true;
-                        for a in args {
-                            match eval_cfg_expr(norm, a) {
-                                Some(true) => return Some(true),
-                                Some(false) => {}
-                                None => all_false = false,
-                            }
-                        }
-                        if all_false { Some(false) } else { None }
-                    }
-                    _ => None,
-                };
-            }
-            None
-        }
-
-        fn skip_cfg_test_target(norm: &str, toks: &[Tok], mut k: usize) -> usize {
-            if k >= toks.len() {
-                return k;
-            }
-            if toks[k].kind == TokKind::Punct('{') {
-                return skip_balanced(toks, k, '{', '}');
-            }
-            if toks[k].kind == TokKind::Ident && tok_str(norm, &toks[k]) == "if" {
-                loop {
-                    let mut depth = 0usize;
-                    while k < toks.len() {
-                        match toks[k].kind {
-                            TokKind::Punct('(' | '[') => depth += 1,
-                            TokKind::Punct(')' | ']') => depth -= 1,
-                            TokKind::Punct('{') if depth == 0 => {
-                                let after = skip_balanced(toks, k, '{', '}');
-                                if after < toks.len() && toks[after].kind == TokKind::Punct('=') {
-                                    k = after;
-                                    continue;
-                                }
-                                k = after;
-                                break;
-                            }
-                            _ => {}
-                        }
-                        k += 1;
-                    }
-                    if k < toks.len()
-                        && toks[k].kind == TokKind::Ident
-                        && tok_str(norm, &toks[k]) == "else"
-                    {
-                        k += 1;
-                        if k < toks.len()
-                            && toks[k].kind == TokKind::Ident
-                            && tok_str(norm, &toks[k]) == "if"
-                        {
-                            continue;
-                        }
-                        if k < toks.len() && toks[k].kind == TokKind::Punct('{') {
-                            k = skip_balanced(toks, k, '{', '}');
-                        }
-                    }
-                    break;
-                }
-                return k;
-            }
-            if toks[k].kind == TokKind::Ident
-                && matches!(tok_str(norm, &toks[k]), "match" | "while" | "for" | "loop")
-            {
-                let mut depth = 0usize;
-                while k < toks.len() {
-                    match toks[k].kind {
-                        TokKind::Punct('(' | '[') => depth += 1,
-                        TokKind::Punct(')' | ']') => depth -= 1,
-                        TokKind::Punct('{') if depth == 0 => {
-                            return skip_balanced(toks, k, '{', '}');
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                return k;
-            }
-            let mut head = k;
-            while head < toks.len() {
-                if toks[head].kind == TokKind::Ident {
-                    match tok_str(norm, &toks[head]) {
-                        "pub" => {
-                            head += 1;
-                            if head < toks.len() && toks[head].kind == TokKind::Punct('(') {
-                                head = skip_balanced(toks, head, '(', ')');
-                            }
-                            continue;
-                        }
-                        "default" | "async" | "unsafe" | "auto" => {
-                            head += 1;
-                            continue;
-                        }
-                        "extern" => {
-                            head += 1;
-                            if head < toks.len() && toks[head].kind == TokKind::StrLit {
-                                head += 1;
-                            }
-                            continue;
-                        }
-                        "const" => {
-                            if head + 1 < toks.len()
-                                && toks[head + 1].kind == TokKind::Ident
-                                && matches!(tok_str(norm, &toks[head + 1]), "fn" | "unsafe")
-                            {
-                                head += 1;
-                                continue;
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-                break;
-            }
-            if head < toks.len()
-                && toks[head].kind == TokKind::Ident
-                && matches!(
-                    tok_str(norm, &toks[head]),
-                    "static" | "const" | "type" | "use" | "let"
-                )
-            {
-                let mut depth = 0usize;
-                while k < toks.len() {
-                    match toks[k].kind {
-                        TokKind::Punct('(' | '[' | '{') => depth += 1,
-                        TokKind::Punct(')' | ']' | '}') => depth -= 1,
-                        TokKind::Punct(';') if depth == 0 => return k + 1,
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                return k;
-            }
-            if head < toks.len()
-                && toks[head].kind == TokKind::Ident
-                && matches!(
-                    tok_str(norm, &toks[head]),
-                    "fn" | "mod" | "struct" | "enum" | "union" | "trait" | "impl"
-                )
-            {
-                let mut depth = 0usize;
-                while k < toks.len() {
-                    match toks[k].kind {
-                        TokKind::Punct('(' | '[') => depth += 1,
-                        TokKind::Punct(')' | ']') => depth -= 1,
-                        TokKind::Punct(';') if depth == 0 => return k + 1,
-                        TokKind::Punct('{') if depth == 0 => {
-                            return skip_balanced(toks, k, '{', '}');
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                return k;
-            }
-            {
-                let mut m = k;
-                if m + 1 < toks.len()
-                    && toks[m].kind == TokKind::Punct(':')
-                    && toks[m + 1].kind == TokKind::Punct(':')
-                {
-                    m += 2;
-                }
-                let mut has_path = false;
-                while m < toks.len() && toks[m].kind == TokKind::Ident {
-                    has_path = true;
-                    m += 1;
-                    if m + 1 < toks.len()
-                        && toks[m].kind == TokKind::Punct(':')
-                        && toks[m + 1].kind == TokKind::Punct(':')
-                    {
-                        m += 2;
-                    } else {
-                        break;
-                    }
-                }
-                if has_path && m < toks.len() && toks[m].kind == TokKind::Punct('!') {
-                    m += 1;
-                    if m < toks.len() {
-                        let after = match toks[m].kind {
-                            TokKind::Punct('{') => Some(skip_balanced(toks, m, '{', '}')),
-                            TokKind::Punct('(') => Some(skip_balanced(toks, m, '(', ')')),
-                            TokKind::Punct('[') => Some(skip_balanced(toks, m, '[', ']')),
-                            _ => None,
-                        };
-                        if let Some(mut end) = after {
-                            if end < toks.len() && toks[end].kind == TokKind::Punct(';') {
-                                end += 1;
-                            }
-                            return end;
-                        }
-                    }
-                }
-            }
-            let mut depth = 0usize;
-            while k < toks.len() {
-                match toks[k].kind {
-                    TokKind::Punct('(' | '[' | '{') => depth += 1,
-                    TokKind::Punct(')' | ']' | '}') => {
-                        if depth == 0 {
-                            return k;
-                        }
-                        depth -= 1;
-                    }
-                    TokKind::Punct(';' | ',') if depth == 0 => return k + 1,
-                    _ => {}
-                }
-                k += 1;
-            }
-            k
-        }
-
-        let norm = src.replace("\r\n", "\n").replace('\r', "\n");
-        let bytes = norm.as_bytes();
-        let n = bytes.len();
-        let mut toks: Vec<Tok> = Vec::new();
-        let mut i = 0usize;
-        let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
-        let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-
-        while i < n {
-            let b = bytes[i];
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-                i += 2;
-                while i < n && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-                i += 2;
-                let mut depth = 1usize;
-                while i < n && depth > 0 {
-                    if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                assert_eq!(depth, 0, "unterminated block comment in source");
-                continue;
-            }
-            let raw_prefix = if b == b'r' {
-                Some(1usize)
-            } else if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'r' {
-                Some(2usize)
-            } else {
-                None
-            };
-            if let Some(plen) = raw_prefix {
-                let mut j = i + plen;
-                let mut hashes = 0usize;
-                while j < n && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < n && bytes[j] == b'"' {
-                    let start = i;
-                    j += 1;
-                    let mut closed = false;
-                    while j < n {
-                        if bytes[j] == b'"' {
-                            let mut h = 0usize;
-                            while h < hashes && j + 1 + h < n && bytes[j + 1 + h] == b'#' {
-                                h += 1;
-                            }
-                            if h == hashes {
-                                j += 1 + hashes;
-                                closed = true;
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    assert!(closed, "unterminated raw string literal in source");
-                    toks.push(Tok {
-                        kind: TokKind::StrLit,
-                        start,
-                        end: j,
-                    });
-                    i = j;
-                    continue;
-                }
-            }
-            if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
-                let start = i;
-                i += 2;
-                let mut closed = false;
-                while i < n {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(n);
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                assert!(closed, "unterminated prefixed string literal in source");
-                toks.push(Tok {
-                    kind: TokKind::StrLit,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            if b == b'"' {
-                let start = i;
-                i += 1;
-                let mut closed = false;
-                while i < n {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(n);
-                    } else if bytes[i] == b'"' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                assert!(closed, "unterminated string literal in source");
-                toks.push(Tok {
-                    kind: TokKind::StrLit,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            if b == b'b' && i + 1 < n && bytes[i + 1] == b'\'' {
-                let start = i;
-                i += 2;
-                let mut closed = false;
-                while i < n {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(n);
-                    } else if bytes[i] == b'\'' {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                assert!(closed, "unterminated byte char literal in source");
-                toks.push(Tok {
-                    kind: TokKind::CharLit,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            if b == b'\'' {
-                let start = i;
-                if i + 1 < n && bytes[i + 1] == b'\\' {
-                    i += 2;
-                    let mut closed = false;
-                    while i < n {
-                        if bytes[i] == b'\\' {
-                            i = (i + 2).min(n);
-                        } else if bytes[i] == b'\'' {
-                            i += 1;
-                            closed = true;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    assert!(closed, "unterminated escaped char literal in source");
-                    toks.push(Tok {
-                        kind: TokKind::CharLit,
-                        start,
-                        end: i,
-                    });
-                    continue;
-                }
-                if let Some(ch) = norm[i + 1..].chars().next() {
-                    let after = i + 1 + ch.len_utf8();
-                    if ch != '\n' && ch != '\'' && after < n && bytes[after] == b'\'' {
-                        toks.push(Tok {
-                            kind: TokKind::CharLit,
-                            start,
-                            end: after + 1,
-                        });
-                        i = after + 1;
-                        continue;
-                    }
-                }
-                i += 1;
-                while i < n && is_ident_cont(bytes[i]) {
-                    i += 1;
-                }
-                toks.push(Tok {
-                    kind: TokKind::Other,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            if b == b'r' && i + 2 < n && bytes[i + 1] == b'#' && is_ident_start(bytes[i + 2]) {
-                let start = i;
-                i += 3;
-                while i < n && is_ident_cont(bytes[i]) {
-                    i += 1;
-                }
-                toks.push(Tok {
-                    kind: TokKind::Ident,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            if is_ident_start(b) {
-                let start = i;
-                i += 1;
-                while i < n && is_ident_cont(bytes[i]) {
-                    i += 1;
-                }
-                toks.push(Tok {
-                    kind: TokKind::Ident,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            if b.is_ascii_digit() {
-                let start = i;
-                i += 1;
-                while i < n && is_ident_cont(bytes[i]) {
-                    i += 1;
-                }
-                toks.push(Tok {
-                    kind: TokKind::Other,
-                    start,
-                    end: i,
-                });
-                continue;
-            }
-            let ch = norm[i..].chars().next().unwrap();
-            let end = i + ch.len_utf8();
-            toks.push(Tok {
-                kind: TokKind::Punct(ch),
-                start: i,
-                end,
-            });
-            i = end;
-        }
-
-        let is_test_only_attr = |attr_inner: &[Tok]| -> bool {
-            attr_inner.first().map(|t| tok_str(&norm, t)) == Some("cfg")
-                && attr_inner.get(1).map(|t| &t.kind) == Some(&TokKind::Punct('('))
-                && skip_balanced(attr_inner, 1, '(', ')') == attr_inner.len()
-                && eval_cfg_expr(&norm, &attr_inner[2..attr_inner.len() - 1]) == Some(false)
-        };
-
-        let mut kept: Vec<usize> = Vec::new();
-        let mut idx = 0usize;
-        while idx < toks.len() {
-            if toks[idx].kind == TokKind::Punct('#')
-                && idx + 1 < toks.len()
-                && toks[idx + 1].kind == TokKind::Punct('[')
-            {
-                let mut attrs: Vec<(usize, usize)> = Vec::new();
-                let mut drop_target = false;
-                while idx < toks.len()
-                    && toks[idx].kind == TokKind::Punct('#')
-                    && idx + 1 < toks.len()
-                    && toks[idx + 1].kind == TokKind::Punct('[')
-                {
-                    let after = skip_balanced(&toks, idx + 1, '[', ']');
-                    let inner = &toks[idx + 2..after - 1];
-                    if is_test_only_attr(inner) {
-                        drop_target = true;
-                    }
-                    attrs.push((idx, after));
-                    idx = after;
-                }
-                if drop_target {
-                    idx = skip_cfg_test_target(&norm, &toks, idx);
-                    continue;
-                }
-                for (a_start, a_end) in attrs {
-                    let inner = &toks[a_start + 2..a_end - 1];
-                    let is_test_cfg_attr = inner.first().map(|t| tok_str(&norm, t))
-                        == Some("cfg_attr")
-                        && inner.get(1).map(|t| &t.kind) == Some(&TokKind::Punct('('))
-                        && {
-                            let close = skip_balanced(inner, 1, '(', ')');
-                            if close == inner.len() {
-                                let args = &inner[2..close - 1];
-                                let mut d = 0usize;
-                                let mut comma = args.len();
-                                for (p, t) in args.iter().enumerate() {
-                                    match t.kind {
-                                        TokKind::Punct('(' | '[' | '{') => d += 1,
-                                        TokKind::Punct(')' | ']' | '}') => d -= 1,
-                                        TokKind::Punct(',') if d == 0 => {
-                                            comma = p;
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                eval_cfg_expr(&norm, &args[..comma]) == Some(false)
-                            } else {
-                                false
-                            }
-                        };
-                    if !is_test_cfg_attr {
-                        for t_idx in a_start..a_end {
-                            kept.push(t_idx);
-                        }
-                    }
-                }
-                continue;
-            }
-            kept.push(idx);
-            idx += 1;
-        }
-
-        let mut out = String::with_capacity(norm.len());
-        let mut prev_end: Option<usize> = None;
-        for t_idx in kept {
-            let tok = &toks[t_idx];
-            if let Some(pe) = prev_end {
-                let gap = &norm[pe..tok.start];
-                if !gap.is_empty() {
-                    if gap.bytes().all(|b| b.is_ascii_whitespace()) {
-                        out.push_str(gap);
-                    } else {
-                        out.push(' ');
-                    }
-                }
-            }
-            match tok.kind {
-                TokKind::StrLit => out.push_str("\"\""),
-                TokKind::CharLit => out.push_str("''"),
-                _ => out.push_str(&norm[tok.start..tok.end]),
-            }
-            prev_end = Some(tok.end);
-        }
-        out
-    }
-
-    fn has_pub_visibility_before(prod: &str, decl: &str) -> Result<bool, String> {
-        let mut found = false;
-        for (pos, _) in prod.match_indices(decl) {
-            let after = prod.as_bytes().get(pos + decl.len()).copied();
-            if after.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                continue;
-            }
-            found = true;
-            let before = prod[..pos].trim_end();
-            if before.ends_with(')') {
-                return Ok(true);
-            }
-            if before.ends_with("pub") {
-                let pre = before[..before.len() - 3].as_bytes().last().copied();
-                if pre.is_none_or(|b| !(b.is_ascii_alphanumeric() || b == b'_')) {
-                    return Ok(true);
-                }
-            }
-        }
-        if !found {
-            return Err(format!("missing declaration `{decl}` in production code"));
-        }
-        Ok(false)
-    }
+    use crate::sqlite_file::read_pool::{extract_production_code, has_pub_visibility_before};
 
     fn check_matter_readers_production_invariants(src: &str) -> Result<(), String> {
         let prod = extract_production_code(src);
+        let normalized = prod.split_whitespace().collect::<Vec<_>>().join(" ");
+        let compact = normalized.replace(' ', "");
         for forbidden in [
             "strong_count",
             "pending_enters",
@@ -5694,7 +5199,7 @@ mod tests {
             "pub struct ",
             "pub enum ",
         ] {
-            if prod.contains(forbidden) {
+            if normalized.contains(forbidden) || compact.contains(forbidden) {
                 return Err(format!(
                     "readers.rs production code must not contain {forbidden}"
                 ));
@@ -5982,5 +5487,31 @@ fn r5_comment_string_control() { let _ = "strong_count cfg!(test)"; let _ = r#"p
             POOLS.await_no_retiring();
         }
         assert_eq!(POOLS.stats(), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn r5_accept_ce5c_readers_lexer_bypass_macro_rules_linewrap_and_inner_attr() {
+        let src = include_str!("readers.rs");
+        let macro_bypass = format!(
+            "{src}\n#[cfg(test)]\nmacro_rules! r5_dummy {{ () => {{ 1 }}; }}\nfn r5_swallowed_prod() {{ let _ = strong_count(); }}\n"
+        );
+        assert!(
+            check_matter_readers_production_invariants(&macro_bypass).is_err(),
+            "G2-BUG-3 REPRODUCED: #[cfg(test)] macro_rules! caused lexer to swallow following production strong_count()"
+        );
+        let wrap_bypass = format!(
+            "{src}\nimpl RoPool {{ fn r5_wrap_bypass(&self) {{ let _ = self.source\n    .get()\n    .copied(); }} }}\n"
+        );
+        assert!(
+            check_matter_readers_production_invariants(&wrap_bypass).is_err(),
+            "G2-BUG-3 REPRODUCED: line-wrapped `self.source\\n.get()\\n.copied()` bypassed readers structural gate"
+        );
+        let inner_attr = format!(
+            "mod r5_inner_test {{ #![cfg(test)] fn t() {{ let _ = strong_count(); }} }}\n{src}"
+        );
+        assert!(
+            check_matter_readers_production_invariants(&inner_attr).is_ok(),
+            "G2-BUG-3 REPRODUCED: inner #![cfg(test)] triggered false positive in readers structural gate"
+        );
     }
 }
