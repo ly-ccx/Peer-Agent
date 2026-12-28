@@ -1,4 +1,4 @@
-//! Text-only Worker clicks. The existing Drafts entry owns the edit and
+//! Worker clicks. The existing Drafts entry owns the edit and
 //! its outstanding originals. Queue observations never write editor text.
 use super::*;
 use crate::state::{RuntimeSnapshot, send_check::Origin};
@@ -12,6 +12,7 @@ pub(crate) struct WorkerInput {
     instance: u64,
     revision: u64,
     origin: Origin,
+    files: Arc<Vec<crate::rpc::ComposerAttachmentPayload>>,
     session: String,
     pub(in crate::state) request: WorkerSendRequest,
 }
@@ -108,6 +109,37 @@ impl WorkerInput {
 }
 
 impl Draft {
+    #[cfg(feature = "local-acceptance")]
+    pub(crate) fn append_images(
+        &mut self,
+        files: Vec<crate::rpc::ComposerAttachmentPayload>,
+    ) -> bool {
+        if self.mode != Mode::Worker || files.is_empty() || self.files.len() + files.len() > 100 {
+            return false;
+        }
+        let Some(images) = files.iter().map(followup_image).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        if !peer_contract::delivery_receipt::FollowupImage::valid_message("", &images)
+            || files
+                .iter()
+                .any(|file| self.files.iter().any(|prev| prev.id == file.id))
+        {
+            return false;
+        }
+        Arc::make_mut(&mut self.files).extend(files);
+        self.changed();
+        true
+    }
+
+    #[cfg(feature = "local-acceptance")]
+    pub(crate) fn remove_image(&mut self, index: usize) {
+        if self.mode == Mode::Worker && index < self.files.len() {
+            Arc::make_mut(&mut self.files).remove(index);
+            self.changed();
+        }
+    }
+
     pub(crate) fn mount(&mut self) -> u64 {
         static INSTANCE: AtomicU64 = AtomicU64::new(1);
         self.instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
@@ -127,15 +159,22 @@ impl Draft {
             || !self.expanded
             || self.pending
             || !self.op.is_empty()
-            || self.text.trim().is_empty()
+            || self.empty()
             || op.is_empty()
             || self.originals.len() >= 2
-            || self
-                .originals
-                .iter()
-                .any(|o| o.request.text == self.text || o.request.operation_id == op)
             || !target.matches(snapshot)
         {
+            return None;
+        }
+        let attachments: Vec<_> = self
+            .files
+            .iter()
+            .map(crate::state::worker_queue::payload_to_queued_meta)
+            .collect();
+        if self.originals.iter().any(|o| {
+            o.request.operation_id == op
+                || (o.request.text == self.text && o.request.attachments == attachments)
+        }) {
             return None;
         }
         let (target_kind, target_id, matter_id) = match &target.task {
@@ -153,6 +192,7 @@ impl Draft {
         let original = Arc::new(WorkerInput {
             instance,
             revision: self.revision,
+            files: self.files.clone(),
             origin: Origin::capture(snapshot, &target.workspace)?,
             session: target.session.clone(),
             request: WorkerSendRequest {
@@ -163,7 +203,7 @@ impl Draft {
                 operation_id: op.clone(),
                 text: self.text.clone(),
                 intent: Some(WorkerDeliveryIntent::Followup),
-                attachments: Vec::new(),
+                attachments,
                 expected_epoch: Some(target.epoch),
                 ack_unknown_risk: None,
                 interrupt_current: None,
@@ -193,6 +233,7 @@ impl Draft {
             || self.op != original.request.operation_id
             || self.mode != Mode::Worker
             || self.text != original.request.text
+            || !Arc::ptr_eq(&self.files, &original.files)
             || !self.originals.iter().any(|o| Arc::ptr_eq(o, original))
         {
             return;
@@ -205,6 +246,53 @@ impl Draft {
         }
         self.status = reply.label(zh);
     }
+}
+
+#[cfg(feature = "local-acceptance")]
+fn followup_image(
+    file: &crate::rpc::ComposerAttachmentPayload,
+) -> Option<peer_contract::delivery_receipt::FollowupImage> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    if file.kind != crate::rpc::AttachmentKind::Image
+        || file.local_path.is_some()
+        || file.blob_digest.is_some()
+        || file.draft_blob_digest.is_some()
+        || file.text.is_some()
+    {
+        return None;
+    }
+    let data_url = file.data_url.as_ref()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_url.split_once(',')?.1)
+        .ok()?;
+    // Reject truncated clipboard containers before accepting any member.
+    // This does not replace the receiver's full decode.
+    let intact = match file.mime_type.as_str() {
+        "image/png" => {
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82")
+        }
+        "image/webp" => {
+            bytes.len() >= 12
+                && bytes.starts_with(b"RIFF")
+                && &bytes[8..12] == b"WEBP"
+                && bytes[4..8] == ((bytes.len() - 8) as u32).to_le_bytes()
+        }
+        _ => false,
+    };
+    if !intact || Some(bytes.len() as u64) != file.size_bytes.0 {
+        return None;
+    }
+    Some(peer_contract::delivery_receipt::FollowupImage {
+        id: file.id.clone(),
+        name: file.name.clone(),
+        kind: "image".into(),
+        source_kind: "user_upload".into(),
+        mime_type: file.mime_type.clone(),
+        size_bytes: bytes.len().try_into().ok()?,
+        sha256: format!("{:x}", Sha256::digest(bytes)),
+        data_url: data_url.clone(),
+    })
 }
 
 #[cfg(test)]

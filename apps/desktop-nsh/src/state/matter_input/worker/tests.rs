@@ -131,3 +131,73 @@ fn bind744_worker_remount_mode_and_unknown_leave_original() {
         assert_eq!(draft.op, "first");
     }
 }
+
+#[cfg(feature = "local-acceptance")]
+#[test]
+fn worker_reserves_ordered_inline_original_and_retains_it_after_replacement() {
+    use crate::ui::composer::attachments::attachments_from_paste;
+
+    let image = |red| {
+        let mut ev = nsh_core::PasteEvent::new("");
+        ev.files.push(nsh_core::PastedFile::new(
+            "same.png",
+            "image/png",
+            nsh_core::image::rgba_png(1, 1, &[red, 7, 23, 255]),
+        ));
+        attachments_from_paste(&ev, "worker").0.remove(0)
+    };
+    for task in [true, false] {
+        let (s, target, mut draft) = source(task);
+        let instance = draft.instance;
+        draft.edit(String::new());
+        let (a, b, c) = (image(1), image(2), image(3));
+        let mut incomplete = b.clone();
+        incomplete.size_bytes.0 = Some(1);
+        assert!(!draft.append_images(vec![a.clone(), incomplete]));
+        let mut truncated = b.clone();
+        let mut png = nsh_core::image::rgba_png(1, 1, &[2, 7, 23, 255]);
+        png.pop();
+        truncated.size_bytes.0 = Some(png.len() as u64);
+        let data = crate::ui::bot_settings::encode_base64(&png);
+        truncated.data_url = Some(format!("data:image/png;base64,{data}"));
+        assert!(!draft.append_images(vec![a.clone(), truncated]));
+        assert!(!draft.append_images(vec![a.clone(), a.clone()]));
+        assert!(draft.empty());
+        assert!(draft.append_images(vec![a.clone(), b.clone()]));
+        for text in ["", "  原文 \n "] {
+            let mut row = draft.clone();
+            row.edit(text.into());
+            let original = row
+                .reserve_worker(instance, &target, &s, "B".into(), true)
+                .unwrap();
+            let req = &original.request;
+            assert_eq!(req.operation_id, "B");
+            assert_eq!(req.text, text);
+            assert_eq!(req.expected_epoch, Some(target.epoch));
+            assert_eq!(original.session, target.session);
+            assert_eq!(original.revision, row.revision);
+            let parts = [&a, &b].map(crate::state::worker_queue::payload_to_queued_meta);
+            assert_eq!(req.attachments, parts);
+            row.worker_reply(&original, &WorkerReply::Unknown, true);
+            assert_eq!(row.op, "B");
+            assert!(
+                row.reserve_worker(instance, &target, &s, "retry".into(), true)
+                    .is_none()
+            );
+            row.remove_image(1);
+            assert!(row.append_images(vec![c.clone()]));
+            row.worker_reply(&original, &WorkerReply::Unsupported, true);
+            assert!(row.revision > original.revision);
+            assert_eq!(row.text, text);
+            assert_eq!(row.files.as_slice(), [a.clone(), c.clone()]);
+            assert_eq!(row.originals[0].request.attachments, parts);
+            row.remove_image(1);
+            assert!(row.append_images(vec![b.clone()]));
+            assert!(
+                row.reserve_worker(instance, &target, &s, "retry".into(), true)
+                    .is_none()
+            );
+            assert_eq!(row.originals.len(), 1);
+        }
+    }
+}

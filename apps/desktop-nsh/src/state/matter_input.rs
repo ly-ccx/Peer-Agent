@@ -1,6 +1,6 @@
 //! Matter & sub-Worker composer input state:
-//! - `Mode::Worker`: direct follow-up / queue delivery to the current sub-Worker
-//!   (`worker.delivery.send`, preserves frozen read-only/write contract & notifies lead Bot).
+//! - `Mode::Worker`: preserve the original follow-up while checking the target.
+//!   Legacy delivery does not grant a negotiated Worker write.
 //! - `Mode::Bot`: queued for the hosting Bot's main chat (`project.bot.submitInput`).
 //! - `Mode::Note` / `Mode::Revision` / `Mode::Decision`: Matter comment, revision, or gate answer.
 use super::{AppCommand, RuntimeBridge};
@@ -54,6 +54,7 @@ pub(crate) struct Draft {
     pub originals: Vec<Arc<WorkerInput>>,
     pub mode: Mode,
     pub text: String,
+    pub files: Arc<Vec<crate::rpc::ComposerAttachmentPayload>>,
     pub expanded: bool,
     pub pending: bool,
     pub op: String,
@@ -62,13 +63,22 @@ pub(crate) struct Draft {
 impl Draft {
     pub fn edit(&mut self, text: String) {
         if self.text != text {
-            self.revision += 1;
             self.text = text;
-            self.pending = false;
-            self.op.clear();
-            self.status.clear();
+            self.changed();
         }
     }
+
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.pending = false;
+        self.op.clear();
+        self.status.clear();
+    }
+
+    pub(crate) fn empty(&self) -> bool {
+        self.text.trim().is_empty() && self.files.is_empty()
+    }
+
     pub fn build_request(
         &self,
         ws: &str,
@@ -77,7 +87,7 @@ impl Draft {
         card: &Value,
     ) -> Option<(&'static str, Value)> {
         let text = self.text.trim();
-        if text.is_empty() || self.op.is_empty() {
+        if !self.files.is_empty() || text.is_empty() || self.op.is_empty() {
             return None;
         }
         Some(match self.mode {
@@ -128,7 +138,9 @@ impl RuntimeBridge {
         self: &Arc<Self>,
         original: Arc<WorkerInput>,
     ) -> WorkerReply {
-        if !original.current(self) {
+        // The legacy text entry has no authenticated whole-image operation.
+        // Never fall back to a text-only write or send photos on that wire.
+        if !original.request.attachments.is_empty() || !original.current(self) {
             return WorkerReply::Unsupported;
         }
         let req = &original.request;
