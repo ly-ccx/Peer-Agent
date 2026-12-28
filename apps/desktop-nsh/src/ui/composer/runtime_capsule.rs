@@ -1446,7 +1446,7 @@ mod tests {
                         id: "peer".into(),
                         kind: "peer".into(),
                         display_name: "Peer Core".into(),
-                        instance_id: None,
+                        instance_id: Some("peer-default".into()),
                         acp_product_id: None,
                         admitted: true,
                         models: vec![RuntimeModelOption {
@@ -1517,17 +1517,43 @@ mod tests {
                     },
                 ],
             };
+            let binding = Some(RuntimeBinding {
+                kind: "peer".into(),
+                instance_id: Some("peer-default".into()),
+                model: Some("peer-m1".into()),
+                effort: Some("high".into()),
+                ..Default::default()
+            });
+            let mut bot = crate::rpc::BotListItem {
+                workspace_id: "ws-1".into(),
+                bot_id: "bot-1".into(),
+                name: Some("大皮".into()),
+                logical_conversation_id: "conv-1".into(),
+                active_runtime_binding: binding.clone(),
+                ..Default::default()
+            };
+            bot.profile.registration_id = Some("picker-registration".into());
+            snap.bots.push(bot);
+            snap.access_revisions.insert("ws-1".into(), 1);
+            snap.access_policies.insert(
+                "ws-1".into(),
+                crate::rpc::WorkspaceAccessLevel::AskBeforeLocal,
+            );
+            snap.conversations.insert(
+                "ws-1".into(),
+                crate::state::ConversationThreadState {
+                    logical_conversation_id: "conv-1".into(),
+                    active_runtime: binding.clone(),
+                    ..Default::default()
+                },
+            );
+            assert!(snap.capture_input_source("ws-1").is_some());
             let fields = crate::ui::runtime_fields::RuntimeFields::new(&snap);
             let frame = signal(snap.clone());
             provide_context(fields);
 
             let open = signal(true);
-            let picked = signal(Some(RuntimeBinding {
-                kind: "peer".into(),
-                model: Some("peer-m1".into()),
-                effort: Some("high".into()),
-                ..Default::default()
-            }));
+            let picked = signal(binding);
             let draft = signal("正在输入草稿".to_owned());
             let quote = signal(None);
             let attachments = signal(Vec::new());
@@ -1546,20 +1572,15 @@ mod tests {
                 ticks_arc.store(next, Ordering::SeqCst);
                 let mut s = snap_tick.clone();
                 s.generation = next as u64;
-                s.conversations.insert(
-                    "ws-1".into(),
-                    crate::state::ConversationThreadState {
-                        messages: vec![crate::rpc::ConversationMessage {
-                            id: "m-stream".into(),
-                            role: crate::rpc::ConversationRole::Assistant,
-                            content: format!("streaming delta #{next}"),
-                            streaming: true,
-                            ..Default::default()
-                        }]
-                        .into(),
+                s.conversations.get_mut("ws-1").unwrap().messages =
+                    vec![crate::rpc::ConversationMessage {
+                        id: "m-stream".into(),
+                        role: crate::rpc::ConversationRole::Assistant,
+                        content: format!("streaming delta #{next}"),
+                        streaming: true,
                         ..Default::default()
-                    },
-                );
+                    }]
+                    .into();
                 fields.publish(frame, s);
             });
             cleanup(move || tick_task.cancel());
