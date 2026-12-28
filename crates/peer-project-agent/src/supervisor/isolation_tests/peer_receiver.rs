@@ -53,6 +53,17 @@ impl ConversationOutput for Observe<'_> {
             let ConversationEvent::Started { conversation_id } = event else {
                 return Ok(());
             };
+            if self.seen > 0 && self.stop == Stop::SoloFinish {
+                assert_eq!(self.seen, 1);
+                let plan = self.supervisor.read_plan(&self.plan).unwrap();
+                let o = &plan["delegationOrigin"];
+                assert_eq!(o["workerConversationId"], conversation_id);
+                assert_eq!(o["phase"], "running");
+                assert!(o["terminalEvent"].is_null());
+                assert_ne!(o["activeAttemptId"], o["initialAttemptId"]);
+                self.seen += 1;
+                return Ok(());
+            }
             if self.seen > 0 && matches!(self.stop, Stop::Next | Stop::Series | Stop::Finish) {
                 next_turn::claimed(self, conversation_id);
                 self.seen += 1;
@@ -667,8 +678,25 @@ async fn run_original(matter: bool, stop: Stop) {
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
     if stop == Stop::SoloFinish {
-        assert_eq!(result.err().unwrap().code, "worker_delivery_unconfirmed");
-        standalone::held(&output, &requests.lock().unwrap());
+        eprintln!("solo outcome {:?}", result.as_ref().map(|out| out.status));
+        if CUT.get() == Cut::DropIssued {
+            assert_eq!(result.err().unwrap().code, "worker_delivery_unconfirmed");
+            standalone::held(&output, &requests.lock().unwrap());
+        } else {
+            standalone::finished(&output, &requests.lock().unwrap());
+            if CUT.get() == Cut::Repeat {
+                assert_eq!(result.unwrap().status, "completed");
+            } else {
+                assert!(result.is_err())
+            }
+            assert!(
+                supervisor
+                    .promote_queued(&f.scope, true)
+                    .map_or(true, |v| v.start.is_empty())
+            );
+            assert_eq!(standalone::run(&f, &session, &output.plan).await, (0, true));
+            standalone::finished(&output, &requests.lock().unwrap());
+        }
         return;
     }
     if stop == Stop::SoloEmpty {

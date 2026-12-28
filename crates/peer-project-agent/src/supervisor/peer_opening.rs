@@ -105,6 +105,7 @@ pub(super) enum Cut {
     DropIssued,
     StopIssued,
     StopConsumed,
+    BeforeAck,
     RotateConsumed,
     Repeat,
     LostReply,

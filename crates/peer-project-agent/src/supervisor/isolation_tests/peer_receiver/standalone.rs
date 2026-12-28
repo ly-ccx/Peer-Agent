@@ -28,7 +28,7 @@ fn counts(f: &Fixture, creation: &Creation) -> Vec<String> {
 }
 const READY: [&str; 2] = ["standalone-intent", "standalone-ready"];
 const CLAIM: [&str; 3] = ["standalone-claim", "standalone-intent", "standalone-ready"];
-async fn run(f: &Fixture, session: &str, plan: &str) -> (usize, bool) {
+pub(super) async fn run(f: &Fixture, session: &str, plan: &str) -> (usize, bool) {
     let cancel = CancellationToken::new();
     let mut observer = Observe {
         stop: Stop::During,
@@ -372,7 +372,51 @@ async fn incomplete_promotion_and_changed_running_plan_lose_the_launch() {
 
 #[tokio::test]
 async fn completed_opening_cannot_settle_a_pending_question() {
+    check(Cut::DropIssued).await;
+}
+async fn check(cut: Cut) {
+    CUT.set(cut);
     run_original(false, Stop::SoloFinish).await;
+    CUT.set(Cut::None);
+}
+#[tokio::test]
+async fn normal_completion_accounts_for_ordered_question() {
+    check(Cut::Repeat).await;
+}
+#[tokio::test]
+async fn claim_lost_before_publish_does_not_restart() {
+    check(Cut::LoseClaim).await;
+}
+#[tokio::test]
+async fn stopped_before_start_retains_claim() {
+    check(Cut::StopIssued).await;
+}
+#[tokio::test]
+async fn revoked_before_start_retains_claim() {
+    check(Cut::RotateClaim).await;
+}
+#[tokio::test]
+async fn stop_after_consume_prevents_append() {
+    check(Cut::StopConsumed).await;
+}
+#[tokio::test]
+async fn missing_ack_never_releases_or_reissues_the_claim() {
+    let calls = std::cell::Cell::new(0);
+    let _hook =
+        peer_runtime::conversation_host::execution_fixture::install(move |phase, _, _, _| {
+            if phase == "before_opening_ack" {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    return Err(CapabilityError("worker_delivery_unconfirmed"));
+                }
+            }
+            Ok(())
+        });
+    check(Cut::BeforeAck).await;
+}
+#[tokio::test]
+async fn lost_append_result_is_only_read_back() {
+    check(Cut::LostReply).await;
 }
 
 #[tokio::test]
@@ -458,4 +502,148 @@ pub(super) fn held(output: &Observe<'_>, requests: &[Value]) {
         .unwrap(),
         1
     );
+}
+
+pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
+    let s = output.supervisor;
+    let plan = s.read_plan(&output.plan).unwrap();
+    let o = &plan["delegationOrigin"];
+    let ws = o["workspaceId"].as_str().unwrap();
+    let sid = o["sessionId"].as_str().unwrap();
+    let cid = o["workerConversationId"].as_str().unwrap();
+    let (users, _) = s
+        .conversations
+        .fold_committed(cid, Vec::new, |out, row, _| {
+            if row["role"] == "user" {
+                out.push(row.clone());
+            }
+            Ok(())
+        })
+        .unwrap();
+    let answer = s.read_standalone_followup(ws, sid, "solo-B");
+    let last: Vec<_> = requests
+        .iter()
+        .map(|r| {
+            r["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .unwrap()
+        })
+        .collect();
+    let db = rusqlite::Connection::open_with_flags(
+        s.data_home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let row=db.query_row("SELECT delivery_status,version,body_text,attachments_json,claim_owner,acked_turn_id FROM worker_deliveries WHERE scope=? AND target_kind='standalone_worker' AND target_id=? AND delivery_id='solo-B'",[ws,sid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?))).unwrap();
+    eprintln!(
+        "session={sid} cid={cid} phase={} starts={} users={} requests={} answer={answer:?} state={} version={} claim={:?} ack={:?}",
+        o["phase"],
+        output.seen,
+        users.len(),
+        requests.len(),
+        row.0,
+        row.1,
+        row.4,
+        row.5
+    );
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let success = CUT.get() == Cut::Repeat;
+    let acknowledged = success || CUT.get() == Cut::LostReply;
+    let appended = acknowledged || CUT.get() == Cut::BeforeAck;
+    assert_eq!(row.2, "  original question  \n");
+    assert_eq!(row.3, serde_json::to_string(&ordered_images()).unwrap());
+    assert!(
+        matches!(answer.unwrap(),Some(peer_contract::delivery_receipt::FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,..}) if delivery_id=="solo-B" && version=="1" && seq=="1")
+    );
+    let phases = |name: &str| {
+        db.query_row("SELECT count(*) FROM control_operations WHERE scope=? AND subject_id=? AND principal=? AND state='committed'",[ws,sid,name],|r|r.get::<_,usize>(0)).unwrap()
+    };
+    eprintln!(
+        "starts={} issues={} use={} receipt={}",
+        phases("standalone-start"),
+        phases("worker-opening"),
+        phases("worker-opening-use"),
+        phases("worker-opening-local")
+    );
+    let starts = 1 + usize::from(appended || CUT.get() == Cut::StopConsumed);
+    assert_eq!(phases("standalone-start"), starts);
+    assert_eq!(phases("worker-opening"), starts);
+    assert_eq!(phases("worker-opening-use"), starts);
+    assert_eq!(
+        phases("worker-opening-local"),
+        1 + usize::from(acknowledged)
+    );
+    assert_eq!(phases("standalone-next"), 1);
+    assert_eq!(users.len(), 1 + usize::from(appended));
+    assert_eq!(last.len(), 1 + usize::from(success));
+    assert_eq!(output.seen, 1 + usize::from(success));
+    assert_eq!(o["phase"] == "completed", success);
+    if !success {
+        assert!(o["terminalEvent"].is_null());
+    }
+    assert!(
+        last[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Verify the sample file exists.")
+    );
+    if !acknowledged {
+        assert_eq!(
+            (row.0.as_str(), row.1, row.4.as_deref(), row.5.as_deref()),
+            ("claimed", 2, Some("solo-B"), None)
+        );
+        if !appended {
+            return;
+        }
+    } else {
+        assert_eq!((row.0.as_str(), row.1, row.4), ("delivered", 3, None));
+    }
+    let issued:String=db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND subject_id=? AND principal='worker-opening' AND operation_id='solo-B'",[ws,sid],|r|r.get(0)).unwrap();
+    let cmd: Value = serde_json::from_str(&issued).unwrap();
+    if acknowledged {
+        assert_eq!(cmd["native"]["streamId"], row.5.unwrap());
+    }
+    let first:String=db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND subject_id=? AND principal='worker-opening' AND operation_id!='solo-B'",[ws,sid],|r|r.get(0)).unwrap();
+    let prior: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(prior["message"], users[0]["id"]);
+    assert_eq!(cmd["source"]["native"], prior["native"]);
+    assert_eq!(cmd["native"]["conversationId"], cid);
+    assert_eq!(prior["native"]["conversationId"], cid);
+    assert_ne!(cmd["native"]["streamId"], prior["native"]["streamId"]);
+    assert_ne!(cmd["attempt"], prior["attempt"]);
+    assert_ne!(cmd["execution"], prior["execution"]);
+    eprintln!(
+        "{} {} -> solo-B {} receipt={acknowledged}",
+        prior["operation"], prior["native"]["streamId"], cmd["native"]["streamId"]
+    );
+    assert_eq!(cmd["message"], users[1]["id"]);
+    assert_eq!(users[1]["content"], row.2);
+    let [a, b] = ordered_images();
+    assert_eq!(users[1]["attachments"], json!([a, b]));
+    for (i, original) in [a.clone(), b.clone()].iter().enumerate() {
+        let decode = |s: &str| {
+            STANDARD
+                .decode(s.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap()
+        };
+        let bytes = decode(users[1]["attachments"][i]["dataUrl"].as_str().unwrap());
+        assert_eq!(bytes, decode(&original.data_url));
+        eprintln!(
+            "same.png {} {} bytes {}",
+            original.id,
+            bytes.len(),
+            original.sha256
+        );
+    }
+    if success {
+        assert_eq!(
+            last[1]["content"],
+            json!([{"type":"text","text":row.2},{"type":"image_url","image_url":{"url":a.data_url}},{"type":"image_url","image_url":{"url":b.data_url}}])
+        );
+    }
 }
