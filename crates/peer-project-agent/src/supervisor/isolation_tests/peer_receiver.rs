@@ -9,6 +9,9 @@ use peer_runtime::{
 enum Stop {
     During,
     Followup,
+    Finish,
+    Incomplete,
+    RotateReply,
     Images,
     Revoke,
     UnknownHead,
@@ -36,6 +39,11 @@ impl ConversationOutput for Observe<'_> {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CapabilityError>> + 'a>>
     {
         Box::pin(async move {
+            if let ConversationEvent::AssistantText(_) = event
+                && matches!(self.stop, Stop::Finish | Stop::RotateReply)
+            {
+                next_turn::after_reply(self);
+            }
             let ConversationEvent::Started { conversation_id } = event else {
                 return Ok(());
             };
@@ -209,7 +217,13 @@ impl ConversationOutput for Observe<'_> {
             );
             if matches!(
                 self.stop,
-                Stop::Followup | Stop::Images | Stop::Revoke | Stop::UnknownHead
+                Stop::Followup
+                    | Stop::Images
+                    | Stop::Revoke
+                    | Stop::UnknownHead
+                    | Stop::Finish
+                    | Stop::Incomplete
+                    | Stop::RotateReply
             ) {
                 use peer_contract::delivery_receipt::*;
                 let (rev, brief): (i64, i64) = db
@@ -344,6 +358,26 @@ impl ConversationOutput for Observe<'_> {
                     Err(peer_store::matter::MatterStoreError::OperationConflict)
                 ));
                 assert_eq!(snapshot(), after);
+                if matches!(
+                    self.stop,
+                    Stop::Finish | Stop::Incomplete | Stop::RotateReply
+                ) {
+                    assert!(self.supervisor.bound_worker_preflight(&plan).is_err());
+                    let detail = crate::matter::MatterService::new(home)
+                        .get(ws, matter.unwrap(), &Default::default())
+                        .unwrap();
+                    assert_eq!(detail["workerRuns"][0]["isReadOnly"], true);
+                    let run = &detail["runs"][0];
+                    assert_eq!(run["runId"], req.origin.key.run_id);
+                    assert_eq!(run["planId"], self.plan);
+                    assert_eq!(run["workerConversationId"], conversation_id);
+                    assert_eq!(run["attemptId"], req.origin.attempt_id);
+                    eprintln!(
+                        "active read-only run with original plan, native attempt and conversation, no second preflight"
+                    );
+                    self.seen += 1;
+                    return Ok(());
+                }
                 if self.stop == Stop::UnknownHead {
                     use peer_store::matter::{
                         v10::actor_for,
@@ -501,7 +535,11 @@ async fn cancelled_before_launch_never_opens_either_conversation() {
     }
 }
 
+mod next_turn;
+mod target;
+
 async fn run_original(matter: bool, stop: Stop) {
+    let finish = matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
     let home = tempdir().unwrap();
     let root = home.path().join("isolated");
     let _catalog =
@@ -523,7 +561,7 @@ async fn run_original(matter: bool, stop: Stop) {
             "doneMeans":["Observe the running conversation."],"specBody":"Specification.\n",
             "deliveryContract":"research_report","workspaceMode":"read_only","isolation":"none"
         });
-        if matches!(CUT.get(), Cut::Repeat | Cut::LostReply) {
+        if finish || matches!(CUT.get(), Cut::Repeat | Cut::LostReply) {
             // Supervised dispatch uses instruction, not the Matter goal, in the brief.
             request["instruction"] = json!("Verify native execution.");
         }
@@ -554,20 +592,65 @@ async fn run_original(matter: bool, stop: Stop) {
         seen: 0,
         recorded: None,
     };
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut model = mock_model("http://127.0.0.1:1");
+    if finish {
+        let capture = requests.clone();
+        model = model.with_fixture_stream(move |body| {
+            capture
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice::<Value>(body).unwrap());
+            if stop == Stop::Incomplete {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial result\"}}]}\n\n"
+                    .into()
+            } else {
+                sse_text("The native conversation is running.")
+            }
+        });
+    }
+    let trace = finish.then(|| next_turn::observe(&root, &f.scope, &session));
     let result = f
         .host
         .run_promoted_session_with_output(
             &f.scope,
             &session,
-            &mock_model("http://127.0.0.1:1"),
+            &model,
             None,
             &mut AutoAllowPermission,
             Some(&mut output),
-            1,
+            if finish { 8 } else { 1 },
             &cancel,
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
+    if let Some((_hook, phases)) = trace {
+        use peer_protocol::ConversationExecutionPhase::{Active, Stopped};
+        let outcome = result.as_ref().unwrap();
+        eprintln!(
+            "loop status={} turns={} stop={:?} requests={} failure={:?}",
+            outcome.status,
+            outcome.tool_calls,
+            outcome.stop,
+            requests.lock().unwrap().len(),
+            outcome.failure_detail
+        );
+        if stop == Stop::Finish {
+            assert_eq!(*phases.borrow(), [Active, Stopped]);
+        } else {
+            // A driver error exits before loop_finished, but still closes admission.
+            assert_eq!(*phases.borrow(), [Stopped]);
+        }
+        if stop == Stop::RotateReply {
+            assert_eq!(outcome.stop["error"], "worker_delivery_unconfirmed");
+        }
+        // Delegated execution stores the loop turn count in this field.
+        assert_eq!(outcome.tool_calls, 1);
+        next_turn::check_exit(&output, &requests.lock().unwrap(), outcome.status);
+        if stop == Stop::Finish {
+            assert_eq!(outcome.content, "The native conversation is running.");
+        }
+    }
     if let Some((mut req, answer)) = output.recorded.take() {
         peer_store::matter::v10::evict_actor(&root);
         let read = supervisor.read_matter_followup(&req.origin.key).unwrap();
@@ -581,6 +664,9 @@ async fn run_original(matter: bool, stop: Stop) {
         eprintln!(
             "original followup-1 unchanged after writer eviction, new operation after exit withheld"
         );
+    }
+    if finish {
+        return;
     }
     if stop == Stop::Before {
         assert_eq!(output.seen, 0);
