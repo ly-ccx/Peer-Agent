@@ -144,3 +144,79 @@ impl Drop for QueueCore {
         peer_store::matter::v10::actor::evict_actor(self.home.path());
     }
 }
+
+// A separate, already committed state for the list read. Nothing here is driven
+// by the Resume click, and no action is issued on the desktop's behalf.
+pub(super) fn prepare_list(core: &QueueCore, workspace: &str) {
+    use peer_store::matter::v11::{
+        DeliveryEngineKind, DeliveryIntent, DeliverySenderKind, DeliveryTargetKind,
+        EnqueueDeliveryCmd, EnqueueDeliveryOutcome, ExecutionSlotPhase, QueueDrainPolicy,
+    };
+    let actor = peer_store::matter::v10::actor_for(core.home.path()).unwrap();
+    let kind = DeliveryTargetKind::MainChat;
+    let at = 1_700_000_000_000;
+    let phase = |policy, now| {
+        actor
+            .set_slot_phase(
+                workspace.into(),
+                kind,
+                core.logical.clone(),
+                ExecutionSlotPhase::Idle,
+                None,
+                Some(false),
+                Some(policy),
+                Some((policy == QueueDrainPolicy::PausedAfterStop).then(|| "user_stop".into())),
+                None,
+                DeliveryEngineKind::Acp,
+                false,
+                now,
+            )
+            .unwrap()
+            .state_revision
+    };
+    // Reproduce the old version numbers with the normal slot writer.
+    for revision in 1..=9 {
+        assert_eq!(
+            phase(QueueDrainPolicy::PausedAfterStop, at - 10 + revision),
+            revision
+        );
+    }
+    let outcome = actor
+        .enqueue_main_chat_if_active(
+            EnqueueDeliveryCmd {
+                delivery_id: "q-paused-1".into(),
+                scope: workspace.into(),
+                target_kind: kind,
+                target_id: core.logical.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: Some(core.logical.clone()),
+                sender_kind: DeliverySenderKind::User,
+                sender_ref: "owner:desktop".into(),
+                intent: DeliveryIntent::Followup,
+                body_text: "等我确认后再发的追问".into(),
+                attachments_json: "[]".into(),
+                engine_kind: DeliveryEngineKind::Acp,
+                supports_mid_turn_steer: false,
+                ack_unknown_risk: false,
+                interrupt_requested: false,
+                write_mode: false,
+                claim_owner: "main_chat:fixture".into(),
+                claim_ttl_ms: 120_000,
+                now_ms: at,
+            },
+            Some(core.logical.clone()),
+            false,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        Some(EnqueueDeliveryOutcome::QueuedForNextTurn { .. })
+    ));
+    let paused = actor
+        .read_projected_slot_snapshot(workspace, kind, &core.logical)
+        .unwrap();
+    assert_eq!(paused.slot.state_revision, 10);
+    assert_eq!(paused.slot.drain_policy, QueueDrainPolicy::PausedAfterStop);
+    assert_eq!(phase(QueueDrainPolicy::Auto, at + 1), 11);
+}

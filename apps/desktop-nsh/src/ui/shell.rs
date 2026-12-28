@@ -5893,7 +5893,9 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     let probe = crate::ui::runtime_fields::MountProbe::default();
     let bridge = RuntimeBridge::new_isolated();
     let ws = "ws-r46-paused".to_owned();
-    let conv = "conv-r46-paused".to_owned();
+    let mut core = crate::ui::queue_fixture::QueueCore::new(&ws, "conv-r46-paused");
+    crate::ui::queue_fixture::prepare_list(&core, &ws);
+    let conv = core.logical.clone();
     let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
 
     let mut snap = RuntimeSnapshot {
@@ -5910,6 +5912,7 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
         logical_conversation_id: conv.clone(),
         ..Default::default()
     });
+    snap.bots[0].profile.registration_id = Some(core.registration.clone());
     snap.conversations.insert(
         ws.clone(),
         crate::state::ConversationThreadState {
@@ -6001,8 +6004,8 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     assert!(has_id(&app, "id:composer-send"));
     assert!(!has_id(&app, "id:composer-stop"));
 
-    let project = |rev, policy, items| {
-        bridge.worker_queues.apply_delta(QueueDeltaNotification {
+    let project = |core: &crate::ui::queue_fixture::QueueCore, rev, policy, items| {
+        let delta = QueueDeltaNotification {
             workspace_id: ws.clone(),
             target_kind: WorkerDeliveryTargetKind::MainChat,
             target_id: conv.clone(),
@@ -6017,30 +6020,67 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
             background: Some(Default::default()),
             state_revision: Some(rev),
             ..Default::default()
-        })
+        };
+        core.rt
+            .block_on(crate::state::dispatch_test_notification(
+                &core.rpc,
+                &bridge,
+                peer_contract::registry::WORKER_QUEUE_DELTA,
+                serde_json::to_value(delta).unwrap(),
+            ))
+            .unwrap();
     };
     app.press("id:queued-messages-resume").unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
-    let items = bridge.worker_queues.get(&qkey).items;
+    let stopped = bridge.worker_queues.get(&qkey);
+    assert_eq!(stopped.state_revision, 10);
+    assert!(stopped.is_paused() && stopped.has_authoritative_projection());
+    let items = stopped.items;
+    // Attach after the offline click. Mount hydration must not mask a lost gap read.
+    core.attach(&bridge);
     // A click, lost response, legacy snapshot or conflicting same revision cannot grant resume.
     for rev in [0, 9, 10] {
-        project(rev, QueueDrainPolicyWire::Auto, vec![]);
+        project(&core, rev, QueueDrainPolicyWire::Auto, vec![]);
         assert_eq!(
             bridge.worker_queues.get(&qkey).drain_policy,
             QueueDrainPolicyWire::PausedAfterStop
         );
         assert_eq!(bridge.worker_queues.get(&qkey).items, items);
     }
-    project(11, QueueDrainPolicyWire::Auto, items.clone());
+    project(&core, 11, QueueDrainPolicyWire::Auto, items.clone());
+    let pending = bridge.worker_queues.get(&qkey);
+    assert!(pending.needs_refresh);
+    assert_eq!(pending.refresh_floor, 11);
+    assert_eq!(pending.state_revision, 10);
+    assert_eq!(pending.queued_count(), None);
+    assert_eq!(pending.drain_policy, QueueDrainPolicyWire::PausedAfterStop);
+    assert_eq!(pending.items, items);
+    app.wait_for("正在等待完整队列").unwrap();
+    assert!(app.shows("数量待核对"));
+
+    core.forward(Some(&qkey));
+    app.wait_for("现在 1 条").unwrap();
+    let refreshed = bridge.worker_queues.get(&qkey);
+    assert!(refreshed.has_authoritative_projection());
+    assert_eq!(refreshed.state_revision, 11);
+    assert_eq!(refreshed.queued_count(), Some(1));
+    assert_eq!(refreshed.drain_policy, QueueDrainPolicyWire::Auto);
+    assert_eq!(refreshed.items, items);
+    eprintln!("complete queue restored at revision 11 with the original item");
     app.wait_for("智能体完成工作后发送").unwrap();
     assert!(!has_id(&app, "id:queued-messages-resume"));
-    project(12, QueueDrainPolicyWire::PausedAfterFailure, items.clone());
+    project(
+        &core,
+        12,
+        QueueDrainPolicyWire::PausedAfterFailure,
+        items.clone(),
+    );
     app.wait_for("已暂停，消息已保留").unwrap();
     assert!(has_id(&app, "id:queued-messages-resume"));
     app.press("id:queued-row-0-delete").unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
     assert_eq!(bridge.worker_queues.get(&qkey).items, items);
-    project(13, QueueDrainPolicyWire::Auto, vec![]);
+    project(&core, 13, QueueDrainPolicyWire::Auto, vec![]);
     let after_del = bridge.worker_queues.get(&qkey);
     assert!(after_del.items.is_empty());
     assert_eq!(after_del.drain_policy, QueueDrainPolicyWire::Auto);
