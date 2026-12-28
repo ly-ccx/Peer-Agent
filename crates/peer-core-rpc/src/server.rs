@@ -306,6 +306,8 @@ struct ClientSlot {
     initialized: bool,
     receipt_query: bool,
     scoped_input: bool,
+    #[cfg(feature = "local-acceptance")]
+    followup: crate::delivery_receipt::FollowupOffer,
     client_info: Option<crate::protocol::ClientInfo>,
     external_capabilities: Vec<ExternalCapabilityManifest>,
     pending: Arc<Mutex<PendingMap>>,
@@ -348,6 +350,8 @@ impl PeerHub {
                     initialized: false,
                     receipt_query: false,
                     scoped_input: false,
+                    #[cfg(feature = "local-acceptance")]
+                    followup: Default::default(),
                     client_info: None,
                     external_capabilities: Vec::new(),
                     pending: Arc::new(Mutex::new(HashMap::new())),
@@ -376,6 +380,7 @@ impl PeerHub {
         client_id: u64,
         receipt_query: bool,
         scoped_input: bool,
+        #[cfg(feature = "local-acceptance")] followup: crate::delivery_receipt::FollowupOffer,
         client_info: crate::protocol::ClientInfo,
         external_capabilities: Vec<ExternalCapabilityManifest>,
     ) -> Result<(), RpcError> {
@@ -392,6 +397,8 @@ impl PeerHub {
         slot.initialized = true;
         slot.receipt_query = receipt_query;
         slot.scoped_input = scoped_input;
+        #[cfg(feature = "local-acceptance")]
+        { slot.followup = followup; }
         slot.client_info = Some(client_info);
         slot.external_capabilities = external_capabilities;
         Ok(())
@@ -1419,6 +1426,14 @@ impl ServerContext {
     pub(crate) fn notifications(&self) -> &Arc<crate::notifications_rpc::NotificationService> {
         &self.engine.notifications
     }
+    #[cfg(feature = "local-acceptance")]
+    pub(crate) fn hold_followup(&self, method: &str) -> Option<impl Drop + '_> {
+        let clients = self.engine.hub.clients.try_lock().ok()?;
+        let slot = clients.get(&self.client_id)?;
+        (slot.initialized && slot.receipt_query && slot.scoped_input
+            && slot.followup.includes(method) && !self.engine.is_draining()).then_some(clients)
+    }
+
     pub(crate) fn input_negotiated(&self) -> bool {
         self.engine.hub.clients.lock().ok().is_some_and(|clients| {
             clients.get(&self.client_id).is_some_and(|slot| slot.initialized && slot.scoped_input)
@@ -1529,6 +1544,8 @@ impl ServerContext {
     }
 
     async fn initialize(&self, params_value: Value, pid: Option<u32>) -> Result<Value, RpcError> {
+        #[cfg(feature = "local-acceptance")]
+        let followup = crate::delivery_receipt::FollowupOffer::from_params(&params_value);
         let input_offer = params_value["desktopInput"].as_str()
             == Some(peer_contract::delivery_receipt::SCOPED_INPUT);
         let offer = params_value.get("deliveryReceipt").and_then(Value::as_str).map(str::to_owned);
@@ -1583,6 +1600,8 @@ impl ServerContext {
             self.client_id,
             receipt_query,
             receipt_query && input_offer,
+            #[cfg(feature = "local-acceptance")]
+            followup,
             params.client,
             params.external_capabilities,
         )?;
@@ -1610,6 +1629,8 @@ impl ServerContext {
                         domains.push(peer_contract::delivery_receipt::ADMISSION_QUERY.to_owned());
                         if input_offer {
                             domains.push(peer_contract::delivery_receipt::SCOPED_INPUT.to_owned());
+                            #[cfg(feature = "local-acceptance")]
+                            followup.extend(&mut domains);
                         }
                     }
                     domains
@@ -1739,6 +1760,15 @@ impl ServerContext {
         }
         // Neither legacy envelope carries an immutable original and a full
         // outcome. An admission *read* offer cannot authorize a write.
+        if peer_protocol::delivery_receipt::followup_method(method) {
+            #[cfg(feature = "local-acceptance")]
+            let allowed = self.hold_followup(method).is_some();
+            #[cfg(not(feature = "local-acceptance"))]
+            let allowed = false;
+            if !allowed {
+                return ready_rpc(Err(RpcError::invalid_params("UPGRADE_REQUIRED")));
+            }
+        }
         if peer_protocol::delivery_receipt::legacy_write(method)
             || (peer_protocol::delivery_receipt::desktop_input(method, &params)
                 && (!self.input_negotiated() || !peer_protocol::delivery_receipt::valid_input(&params)))
@@ -2768,7 +2798,8 @@ where
         // The ordinary compatibility decoder permits duplicate members. Check
         // command material against the original bytes before choosing any
         // directory, decision, projection, or operation branch.
-        if method == peer_contract::registry::READ_DELIVERY_RECEIPT
+        if (method == peer_contract::registry::READ_DELIVERY_RECEIPT
+            || peer_protocol::delivery_receipt::followup_method(method))
             && !peer_protocol::directory::frame(&frame, false)
         {
             let id = reply_id.flatten().unwrap_or(Value::Null);
@@ -2802,7 +2833,9 @@ where
         } else if projection_command(method) || decision_command
             || method == peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT
             || (method == "core.initialize" && (decoded["params"].get("deliveryReceipt").is_some()
-                || decoded["params"].get("desktopInput").is_some()))
+                || decoded["params"].get("desktopInput").is_some()
+                || decoded["params"].get("matterFollowupRead").is_some()
+                || decoded["params"].get("queueMatterFollowup").is_some()))
         {
             peer_protocol::decode_unique_json(&frame, raw_limits).is_err()
         } else {
@@ -2959,6 +2992,12 @@ where
         }
     };
 
+    #[cfg(feature = "local-acceptance")]
+    if let Ok(mut clients) = engine.hub.clients.lock()
+        && let Some(slot) = clients.get_mut(&client_id)
+    {
+        slot.followup = Default::default();
+    }
     directory_cancel.cancel();
     engine.directory.disconnect(context.edit_scope);
     drop(line_reader);

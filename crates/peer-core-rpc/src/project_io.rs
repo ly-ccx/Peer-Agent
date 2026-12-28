@@ -200,6 +200,10 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             }
             out
         }),
+        #[cfg(feature = "local-acceptance")]
+        peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ => (Interactive, crate::delivery_receipt::read_followup),
+        #[cfg(feature = "local-acceptance")]
+        peer_contract::delivery_receipt::MATTER_FOLLOWUP => (Write, crate::delivery_receipt::queue_followup),
         peer_contract::registry::READ_DELIVERY_RECEIPT => (Interactive, crate::delivery_receipt::read),
         peer_contract::registry::WORKER_DELIVERY_SEND => {
             (Write, crate::worker_delivery_rpc::handle_send)
@@ -601,6 +605,7 @@ impl ProjectIo {
                 | "project.bot.get"
                 | peer_contract::registry::PROJECT_ACCESS_READ
                 | peer_contract::registry::READ_DELIVERY_RECEIPT
+                | peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ
                 | peer_contract::registry::WORKER_QUEUE_LIST
         ) {
             // No file-token coalescing: a later get requires its own WAL view.

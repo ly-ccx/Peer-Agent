@@ -46,10 +46,57 @@ impl FollowupKey {
     }
 }
 
+/// A local owner call has no desktop binding. It can never supply a wire
+/// submission. Client mount counters correlate replies, not permissions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "source",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FollowupSender {
+    LocalOwner {
+        writer: String,
+    },
+    Desktop {
+        client: String,
+        connection: String,
+        generation: String,
+        attachment: String,
+        access_revision: String,
+        incarnation: String,
+    },
+}
+impl FollowupSender {
+    fn valid(&self) -> bool {
+        let counter = |s: &str| s.parse::<u64>().is_ok_and(|v| v.to_string() == s);
+        match self {
+            Self::LocalOwner { writer } => token(writer),
+            Self::Desktop {
+                client,
+                connection,
+                generation,
+                attachment,
+                access_revision,
+                incarnation,
+            } => {
+                positive(client)
+                    && positive(connection)
+                    && positive(generation)
+                    && positive(attachment)
+                    && counter(access_revision)
+                    && counter(incarnation)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FollowupOrigin {
     pub key: FollowupKey,
+    pub sender: FollowupSender,
     pub plan_id: String,
     pub attempt_id: String,
     pub execution_generation: String,
@@ -65,6 +112,7 @@ pub struct FollowupOrigin {
 impl FollowupOrigin {
     pub fn valid(&self) -> bool {
         self.key.valid()
+            && self.sender.valid()
             && digest(&self.content_sha256)
             && [
                 &self.plan_id,
@@ -188,4 +236,18 @@ impl FollowupReceipt {
                 }
             }
     }
+}
+
+pub struct QueueMatterFollowup;
+impl crate::RpcEndpoint for QueueMatterFollowup {
+    const METHOD: &'static str = MATTER_FOLLOWUP;
+    type Request = MatterFollowup;
+    type Response = FollowupReceipt;
+}
+
+pub struct ReadMatterFollowup;
+impl crate::RpcEndpoint for ReadMatterFollowup {
+    const METHOD: &'static str = MATTER_FOLLOWUP_READ;
+    type Request = FollowupKey;
+    type Response = FollowupReceipt;
 }

@@ -22,6 +22,10 @@ struct Observe<'a> {
     plan: String,
     cancel: CancellationToken,
     seen: usize,
+    recorded: Option<(
+        peer_contract::delivery_receipt::MatterFollowup,
+        peer_contract::delivery_receipt::FollowupReceipt,
+    )>,
 }
 
 impl ConversationOutput for Observe<'_> {
@@ -160,6 +164,16 @@ impl ConversationOutput for Observe<'_> {
                     [ws,session], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
                 assert_eq!(owners, (0, 0));
                 assert!(origin["inputId"].is_string());
+                let linkage:(usize,usize,usize,usize)=db.query_row(
+                    "SELECT (SELECT count(*) FROM worker_delivery_heads WHERE scope=?1 AND target_kind='standalone_worker' AND target_id=?2),
+                    (SELECT count(*) FROM worker_scheduler_slots WHERE scope=?1 AND target_kind='standalone_worker' AND target_id=?2),
+                    (SELECT count(*) FROM worker_deliveries WHERE scope=?1 AND target_kind='standalone_worker' AND target_id=?2),
+                    (SELECT count(*) FROM control_operations WHERE scope=?1 AND subject_id IN (?2,?3))",
+                    [ws,session,&self.plan],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+                eprintln!(
+                    "standalone original session heads, slots, members, session/plan control subjects {linkage:?}, parent coordination {}",
+                    origin["parentDispatch"].is_object()
+                );
                 eprintln!(
                     "standalone: parent input present, original Matter claims and leases {owners:?}"
                 );
@@ -219,6 +233,12 @@ impl ConversationOutput for Observe<'_> {
                             epoch: "0".into(),
                             operation_id: "followup-1".into(),
                         },
+                        sender: FollowupSender::LocalOwner {
+                            writer: opening(home, ws, session).command["writer"]
+                                .as_str()
+                                .unwrap()
+                                .into(),
+                        },
                         plan_id: self.plan.clone(),
                         attempt_id: origin["initialAttemptId"].as_str().unwrap().into(),
                         execution_generation: episode.key.generation.clone(),
@@ -236,6 +256,8 @@ impl ConversationOutput for Observe<'_> {
                     text: "  next question  \n".into(),
                     attachments: vec![],
                 };
+                // The local application input is never eligible as a wire command.
+                assert!(peer_protocol::delivery_receipt::followup_request(&json!(req)).is_none());
                 let read = || {
                     self.supervisor
                         .read_matter_followup(&req.origin.key)
@@ -269,6 +291,19 @@ impl ConversationOutput for Observe<'_> {
                 }
                 drop(self.supervisor.submit_matter_followup(&req).unwrap());
                 let receipt = read().unwrap();
+                assert!(peer_protocol::delivery_receipt::followup_matches(
+                    MATTER_FOLLOWUP_READ,
+                    &json!(req.origin.key),
+                    &json!(receipt)
+                ));
+                let mut wrong = json!(receipt);
+                wrong["decision"]["version"] = json!("2");
+                assert!(!peer_protocol::delivery_receipt::followup_matches(
+                    MATTER_FOLLOWUP_READ,
+                    &json!(req.origin.key),
+                    &wrong
+                ));
+                self.recorded = Some((req.clone(), receipt.clone()));
                 let after = snapshot();
                 assert_eq!(after.0.items.len(), 1);
                 let row = &after.0.items[0];
@@ -460,6 +495,7 @@ async fn run_original(matter: bool, stop: Stop) {
         plan,
         cancel: cancel.clone(),
         seen: 0,
+        recorded: None,
     };
     let result = f
         .host
@@ -475,6 +511,20 @@ async fn run_original(matter: bool, stop: Stop) {
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
+    if let Some((mut req, answer)) = output.recorded.take() {
+        peer_store::matter::v10::evict_actor(&root);
+        let read = supervisor.read_matter_followup(&req.origin.key).unwrap();
+        assert_eq!(read.as_ref(), Some(&answer));
+        req.origin.key.operation_id = "after-exit".into();
+        assert!(supervisor.submit_matter_followup(&req).is_err());
+        assert_eq!(
+            supervisor.read_matter_followup(&req.origin.key).unwrap(),
+            None
+        );
+        eprintln!(
+            "original followup-1 unchanged after writer eviction, new operation after exit withheld"
+        );
+    }
     if stop == Stop::Before {
         assert_eq!(output.seen, 0);
         assert!(

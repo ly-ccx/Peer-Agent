@@ -137,6 +137,55 @@ mod tests {
             .unwrap_err();
         assert!(error.message.contains("BINDING_INVALID"), "{error:?}");
         conn.finish().await;
+        // A serving Core may already have initialized matters.sqlite. Observe
+        // actual business rows independently of startup or WAL file creation.
+        let counts = || {
+            let db = rusqlite::Connection::open_with_flags(
+                root.join(peer_store::matter::MATTER_DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            db.query_row(
+                "SELECT (SELECT count(*) FROM control_operations),
+                 (SELECT count(*) FROM worker_deliveries),
+                 (SELECT count(*) FROM worker_delivery_heads),
+                 (SELECT count(*) FROM worker_scheduler_slots)",
+                [],
+                |r| Ok([r.get::<_, u64>(0)?, r.get(1)?, r.get(2)?, r.get(3)?]),
+            )
+            .unwrap()
+        };
+        let before = counts();
+        assert_eq!(before, [0; 4]);
+        let mut offered = params.clone();
+        offered["queueMatterFollowup"] = json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP);
+        offered["matterFollowupRead"] =
+            json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ);
+        let mut unsigned = crate::client::RawDaemonConnection::connect(&d.endpoint, &d.transport)
+            .await
+            .unwrap();
+        let error = unsigned
+            .send_raw_request("core.initialize", offered, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message.contains("BINDING_INVALID"), "{error:?}");
+        for method in [
+            peer_contract::delivery_receipt::MATTER_FOLLOWUP,
+            peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ,
+        ] {
+            let result = unsigned
+                .send_raw_request(method, json!({}), Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert!(result.is_err());
+        }
+        let after = counts();
+        assert_eq!(before, after);
+        eprintln!(
+            "unsigned offers rejected, operations, rows, heads and slots {before:?} -> {after:?}"
+        );
+        unsigned.finish().await;
         assert!(!stop.is_cancelled());
         fs::rename(root.join("runtime-instances.json"), root.join("original")).unwrap();
         let mut after_loss = crate::client::RawDaemonConnection::connect(&d.endpoint, &d.transport)

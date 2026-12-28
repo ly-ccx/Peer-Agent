@@ -1,7 +1,7 @@
 //! Use the same bounded, duplicate-free JSON-RPC envelope on both ends.
 pub use peer_contract::delivery_receipt::{
     FollowupDecision, FollowupImage, FollowupKey, FollowupOrigin, FollowupReceipt, MATTER_FOLLOWUP,
-    MATTER_FOLLOWUP_READ, MatterFollowup,
+    MATTER_FOLLOWUP_READ, MatterFollowup, FollowupSender,
 };
 use peer_contract::delivery_receipt::{AdmissionReceipt, ReceiptQuery};
 use serde_json::Value;
@@ -135,4 +135,35 @@ pub fn followup_digest(text: &str, images: &[FollowupImage]) -> String {
     // Only strings, fixed-width integers and arrays are serialized here.
     serde_json::to_writer(&mut state, &(text, images)).expect("hash follow-up content");
     format!("{:x}", state.finalize())
+}
+
+pub fn followup_method(method: &str) -> bool {
+    matches!(method, MATTER_FOLLOWUP | MATTER_FOLLOWUP_READ)
+}
+
+pub fn followup_request(params: &Value) -> Option<MatterFollowup> {
+    let req: MatterFollowup = serde_json::from_value(params.clone()).ok()?;
+    (req.valid() && matches!(&req.origin.sender,FollowupSender::Desktop{..})
+        && req.origin.content_sha256 == followup_digest(&req.text, &req.attachments)
+        && serde_json::to_value(&req).ok()? == *params).then_some(req)
+}
+
+pub fn followup_query(params: &Value) -> Option<FollowupKey> {
+    let key: FollowupKey = serde_json::from_value(params.clone()).ok()?;
+    key.valid().then_some(key)
+}
+
+pub fn followup_matches(method: &str, params: &Value, value: &Value) -> bool {
+    let Ok(answer) = serde_json::from_value::<FollowupReceipt>(value.clone()) else {
+        return false;
+    };
+    if !serde_json::to_value(&answer).is_ok_and(|v| v == *value) {
+        return false;
+    }
+    match method {
+        MATTER_FOLLOWUP => followup_request(params).is_some_and(|req|
+            req.origin == answer.origin && answer.matches(&req.origin.key)),
+        MATTER_FOLLOWUP_READ => followup_query(params).is_some_and(|key| answer.matches(&key)),
+        _ => false,
+    }
 }

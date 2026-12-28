@@ -56,3 +56,8 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
     serde_json::to_value(AdmissionReceipt { original, evidence })
         .map_err(|_| RpcError::internal_error("RECEIPT_UNAVAILABLE"))
 }
+
+#[cfg(feature = "local-acceptance")]
+mod followup;
+#[cfg(feature = "local-acceptance")]
+pub(crate) use followup::{FollowupOffer, queue_followup, read_followup};

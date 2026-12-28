@@ -830,7 +830,8 @@ impl LocalCoreClient {
         let conn = active_connection(&self.inner)?;
         let should_probe_on_timeout = self.inner.config.transport == TransportMode::Daemon
             && !matches!(method, "core.ping" | "core.initialize" | "core.shutdown"
-                | peer_contract::registry::READ_DELIVERY_RECEIPT);
+                | peer_contract::registry::READ_DELIVERY_RECEIPT)
+            && !peer_protocol::delivery_receipt::followup_method(method);
         send_request_on_connection(
             &self.inner,
             &conn,
@@ -854,6 +855,7 @@ impl LocalCoreClient {
         if peer_protocol::delivery_receipt::legacy_write(method)
             || peer_protocol::delivery_receipt::desktop_input(method, &payload["params"])
             || peer_protocol::directory::handles(method)
+            || peer_protocol::delivery_receipt::followup_method(method)
             || method == peer_contract::registry::READ_DELIVERY_RECEIPT
         {
             return Err(LocalCoreError::Protocol {
@@ -1425,6 +1427,7 @@ async fn send_request_on_connection(
             | "project.bot.get"
             | peer_contract::registry::PROJECT_ACCESS_READ
             | peer_contract::registry::READ_DELIVERY_RECEIPT
+            | peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ
     )
     .then(|| tokio::time::Instant::now().checked_add(timeout))
     .flatten();
@@ -1444,7 +1447,8 @@ async fn send_request_on_connection(
         && let Some(init) = s.initialize_result.as_mut()
     {
         init.capabilities.domains.retain(|domain| {
-            domain != peer_contract::delivery_receipt::SCOPED_INPUT
+            !peer_protocol::delivery_receipt::followup_method(domain)
+                && domain != peer_contract::delivery_receipt::SCOPED_INPUT
                 && domain != peer_contract::delivery_receipt::ADMISSION_QUERY
         });
     }
@@ -1454,6 +1458,26 @@ async fn send_request_on_connection(
             && s.initialize_result.as_ref().is_some_and(|i| i.capabilities.domains.iter()
                 .any(|d| d == domain))
     });
+    let followup = peer_protocol::delivery_receipt::followup_method(method);
+    let selected = || {
+        cfg!(feature = "local-acceptance")
+            && inner.config.client_name == "peer-desktop"
+            && negotiated(peer_contract::delivery_receipt::SCOPED_INPUT)
+            && negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY)
+            && negotiated(peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ)
+            && negotiated(method)
+    };
+    if followup && (!selected() || match method {
+        peer_contract::delivery_receipt::MATTER_FOLLOWUP =>
+            peer_protocol::delivery_receipt::followup_request(&params).is_none_or(|req| {
+                !matches!(req.origin.sender,
+                    peer_contract::delivery_receipt::FollowupSender::Desktop {client, connection, ..}
+                    if client == inner.instance.to_string() && connection == conn.generation.to_string())
+            }),
+        _ => peer_protocol::delivery_receipt::followup_query(&params).is_none(),
+    }) {
+        return Err(LocalCoreError::Protocol { message: "UPGRADE_REQUIRED".into() });
+    }
     let input = peer_protocol::delivery_receipt::desktop_input(method, &params);
     if input && (!negotiated(peer_contract::delivery_receipt::SCOPED_INPUT)
         || !negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY)
@@ -1466,7 +1490,7 @@ async fn send_request_on_connection(
         return Err(LocalCoreError::Protocol { message: "Receipt lookup unavailable".into() });
     }
     let directory = peer_protocol::directory::handles(method);
-    let strict = receipt || directory;
+    let strict = receipt || directory || followup;
     if directory && !peer_protocol::directory::request(method, &params) {
         return Err(LocalCoreError::Protocol {
             message: "Invalid directory request".into(),
@@ -1549,6 +1573,9 @@ async fn send_request_on_connection(
             slot_guard.disarm();
             if read_until.is_some_and(|d|tokio::time::Instant::now()>=d){return Err(timed_out());}
             match reply {
+                Ok(Ok(value)) if followup && (!selected()
+                    || !peer_protocol::delivery_receipt::followup_matches(method, &params, &value)) =>
+                    Err(LocalCoreError::Protocol { message: "Unconfirmed follow-up".into() }),
                 Ok(Ok(_)) if input && !negotiated(peer_contract::delivery_receipt::SCOPED_INPUT) =>
                     Err(LocalCoreError::Protocol { message: "Input confirmation unavailable".into() }),
                 Ok(Ok(value)) if receipt && (!negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY) || !peer_protocol::delivery_receipt::matches_reply(&params,&value)) =>

@@ -13,6 +13,36 @@ impl SessionSupervisor {
     }
 
     pub fn submit_matter_followup(&self, req: &MatterFollowup) -> Stored<FollowupReceipt> {
+        if !matches!(
+            req.origin.sender,
+            peer_contract::delivery_receipt::FollowupSender::LocalOwner { .. }
+        ) {
+            return Err(E::SessionOwned);
+        }
+        self.submit_followup(req, || self.worker_episodes.try_lock().ok())
+    }
+
+    /// Remote callers must also pin their own authenticated connection. The
+    /// sender pin can only narrow admission. It never selects a receiver.
+    pub fn submit_bound_matter_followup<G>(
+        &self,
+        req: &MatterFollowup,
+        hold_sender: impl FnOnce() -> Option<G>,
+    ) -> Stored<FollowupReceipt> {
+        if !matches!(
+            req.origin.sender,
+            peer_contract::delivery_receipt::FollowupSender::Desktop { .. }
+        ) {
+            return Err(E::SessionOwned);
+        }
+        self.submit_followup(req, hold_sender)
+    }
+
+    fn submit_followup<G>(
+        &self,
+        req: &MatterFollowup,
+        hold_sender: impl FnOnce() -> Option<G>,
+    ) -> Stored<FollowupReceipt> {
         let k = &req.origin.key;
         let ws = &k.workspace_id;
         let home = &self.data_home;
@@ -76,6 +106,7 @@ impl SessionSupervisor {
                     self.transitions.try_lock().ok()?,
                     episode.try_hold_policy(home, ws, true)?,
                     start.try_hold_peer()?,
+                    hold_sender()?,
                 ))
             },
         )

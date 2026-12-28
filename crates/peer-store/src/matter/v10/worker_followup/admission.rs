@@ -69,6 +69,9 @@ impl MatterRead<'_> {
         }
         let record: Value = serde_json::from_str(&raw)?;
         let receipt: FollowupReceipt = serde_json::from_value(record["answer"].clone())?;
+        if receipt.origin.key != *k {
+            return Err(E::OperationConflict);
+        }
         if !receipt.matches(k)
             || record["request"] != fp
             || record["source"].as_str().is_none_or(str::is_empty)
@@ -97,6 +100,7 @@ impl MatterWrite<'_> {
         let cmd = &issued.command;
         if !issued.local
             || issued.decision.as_deref() != Some("consumed")
+            || matches!(&o.sender,peer_protocol::delivery_receipt::FollowupSender::LocalOwner{writer} if cmd["writer"]!=*writer)
             || k.session_id != original.session
             || k.matter_id != original.matter
             || k.run_id != original.session
