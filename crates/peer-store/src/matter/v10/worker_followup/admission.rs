@@ -255,24 +255,28 @@ impl MatterWrite<'_> {
             claim_ttl_ms: 0,
             now_ms,
         };
+        self.enqueue_member(&cmd)
+    }
+    pub(super) fn enqueue_member(&self, cmd: &v11::EnqueueDeliveryCmd) -> Stored<Decision> {
+        let db = self.db;
         let v11::EnqueueDeliveryOutcome::QueuedForNextTurn { row, head, .. } =
-            v11::enqueue_or_resume_delivery(db, &cmd).map_err(|_| E::Unavailable)?
+            v11::enqueue_or_resume_delivery(db, cmd).map_err(|_| E::Unavailable)?
         else {
             return Err(E::OperationConflict);
         };
         if row.version != 1
-            || row.delivery_id != k.operation_id
+            || row.delivery_id != cmd.delivery_id
             || row.claim_owner.is_some()
-            || row.linked_event_id.is_none()
-            || row.body_text != req.text
+            || (cmd.target_kind == MatterRun) != row.linked_event_id.is_some()
+            || row.body_text != cmd.body_text
             || row.attachments_json != cmd.attachments_json
         {
             return Err(E::Invalid);
         }
-        let rev = v11::read_scheduler_slot(db, scope, MatterRun, &k.run_id)
+        let rev = v11::read_scheduler_slot(db, self.scope, cmd.target_kind, &cmd.target_id)
             .map_err(|_| E::Unavailable)?
             .state_revision;
-        let queued = v11::count_queued_for_target(db, scope, MatterRun, &k.run_id)
+        let queued = v11::count_queued_for_target(db, self.scope, cmd.target_kind, &cmd.target_id)
             .map_err(|_| E::Unavailable)?;
         Ok(Decision::QueuedForNextTurn {
             delivery_id: row.delivery_id,
@@ -305,29 +309,7 @@ impl MatterStore {
         }
         // Bound and decode before borrowing the writer. Inline bytes stay in
         // the same immutable request through the INSERT and exact read-back.
-        for image in &req.attachments {
-            let bytes = decode(image)?;
-            if bytes.len() != image.size_bytes as usize || hash(&bytes) != image.sha256 {
-                return Err(E::Invalid);
-            }
-            let format = match image.mime_type.as_str() {
-                "image/png" if bytes.ends_with(b"\x00\x00\x00\x00IEND\xaeB`\x82") => {
-                    image::ImageFormat::Png
-                }
-                "image/webp"
-                    if bytes.len() >= 12
-                        && bytes[4..8] == ((bytes.len() - 8) as u32).to_le_bytes() =>
-                {
-                    image::ImageFormat::WebP
-                }
-                _ => return Err(E::Invalid),
-            };
-            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(64 * 1024 * 1024);
-            reader.limits(limits);
-            reader.decode().map_err(|_| E::Invalid)?;
-        }
+        verify_images(&req.attachments, decode)?;
         let home = self
             .path
             .parent()
@@ -420,4 +402,33 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
             Ok(snap)
         })
     }
+}
+
+pub(super) fn verify_images(
+    images: &[peer_protocol::delivery_receipt::FollowupImage],
+    decode: impl Fn(&peer_protocol::delivery_receipt::FollowupImage) -> Stored<Vec<u8>>,
+) -> Stored<()> {
+    for image in images {
+        let bytes = decode(image)?;
+        if bytes.len() != image.size_bytes as usize || hash(&bytes) != image.sha256 {
+            return Err(E::Invalid);
+        }
+        let format = match image.mime_type.as_str() {
+            "image/png" if bytes.ends_with(b"\x00\x00\x00\x00IEND\xaeB`\x82") => {
+                image::ImageFormat::Png
+            }
+            "image/webp"
+                if bytes.len() >= 12 && bytes[4..8] == ((bytes.len() - 8) as u32).to_le_bytes() =>
+            {
+                image::ImageFormat::WebP
+            }
+            _ => return Err(E::Invalid),
+        };
+        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode().map_err(|_| E::Invalid)?;
+    }
+    Ok(())
 }

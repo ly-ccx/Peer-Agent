@@ -8,6 +8,7 @@ use peer_runtime::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
     During,
+    SoloQuestion,
     Followup,
     Finish,
     Incomplete,
@@ -475,6 +476,9 @@ impl ConversationOutput for Observe<'_> {
                 assert!(self.supervisor.submit_matter_followup(&changed).is_err());
                 assert_eq!(read().unwrap(), receipt);
                 assert_eq!(snapshot(), after);
+            }
+            if self.stop == Stop::SoloQuestion {
+                standalone::question(self.supervisor, &plan, &db);
             }
             let frozen = &origin["runtimeAdmission"]["identity"];
             assert_eq!(frozen["attemptId"], origin["initialAttemptId"]);

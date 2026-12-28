@@ -3,6 +3,8 @@
 use super::*;
 use crate::matter::MatterStore;
 use rusqlite::OptionalExtension;
+mod question;
+pub use question::StandaloneQuestion;
 const INTENT: &str = "standalone-intent";
 const READY: &str = "standalone-ready";
 const CLAIM: &str = "standalone-claim";

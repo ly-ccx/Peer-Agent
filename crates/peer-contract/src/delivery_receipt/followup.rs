@@ -157,12 +157,17 @@ pub struct MatterFollowup {
 }
 impl MatterFollowup {
     pub fn valid(&self) -> bool {
-        self.origin.valid()
-            && self.text.len() <= 200_000
-            && !self.text.contains('\0')
-            && (!self.text.trim().is_empty() || !self.attachments.is_empty())
-            && self.attachments.len() <= 100
-            && self.attachments.iter().enumerate().all(|(i, a)| {
+        self.origin.valid() && FollowupImage::valid_message(&self.text, &self.attachments)
+    }
+}
+
+impl FollowupImage {
+    pub fn valid_message(text: &str, attachments: &[Self]) -> bool {
+        text.len() <= 200_000
+            && !text.contains('\0')
+            && (!text.trim().is_empty() || !attachments.is_empty())
+            && attachments.len() <= 100
+            && attachments.iter().enumerate().all(|(i, a)| {
                 token(&a.id)
                     && token(&a.name)
                     && !a.name.contains(['/', '\\'])
@@ -173,7 +178,7 @@ impl MatterFollowup {
                     && matches!(a.mime_type.as_str(), "image/png" | "image/webp")
                     && a.data_url
                         .starts_with(&format!("data:{};base64,", a.mime_type))
-                    && !self.attachments[..i].iter().any(|b| b.id == a.id)
+                    && !attachments[..i].iter().any(|b| b.id == a.id)
             })
     }
 }

@@ -844,6 +844,13 @@ impl SessionSupervisor {
                     ),
                 ).map_err(|_| ProjectError::code("QUEUE_UNAVAILABLE"))?
             }
+            (Some(registration), WorkerDeliveryTargetKind::StandaloneWorker) => {
+                super::checkpoint::worker_store(&self.data_home).require(
+                    &req.workspace_id, peer_store::matter::MatterQuery::scoped_standalone_queue(
+                        registration.into(), req.target_id.clone(),
+                    ),
+                ).map_err(|_| ProjectError::code("QUEUE_UNAVAILABLE"))?
+            }
             (Some(registration), WorkerDeliveryTargetKind::MainChat) =>
                 send_record::read_scoped_desktop_queue(
                     &self.data_home, req.workspace_id.clone(), registration.into(), req.target_id.clone(),

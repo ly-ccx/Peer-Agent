@@ -194,3 +194,105 @@ fn unpublished_index_and_replaced_sources_are_not_claimed() {
         assert_eq!(counts(&f, &c), READY);
     }
 }
+
+#[tokio::test]
+async fn standalone_question_keeps_its_own_ordered_first_answer() {
+    run_original(false, Stop::SoloQuestion).await;
+}
+
+pub(super) fn question(s: &SessionSupervisor, plan: &Value, db: &rusqlite::Connection) {
+    use peer_contract::delivery_receipt::FollowupDecision;
+    use peer_store::matter::v10::StandaloneQuestion;
+    use sha2::{Digest, Sha256};
+    let o = &plan["delegationOrigin"];
+    let ws = o["workspaceId"].as_str().unwrap();
+    let sid = o["sessionId"].as_str().unwrap();
+    let host = peer_store::HostLeaseStore::new(&s.data_home)
+        .inspect(ws)
+        .unwrap()
+        .unwrap();
+    let mut q = StandaloneQuestion {
+        workspace: ws.into(),
+        session: sid.into(),
+        operation: "solo-B".into(),
+        input: "solo-editor".into(),
+        draft_revision: 2,
+        text: "  original question  \n".into(),
+        attachments: ordered_images().to_vec(),
+        writer: host.host_id,
+        plan_digest: format!("{:x}", Sha256::digest(plan.to_string().as_bytes())),
+    };
+    let read = || s.read_standalone_followup(ws, sid, "solo-B").unwrap();
+    assert!(read().is_none());
+    let query = || {
+        db.query_row("SELECT count(*),version,body_text,attachments_json FROM worker_deliveries WHERE scope=? AND target_kind='standalone_worker' AND target_id=? AND delivery_id='solo-B' AND delivery_status='queued' AND claim_owner IS NULL AND acked_turn_id IS NULL AND run_id IS NULL AND matter_id IS NULL",
+        [ws,sid],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).unwrap()
+    };
+    let stale = q.plan_digest.clone();
+    q.plan_digest.clear();
+    assert!(s.submit_standalone_followup(&q).is_err());
+    assert!(read().is_none());
+    q.plan_digest = stale;
+    drop(s.submit_standalone_followup(&q).unwrap());
+    let answer = read().unwrap();
+    assert!(
+        matches!(&answer,FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,..} if delivery_id=="solo-B" && version=="1" && seq=="1")
+    );
+    let original = query();
+    assert_eq!(
+        original,
+        (
+            1,
+            1,
+            q.text.clone(),
+            serde_json::to_string(&q.attachments).unwrap()
+        )
+    );
+    use peer_contract::worker_delivery::{QueueListRequest, WorkerDeliveryTargetKind};
+    let list = |bot: &str| {
+        s.list_worker_queue(
+            &QueueListRequest {
+                workspace_id: ws.into(),
+                target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
+                target_id: sid.into(),
+            },
+            Some(bot),
+        )
+    };
+    assert!(list("different-registration").is_err());
+    let view = list(
+        o["workerRuntimeSelection"]["origin"]["bot"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(view.items.len(), 1);
+    assert_eq!(view.state_revision, Some(3));
+    let item = &view.items[0];
+    assert_eq!(item.full_text, q.text);
+    assert_eq!(item.version, 1);
+    assert_eq!(item.queue_id, q.operation);
+    assert_eq!(item.attachments.len(), 2);
+    for (actual, original) in item.attachments.iter().zip(&q.attachments) {
+        assert_eq!(actual.id, original.id);
+        assert_eq!(actual.data_url.as_ref(), Some(&original.data_url));
+    }
+    assert_eq!(s.submit_standalone_followup(&q).unwrap(), answer);
+    q.attachments.reverse();
+    assert!(s.submit_standalone_followup(&q).is_err());
+    let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(&s.data_home);
+    let id = o["workerRuntimeSelection"]["binding"]["instanceId"]
+        .as_str()
+        .unwrap();
+    catalog
+        .begin_login(id, catalog.list().unwrap().revision)
+        .unwrap();
+    q.operation = "solo-C".into();
+    assert!(s.submit_standalone_followup(&q).is_err());
+    assert_eq!(s.read_standalone_followup(ws, sid, "solo-C").unwrap(), None);
+    assert_eq!(query(), original);
+    assert_eq!(read(), Some(answer.clone()));
+    eprintln!(
+        "standalone {sid} {answer:?} exact text, two ordered images, no claim or ack, no replacement after rotation"
+    );
+}
