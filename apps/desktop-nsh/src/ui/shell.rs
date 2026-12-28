@@ -5913,6 +5913,11 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
         ..Default::default()
     });
     snap.bots[0].profile.registration_id = Some(core.registration.clone());
+    let (access, revision) = core.read_policy_before_mount(&ws);
+    assert_eq!(access, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
+    snap.access_policies.insert(ws.clone(), access);
+    snap.access_revisions.insert(ws.clone(), revision);
+    assert!(snap.capture_input_source(&ws).is_some());
     snap.conversations.insert(
         ws.clone(),
         crate::state::ConversationThreadState {

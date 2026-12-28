@@ -78,6 +78,39 @@ impl QueueCore {
         }
     }
 
+    pub fn register_policy(&self, ws: &str) {
+        let policies = peer_store::PolicyStore::new(self.home.path());
+        let at = "2026-12-28T00:00:00Z";
+        policies
+            .initialize(
+                serde_json::from_value(serde_json::json!("ask_before_local")).unwrap(),
+                at,
+                None,
+            )
+            .unwrap();
+        policies.read_or_register(ws, at).unwrap();
+    }
+
+    pub fn read_policy_before_mount(
+        &mut self,
+        ws: &str,
+    ) -> (crate::rpc::WorkspaceAccessLevel, u64) {
+        self.register_policy(ws);
+        let (reader, pass) = self.wire.as_mut().unwrap();
+        self.rt.block_on(async {
+            let relay = async {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame["method"], "project.access.read");
+                assert_eq!(frame["params"]["workspaceId"], ws);
+                pass.write_all(line.as_bytes()).await.unwrap();
+            };
+            let (policy, ()) = tokio::join!(self.rpc.access_revision(ws), relay);
+            policy.unwrap()
+        })
+    }
+
     pub fn attach(&self, bridge: &RuntimeBridge) {
         let _entered = self.rt.enter();
         bridge.attach_reader(&self.rpc);

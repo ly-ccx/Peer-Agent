@@ -1484,16 +1484,7 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
     let ws = "ws-wk";
     let mut core = crate::ui::queue_fixture::QueueCore::new(ws, "main-wk");
     core.forward(None);
-    let policies = peer_store::PolicyStore::new(core.home.path());
-    let at = "2026-12-28T00:00:00Z";
-    policies
-        .initialize(
-            serde_json::from_value(serde_json::json!("ask_before_local")).unwrap(),
-            at,
-            None,
-        )
-        .unwrap();
-    policies.read_or_register(ws, at).unwrap();
+    core.register_policy(ws);
     let (level, revision) = core.rt.block_on(core.rpc.access_revision(ws)).unwrap();
     assert_eq!(level, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
     let detail = MatterDetailSnapshot {
