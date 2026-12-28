@@ -185,20 +185,39 @@ impl WorkerQueueStore {
     pub(super) fn invalidate(&self, before: &super::RuntimeSnapshot, now: &super::RuntimeSnapshot) {
         let changed_host = before.edits.source.attachment != now.edits.source.attachment
             || before.generation != now.generation;
-        if !changed_host && before.bots == now.bots {
+        let changed_reader = cfg!(feature = "local-acceptance")
+            && before.input_origins != now.input_origins;
+        if !changed_host && !changed_reader && before.bots == now.bots {
             return;
         }
         let Ok(mut map) = self.targets.write() else { return };
         let count = map.len();
-        map.retain(|key, _| {
+        let mut masked = false;
+        map.retain(|key, state| {
             if changed_host { return false; }
             let registration = |s: &super::RuntimeSnapshot| s.bots.iter()
                 .find(|b| b.workspace_id == key.workspace_id)
                 .and_then(|b| b.profile.registration_id.clone());
             let previous = registration(before);
-            previous.is_some() && previous == registration(now)
+            if previous.is_none() || previous != registration(now) {
+                return false;
+            }
+            // The original stays in Core. Keep only the revision floor until
+            // a new authorized list covers it. Never consume local drafts here.
+            if changed_reader && key.target_kind == WorkerDeliveryTargetKind::MainChat
+                && before.input_origins.get(&key.workspace_id) != now.input_origins.get(&key.workspace_id)
+                && state.state_revision > 0
+            {
+                *state = QueueTargetState {
+                    needs_refresh: true,
+                    refresh_floor: state.refresh_floor.max(state.state_revision),
+                    ..Default::default()
+                };
+                masked = true;
+            }
+            true
         });
-        let changed = count != map.len();
+        let changed = masked || count != map.len();
         drop(map);
         if changed { self.bump(); }
     }
@@ -207,8 +226,19 @@ impl WorkerQueueStore {
         self.reduce(delta, false);
     }
 
-    /// True on entry into a gap. Only that transition requests a fresh list.
+    pub(super) fn notification(&self, delta: QueueDeltaNotification) -> bool {
+        // A push carries no registration or read-grant version. Use its
+        // revision as a floor, never its payload as a restored original.
+        let hint = cfg!(feature = "local-acceptance")
+            && delta.target_kind == WorkerDeliveryTargetKind::MainChat;
+        self.reduce_frame(delta, false, hint)
+    }
+
     pub(super) fn reduce(&self, delta: QueueDeltaNotification, full: bool) -> bool {
+        self.reduce_frame(delta, full, false)
+    }
+
+    fn reduce_frame(&self, delta: QueueDeltaNotification, full: bool, hint: bool) -> bool {
         let key = QueueTargetKey {
             workspace_id: delta.workspace_id,
             target_kind: delta.target_kind,
@@ -221,7 +251,7 @@ impl WorkerQueueStore {
             return false;
         }
         let mut seen = std::collections::HashSet::new();
-        let complete = revision > 0 && revision <= i64::MAX as u64
+        let complete = !hint && revision > 0 && revision <= i64::MAX as u64
             && delta.slot_phase.is_some() && delta.has_visible_text.is_some()
             && delta.drain_policy.is_some() && delta.background.is_some()
             && delta.items.iter().all(|row| row.target_kind == key.target_kind
@@ -256,11 +286,12 @@ impl WorkerQueueStore {
         let conflict = revision == current.state_revision && previous != next;
         let refresh = !complete || gap || conflict || revision < current.refresh_floor;
         if refresh {
+            let floor = current.refresh_floor;
             if revision <= i64::MAX as u64 {
                 current.refresh_floor = current.refresh_floor.max(revision);
             }
             if current.needs_refresh {
-                return false;
+                return hint && current.refresh_floor > floor;
             }
             current.needs_refresh = true;
         } else {
@@ -687,14 +718,25 @@ impl crate::state::RuntimeBridge {
         };
         let bridge = self.clone_handle();
         let before = bridge.snapshot();
+        let scoped = cfg!(feature = "local-acceptance")
+            && key.target_kind == WorkerDeliveryTargetKind::MainChat;
+        if scoped && (!rpc.supports_scoped_input()
+            || !before.capture_input_source(&key.workspace_id).is_some_and(|source|
+                source.logical == key.target_id && source.origin.current(&before, &rpc)))
+        {
+            return;
+        }
         let source = (before.generation, before.edits.source);
         let origin = before.input_origins.get(&req.workspace_id).copied();
         let registration = before.bots.iter().find(|b| b.workspace_id == req.workspace_id)
             .and_then(|b| b.profile.registration_id.clone());
         let _job = worker.spawn(async move {
             let result = rpc.worker_queue_list(&req).await;
-            let now = bridge.snapshot();
+            // Serialize adoption with invalidate. No RPC or editor callback
+            // while holding the snapshot lock.
+            let Ok(now) = bridge.snapshot.lock() else { return };
             if !bridge.current_reader(&rpc) || !now.connected || now.reconnecting
+                || (scoped && (!rpc.supports_scoped_input() || !now.edits.source.valid(&rpc, &now)))
                 || source != (now.generation, now.edits.source)
                 || origin != now.input_origins.get(&req.workspace_id).copied()
                 || registration.is_none() || now.bots.iter().find(|b| b.workspace_id == req.workspace_id)
@@ -707,6 +749,7 @@ impl crate::state::RuntimeBridge {
                     && resp.workspace_id == req.workspace_id && resp.target_kind == req.target_kind => {
                     let revision = resp.state_revision;
                     store.apply_list_response(resp);
+                    drop(now);
                     // Only the fresh list requested for this specific submission
                     // can complete it. A notification or mount-time list cannot.
                     if let (Some((source, id)), Some(revision)) = (submission, revision)

@@ -4411,6 +4411,7 @@ async fn refresh_access(
     let (policy, path) = tokio::join!(rpc.access_revision(ws), rpc.project_folder(ws));
     let mut applied = None;
     let mut check = false;
+    let mut tray = None;
     b.update_snapshot(|s| {
         if !b.current_reader(rpc)
             || !s.connected
@@ -4432,9 +4433,12 @@ async fn refresh_access(
                 return;
             }
             applied = Some(level);
-            check = !s.send_checks.is_empty()
-                && (s.access_revisions.get(ws) != Some(&rev)
-                    || s.access_policies.get(ws) != Some(&level));
+            let changed = s.access_revisions.get(ws) != Some(&rev)
+                || s.access_policies.get(ws) != Some(&level);
+            check = changed && !s.send_checks.is_empty();
+            if cfg!(feature = "local-acceptance") && changed {
+                tray = s.main_runtime_conversation_id(ws);
+            }
             s.access_policies.insert(ws.into(), level);
             s.access_revisions.insert(ws.into(), rev);
         } else {
@@ -4442,6 +4446,12 @@ async fn refresh_access(
             s.access_policies.remove(ws);
         }
     });
+    if let Some(logical) = tray {
+        let key = worker_queue::QueueTargetKey::main_chat(ws, logical);
+        if b.worker_queues.get(&key).needs_refresh || b.subscribed(ws) {
+            b.hydrate_worker_queue(key);
+        }
+    }
     if check && let Some((rpc, worker)) = b.read_client.get() {
         let rpc = rpc.clone();
         let bridge = b.clone_handle();

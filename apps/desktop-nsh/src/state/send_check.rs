@@ -691,6 +691,7 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
             }
         }
     });
+    let mut refreshed = std::collections::HashSet::new();
     for (reader, q, attempt) in work {
         let publish = |waiting, recorded| {
             bridge.update_snapshot(|s| {
@@ -716,6 +717,15 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
             || identity(&s, &q.workspace_id, &q.operation_id).as_ref() != Some(&q)
         {
             continue;
+        }
+        // A lost answer may have left the complete message in the tray,
+        // with no foreground attempt. Request the current authorized list
+        // separately, once per target. This never supplies a clearing token.
+        if cfg!(feature = "local-acceptance") && rpc.supports_scoped_input() {
+            let key = worker_queue::QueueTargetKey::main_chat(&q.workspace_id, &q.target_id);
+            if refreshed.insert(key.clone()) {
+                bridge.hydrate_worker_queue(key);
+            }
         }
         let read = tokio::time::timeout(
             std::time::Duration::from_secs(5),

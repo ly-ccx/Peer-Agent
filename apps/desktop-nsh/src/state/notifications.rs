@@ -324,7 +324,7 @@ pub(super) async fn dispatch(
                 target_kind: delta.target_kind,
                 target_id: delta.target_id.clone(),
             };
-            if bridge.current_reader(rpc) && bridge.worker_queues.reduce(delta, false) {
+            if bridge.current_reader(rpc) && bridge.worker_queues.notification(delta) {
                 bridge.hydrate_worker_queue(key);
             }
         }

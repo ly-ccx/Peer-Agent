@@ -250,3 +250,78 @@ fn closed_inbox_keeps_unknown_original_when_only_second_image_changes() {
     assert!(book.blocked(&key, &original));
     eprintln!("closed inbox operation={id} revision={revision} unknown retained");
 }
+
+#[test]
+fn lost_reader_hides_queued_original_without_releasing_either_editor_version() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let core = QueueOwner::new("w", "main");
+    let b = bridge();
+    b.update_snapshot(|s| core.mount(s));
+    let mut app = shell(&b);
+    let mut rx = b.test_worker();
+    let original = compose(&mut app, &b);
+    app.press_key("Enter").unwrap();
+    let cmd = one(&mut rx);
+    let (id, src, _) = parts(&cmd);
+    let binding = src.binding.as_ref().unwrap();
+    let key = &binding.editor.key;
+    assert!(send_check::claim(&b, &cmd));
+    let answer = commit(
+        &core.root,
+        &core.registration,
+        &core.logical,
+        &cmd,
+        "turn",
+        DeliveryEngineKind::Peer,
+        "complete",
+        chrono::Utc::now().timestamp_millis(),
+    );
+    let later = change(&mut app, &b, key, &original, true);
+    let target = QueueTargetKey::main_chat("w", &core.logical);
+    let req = QueueListRequest {
+        workspace_id: "w".into(),
+        target_kind: target.target_kind,
+        target_id: core.logical.clone(),
+    };
+    let list = core.list(&req);
+    assert_eq!(list.items[0].queue_id, id);
+    assert_eq!(list.items[0].attachments.len(), 2);
+    b.worker_queues.apply_list_response(list.clone());
+    assert_eq!(b.worker_queues.get(&target).queued_count(), Some(1));
+    b.update_snapshot(|s| {
+        s.access_revisions.remove("w");
+    });
+    assert!(b.worker_queues.get(&target).items.is_empty());
+    b.update_snapshot(|s| core.mount(s));
+    assert!(!src.matches(&b.snapshot(), "w"));
+    assert!(b.worker_queues.get(&target).items.is_empty());
+    // Regranting the very same access revision cannot revive a delayed
+    // notification. Only a new, complete scoped list can restore the row.
+    let mut push = serde_json::to_value(&list).unwrap();
+    push["revision"] = serde_json::json!(1);
+    b.worker_queues
+        .notification(serde_json::from_value(push).unwrap());
+    assert!(b.worker_queues.get(&target).items.is_empty());
+    let fresh = core.list(&req);
+    assert_eq!(fresh, list);
+    b.worker_queues.apply_list_response(fresh);
+    assert_eq!(b.worker_queues.get(&target).items, list.items);
+    assert_eq!(
+        read_queue_answer(
+            &core.root,
+            "w".into(),
+            core.registration.clone(),
+            core.logical.clone(),
+            id.into(),
+            Instant::now() + Duration::from_secs(5)
+        )
+        .unwrap(),
+        Some(answer)
+    );
+    let book = b.drafts.lock().unwrap();
+    assert_eq!(book.read(key).as_ref(), Some(&later));
+    assert_eq!(book.submissions[id].draft, original);
+    assert_eq!(book.submissions[id].revision, binding.revision);
+    assert!(book.blocked(key, &original));
+    assert!(drain(&mut rx).is_empty());
+}
