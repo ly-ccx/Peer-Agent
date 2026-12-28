@@ -376,38 +376,56 @@ impl SessionSupervisor {
                 && outcome == "completed"
                 && origin["readOnly"] == true
             {
-                let original = super::checkpoint::worker_store(&self.data_home)
-                    .require(
-                        workspace,
-                        peer_store::matter::MatterQuery::peer_worker_followup(
-                            matter,
-                            session,
-                            0,
-                            required(&origin["workerConversationId"])?.to_owned(),
-                            origin["runtimeAdmission"].clone(),
-                        ),
-                    )
-                    .map_err(|_| unconfirmed())?;
+                let cid = required(&origin["workerConversationId"])?;
+                let observe = || {
+                    super::checkpoint::worker_store(&self.data_home)
+                        .require(
+                            workspace,
+                            peer_store::matter::MatterQuery::peer_worker_followup(
+                                matter,
+                                session,
+                                0,
+                                cid.to_owned(),
+                                origin["runtimeAdmission"].clone(),
+                            ),
+                        )
+                        .map_err(|_| unconfirmed())
+                };
+                let original = observe()?;
                 if !original.matches_episode(&episode.key) {
                     return Err(unconfirmed());
                 }
                 if original.has_queue() {
                     let exit = format!("{key}:{}", episode.key.generation);
-                    return db::actor_for(&self.data_home)
-                        .map_err(|_| unconfirmed())?
-                        .finish_peer_turn(
-                            db::Operation { fence, key: &exit },
-                            run,
-                            evidence,
-                            (status, &verified),
+                    let finish = |original, evidence| {
+                        db::actor_for(&self.data_home)
+                            .map_err(|_| unconfirmed())?
+                            .finish_peer_turn(
+                                db::Operation { fence, key: &exit },
+                                run,
+                                evidence,
+                                (status, &verified),
+                                original,
+                                (
+                                    origin["workerTurnsUsed"].as_u64().ok_or_else(unconfirmed)?,
+                                    origin["workerTurnLimit"].as_u64().ok_or_else(unconfirmed)?,
+                                ),
+                                || episode.try_hold_policy(&self.data_home, workspace, true),
+                            )
+                            .map_err(|_| unconfirmed())
+                    };
+                    #[cfg(test)]
+                    if super::peer_opening::CUT.get() == super::peer_opening::Cut::RepeatStart
+                        && !original.is_claimed_turn()
+                    {
+                        return super::peer_opening::race_settlement(
+                            finish,
                             original,
-                            (
-                                origin["workerTurnsUsed"].as_u64().ok_or_else(unconfirmed)?,
-                                origin["workerTurnLimit"].as_u64().ok_or_else(unconfirmed)?,
-                            ),
-                            || episode.try_hold_policy(&self.data_home, workspace, true),
-                        )
-                        .map_err(|_| unconfirmed());
+                            observe()?,
+                            evidence,
+                        );
+                    }
+                    return finish(original, evidence);
                 }
             }
             k.settle_reviewed(op, run, evidence, Some((status, &verified)))

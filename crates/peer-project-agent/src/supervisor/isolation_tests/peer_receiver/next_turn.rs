@@ -544,6 +544,27 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
         supervisor.read_matter_followup(k).unwrap().as_ref(),
         Some(answer)
     );
+    let current = checkpoint::worker_store(&supervisor.data_home)
+        .require(
+            &k.workspace_id,
+            MatterQuery::scoped_matter_queue(k.registration_id.clone(), k.run_id.clone()),
+        )
+        .unwrap();
+    let head = current.head.unwrap();
+    assert_eq!(
+        head.state,
+        peer_store::matter::v11::DeliveryHeadState::Settled
+    );
+    assert_eq!(head.current_epoch, expected as i64 - 1);
+    assert_eq!(
+        current.slot.slot_phase,
+        peer_store::matter::v11::ExecutionSlotPhase::Idle
+    );
+    assert!(
+        head.active_turn_id.is_none()
+            && current.slot.active_turn_id.is_none()
+            && current.items.is_empty()
+    );
     eprintln!(
         "same run {} users={} transport={} one final answer and mail",
         k.run_id,

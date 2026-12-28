@@ -192,3 +192,39 @@ impl PendingTurn {
         Ok(started)
     }
 }
+
+// Present the identical verdict twice. Only the original confirmed winner
+// may proceed. The second caller cannot turn a receipt back into a launch.
+#[cfg(test)]
+pub(super) fn race_settlement<'a>(
+    finish: impl Fn(
+        peer_store::matter::v10::WorkerFollowup,
+        peer_store::matter::v10::Evidence<'a>,
+    ) -> Result<Option<peer_store::matter::v10::NextTurn>, ProjectError>
+    + Sync,
+    original: peer_store::matter::v10::WorkerFollowup,
+    second: peer_store::matter::v10::WorkerFollowup,
+    evidence: peer_store::matter::v10::Evidence<'a>,
+) -> Result<Option<peer_store::matter::v10::NextTurn>, ProjectError> {
+    let duplicate = peer_store::matter::v10::Evidence {
+        evidence_refs: evidence.evidence_refs.clone(),
+        ..evidence
+    };
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            barrier.wait();
+            finish(second, duplicate)
+        });
+        barrier.wait();
+        let first = finish(original, evidence);
+        let second = other.join().unwrap();
+        match (first, second) {
+            (Ok(Some(token)), Err(_)) | (Err(_), Ok(Some(token))) => {
+                eprintln!("concurrent finalization: one confirmed handoff and one refusal");
+                Ok(Some(token))
+            }
+            _ => panic!("exactly one finalizer must win"),
+        }
+    })
+}

@@ -337,3 +337,27 @@ pub(super) fn question(s: &SessionSupervisor, plan: &Value, db: &rusqlite::Conne
         "standalone {sid} {answer:?} exact text, two ordered images, no claim or ack, no replacement after rotation"
     );
 }
+
+#[tokio::test]
+async fn incomplete_promotion_and_changed_running_plan_lose_the_launch() {
+    for partial in [true, false] {
+        let f = fixture();
+        let s = f.host.supervisor();
+        let c = create(&f);
+        let item = s.create_session(&c, true, None).unwrap();
+        if partial {
+            CUT.set(Cut::PartialPlan);
+        }
+        let selected = s.promote_queued(&f.scope, true);
+        CUT.set(Cut::None);
+        assert_eq!(selected.is_err(), partial);
+        assert_eq!(counts(&f, &c), CLAIM);
+        if !partial {
+            let mut plan = s.read_plan(&item.plan_id).unwrap();
+            plan["title"] = json!("different after the claim");
+            s.save_plan_json(&plan).unwrap();
+        }
+        assert_eq!(run(&f, &item.session_id, &item.plan_id).await, (0, true));
+        assert_eq!(counts(&f, &c), CLAIM);
+    }
+}
