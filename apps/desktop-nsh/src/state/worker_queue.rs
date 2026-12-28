@@ -658,6 +658,14 @@ impl crate::state::RuntimeBridge {
     }
 
     pub(crate) fn hydrate_worker_queue(&self, key: QueueTargetKey) {
+        self.read_queued_input(key, None);
+    }
+
+    pub(super) fn read_queued_input(
+        &self,
+        key: QueueTargetKey,
+        submission: Option<(super::send_check::ClickSource, String)>,
+    ) {
         // A provisional local tray can render existing rows, but its placeholder
         // is never a valid MainChat identity for a Core read.
         if self.is_embedded_capture()
@@ -684,7 +692,9 @@ impl crate::state::RuntimeBridge {
         let registration = before.bots.iter().find(|b| b.workspace_id == req.workspace_id)
             .and_then(|b| b.profile.registration_id.clone());
         let _job = worker.spawn(async move {
-            let result = rpc.worker_queue_list(&req).await;
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5), rpc.worker_queue_list(&req),
+            ).await;
             let now = bridge.snapshot();
             if !bridge.current_reader(&rpc) || !now.connected || now.reconnecting
                 || source != (now.generation, now.edits.source)
@@ -695,9 +705,16 @@ impl crate::state::RuntimeBridge {
                 return;
             }
             match result {
-                Ok(resp) if resp.ok && resp.target_id == req.target_id
-                    && resp.workspace_id == req.workspace_id && resp.target_kind == req.target_kind =>
-                    store.apply_list_response(resp),
+                Ok(Ok(resp)) if resp.ok && resp.target_id == req.target_id
+                    && resp.workspace_id == req.workspace_id && resp.target_kind == req.target_kind => {
+                    let revision = resp.state_revision;
+                    store.apply_list_response(resp);
+                    // Only the fresh list requested for this specific submission
+                    // can complete it. A notification or mount-time list cannot.
+                    if let (Some((source, id)), Some(revision)) = (submission, revision) {
+                        bridge.confirm_queue_custody(&rpc, &source, &id, revision);
+                    }
+                }
                 _ => store.unavailable(&key, requested_revision),
             }
         });

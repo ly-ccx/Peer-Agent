@@ -797,3 +797,5 @@ fn proof744_revoked_shell_masks_then_rebinds_without_replay() {
     assert_eq!(parts(&cmd).2, "sensitive");
     assert!(send_check::claim(&b, &cmd));
 }
+
+mod queue_custody;

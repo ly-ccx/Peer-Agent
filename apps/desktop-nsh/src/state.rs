@@ -2255,8 +2255,9 @@ impl RuntimeBridge {
                                             };
                                             match published {
                                                 None => send_check::unanswered(&rpc_c, &bridge_c, &snap_now, &workspace_id, &input_id).await,
-                                                Some(true) => bridge_c.hydrate_worker_queue(
+                                                Some(true) => bridge_c.read_queued_input(
                                                     worker_queue::QueueTargetKey::main_chat(workspace_id, request.conversation_id),
+                                                    Some((source, input_id)),
                                                 ),
                                                 Some(false) if !bridge_c.subscribed(&workspace_id) => {
                                                     hydrate_single_projection(&rpc_c, &bridge_c, &workspace_id).await;

@@ -5,7 +5,7 @@ use peer_project_agent::profile::{BotProfileStore, CreateBotProfile};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 
-pub(super) struct QueueCore {
+pub(crate) struct QueueCore {
     pub rt: tokio::runtime::Runtime,
     pub rpc: PeerRpcClient,
     pub home: tempfile::TempDir,

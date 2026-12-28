@@ -3,6 +3,9 @@
 use super::*;
 use send_check::ClickSource;
 
+mod custody;
+use custody::QueueVersion;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Editor {
     pub(super) key: Key,
@@ -20,6 +23,7 @@ pub(super) struct Accepted {
     pub(super) draft: Draft,
     pub(super) revision: u64,
     pub(super) source: Option<ClickSource>,
+    pub(super) queue: Option<QueueVersion>,
 }
 
 pub(super) struct Handoff {
@@ -357,6 +361,11 @@ impl RuntimeBridge {
                 .binding
                 .as_ref()
                 .is_none_or(|b| s.send_checks.contains_key(&b.operation))
+        {
+            return false;
+        }
+        if let Some(version) = book.accepted[&editor.key].queue.as_ref()
+            && !version.current(&self.worker_queues, &source, draft)
         {
             return false;
         }

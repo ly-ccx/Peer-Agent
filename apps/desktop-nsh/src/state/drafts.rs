@@ -236,6 +236,7 @@ impl Book {
                         draft,
                         revision,
                         source: source.cloned(),
+                        queue: None,
                     },
                 );
                 return unchanged;

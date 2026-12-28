@@ -34,7 +34,7 @@ mod navigation;
 pub mod onboarding;
 pub mod qr;
 #[cfg(test)]
-mod queue_fixture;
+pub(crate) mod queue_fixture;
 pub mod resource_window;
 pub mod roster;
 pub mod roster_menu;
