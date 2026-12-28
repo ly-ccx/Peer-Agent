@@ -217,9 +217,9 @@ pub fn classic_owner(workspace: &Path, conversation: &str) -> Result<String> {
 }
 
 pub fn is_classic_owner(owner: &str) -> bool {
-    owner
-        .strip_prefix("@classic-")
-        .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    owner.strip_prefix("@classic-").is_some_and(|id| {
+        id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Scope frozen by the permission host before the provider starts. Old managed
@@ -232,18 +232,88 @@ pub struct AdmittedBrowserScope<'a> {
     pub revision: u64,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatchScope {
+    capability: String,
+    origin: Option<BrowserOriginScope>,
+    related_origins: Vec<RelatedOriginGrant>,
+    revision: u64,
+}
+
+fn check_dispatch(
+    db: &rusqlite::Connection,
+    workspace: &str,
+    scope: &AdmittedBrowserScope<'_>,
+    revision: Option<u64>,
+) -> Result<()> {
+    use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
+    if revision.is_some_and(|r| r != scope.revision) || scope.related_origins.len() > 8 {
+        return Err(RuleError::ApprovalUnavailable);
+    }
+    let rules = if revision.is_some() {
+        super::rows(db, Some(scope.capability), Some(workspace), false)?
+    } else {
+        Vec::new()
+    };
+    let check = |origin: &BrowserOriginScope| -> Result<Option<(String, u64)>> {
+        ensure_profile_current(db, &origin.profile_id)?;
+        let selected = super::pick(
+            rules.clone(),
+            &VaultScopeConstraint::BrowserOrigin(origin.clone()),
+        );
+        if selected
+            .as_ref()
+            .is_some_and(|r| r.decision == VaultRuleDecision::Deny)
+        {
+            return Err(RuleError::ApprovalUnavailable);
+        }
+        Ok(selected.map(|r| (r.id, r.revision)))
+    };
+    if let Some(origin) = scope.origin {
+        let _ = check(origin)?;
+    }
+    for related in scope.related_origins {
+        if check(&related.origin)? != related.rule {
+            return Err(RuleError::ApprovalUnavailable);
+        }
+    }
+    Ok(())
+}
+
 /// The transaction orders the first transport poll with Vault and Bot revocation.
 pub struct BrowserImageGate {
     owner: String,
     home: std::path::PathBuf,
     database: rusqlite::Connection,
+    admission: ImageAdmission,
 }
 
-fn current_binding(
-    home: &Path,
+enum ImageAdmission {
+    Live(Box<super::VaultWriteGuard>, Option<u64>),
+    Verified {
+        _slot: Box<super::super::reader::Reservation>,
+    },
+}
+
+impl super::VaultWriteGuard {
+    fn browser_revision(&mut self, workspace: &str) -> Result<Option<u64>> {
+        if is_classic_owner(workspace) {
+            return Ok(None);
+        }
+        if workspace.starts_with('@') {
+            return Err(RuleError::Scope);
+        }
+        Ok(Some(self.bind(workspace)?.revision))
+    }
+}
+
+fn current_binding_with_revision(
+    _home: &Path,
     db: &rusqlite::Connection,
     binding: &ImageGrantBinding,
     capability: &str,
+    bot_policy_revision: Option<u64>,
 ) -> Result<bool> {
     use peer_protocol::vault::{VaultRuleDecision, VaultScopeConstraint};
     if binding.expires_at <= chrono::Utc::now().timestamp() || binding.related_origins.len() > 8 {
@@ -254,6 +324,9 @@ fn current_binding(
     let grant = grant_key(&binding.workspace_id, &binding.grant_id)?;
     let scope = super::replay(db, &format!("{grant}/scope"), "browser_dispatch_scope")?;
     let classic = is_classic_owner(&binding.workspace_id);
+    if !classic && binding.workspace_id.starts_with('@') {
+        return Err(RuleError::Scope);
+    }
     if classic || binding.origin.target_kind == TargetKind::EmbeddedWorkbench || scope.is_some() {
         let expected = serde_json::json!(AdmittedBrowserScope {
             capability,
@@ -274,11 +347,8 @@ fn current_binding(
                 .iter()
                 .all(|related| related.rule.is_none()));
     }
-    if binding.policy_revision
-        != super::PolicyStore::new(home)
-            .read_existing(&binding.workspace_id)?
-            .revision
-    {
+    let current_revision = bot_policy_revision.ok_or(RuleError::ApprovalUnavailable)?;
+    if binding.policy_revision != current_revision {
         return Ok(false);
     }
     let rules = super::rows(db, Some(capability), Some(&binding.workspace_id), false)?;
@@ -347,6 +417,75 @@ fn ensure_unrevoked(db: &rusqlite::Connection, grant: &str) -> Result<()> {
     }
     Ok(())
 }
+#[derive(PartialEq)]
+struct RetirementPlan {
+    workspace: String,
+    rules: Vec<peer_protocol::vault::VaultApprovalRule>,
+    grants: Vec<String>,
+}
+
+/// Restrict the effect of the upstream, locked management action. A dispatch
+/// is evidence of affected scope only. It grants no management permission.
+fn retirement_plan(db: &rusqlite::Connection, profile: &str) -> Result<RetirementPlan> {
+    use peer_protocol::vault::{VaultBotScope, VaultRuleDecision, VaultScopeConstraint};
+    let mut workspace = None;
+    let mut bind = |id: &str| -> Result<()> {
+        if !crate::valid_id(id, true) || workspace.as_deref().is_some_and(|old| old != id) {
+            return Err(RuleError::Scope);
+        }
+        workspace = Some(id.to_owned());
+        Ok(())
+    };
+    let mut rules = Vec::new();
+    for rule in super::rows(db, None, None, false)? {
+        if matches!(&rule.scope_constraint, VaultScopeConstraint::BrowserOrigin(origin) if origin.profile_id == profile)
+            && rule.decision == VaultRuleDecision::AllowAlways
+        {
+            let VaultBotScope::Bot { bot_id } = &rule.bot_scope else {
+                return Err(RuleError::Scope);
+            };
+            bind(bot_id)?;
+            rules.push(rule);
+        }
+    }
+    let mut grants = Vec::new();
+    let mut stmt = db.prepare("SELECT operation_id,receipt FROM vault_rule_operations WHERE fingerprint='browser_dispatch_scope' ORDER BY operation_id")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let scope: String = row.get(0)?;
+        let document: DispatchScope = super::decode(&row.get::<_, String>(1)?)?;
+        let mut origins = document
+            .origin
+            .iter()
+            .chain(document.related_origins.iter().map(|r| &r.origin));
+        if !origins.clone().any(|o| o.profile_id == profile) {
+            continue;
+        }
+        if origins.any(|o| o.profile_id != profile) {
+            return Err(RuleError::Scope);
+        }
+        let grant = scope.strip_suffix("/scope").ok_or(RuleError::Scope)?;
+        let call = super::replay(db, grant, "browser_grant")?.ok_or(RuleError::Scope)?;
+        let call = call.as_str().ok_or(RuleError::Scope)?;
+        let owner = super::replay(db, &format!("{call}/owner"), "browser_owner")?
+            .ok_or(RuleError::Scope)?;
+        let field = |key: &str| owner[key].as_str().ok_or(RuleError::Scope);
+        let id = field("workspace")?;
+        if grant_key(id, field("grant")?)? != grant
+            || call_key(field("conversation")?, field("call")?)? != call
+        {
+            return Err(RuleError::Scope);
+        }
+        bind(id)?;
+        grants.push(grant.to_owned());
+    }
+    Ok(RetirementPlan {
+        workspace: workspace.ok_or(RuleError::Scope)?,
+        rules,
+        grants,
+    })
+}
+
 impl super::PolicyStore {
     /// Revoke all scopes derived from a named directory before its physical removal.
     /// A tombstone also closes concurrent or late registration of a new rule/grant.
@@ -358,19 +497,44 @@ impl super::PolicyStore {
         {
             return Err(RuleError::Scope);
         }
-        self.vault_write(|tx|{
-            publish_receipt(tx,&format!("browser-profile/{profile}/retired"),"browser_profile_retired",&serde_json::json!(true))?;
-            for mut rule in super::rows(tx,None,None,false)? {
-                if matches!(&rule.scope_constraint,peer_protocol::vault::VaultScopeConstraint::BrowserOrigin(origin) if origin.profile_id==profile) {
-                    rule.revoked_at=Some(at.to_owned());rule.revision+=1;
-                    super::store_rule(tx,&rule,Some(("revoke",at)))?;
-                }
+        // Only the existing Bot management callback can reach this mutation.
+        // A standalone Classic Vault does not attest the original management right.
+        let mut guard = self.vault_guard()?;
+        if !guard.source.has_bot_authority() || guard.existing.is_none() {
+            return Err(crate::StoreError::PolicyUnavailable.into());
+        }
+        let key = format!("browser-profile/{profile}/retired");
+        let fingerprint = "browser_profile_retired";
+        if let Some(done) = super::replay(guard.existing()?, &key, fingerprint)? {
+            guard.check()?;
+            return if done == true {
+                Ok(())
+            } else {
+                Err(RuleError::OperationConflict)
+            };
+        }
+        let plan = retirement_plan(guard.existing()?, profile)?;
+        guard.bind(&plan.workspace)?;
+        self.vault_write(guard, |tx| {
+            if retirement_plan(tx, profile)? != plan {
+                return Err(crate::StoreError::VersionChanged.into());
             }
-            let mut statement=tx.prepare("SELECT operation_id FROM vault_rule_operations WHERE fingerprint='browser_dispatch_scope' AND json_extract(receipt,'$.origin.profileId')=?1")?;
-            let scopes=statement.query_map([profile],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            for scope in scopes {
-                let key=scope.strip_suffix("/scope").ok_or(RuleError::Scope)?;
-                publish_receipt(tx,&format!("{key}/revoke"),"browser_revoke",&serde_json::json!(true))?;
+            publish_receipt(tx, &key, fingerprint, &serde_json::json!(true))?;
+            for mut rule in plan.rules {
+                rule.revoked_at = Some(at.to_owned());
+                rule.revision = rule
+                    .revision
+                    .checked_add(1)
+                    .ok_or(crate::StoreError::PolicyLimit)?;
+                super::store_rule(tx, &rule, Some(("revoke", at)))?;
+            }
+            for grant in plan.grants {
+                publish_receipt(
+                    tx,
+                    &format!("{grant}/revoke"),
+                    "browser_revoke",
+                    &serde_json::json!(true),
+                )?;
             }
             Ok(())
         })
@@ -384,7 +548,9 @@ impl super::PolicyStore {
         call: &str,
         grant: &str,
     ) -> Result<()> {
-        self.read_existing(workspace)?;
+        if is_classic_owner(workspace) {
+            return Err(RuleError::Scope);
+        }
         self.register_browser_dispatch(workspace, conversation, call, grant, None)
     }
 
@@ -396,23 +562,24 @@ impl super::PolicyStore {
         grant: &str,
         scope: Option<&AdmittedBrowserScope<'_>>,
     ) -> Result<()> {
-        if is_classic_owner(workspace) {
-            if scope.is_none() {
-                return Err(RuleError::Scope);
-            }
-        } else {
-            self.read_existing(workspace)?;
+        if is_classic_owner(workspace) && scope.is_none() {
+            return Err(RuleError::Scope);
+        }
+        let mut guard = self.vault_guard()?;
+        let revision = guard.browser_revision(workspace)?;
+        if let (Some(actual), Some(scope)) = (revision, scope)
+            && actual != scope.revision
+        {
+            return Err(RuleError::Revision(actual));
         }
         let key = call_key(conversation, call)?;
         let grant_key = grant_key(workspace, grant)?;
         let owner = serde_json::json!({"workspace":workspace,"conversation":conversation,"call":call,"grant":grant});
-        self.vault_write(|tx| {
+        self.vault_write(guard, |tx| {
             publish_receipt(tx, &format!("{key}/owner"), "browser_owner", &owner)?;
             publish_receipt(tx, &grant_key, "browser_grant", &serde_json::json!(key))?;
             if let Some(scope) = scope {
-                if let Some(origin) = scope.origin {
-                    ensure_profile_current(tx, &origin.profile_id)?;
-                }
+                check_dispatch(tx, workspace, scope, revision)?;
                 publish_receipt(
                     tx,
                     &format!("{grant_key}/scope"),
@@ -425,12 +592,120 @@ impl super::PolicyStore {
     }
 
     pub fn check_browser_grant(&self, workspace: &str, grant: &str) -> Result<()> {
-        let Some(db) = super::super::vault_store::open_vault_read(&self.home)? else {
-            return Err(RuleError::ApprovalUnavailable);
-        };
+        let classic = is_classic_owner(workspace);
+        if !classic && workspace.starts_with('@') {
+            return Err(RuleError::Scope);
+        }
+        let deadline = crate::ReadDeadline::after(super::super::vault_store::VAULT_READ_TIMEOUT);
+        if std::time::Instant::now() >= deadline {
+            return Err(crate::StoreError::LockBusy.into());
+        }
+        let _budget = crate::ReadDeadline::enter(deadline);
+        let _slot = super::super::reader::reserve(&self.home, deadline)?;
         let key = grant_key(workspace, grant)?;
-        super::replay(&db, &key, "browser_grant")?.ok_or(RuleError::ApprovalUnavailable)?;
-        ensure_unrevoked(&db, &key)
+        let target_ws = (!classic).then_some(workspace);
+        // This call validates an already-issued grant. A second snapshot
+        // cannot establish that the original grant survived an intervening commit.
+        {
+            let bracket = super::super::vault_store::BotAuthorityBracket::begin(
+                &self.home, target_ws, deadline, 0,
+            )?;
+            if bracket.is_vacuum() {
+                return Err(RuleError::ApprovalUnavailable);
+            }
+            let target_db = bracket.open_vault_read(&self.home)?;
+            if !classic && !bracket.has_bot_authority() {
+                return if target_db.is_some() {
+                    Err(crate::StoreError::PolicyUnavailable.into())
+                } else {
+                    Err(RuleError::ApprovalUnavailable)
+                };
+            }
+            let Some(vt) = target_db else {
+                match bracket.finish(None, None)? {
+                    super::super::vault_store::BracketFinish::Admitted => {
+                        return Err(RuleError::ApprovalUnavailable);
+                    }
+                    super::super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => {
+                        return Err(crate::StoreError::VersionChanged.into());
+                    }
+                }
+            };
+            let revision = if classic {
+                None
+            } else {
+                Some(
+                    bracket
+                        .resolve_bot_revision_mid(workspace)?
+                        .ok_or(crate::StoreError::VersionChanged)?,
+                )
+            };
+            let conn = super::target_conn(&bracket, &vt)?;
+            let granted = super::super::vault_store::with_read_deadline_ref(
+                conn,
+                deadline,
+                RuleError::from,
+                |c, hit| {
+                    let tx = c
+                        .unchecked_transaction()
+                        .map_err(|err| super::read_sql_err(err, Some(hit)))?;
+                    let present =
+                        super::replay_with_deadline(&tx, &key, "browser_grant", Some(hit))?
+                            .is_some();
+                    if !present {
+                        return Ok(false);
+                    }
+                    let revoked = super::replay_with_deadline(
+                        &tx,
+                        &format!("{key}/revoke"),
+                        "browser_revoke",
+                        Some(hit),
+                    )?
+                    .is_some();
+                    if revoked {
+                        return Ok(false);
+                    }
+                    if let Some(doc) = super::replay_with_deadline(
+                        &tx,
+                        &format!("{key}/scope"),
+                        "browser_dispatch_scope",
+                        Some(hit),
+                    )? {
+                        let scope: DispatchScope =
+                            serde_json::from_value(doc).map_err(|_| RuleError::Scope)?;
+                        check_dispatch(
+                            &tx,
+                            workspace,
+                            &AdmittedBrowserScope {
+                                capability: &scope.capability,
+                                origin: scope.origin.as_ref(),
+                                related_origins: &scope.related_origins,
+                                revision: scope.revision,
+                            },
+                            revision,
+                        )?;
+                    } else if classic {
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            )
+            .inspect_err(|err| {
+                super::invalidate_target_quick_check_on_db_err(&bracket, &vt, err)
+            })?;
+            match bracket.finish(None, Some(&vt))? {
+                super::super::vault_store::BracketFinish::Admitted => {
+                    if granted {
+                        Ok(())
+                    } else {
+                        Err(RuleError::ApprovalUnavailable)
+                    }
+                }
+                super::super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => {
+                    Err(crate::StoreError::VersionChanged.into())
+                }
+            }
+        }
     }
 
     pub fn revoke_browser_call(
@@ -440,7 +715,9 @@ impl super::PolicyStore {
         call: &str,
         operation: &str,
     ) -> Result<serde_json::Value> {
-        self.read_existing(workspace)?;
+        if is_classic_owner(workspace) {
+            return Err(RuleError::Scope);
+        }
         self.revoke_owned_call(workspace, conversation, call, operation)
     }
 
@@ -472,10 +749,19 @@ impl super::PolicyStore {
                 return Err(RuleError::Scope);
             }
         }
+        let mut guard = self.vault_guard()?;
+        guard.browser_revision(workspace)?;
+        if guard.existing.is_none() {
+            return Err(RuleError::Scope);
+        }
         let signature = super::hash(&("revoke_browser_call", workspace, conversation, call))?;
-        self.vault_write(|tx| {
-            if let Some(result) = super::replay(tx, operation, &signature)? {
-                return Ok(result);
+        if let Some(result) = super::replay(guard.existing()?, operation, &signature)? {
+            guard.check()?;
+            return Ok(result);
+        }
+        self.vault_write(guard, |tx| {
+            if super::replay(tx, operation, &signature)?.is_some() {
+                return Err(crate::StoreError::VersionChanged.into());
             }
             let key = call_key(conversation, call)?;
             let owner = super::replay(tx, &format!("{key}/owner"), "browser_owner")?;
@@ -602,16 +888,15 @@ impl super::PolicyStore {
         {
             return Err(RuleError::Scope);
         }
-        if !is_classic_owner(&binding.workspace_id) {
-            self.read_existing(&binding.workspace_id)?;
-        }
-        self.vault_write(|tx| {
+        let mut guard = self.vault_guard()?;
+        let revision = guard.browser_revision(&binding.workspace_id)?;
+        self.vault_write(guard, |tx| {
             let capability = if kind == "browser_transfer" {
                 "local.browser.transfer"
             } else {
                 "local.browser.observe"
             };
-            if !current_binding(&self.home, tx, binding, capability)? {
+            if !current_binding_with_revision(&self.home, tx, binding, capability, revision)? {
                 return Err(RuleError::ApprovalUnavailable);
             }
             let call = call_key(&binding.conversation_id, &binding.tool_call_id)?;
@@ -633,7 +918,9 @@ impl super::PolicyStore {
     }
 
     pub fn browser_image_gate(&self, workspace: &str) -> Result<BrowserImageGate> {
-        self.read_existing(workspace)?;
+        if is_classic_owner(workspace) {
+            return Err(RuleError::Scope);
+        }
         self.owner_image_gate(workspace)
     }
 
@@ -646,9 +933,28 @@ impl super::PolicyStore {
     }
 
     fn owner_image_gate(&self, workspace: &str) -> Result<BrowserImageGate> {
-        let database = super::super::vault_store::open_vault_write(&self.home)?;
+        let mut guard = self.vault_guard()?;
+        let revision = guard.browser_revision(workspace)?;
+        if !matches!(
+            &guard.existing,
+            Some(
+                super::super::vault_store::VaultReadTarget::Split(_)
+                    | super::super::vault_store::VaultReadTarget::Standalone(_)
+            )
+        ) {
+            return Err(RuleError::ApprovalUnavailable);
+        }
+        let _budget = crate::ReadDeadline::enter(guard.deadline);
+        guard.check()?;
+        let database = super::super::vault_store::open_guarded_vault_write(
+            &self.home,
+            guard.existing.as_ref(),
+            &guard.source,
+        )?;
         database.execute_batch("BEGIN IMMEDIATE")?;
+        guard.check()?;
         Ok(BrowserImageGate {
+            admission: ImageAdmission::Live(Box::new(guard), revision),
             database,
             owner: workspace.to_owned(),
             home: self.home.clone(),
@@ -656,7 +962,12 @@ impl super::PolicyStore {
     }
 
     pub fn revoke_browser_image(&self, workspace: &str, grant_id: &str) -> Result<()> {
-        self.vault_write(|tx| {
+        let mut guard = self.vault_guard()?;
+        guard.browser_revision(workspace)?;
+        if guard.existing.is_none() {
+            return Err(RuleError::ApprovalUnavailable);
+        }
+        self.vault_write(guard, |tx| {
             let grant = grant_key(workspace, grant_id)?;
             super::replay(tx, &grant, "browser_grant")?.ok_or(RuleError::ApprovalUnavailable)?;
             publish_receipt(
@@ -737,7 +1048,8 @@ impl super::PolicyStore {
         Ok(())
     }
 
-    /// Validate the Vault receipt and the current live target for this Plan.
+    /// Validate the Vault receipt and the current live target for this Plan under
+    /// a read-only cross-DB `[t1, t2, t3]` bracket with zero write transactions.
     pub(crate) fn verified_goal_image(
         &self,
         conversation: &str,
@@ -746,98 +1058,281 @@ impl super::PolicyStore {
         artifact: &str,
     ) -> Result<(BrowserImageGate, GoalImageReceipt)> {
         let key = call_key(conversation, call)?;
-        let db = super::super::vault_store::open_vault_write(&self.home)?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        let doc = super::replay(&db, &format!("{key}/goal"), "browser_goal_image")?
-            .ok_or(RuleError::Scope)?;
-        let receipt: GoalImageReceipt =
-            serde_json::from_value(doc).map_err(|_| RuleError::Scope)?;
-        if receipt.conversation != conversation
-            || receipt.tool_call != call
-            || receipt.grant != grant
-            || receipt.artifact_ref != artifact
-        {
-            return Err(RuleError::Scope);
+        let deadline = crate::ReadDeadline::after(super::super::vault_store::VAULT_READ_TIMEOUT);
+        if std::time::Instant::now() >= deadline {
+            return Err(crate::StoreError::LockBusy.into());
         }
-        if !is_classic_owner(&receipt.owner) {
-            self.read_existing(&receipt.owner)?;
+        let _budget = crate::ReadDeadline::enter(deadline);
+        let slot = super::super::reader::reserve(&self.home, deadline)?;
+        let mut target_ws: Option<String> = None;
+        let artifacts = crate::ToolArtifactStore::new(&self.home);
+        for attempt in 0..super::super::vault_store::MAX_JOINT_ATTEMPTS {
+            let bracket = super::super::vault_store::BotAuthorityBracket::begin(
+                &self.home,
+                target_ws.as_deref(),
+                deadline,
+                attempt,
+            )?;
+            if bracket.is_vacuum() {
+                return Err(RuleError::Scope);
+            }
+            let Some(vt) = bracket.open_vault_read(&self.home)? else {
+                match bracket.finish(None, None)? {
+                    super::super::vault_store::BracketFinish::Admitted => {
+                        return Err(RuleError::Scope);
+                    }
+                    super::super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => continue,
+                }
+            };
+            let is_legacy_single =
+                matches!(vt, super::super::vault_store::VaultReadTarget::LegacySingle);
+            let conn = super::target_conn(&bracket, &vt)?;
+            let outcome: Result<(GoalImageReceipt, bool)> =
+                super::super::vault_store::with_read_deadline_ref(
+                    conn,
+                    deadline,
+                    RuleError::from,
+                    |c, hit| {
+                        let tx = c
+                            .unchecked_transaction()
+                            .map_err(|err| super::read_sql_err(err, Some(hit)))?;
+                        let doc = super::replay_with_deadline(
+                            &tx,
+                            &format!("{key}/goal"),
+                            "browser_goal_image",
+                            Some(hit),
+                        )?
+                        .ok_or(RuleError::Scope)?;
+                        let receipt: GoalImageReceipt =
+                            serde_json::from_value(doc).map_err(|_| RuleError::Scope)?;
+                        if receipt.conversation != conversation
+                            || receipt.tool_call != call
+                            || receipt.grant != grant
+                            || receipt.artifact_ref != artifact
+                        {
+                            return Err(RuleError::Scope);
+                        }
+                        let bot_policy_revision = if is_classic_owner(&receipt.owner) {
+                            None
+                        } else if receipt.owner.starts_with('@') {
+                            return Err(RuleError::Scope);
+                        } else if !bracket.has_bot_authority() {
+                            return Err(crate::StoreError::PolicyUnavailable.into());
+                        } else if is_legacy_single {
+                            Some(bracket.resolve_bot_revision_in_legacy_tx(
+                                &tx,
+                                &receipt.owner,
+                                hit,
+                            )?)
+                        } else {
+                            match bracket.resolve_bot_revision_mid(&receipt.owner)? {
+                                Some(rev) => Some(rev),
+                                None => return Ok((receipt, false)),
+                            }
+                        };
+                        {
+                            let current = LIVE_GOAL_TARGETS.lock().map_err(|_| RuleError::Scope)?;
+                            let target = current
+                                .get(&(self.home.clone(), conversation.into()))
+                                .ok_or(RuleError::Scope)?;
+                            if target.plan_id != receipt.plan_id
+                                || target.tool_call != call
+                                || (target.observe)()
+                                    != Some((
+                                        receipt.target_generation.clone(),
+                                        receipt.document_epoch,
+                                    ))
+                            {
+                                return Err(RuleError::Scope);
+                            }
+                        }
+                        verify_goal_image_in_conn(
+                            &self.home,
+                            &tx,
+                            &receipt.owner,
+                            &receipt,
+                            &artifacts,
+                            bot_policy_revision,
+                        )?;
+                        Ok((receipt, true))
+                    },
+                )
+                .inspect_err(|err| {
+                    super::invalidate_target_quick_check_on_db_err(&bracket, &vt, err)
+                });
+            let (receipt, verified_in_snapshot) = outcome?;
+            let discovered_bot =
+                (!is_classic_owner(&receipt.owner)).then_some(receipt.owner.as_str());
+            match bracket.finish(discovered_bot, Some(&vt))? {
+                super::super::vault_store::BracketFinish::Admitted if verified_in_snapshot => {
+                    let database = match vt {
+                        super::super::vault_store::VaultReadTarget::Split(vdb)
+                        | super::super::vault_store::VaultReadTarget::Standalone(vdb) => vdb.conn,
+                        super::super::vault_store::VaultReadTarget::LegacySingle => bracket
+                            .into_legacy_conn()
+                            .ok_or(crate::StoreError::PolicyUnavailable)?,
+                    };
+                    let gate = BrowserImageGate {
+                        admission: ImageAdmission::Verified {
+                            _slot: Box::new(slot),
+                        },
+                        database,
+                        owner: receipt.owner.clone(),
+                        home: self.home.clone(),
+                    };
+                    return Ok((gate, receipt));
+                }
+                super::super::vault_store::BracketFinish::Admitted => {
+                    return Err(crate::StoreError::VersionChanged.into());
+                }
+                super::super::vault_store::BracketFinish::RetryUnrelatedWrite(ws) => {
+                    if target_ws.is_none() {
+                        target_ws = ws.or_else(|| discovered_bot.map(str::to_owned));
+                    }
+                    continue;
+                }
+            }
         }
-        let gate = BrowserImageGate {
-            database: db,
-            owner: receipt.owner.clone(),
-            home: self.home.clone(),
-        };
-        let current = LIVE_GOAL_TARGETS.lock().map_err(|_| RuleError::Scope)?;
-        let target = current
-            .get(&(self.home.clone(), conversation.into()))
-            .ok_or(RuleError::Scope)?;
-        if target.plan_id != receipt.plan_id
-            || target.tool_call != call
-            || (target.observe)()
-                != Some((receipt.target_generation.clone(), receipt.document_epoch))
-        {
-            return Err(RuleError::Scope);
-        }
-        gate.verify_goal_image(&receipt, &crate::ToolArtifactStore::new(&self.home))?;
-        Ok((gate, receipt))
+        Err(crate::StoreError::VersionChanged.into())
     }
 }
 
+fn check_binding_in_conn(
+    home: &Path,
+    db: &rusqlite::Connection,
+    owner: &str,
+    workspace: &str,
+    conversation: &str,
+    call: &str,
+    binding: &ImageGrantBinding,
+    capability: &str,
+    bot_policy_revision: Option<u64>,
+) -> Result<()> {
+    let grant = grant_key(workspace, &binding.grant_id)?;
+    if super::replay(db, &format!("{grant}/revoke"), "browser_revoke")?.is_some()
+        || owner != workspace
+        || binding.workspace_id != workspace
+        || binding.conversation_id != conversation
+        || binding.tool_call_id != call
+        || !current_binding_with_revision(home, db, binding, capability, bot_policy_revision)?
+    {
+        return Err(RuleError::ApprovalUnavailable);
+    }
+    Ok(())
+}
+
+fn verify_goal_image_in_conn(
+    home: &Path,
+    db: &rusqlite::Connection,
+    owner: &str,
+    receipt: &GoalImageReceipt,
+    artifacts: &crate::ToolArtifactStore,
+    bot_policy_revision: Option<u64>,
+) -> Result<()> {
+    let r = receipt;
+    if r.plan_id.is_empty()
+        || r.plan_id.len() > 200
+        || !r
+            .plan_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        || uuid::Uuid::parse_str(&r.target_generation).is_err()
+        || uuid::Uuid::parse_str(&r.desktop_connection).is_err()
+        || r.artifact_hash.len() != 64
+        || !r
+            .artifact_hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || r.artifact_ref
+            .strip_prefix("local-web-ui-artifact://")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_none()
+    {
+        return Err(RuleError::Scope);
+    }
+    let key = call_key(&r.conversation, &r.tool_call)?;
+    let obs_doc = super::replay(db, &format!("{key}/observation"), "browser_observation")?
+        .ok_or(RuleError::ApprovalUnavailable)?;
+    let observation: ObservationReceipt =
+        serde_json::from_value(obs_doc).map_err(|_| RuleError::ApprovalUnavailable)?;
+    check_binding_in_conn(
+        home,
+        db,
+        owner,
+        &r.owner,
+        &r.conversation,
+        &r.tool_call,
+        &observation.observation,
+        "local.browser.observe",
+        bot_policy_revision,
+    )?;
+    let img_doc =
+        super::replay(db, &key, "browser_image")?.ok_or(RuleError::ApprovalUnavailable)?;
+    let binding: ImageGrantBinding =
+        serde_json::from_value(img_doc).map_err(|_| RuleError::ApprovalUnavailable)?;
+    check_binding_in_conn(
+        home,
+        db,
+        owner,
+        &r.owner,
+        &r.conversation,
+        &r.tool_call,
+        &binding,
+        "local.browser.observe",
+        bot_policy_revision,
+    )?;
+    if observation.image.as_ref() != Some(&binding.artifact)
+        || observation.document_epoch != r.document_epoch
+        || binding.grant_id != r.grant
+        || binding.origin.profile_id != r.profile
+        || binding.origin.target_kind != TargetKind::EmbeddedWorkbench
+    {
+        return Err(RuleError::Scope);
+    }
+    let (info, _) = artifacts
+        .read_browser_pixels(
+            &binding.artifact,
+            &crate::browser_image::ImageAccess {
+                owner_bot_id: &r.owner,
+                conversation_id: &r.conversation,
+                tool_call_id: &r.tool_call,
+                grant_active: &|g| g == r.grant,
+            },
+            &|| false,
+        )
+        .map_err(|_| RuleError::ApprovalUnavailable)?;
+    if info.capture.sensitivity_class != crate::browser_image::SensitivityClass::D2
+        || info.capture.document_epoch != r.document_epoch
+    {
+        return Err(RuleError::Scope);
+    }
+    Ok(())
+}
+
 impl BrowserImageGate {
+    fn current_revision(&self) -> Result<Option<u64>> {
+        match &self.admission {
+            ImageAdmission::Live(guard, revision) => {
+                guard.check()?;
+                Ok(*revision)
+            }
+            ImageAdmission::Verified { .. } => Err(RuleError::ApprovalUnavailable),
+        }
+    }
+
     fn verify_goal_image(
         &self,
         receipt: &GoalImageReceipt,
         artifacts: &crate::ToolArtifactStore,
     ) -> Result<()> {
-        let r = receipt;
-        if r.plan_id.is_empty()
-            || r.plan_id.len() > 200
-            || !r
-                .plan_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            || uuid::Uuid::parse_str(&r.target_generation).is_err()
-            || uuid::Uuid::parse_str(&r.desktop_connection).is_err()
-            || r.artifact_hash.len() != 64
-            || !r
-                .artifact_hash
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-            || r.artifact_ref
-                .strip_prefix("local-web-ui-artifact://")
-                .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                .is_none()
-        {
-            return Err(RuleError::Scope);
-        }
-        let observation = self.observation(&r.owner, &r.conversation, &r.tool_call)?;
-        let binding = self.resolve(&r.owner, &r.conversation, &r.tool_call)?;
-        if observation.image.as_ref() != Some(&binding.artifact)
-            || observation.document_epoch != r.document_epoch
-            || binding.grant_id != r.grant
-            || binding.origin.profile_id != r.profile
-            || binding.origin.target_kind != TargetKind::EmbeddedWorkbench
-        {
-            return Err(RuleError::Scope);
-        }
-        let (info, _) = artifacts
-            .read_browser_pixels(
-                &binding.artifact,
-                &crate::browser_image::ImageAccess {
-                    owner_bot_id: &r.owner,
-                    conversation_id: &r.conversation,
-                    tool_call_id: &r.tool_call,
-                    grant_active: &|g| g == r.grant,
-                },
-                &|| false,
-            )
-            .map_err(|_| RuleError::ApprovalUnavailable)?;
-        if info.capture.sensitivity_class != crate::browser_image::SensitivityClass::D2
-            || info.capture.document_epoch != r.document_epoch
-        {
-            return Err(RuleError::Scope);
-        }
-        Ok(())
+        verify_goal_image_in_conn(
+            &self.home,
+            &self.database,
+            &self.owner,
+            receipt,
+            artifacts,
+            self.current_revision()?,
+        )
     }
     pub fn bind_goal_image(
         self,
@@ -857,6 +1352,7 @@ impl BrowserImageGate {
             "browser_goal_image",
             &serde_json::json!(receipt),
         )?;
+        self.current_revision()?;
         self.database.execute_batch("COMMIT")?;
         let key = (self.home.clone(), receipt.conversation.clone());
         if current.len() >= 1024
@@ -952,7 +1448,13 @@ impl BrowserImageGate {
             || binding.workspace_id != workspace
             || binding.conversation_id != conversation
             || binding.tool_call_id != call
-            || !current_binding(&self.home, &self.database, binding, capability)?
+            || !current_binding_with_revision(
+                &self.home,
+                &self.database,
+                binding,
+                capability,
+                self.current_revision()?,
+            )?
         {
             return Err(RuleError::ApprovalUnavailable);
         }
@@ -997,7 +1499,14 @@ mod embedded_grant_tests {
         register("first").unwrap();
         store.check_browser_grant("bot", "first").unwrap();
         store.retire_named_browser_profile(&id, "now").unwrap();
-        store.retire_named_browser_profile(&id, "now").unwrap();
+        use super::super::super::receipt_tests::AFTER_VAULT_BEGIN;
+        AFTER_VAULT_BEGIN.set(Some(Box::new(|| {
+            panic!("retirement replay entered writer")
+        })));
+        crate::PolicyStore::new(root.path())
+            .retire_named_browser_profile(&id, "later")
+            .unwrap();
+        assert!(AFTER_VAULT_BEGIN.take().is_some());
         assert!(store.check_browser_grant("bot", "first").is_err());
         assert!(register("late").is_err());
     }

@@ -989,7 +989,6 @@ impl<'a, T: Send + 'static> Request<'a, T> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn wait(&self) -> Result<Slot<T>, Failure> {
         self.wait_permit().map(Permit::into_slot)
     }

@@ -18,6 +18,8 @@ const POLICY_POOL_SLOTS: usize = 4;
 struct Reader {
     db: Connection,
     id: Key,
+    home_root_id: Key,
+    home_is_symlink: bool,
     stamp: (u64, u128),
     schema: Option<i64>,
     profiles: HashMap<String, ProfileSource>,
@@ -99,6 +101,7 @@ struct Entry {
     active_callers: TokenSet,
     active_workers: TokenSet,
     long_lived_holders: TokenSet,
+    checking_receipt: Arc<AtomicBool>,
     last_used: u64,
     replaced: bool,
 }
@@ -244,12 +247,10 @@ impl Drop for PolicyWorkerToken {
     }
 }
 
-#[cfg(test)]
 struct PolicyHolderToken {
     state: Option<(u64, u64)>,
 }
 
-#[cfg(test)]
 impl Drop for PolicyHolderToken {
     fn drop(&mut self) {
         if let Some((pool_id, token_id)) = self.state.take() {
@@ -427,7 +428,6 @@ impl PolicyRegistry {
         }
     }
 
-    #[cfg(test)]
     fn return_holder(&self, id: u64, holder_id: u64) {
         let to_close = {
             let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -580,7 +580,6 @@ impl PolicyRegistry {
             .is_some_and(|e| matches!(e.phase, Phase::Retiring(_)))
     }
 
-    #[cfg(test)]
     fn route_as_holder(
         &self,
         path: &Path,
@@ -725,6 +724,7 @@ impl PolicyRegistry {
                                 active_callers: TokenSet::default(),
                                 active_workers: TokenSet::default(),
                                 long_lived_holders,
+                                checking_receipt: Arc::new(AtomicBool::new(false)),
                                 last_used,
                                 replaced: false,
                             },
@@ -927,7 +927,6 @@ impl PolicyRegistry {
     }
 }
 
-#[cfg(test)]
 struct HeldPolicyPool {
     pool: Readers,
     _holder: PolicyHolderToken,
@@ -963,38 +962,151 @@ pub(super) fn shrink() {
     }
 }
 
+/// One slot covers a joint observation, including retries and disposal. Drop
+/// the idle handle before using the slot for a different connection.
+pub(super) struct Reservation {
+    _slot: Slot<Reader>,
+    _holder: PolicyHolderToken,
+}
+
+pub(super) fn reserve(home: &Path, deadline: Instant) -> Result<Reservation, StoreError> {
+    let path = home.join("project-runtime/bot-access.sqlite");
+    let HeldPolicyPool { pool, _holder } = READERS.route_as_holder(&path, deadline)?;
+    let mut slot = pool
+        .request(deadline)
+        .and_then(|ticket| ticket.wait())
+        .map_err(|_| StoreError::LockBusy)?;
+    if let Some(old) = slot.reader.take() {
+        let pinned = progress::PinnedPolicyHome::resolve_existing(home)?;
+        if (old.home_is_symlink || pinned.home_is_symlink)
+            && (old.home_root_id != pinned.home_id || old.home_is_symlink != pinned.home_is_symlink)
+        {
+            return Err(StoreError::VersionChanged);
+        }
+    }
+    if let Some(id) = database_identity(&path) {
+        let (owner, _) = _holder.state.ok_or(StoreError::LockBusy)?;
+        match READERS.bind_physical(owner, id, deadline) {
+            BindOutcome::BoundActive | BindOutcome::BoundReserving => {}
+            BindOutcome::SourceMismatch(bound) => {
+                if database_identity(&path) != Some(bound) {
+                    READERS.retire_if_bound(owner, bound);
+                }
+                return Err(StoreError::VersionChanged);
+            }
+            _ => return Err(StoreError::LockBusy),
+        }
+    }
+    Ok(Reservation {
+        _slot: slot,
+        _holder,
+    })
+}
+
+/// Independent receipt reads retain their original registry generation even
+/// if all ordinary slots are borrowed. The same holder also pins the permit.
+pub(super) struct ReceiptPermit {
+    checking: Arc<AtomicBool>,
+    _holder: PolicyHolderToken,
+}
+pub(super) fn reserve_receipt(home: &Path) -> Result<ReceiptPermit, StoreError> {
+    let deadline = crate::ReadDeadline::after(super::vault_store::VAULT_READ_TIMEOUT);
+    let HeldPolicyPool { _holder, .. } =
+        READERS.route_as_holder(&home.join("project-runtime/bot-access.sqlite"), deadline)?;
+    let (id, _) = _holder.state.ok_or(StoreError::LockBusy)?;
+    let checking = {
+        let reg = READERS
+            .state
+            .lock()
+            .map_err(|_| StoreError::PolicyUnavailable)?;
+        let entry = reg
+            .entries
+            .get(&id)
+            .filter(|e| !matches!(e.phase, Phase::Retiring(_)))
+            .ok_or(StoreError::LockBusy)?;
+        entry.checking_receipt.clone()
+    };
+    checking
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .map_err(|_| StoreError::LockBusy)?;
+    Ok(ReceiptPermit { checking, _holder })
+}
+impl Drop for ReceiptPermit {
+    fn drop(&mut self) {
+        self.checking.store(false, Ordering::Release);
+    }
+}
+
 impl Reader {
-    fn current(&mut self, workspace: &str) -> Result<BotAccessPolicy, StoreError> {
-        let tx = self.db.transaction().map_err(policy_sql_error)?;
+    fn current(
+        &mut self,
+        workspace: &str,
+        deadline_hit: &AtomicBool,
+    ) -> Result<(Option<BotAccessPolicy>, Option<String>), StoreError> {
+        let sql_err = |err| policy_read_sql_error(err, deadline_hit.load(Ordering::Acquire));
+        let tx = self.db.transaction().map_err(sql_err)?;
         let schema = tx
             .prepare_cached("PRAGMA main.schema_version")
-            .map_err(policy_sql_error)?
+            .map_err(sql_err)?
             .query_row([], |r| r.get::<_, i64>(0))
-            .map_err(policy_sql_error)?;
-        if self.schema != Some(schema) {
-            initialize::require_initialized(&tx)?;
+            .map_err(sql_err)?;
+        let db_epoch = if self.schema != Some(schema) {
+            let epoch = initialize::require_initialized_with_deadline(&tx, Some(deadline_hit))?;
             self.schema = Some(schema);
+            epoch
         } else {
             // Neither the user version nor the migration row is a schema cookie.
             let version = tx
                 .prepare_cached("PRAGMA main.user_version")
-                .map_err(policy_sql_error)?
+                .map_err(sql_err)?
                 .query_row([], |r| r.get::<_, i64>(0))
-                .map_err(policy_sql_error)?;
-            let marker = tx
-                .prepare_cached("SELECT value FROM main.access_meta WHERE key='migrated'")
-                .map_err(policy_sql_error)?
-                .query_row([], |r| r.get::<_, String>(0))
-                .map_err(policy_sql_error)?;
-            if version != 1 || marker != "1" {
+                .map_err(sql_err)?;
+            if version != 1 {
                 return Err(StoreError::PolicyUnavailable);
             }
-        }
-        let policy = current(&tx, workspace)?;
-        tx.commit().map_err(policy_sql_error)?;
-        Ok(policy)
+            // Read both `migrated` and `authority_epoch` in one prepared SQL.
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT key, value FROM main.access_meta WHERE key IN ('migrated', ?1)",
+                )
+                .map_err(sql_err)?;
+            let mut rows = stmt
+                .query([progress::AUTHORITY_EPOCH_META_KEY])
+                .map_err(sql_err)?;
+            let mut migrated: Option<String> = None;
+            let mut epoch: Option<String> = None;
+            while let Some(row) = rows.next().map_err(sql_err)? {
+                let key: String = row.get(0).map_err(sql_err)?;
+                let value: String = row.get(1).map_err(sql_err)?;
+                if key == "migrated" {
+                    migrated = Some(value);
+                } else if key == progress::AUTHORITY_EPOCH_META_KEY {
+                    epoch = Some(value);
+                }
+            }
+            if migrated.as_deref() != Some("1") {
+                return Err(StoreError::PolicyUnavailable);
+            }
+            if epoch
+                .as_deref()
+                .is_some_and(|e| !progress::is_uuid_v4_canonical(e))
+            {
+                return Err(StoreError::PolicyUnavailable);
+            }
+            epoch
+        };
+        let policy = current_optional_with_deadline(&tx, workspace, Some(deadline_hit))?;
+        tx.commit().map_err(sql_err)?;
+        Ok((policy, db_epoch))
     }
 }
+
+#[cfg(test)]
+type ReadQueryHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static BEFORE_READ_QUERY_HOOK: LazyLock<Mutex<Option<ReadQueryHook>>> =
+    LazyLock::new(|| Mutex::new(None));
 
 #[cfg(test)]
 type DropHookFactory = Box<dyn Fn(&Path) -> Option<Box<dyn FnOnce() + Send>> + Send + Sync>;
@@ -1170,9 +1282,31 @@ impl PolicyStore {
         path: PathBuf,
         deadline: Instant,
     ) -> Result<ObservedPolicy, ObserveError> {
-        let Some(id) = database_identity(&path) else {
-            self.profile_source(workspace)?;
-            return Err(ObserveError::Store(StoreError::PolicyUnavailable));
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        // Reject cross-call retargeting/replacement when a symlinked `data_home`
+        // alias changes target or swaps between real dir and symlink, while
+        // preserving real-directory replacement semantics.
+        if slot.reader.as_ref().is_some_and(|old| {
+            (old.home_is_symlink || pinned.home_is_symlink)
+                && (old.home_root_id != pinned.home_id
+                    || old.home_is_symlink != pinned.home_is_symlink)
+        }) {
+            drop(slot.reader.take());
+            return Err(StoreError::VersionChanged.into());
+        }
+        let Some((runtime_dir, runtime_dir_id)) =
+            pinned.verified_subdir(progress::RUNTIME_DIR_NAME)?
+        else {
+            self.profile_source_pinned(&pinned, workspace)?;
+            pinned.check_current()?;
+            return Err(StoreError::PolicyUnavailable.into());
+        };
+        let physical_db = runtime_dir.join(progress::POLICY_DB_NAME);
+        let Some(id) = database_identity(&physical_db) else {
+            self.profile_source_pinned(&pinned, workspace)?;
+            pinned.check_subdir_identity(progress::RUNTIME_DIR_NAME, runtime_dir_id)?;
+            pinned.check_current()?;
+            return Err(StoreError::PolicyUnavailable.into());
         };
         #[cfg(test)]
         {
@@ -1210,22 +1344,30 @@ impl PolicyStore {
                 f(&path);
             }
         }
-        if slot.reader.as_ref().is_some_and(|old| old.id != id) {
+        if slot
+            .reader
+            .as_ref()
+            .is_some_and(|old| old.id != id || old.home_root_id != pinned.home_id)
+        {
             drop(slot.reader.take());
         }
-        let profile = self.profile_document(
+        let profile = self.profile_document_pinned(
+            &pinned,
             workspace,
             slot.reader.as_ref().and_then(|r| r.profiles.get(workspace)),
         )?;
-        let stamp = main_file_stamp(&path).ok_or(StoreError::PolicyUnavailable)?;
+        let progress = progress::ProgressWitness::capture(&pinned)?;
+        let stamp = main_file_stamp(&physical_db).ok_or(StoreError::PolicyUnavailable)?;
         if slot.reader.as_ref().is_none_or(|r| r.stamp != stamp) {
             drop(slot.reader.take());
-            let file = crate::sqlite_file::SqliteFile::existing(&path).map_err(sqlite_error)?;
+            let file =
+                crate::sqlite_file::SqliteFile::existing(&physical_db).map_err(sqlite_error)?;
             let db = file
                 .open_policy_read(deadline.saturating_duration_since(Instant::now()))
                 .map_err(sqlite_error)?;
-            if database_identity(&path) != Some(id) {
-                return Err(ObserveError::Store(StoreError::VersionChanged));
+            pinned.check_subdir_identity(progress::RUNTIME_DIR_NAME, runtime_dir_id)?;
+            if database_identity(&physical_db) != Some(id) {
+                return Err(StoreError::VersionChanged.into());
             }
             #[cfg(test)]
             let drop_hook = DROP_HOOK_FACTORY
@@ -1234,46 +1376,87 @@ impl PolicyStore {
                 .as_ref()
                 .and_then(|f| f(&path));
             slot.reader = Some(Reader {
+                #[cfg(test)]
+                drop_hook,
                 db,
                 id,
+                home_root_id: pinned.home_id,
+                home_is_symlink: pinned.home_is_symlink,
                 stamp,
                 schema: None,
                 profiles: HashMap::new(),
-                #[cfg(test)]
-                drop_hook,
             });
         }
-        if remaining(deadline, Instant::now()).is_none() {
-            return Err(ObserveError::Store(StoreError::LockBusy));
+        if Instant::now() >= deadline {
+            return Err(StoreError::LockBusy.into());
         }
         let reader = slot.reader.as_mut().ok_or(StoreError::PolicyUnavailable)?;
         reader
             .db
             .busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(policy_sql_error)?;
-        reader
-            .db
-            .progress_handler(256, Some(move || Instant::now() >= deadline));
-        let result = reader.current(workspace);
-        reader.db.progress_handler(0, None::<fn() -> bool>);
-        let policy = match result {
-            Ok(policy) => policy,
-            Err(error) => {
-                if error == StoreError::PolicyUnavailable {
-                    crate::sqlite_file::invalidate_quick_check(&path);
+        let deadline_hit = Arc::new(AtomicBool::new(false));
+        let hit_flag = Arc::clone(&deadline_hit);
+        reader.db.progress_handler(
+            256,
+            Some(move || {
+                if Instant::now() >= deadline {
+                    hit_flag.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
                 }
-                return Err(ObserveError::Store(error));
+            }),
+        );
+        let result = {
+            struct Armed<'a>(&'a mut Reader);
+            impl Drop for Armed<'_> {
+                fn drop(&mut self) {
+                    self.0.db.progress_handler(0, None::<fn() -> bool>);
+                }
+            }
+            let armed = Armed(reader);
+            #[cfg(test)]
+            {
+                let hook = BEFORE_READ_QUERY_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            armed.0.current(workspace, &deadline_hit)
+        };
+        let (policy_opt, db_epoch) = match result {
+            Ok(pair) => pair,
+            Err(error) => {
+                // Only true DB/SQL corruption or unproven interrupt invalidates
+                // quick_check_cache; proven busy/deadline LockBusy never pollutes it.
+                if error == StoreError::PolicyUnavailable
+                    && database_identity(&physical_db) == Some(id)
+                {
+                    crate::sqlite_file::invalidate_quick_check(&physical_db);
+                }
+                return Err(error.into());
             }
         };
+        // Check authority, revocation, and physical identity BEFORE the final
+        // deadline gate so a late clock can never rewrite real mismatch/revocation.
+        progress::verify_progress_for_db(&pinned, db_epoch.as_deref())?;
+        progress.check(&pinned)?;
+        let policy = policy_opt.ok_or(StoreError::PolicyUnavailable)?;
         if policy.conversation_id != profile.conversation {
-            return Err(ObserveError::Store(StoreError::OutOfScope));
+            return Err(StoreError::OutOfScope.into());
         }
         profile.check()?;
-        if database_identity(&path) != Some(id) {
-            return Err(ObserveError::Store(StoreError::VersionChanged));
+        pinned.check_subdir_identity(progress::RUNTIME_DIR_NAME, runtime_dir_id)?;
+        if database_identity(&physical_db) != Some(id) {
+            return Err(StoreError::VersionChanged.into());
         }
-        if remaining(deadline, Instant::now()).is_none() {
-            return Err(ObserveError::Store(StoreError::LockBusy));
+        pinned.check_current()?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::LockBusy.into());
         }
         if profile.bytes.len() <= 4096 {
             if reader.profiles.len() >= 32 && !reader.profiles.contains_key(workspace) {
@@ -1311,6 +1494,13 @@ impl PolicyStore {
 // Serialize tests that touch global policy registry capacity or test hooks.
 #[cfg(test)]
 pub(super) static REGISTRY_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(super) fn occupied_for_test(home: &Path) -> usize {
+    readers(&home.join("project-runtime/bot-access.sqlite"))
+        .unwrap()
+        .occupied()
+}
 
 #[cfg(test)]
 pub(super) struct HeldSlots {

@@ -1,4 +1,5 @@
 use super::{PolicyStore, append_policy, current_optional, finish_policy_write};
+use super::{policy_read_sql_error, progress, progress::AUTHORITY_EPOCH_META_KEY};
 use crate::{StoreError, valid_id};
 use peer_protocol::{BotAccessPolicy, LocalAccessLevel};
 use rusqlite::{OptionalExtension, TransactionBehavior};
@@ -24,34 +25,28 @@ fn validate_columns(
     connection: &rusqlite::Connection,
     sql: &str,
     expected: &[(&str, &str, i64, i64)],
+    deadline_hit: Option<&AtomicBool>,
 ) -> Result<(), StoreError> {
-    let mut statement = connection
-        .prepare(sql)
-        .map_err(|_| StoreError::PolicyUnavailable)?;
-    let mut rows = statement
-        .query([])
-        .map_err(|_| StoreError::PolicyUnavailable)?;
+    let map_err = |err| {
+        policy_read_sql_error(
+            err,
+            deadline_hit.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )
+    };
+    let mut statement = connection.prepare(sql).map_err(map_err)?;
+    let mut rows = statement.query([]).map_err(map_err)?;
     let mut count = 0;
-    while let Some(row) = rows.next().map_err(|_| StoreError::PolicyUnavailable)? {
+    while let Some(row) = rows.next().map_err(map_err)? {
         let Some((name, kind, not_null, primary_key)) = expected.get(count) else {
             return Err(StoreError::PolicyUnavailable);
         };
-        if row
-            .get::<_, String>(1)
-            .map_err(|_| StoreError::PolicyUnavailable)?
-            != *name
+        if row.get::<_, String>(1).map_err(map_err)? != *name
             || !row
                 .get::<_, String>(2)
-                .map_err(|_| StoreError::PolicyUnavailable)?
+                .map_err(map_err)?
                 .eq_ignore_ascii_case(kind)
-            || row
-                .get::<_, i64>(3)
-                .map_err(|_| StoreError::PolicyUnavailable)?
-                != *not_null
-            || row
-                .get::<_, i64>(5)
-                .map_err(|_| StoreError::PolicyUnavailable)?
-                != *primary_key
+            || row.get::<_, i64>(3).map_err(map_err)? != *not_null
+            || row.get::<_, i64>(5).map_err(map_err)? != *primary_key
         {
             return Err(StoreError::PolicyUnavailable);
         }
@@ -63,16 +58,37 @@ fn validate_columns(
     Ok(())
 }
 
+/// Inspects `bot-access.sqlite` schema and returns
+/// `(user_version, access_meta['migrated'], access_meta['authority_epoch'])`.
 pub(super) fn inspect_schema(
     connection: &rusqlite::Connection,
-) -> Result<(i64, Option<String>), StoreError> {
+) -> Result<(i64, Option<String>, Option<String>), StoreError> {
+    inspect_schema_with_deadline(connection, None)
+}
+
+pub(super) fn inspect_schema_with_deadline(
+    connection: &rusqlite::Connection,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<(i64, Option<String>, Option<String>), StoreError> {
+    let map_err = |err| {
+        policy_read_sql_error(
+            err,
+            deadline_hit.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )
+    };
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(super::policy_sql_error)?;
+        .map_err(map_err)?;
     if !matches!(version, 0 | 1) {
         return Err(StoreError::PolicyUnavailable);
     }
-    let unexpected:i64=connection.query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND ((type='table' AND name NOT IN ('access_policy','access_meta','vault_rules','vault_rule_events','vault_rule_matches','vault_rule_operations','vault_approval_intents')) OR type IN ('view','trigger'))",[],|r|r.get(0)).map_err(super::policy_sql_error)?;
+    let unexpected: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND ((type='table' AND name NOT IN ('access_policy','access_meta','vault_rules','vault_rule_events','vault_rule_matches','vault_rule_operations','vault_approval_intents')) OR type IN ('view','trigger'))",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_err)?;
     if unexpected != 0 {
         return Err(StoreError::PolicyUnavailable);
     }
@@ -82,7 +98,7 @@ pub(super) fn inspect_schema(
             [],
             |r| r.get(0),
         )
-        .map_err(super::policy_sql_error)?;
+        .map_err(map_err)?;
     if policy_exists {
         validate_columns(
             connection,
@@ -95,6 +111,7 @@ pub(super) fn inspect_schema(
                 ("updatedAt", "TEXT", 1, 0),
                 ("source", "TEXT", 1, 0),
             ],
+            deadline_hit,
         )?;
     }
     // Reject an unknown migration marker before changing a valid file's mode.
@@ -104,12 +121,13 @@ pub(super) fn inspect_schema(
             [],
             |r| r.get(0),
         )
-        .map_err(|_| StoreError::PolicyUnavailable)?;
-    let marker = if meta_exists {
+        .map_err(map_err)?;
+    let (marker, epoch) = if meta_exists {
         validate_columns(
             connection,
             "PRAGMA table_info(access_meta)",
             &[("key", "TEXT", 0, 1), ("value", "TEXT", 1, 0)],
+            deadline_hit,
         )?;
         let marker: Option<String> = connection
             .query_row(
@@ -118,22 +136,46 @@ pub(super) fn inspect_schema(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|_| StoreError::PolicyUnavailable)?;
-        marker
+            .map_err(map_err)?;
+        let epoch: Option<String> = connection
+            .query_row(
+                "SELECT value FROM access_meta WHERE key=?1",
+                [AUTHORITY_EPOCH_META_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_err)?;
+        (marker, epoch)
     } else {
-        None
+        (None, None)
     };
     if marker.as_deref().is_some_and(|m| m != "1") {
         return Err(StoreError::PolicyUnavailable);
     }
-    Ok((version, marker))
+    if epoch
+        .as_deref()
+        .is_some_and(|e| !progress::is_uuid_v4_canonical(e))
+    {
+        return Err(StoreError::PolicyUnavailable);
+    }
+    Ok((version, marker, epoch))
 }
-pub(super) fn require_initialized(connection: &rusqlite::Connection) -> Result<(), StoreError> {
-    let (version, marker) = inspect_schema(connection)?;
+
+pub(super) fn require_initialized(
+    connection: &rusqlite::Connection,
+) -> Result<Option<String>, StoreError> {
+    require_initialized_with_deadline(connection, None)
+}
+
+pub(super) fn require_initialized_with_deadline(
+    connection: &rusqlite::Connection,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<Option<String>, StoreError> {
+    let (version, marker, epoch) = inspect_schema_with_deadline(connection, deadline_hit)?;
     if version != 1 || marker.as_deref() != Some("1") {
         return Err(StoreError::PolicyUnavailable);
     }
-    Ok(())
+    Ok(epoch)
 }
 
 impl PolicyStore {
@@ -172,7 +214,7 @@ impl PolicyStore {
         preflight
             .execute_batch("BEGIN DEFERRED")
             .map_err(|_| StoreError::PolicyUnavailable)?;
-        let (version, marker) = inspect_schema(&preflight)?;
+        let (version, marker, _) = inspect_schema(&preflight)?;
         if version == 1 && marker.as_deref() == Some("1") {
             source.check_current()?;
             let _ = super::vault_store::migrate_vault_if_legacy_present(&self.home);
@@ -298,10 +340,11 @@ impl PolicyStore {
         if updated_at.is_empty() || updated_at.len() > 1024 {
             return Err(StoreError::InvalidInput);
         }
-        let profile = self.profile_source(workspace_id)?;
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        let profile = self.profile_source_pinned(&pinned, workspace_id)?;
         let conversation = &profile.conversation;
         let source = self.policy_file()?;
-        let mut connection = Self::connect_writer(&source.file)?;
+        let mut connection = self.connect_writer(&source)?;
         source.check_current()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)

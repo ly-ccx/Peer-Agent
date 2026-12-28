@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,8 +52,54 @@ impl From<StoreError> for RuleError {
 }
 
 impl From<rusqlite::Error> for RuleError {
-    fn from(_: rusqlite::Error) -> Self {
-        StoreError::PolicyUnavailable.into()
+    fn from(err: rusqlite::Error) -> Self {
+        super::policy_sql_error(err).into()
+    }
+}
+
+fn read_sql_err(err: rusqlite::Error, deadline_hit: Option<&AtomicBool>) -> RuleError {
+    let hit = deadline_hit.map_or_else(super::vault_store::active_read_deadline_hit, |flag| {
+        flag.swap(false, Ordering::AcqRel)
+    });
+    super::policy_read_sql_error(err, hit).into()
+}
+
+fn read_sql_err_active(err: rusqlite::Error) -> RuleError {
+    super::vault_store::active_read_sql_error(err).into()
+}
+
+fn invalidate_target_quick_check_on_db_err(
+    bracket: &super::vault_store::BotAuthorityBracket,
+    target: &super::vault_store::VaultReadTarget,
+    err: &RuleError,
+) {
+    if !matches!(err, RuleError::Store(StoreError::PolicyUnavailable)) {
+        return;
+    }
+    match target {
+        super::vault_store::VaultReadTarget::Split(vdb)
+        | super::vault_store::VaultReadTarget::Standalone(vdb) => {
+            vdb.invalidate_quick_check_on_db_error(StoreError::PolicyUnavailable);
+        }
+        super::vault_store::VaultReadTarget::LegacySingle => {
+            if let Some(ldb) = bracket.legacy_db() {
+                ldb.invalidate_quick_check_on_db_error(StoreError::PolicyUnavailable);
+            }
+        }
+    }
+}
+
+fn target_conn<'a>(
+    bracket: &'a super::vault_store::BotAuthorityBracket,
+    target: &'a super::vault_store::VaultReadTarget,
+) -> Result<&'a Connection> {
+    match target {
+        super::vault_store::VaultReadTarget::Split(vdb)
+        | super::vault_store::VaultReadTarget::Standalone(vdb) => Ok(&vdb.conn),
+        super::vault_store::VaultReadTarget::LegacySingle => bracket
+            .legacy_db()
+            .map(|ldb| &ldb.conn)
+            .ok_or_else(|| StoreError::PolicyUnavailable.into()),
     }
 }
 
@@ -80,8 +128,18 @@ pub fn external_directory(
     root: &Path,
     parent: &Path,
 ) -> std::result::Result<Option<VaultScopeConstraint>, StoreError> {
-    use std::os::unix::fs::MetadataExt;
     let policy = PolicyStore::new(home).read_existing(workspace)?;
+    external_directory_for_policy(home, &policy, root, parent)
+}
+
+#[cfg(unix)]
+fn external_directory_for_policy(
+    home: &Path,
+    policy: &peer_protocol::BotAccessPolicy,
+    root: &Path,
+    parent: &Path,
+) -> std::result::Result<Option<VaultScopeConstraint>, StoreError> {
+    use std::os::unix::fs::MetadataExt;
     if !matches!(
         policy.access_level,
         peer_protocol::LocalAccessLevel::AskBeforeLocal
@@ -140,7 +198,7 @@ pub fn external_directory(
         path: path_str.into(),
         volume: m.dev().to_string(),
         directory_id: m.ino().to_string(),
-        parent_conversation_id: policy.conversation_id,
+        parent_conversation_id: policy.conversation_id.clone(),
         policy_revision: policy.revision,
         workspace_identity: format!("{}:{}", work.dev(), work.ino()),
     }))
@@ -149,6 +207,16 @@ pub fn external_directory(
 pub fn external_directory(
     _: &Path,
     _: &str,
+    _: &Path,
+    _: &Path,
+) -> std::result::Result<Option<VaultScopeConstraint>, StoreError> {
+    Ok(None)
+}
+
+#[cfg(not(unix))]
+fn external_directory_for_policy(
+    _: &Path,
+    _: &peer_protocol::BotAccessPolicy,
     _: &Path,
     _: &Path,
 ) -> std::result::Result<Option<VaultScopeConstraint>, StoreError> {
@@ -168,7 +236,17 @@ fn json_text(value: &impl Serialize) -> Result<String> {
 }
 
 fn decode<T: DeserializeOwned>(text: &str) -> Result<T> {
-    serde_json::from_str(text).map_err(|_| StoreError::PolicyUnavailable.into())
+    let decoded = peer_protocol::decode_unique_json(
+        text.as_bytes(),
+        peer_protocol::JsonLimits {
+            bytes: 1_048_576,
+            nodes: 65_536,
+            depth: 64,
+            string_bytes: 1_048_576,
+        },
+    )
+    .map_err(|_| StoreError::PolicyUnavailable)?;
+    serde_json::from_value(decoded.value).map_err(|_| StoreError::PolicyUnavailable.into())
 }
 
 fn hash(value: &impl Serialize) -> Result<String> {
@@ -604,12 +682,33 @@ fn pick(rules: Vec<VaultApprovalRule>, target: &VaultScopeConstraint) -> Option<
         })
 }
 
-fn schema(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
+fn has_table(db: &Connection, name: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )
+    .map_err(read_sql_err_active)
+}
+
+fn replay_if_tables_present(
+    db: &Connection,
+    operation: &str,
+    fingerprint: &str,
+) -> Result<Option<Value>> {
+    if !has_table(db, "vault_approval_intents")? || !has_table(db, "vault_rule_operations")? {
+        return Ok(None);
+    }
+    replay(db, operation, fingerprint)
+}
+
+fn schema_with_deadline(db: &Connection, deadline_hit: Option<&AtomicBool>) -> Result<bool> {
+    db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='vault_rules')",
         [],
         |row| row.get(0),
-    )?)
+    )
+    .map_err(|err| read_sql_err(err, deadline_hit))
 }
 
 fn operation_key(operation: &str) -> Result<&str> {
@@ -620,12 +719,24 @@ fn operation_key(operation: &str) -> Result<&str> {
 }
 
 fn replay(db: &Connection, operation: &str, fingerprint: &str) -> Result<Option<Value>> {
+    replay_with_deadline(db, operation, fingerprint, None)
+}
+
+fn replay_with_deadline(
+    db: &Connection,
+    operation: &str,
+    fingerprint: &str,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<Option<Value>> {
     // Other table users retain their own codecs, but cannot steal an intent key.
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM vault_approval_intents WHERE operation_id=?1)",
-        [operation],
-        |r| r.get::<_, bool>(0),
-    )? {
+    if db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM vault_approval_intents WHERE operation_id=?1)",
+            [operation],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(|err| read_sql_err(err, deadline_hit))?
+    {
         return Err(RuleError::OperationConflict);
     }
     let prior: Option<(String, String)> = db
@@ -634,13 +745,22 @@ fn replay(db: &Connection, operation: &str, fingerprint: &str) -> Result<Option<
             [operation],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
+        .optional()
+        .map_err(|err| read_sql_err(err, deadline_hit))?;
     prior
         .map(|(original, receipt)| {
             if original != fingerprint {
                 return Err(RuleError::OperationConflict);
             }
-            decode(&receipt)
+            let value: Value = decode(&receipt)?;
+            // Legacy digests do not separate domains. Never return a private
+            // approval record through the generic (e.g. image) replay path.
+            if value.get(approval_identity::OWNER_FIELD).is_some()
+                || value.get("approval").is_some()
+            {
+                return Err(RuleError::OperationConflict);
+            }
+            Ok(value)
         })
         .transpose()
 }
@@ -653,15 +773,41 @@ fn receipt(db: &Connection, operation: &str, fingerprint: &str, result: &Value) 
     Ok(())
 }
 
+fn decode_rule_row(
+    row: &rusqlite::Row<'_>,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<VaultApprovalRule> {
+    let raw: String = row.get(0).map_err(|err| read_sql_err(err, deadline_hit))?;
+    let rule: VaultApprovalRule = decode(&raw)?;
+    let id: String = row.get(1).map_err(|e| read_sql_err(e, deadline_hit))?;
+    let bot: Option<String> = row.get(2).map_err(|e| read_sql_err(e, deadline_hit))?;
+    let cap: String = row.get(3).map_err(|e| read_sql_err(e, deadline_hit))?;
+    let revision: u64 = row.get(4).map_err(|e| read_sql_err(e, deadline_hit))?;
+    let revoked: i64 = row.get(5).map_err(|e| read_sql_err(e, deadline_hit))?;
+    let owner_matches = match &rule.bot_scope {
+        VaultBotScope::Global => bot.is_none() && super::vault_store::is_valid_global_rule(&rule),
+        VaultBotScope::Bot { bot_id } => !bot_id.is_empty() && bot.as_ref() == Some(bot_id),
+    };
+    if !owner_matches
+        || rule.id != id
+        || rule.capability != cap
+        || rule.revision != revision
+        || revision == 0
+        || revoked != i64::from(rule.revoked_at.is_some())
+    {
+        return Err(StoreError::PolicyUnavailable.into());
+    }
+    Ok(rule)
+}
+
 fn lookup(db: &Connection, id: &str) -> Result<Option<VaultApprovalRule>> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT document FROM vault_rules WHERE id=?1",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    raw.map(|raw| decode(&raw)).transpose()
+    let mut statement = db.prepare(
+        "SELECT document,id,bot_id,capability,revision,revoked FROM vault_rules WHERE id=?1",
+    )?;
+    let mut rows = statement.query([id])?;
+    rows.next()?
+        .map(|row| decode_rule_row(row, None))
+        .transpose()
 }
 
 fn store_rule(
@@ -707,33 +853,191 @@ fn rows(
     workspace: Option<&str>,
     include_revoked: bool,
 ) -> Result<Vec<VaultApprovalRule>> {
-    if !schema(db)? {
+    rows_with_deadline(db, capability, workspace, include_revoked, None, None)
+}
+
+fn rows_with_deadline(
+    db: &Connection,
+    capability: Option<&str>,
+    workspace: Option<&str>,
+    include_revoked: bool,
+    deadline: Option<Instant>,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<Vec<VaultApprovalRule>> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(StoreError::LockBusy.into());
+    }
+    if !schema_with_deadline(db, deadline_hit)? {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(StoreError::LockBusy.into());
+        }
         return Ok(Vec::new());
     }
-    let mut statement = db.prepare("SELECT document FROM vault_rules WHERE (?1 IS NULL OR capability=?1) AND (?2 IS NULL OR bot_id IS NULL OR bot_id=?2) AND (?3 OR revoked=0) ORDER BY id")?;
-    statement
-        .query_map(params![capability, workspace, include_revoked], |row| {
-            row.get::<_, String>(0)
-        })?
-        .map(|raw| decode(&raw?))
-        .collect()
+    let mut statement = db
+        .prepare("SELECT document,id,bot_id,capability,revision,revoked FROM vault_rules WHERE (?1 IS NULL OR capability=?1) AND (?2 IS NULL OR bot_id IS NULL OR bot_id=?2) AND (?3 OR revoked=0) ORDER BY id")
+        .map_err(|err| read_sql_err(err, deadline_hit))?;
+    let mut mapped = statement
+        .query(params![capability, workspace, include_revoked])
+        .map_err(|err| read_sql_err(err, deadline_hit))?;
+    let mut out = Vec::new();
+    while let Some(row) = mapped
+        .next()
+        .map_err(|err| read_sql_err(err, deadline_hit))?
+    {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return Err(StoreError::LockBusy.into());
+        }
+        out.push(decode_rule_row(row, deadline_hit)?);
+    }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(StoreError::LockBusy.into());
+    }
+    Ok(out)
+}
+
+/// Reserve before opening a writer. All Bot checks use the original read-only
+/// connection and the same absolute deadline. Fields drop in declaration order.
+struct VaultWriteGuard {
+    existing: Option<super::vault_store::VaultReadTarget>,
+    source: super::vault_store::BotAuthorityBracket,
+    subjects: Vec<(super::ProfileSource, peer_protocol::BotAccessPolicy)>,
+    deadline: Instant,
+    _slot: super::reader::Reservation,
+}
+
+impl VaultWriteGuard {
+    fn existing(&self) -> Result<&Connection> {
+        target_conn(
+            &self.source,
+            self.existing.as_ref().ok_or(StoreError::NotFound)?,
+        )
+    }
+
+    fn bind(&mut self, workspace: &str) -> Result<peer_protocol::BotAccessPolicy> {
+        let (profile, policy) = self.source.bind_subject(workspace)?;
+        self.subjects.push((profile, policy.clone()));
+        Ok(policy)
+    }
+
+    fn bind_scope(&mut self, scope: &VaultBotScope) -> Result<()> {
+        if let VaultBotScope::Bot { bot_id } = scope
+            && !self.subjects.iter().any(|(p, _)| &p.workspace_id == bot_id)
+        {
+            self.bind(bot_id)?;
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        for (profile, before) in &self.subjects {
+            profile.check()?;
+            if self.source.subject_policy(&profile.workspace_id)? != *before {
+                return Err(StoreError::VersionChanged.into());
+            }
+        }
+        self.source.check_write_source()?;
+        if let Some(
+            super::vault_store::VaultReadTarget::Split(db)
+            | super::vault_store::VaultReadTarget::Standalone(db),
+        ) = &self.existing
+        {
+            db.check_version(self.deadline)?;
+        }
+        Ok(())
+    }
 }
 
 impl PolicyStore {
-    fn vault_write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut connection = super::vault_store::open_vault_write(&self.home)?;
+    fn vault_guard(&self) -> Result<VaultWriteGuard> {
+        let deadline = crate::ReadDeadline::after(super::vault_store::VAULT_READ_TIMEOUT);
+        let _budget = crate::ReadDeadline::enter(deadline);
+        let slot = super::reader::reserve(&self.home, deadline)?;
+        let source = super::vault_store::BotAuthorityBracket::begin(&self.home, None, deadline, 0)?;
+        let existing = source.open_vault_read(&self.home)?;
+        Ok(VaultWriteGuard {
+            existing,
+            source,
+            subjects: Vec::new(),
+            deadline,
+            _slot: slot,
+        })
+    }
+
+    fn vault_write<T>(
+        &self,
+        guard: VaultWriteGuard,
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let _budget = crate::ReadDeadline::enter(guard.deadline);
+        guard.check()?;
+        let mut connection = super::vault_store::open_guarded_vault_write(
+            &self.home,
+            guard.existing.as_ref(),
+            &guard.source,
+        )?;
+        let path = super::vault_store::vault_path(&self.home);
+        let identity = super::database_identity(&path).ok_or(StoreError::PolicyUnavailable)?;
+        connection.busy_timeout(guard.deadline.saturating_duration_since(Instant::now()))?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        #[cfg(test)]
+        if let Some(action) = super::receipt_tests::AFTER_VAULT_BEGIN.take() {
+            action();
+        }
+        guard.check()?;
         let result = write(&tx)?;
+        #[cfg(test)]
+        if let Some(action) = super::receipt_tests::BEFORE_VAULT_COMMIT.take() {
+            action();
+        }
+        guard.check()?;
+        if super::database_identity(&path) != Some(identity) {
+            return Err(StoreError::VersionChanged.into());
+        }
         tx.commit()?;
         finish_write(&connection)?;
         Ok(result)
     }
 
     pub fn vault_rules(&self, include_revoked: bool) -> Result<Vec<VaultApprovalRule>> {
-        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
-            return Ok(Vec::new());
-        };
-        rows(&db, None, None, include_revoked)
+        let deadline = crate::ReadDeadline::after(super::vault_store::VAULT_READ_TIMEOUT);
+        let _slot = super::reader::reserve(&self.home, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::LockBusy.into());
+        }
+        let _budget = crate::ReadDeadline::enter(deadline);
+        for attempt in 0..super::vault_store::MAX_JOINT_ATTEMPTS {
+            let bracket = super::vault_store::BotAuthorityBracket::begin(
+                &self.home, None, deadline, attempt,
+            )?;
+            if bracket.is_vacuum() {
+                return Ok(Vec::new());
+            }
+            let target_db = bracket.open_vault_read(&self.home)?;
+            let Some(vt) = target_db else {
+                match bracket.finish(None, None)? {
+                    super::vault_store::BracketFinish::Admitted => return Ok(Vec::new()),
+                    super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => continue,
+                }
+            };
+            let conn = target_conn(&bracket, &vt)?;
+            let rules = super::vault_store::with_read_deadline_ref(
+                conn,
+                deadline,
+                RuleError::from,
+                |c, hit| {
+                    let tx = c
+                        .unchecked_transaction()
+                        .map_err(|err| read_sql_err(err, Some(hit)))?;
+                    rows_with_deadline(&tx, None, None, include_revoked, Some(deadline), Some(hit))
+                },
+            )
+            .inspect_err(|err| invalidate_target_quick_check_on_db_err(&bracket, &vt, err))?;
+            match bracket.finish(None, Some(&vt))? {
+                super::vault_store::BracketFinish::Admitted => return Ok(rules),
+                super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => continue,
+            }
+        }
+        Err(StoreError::VersionChanged.into())
     }
 
     pub fn upsert_vault_rule(
@@ -744,9 +1048,27 @@ impl PolicyStore {
     ) -> Result<(VaultApprovalRule, bool)> {
         let fingerprint = hash(&("upsert", &request))?;
         let operation = operation_key(&request.operation_id)?;
-        self.vault_write(|tx| {
-            if let Some(prior) = replay(tx, operation, &fingerprint)? {
-                return Ok((decode(&json_text(&prior)?)?, false));
+        let mut guard = self.vault_guard()?;
+        guard.bind_scope(&request.rule.bot_scope)?;
+        if let Some(target) = &guard.existing {
+            let ro = target_conn(&guard.source, target)?;
+            if let Some(prior) = replay_if_tables_present(ro, operation, &fingerprint)? {
+                let rule: VaultApprovalRule = decode(&json_text(&prior)?)?;
+                guard.bind_scope(&rule.bot_scope)?;
+                guard.check()?;
+                return Ok((rule, false));
+            }
+        }
+        let expected = if let Some(id) = &request.rule.id {
+            let rule = lookup(guard.existing()?, id)?.ok_or(StoreError::NotFound)?;
+            guard.bind_scope(&rule.bot_scope)?;
+            Some(rule)
+        } else {
+            None
+        };
+        self.vault_write(guard, |tx| {
+            if replay(tx, operation, &fingerprint)?.is_some() {
+                return Err(StoreError::VersionChanged.into());
             }
             let Some(rule) = request
                 .rule
@@ -765,6 +1087,9 @@ impl PolicyStore {
             else {
                 return Err(StoreError::NotFound.into());
             };
+            if expected.as_ref().is_some_and(|prior| prior != &rule) {
+                return Err(StoreError::VersionChanged.into());
+            }
             let existing = request.rule.id.is_some();
             if rule.revoked_at.is_some() {
                 return Err(StoreError::NotFound.into());
@@ -804,18 +1129,31 @@ impl PolicyStore {
     ) -> Result<(VaultApprovalRule, bool)> {
         let fingerprint = hash(&("revoke", &request))?;
         let operation = operation_key(&request.operation_id)?;
-        self.vault_write(|tx| {
-            if let Some(prior) = replay(tx, operation, &fingerprint)? {
-                return Ok((decode(&json_text(&prior)?)?, false));
-            }
+        let mut guard = self.vault_guard()?;
+        let ro = guard.existing()?;
+        if let Some(prior) = replay_if_tables_present(ro, operation, &fingerprint)? {
+            let rule: VaultApprovalRule = decode(&json_text(&prior)?)?;
+            guard.bind_scope(&rule.bot_scope)?;
+            guard.check()?;
+            return Ok((rule, false));
+        }
+        let existing_rule = lookup(ro, &request.rule_id)?.ok_or(StoreError::NotFound)?;
+        guard.bind_scope(&existing_rule.bot_scope)?;
+        self.vault_write(guard, |tx| {
             let mut rule = lookup(tx, &request.rule_id)?.ok_or(StoreError::NotFound)?;
+            if rule != existing_rule || replay(tx, operation, &fingerprint)?.is_some() {
+                return Err(StoreError::VersionChanged.into());
+            }
             if rule.revision != request.expected_revision {
                 return Err(RuleError::Revision(rule.revision));
             }
             let changed = rule.revoked_at.is_none();
             if changed {
                 rule.revoked_at = Some(at.to_owned());
-                rule.revision += 1;
+                rule.revision = rule
+                    .revision
+                    .checked_add(1)
+                    .ok_or(StoreError::PolicyLimit)?;
                 store_rule(tx, &rule, Some(("revoke", at)))?;
             }
             receipt(tx, operation, &fingerprint, &json!(rule))?;
@@ -829,18 +1167,62 @@ impl PolicyStore {
         capability: &str,
         target: &VaultScopeConstraint,
     ) -> Result<Option<VaultApprovalRule>> {
-        let Some(db) = super::vault_store::open_vault_read(&self.home)? else {
-            return Ok(None);
-        };
-        Ok(pick(
-            rows(
-                &db,
-                Some(rule_capability(capability)),
+        let deadline = crate::ReadDeadline::after(super::vault_store::VAULT_READ_TIMEOUT);
+        let _slot = super::reader::reserve(&self.home, deadline)?;
+        if Instant::now() >= deadline {
+            return Err(StoreError::LockBusy.into());
+        }
+        let _budget = crate::ReadDeadline::enter(deadline);
+        for attempt in 0..super::vault_store::MAX_JOINT_ATTEMPTS {
+            let bracket = super::vault_store::BotAuthorityBracket::begin(
+                &self.home,
                 Some(workspace),
-                false,
-            )?,
-            target,
-        ))
+                deadline,
+                attempt,
+            )?;
+            if bracket.is_vacuum() {
+                return Ok(None);
+            }
+            let target_db = bracket.open_vault_read(&self.home)?;
+            if !bracket.has_bot_authority() {
+                return if target_db.is_some() {
+                    Err(StoreError::PolicyUnavailable.into())
+                } else {
+                    Ok(None)
+                };
+            }
+            let Some(vt) = target_db else {
+                match bracket.finish(None, None)? {
+                    super::vault_store::BracketFinish::Admitted => return Ok(None),
+                    super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => continue,
+                }
+            };
+            let conn = target_conn(&bracket, &vt)?;
+            let rules = super::vault_store::with_read_deadline_ref(
+                conn,
+                deadline,
+                RuleError::from,
+                |c, hit| {
+                    let tx = c
+                        .unchecked_transaction()
+                        .map_err(|err| read_sql_err(err, Some(hit)))?;
+                    rows_with_deadline(
+                        &tx,
+                        Some(rule_capability(capability)),
+                        Some(workspace),
+                        false,
+                        Some(deadline),
+                        Some(hit),
+                    )
+                },
+            )
+            .inspect_err(|err| invalidate_target_quick_check_on_db_err(&bracket, &vt, err))?;
+            match bracket.finish(None, Some(&vt))? {
+                super::vault_store::BracketFinish::Admitted => return Ok(pick(rules, target)),
+                super::vault_store::BracketFinish::RetryUnrelatedWrite(_) => continue,
+            }
+        }
+        Err(StoreError::VersionChanged.into())
     }
 
     pub fn record_vault_match(
@@ -852,7 +1234,12 @@ impl PolicyStore {
         call_id: &str,
         at: &str,
     ) -> Result<()> {
-        self.vault_write(|tx| {
+        let mut guard = self.vault_guard()?;
+        guard.bind(workspace)?;
+        if guard.existing.is_none() {
+            return Err(StoreError::VersionChanged.into());
+        }
+        self.vault_write(guard, |tx| {
             let mut rule = pick(
                 rows(
                     tx,
@@ -863,7 +1250,17 @@ impl PolicyStore {
                 target,
             )
             .ok_or(StoreError::VersionChanged)?;
-            if rule.id != selected.id || rule.revision != selected.revision {
+            if rule.id != selected.id
+                || rule.revision != selected.revision
+                || rule.decision != selected.decision
+                || rule.bot_scope != selected.bot_scope
+                || rule.scope_constraint != selected.scope_constraint
+                || rule.source != selected.source
+                || rule.capability != selected.capability
+                || rule.created_at != selected.created_at
+                || rule.revoked_at.is_some()
+                || selected.revoked_at.is_some()
+            {
                 return Err(StoreError::VersionChanged.into());
             }
             let inserted = tx.execute(
@@ -908,6 +1305,26 @@ pub struct ApprovalIntent {
     pub override_scope: Option<VaultScopeConstraint>,
 }
 
+fn check_approval_policy(
+    row: &Value,
+    policy: &peer_protocol::BotAccessPolicy,
+    revision: u64,
+) -> Result<()> {
+    if revision != policy.revision {
+        return Err(RuleError::Revision(policy.revision));
+    }
+    if row["workspaceId"] != policy.workspace_id
+        || row["policyRevision"]
+            != format!(
+                "bot:{}:{}:{}",
+                policy.workspace_id, policy.conversation_id, policy.revision
+            )
+    {
+        return Err(RuleError::ApprovalUnavailable);
+    }
+    Ok(())
+}
+
 impl PolicyStore {
     pub fn prepare_vault_choice(
         &self,
@@ -920,16 +1337,11 @@ impl PolicyStore {
         let workspace = row["workspaceId"]
             .as_str()
             .ok_or(RuleError::ApprovalUnavailable)?;
-        let policy = self.read_existing(workspace)?;
-        if revision != policy.revision {
-            return Err(RuleError::Revision(policy.revision));
-        }
-        self.vault_write(|tx| {
-            let current_policy = self.read_existing(workspace)?;
-            if revision != current_policy.revision {
-                return Err(RuleError::Revision(current_policy.revision));
-            }
-            approval_identity::prepare(self, tx, operation, request, row, revision, None)
+        let mut guard = self.vault_guard()?;
+        let policy = guard.bind(workspace)?;
+        check_approval_policy(row, &policy, revision)?;
+        self.vault_write(guard, |tx| {
+            approval_identity::prepare(self, tx, operation, request, row, &policy, None)
         })
     }
 
@@ -965,6 +1377,9 @@ impl PolicyStore {
                 .clone()
                 .unwrap_or_else(|| intent.observed.clone()),
         };
+        let mut guard = self.vault_guard()?;
+        let policy = guard.bind(&intent.workspace)?;
+        check_approval_policy(row, &policy, intent.policy_revision)?;
         if external {
             let VaultScopeConstraint::ExternalDirectoryV1 { path, .. } = &intent.observed else {
                 return Err(RuleError::Scope);
@@ -976,7 +1391,7 @@ impl PolicyStore {
                 || plan["directory"] != *path
                 || request["reviewDigest"] != plan["digest"]
                 || plan["digest"].as_str().is_none()
-                || external_directory(&self.home, &intent.workspace, root, Path::new(path))?
+                || external_directory_for_policy(&self.home, &policy, root, Path::new(path))?
                     .as_ref()
                     != Some(&intent.observed)
             {
@@ -990,15 +1405,7 @@ impl PolicyStore {
         if draft.scope_constraint != intent.observed {
             return Err(RuleError::Scope);
         }
-        let policy = self.read_existing(&intent.workspace)?;
-        if policy.revision != intent.policy_revision {
-            return Err(RuleError::Revision(policy.revision));
-        }
-        self.vault_write(|tx| {
-            let current_policy = self.read_existing(&intent.workspace)?;
-            if current_policy.revision != intent.policy_revision {
-                return Err(RuleError::Revision(current_policy.revision));
-            }
+        self.vault_write(guard, |tx| {
             if row["suggestedRuleScope"] != json!(&intent.observed)
                 || !crate::ApprovalStore::is_project_turn(row)
                 || !row["allowedDecisions"]
@@ -1020,7 +1427,7 @@ impl PolicyStore {
                 operation,
                 request,
                 row,
-                intent.policy_revision,
+                &policy,
                 Some(&rule),
             )
         })
@@ -1033,19 +1440,38 @@ impl PolicyStore {
         observed: &VaultScopeConstraint,
         at: &str,
     ) -> Result<VaultApprovalRule> {
-        self.vault_write(|tx| {
-            let id = opened["approvalId"]
-                .as_str()
-                .ok_or(RuleError::ApprovalUnavailable)?;
-            let operation: String = tx
-                .query_row(
-                    "SELECT operation_id FROM vault_approval_intents WHERE approval_id=?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or(RuleError::ApprovalUnavailable)?;
-            let operation = operation_key(&operation)?;
+        let workspace = opened["workspaceId"]
+            .as_str()
+            .ok_or(RuleError::ApprovalUnavailable)?;
+        let id = opened["approvalId"]
+            .as_str()
+            .ok_or(RuleError::ApprovalUnavailable)?;
+        let mut guard = self.vault_guard()?;
+        let policy = guard.bind(workspace)?;
+        check_approval_policy(opened, &policy, policy.revision)?;
+        if guard.existing.is_none() {
+            return Err(RuleError::ApprovalUnavailable);
+        }
+        let operation: String = guard
+            .existing()?
+            .query_row(
+                "SELECT operation_id FROM vault_approval_intents WHERE approval_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(RuleError::ApprovalUnavailable)?;
+        let operation = operation_key(&operation)?;
+        let before = approval_identity::Pending::load(guard.existing()?, operation)?
+            .ok_or(RuleError::ApprovalUnavailable)?;
+        if before.opened != *opened
+            || before.rule.is_none()
+            || !before.matches_decision(decided)
+            || !self.authoritative_approval(decided)?
+        {
+            return Err(RuleError::ApprovalUnavailable);
+        }
+        self.vault_write(guard, |tx| {
             let pending = approval_identity::Pending::load(tx, operation)?
                 .ok_or(RuleError::ApprovalUnavailable)?;
             if pending.opened != *opened
@@ -1054,11 +1480,13 @@ impl PolicyStore {
             {
                 return Err(RuleError::ApprovalUnavailable);
             }
+            if pending.fingerprint != before.fingerprint
+                || pending.rule != before.rule
+                || pending.revision != before.revision
+            {
+                return Err(RuleError::OperationConflict);
+            }
             let rule = pending.rule.ok_or(RuleError::ApprovalUnavailable)?;
-            let workspace = opened["workspaceId"]
-                .as_str()
-                .ok_or(RuleError::ApprovalUnavailable)?;
-            let policy = self.read_existing(workspace)?;
             let stamp = format!(
                 "bot:{workspace}:{}:{}",
                 policy.conversation_id, policy.revision

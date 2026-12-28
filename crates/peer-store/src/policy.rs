@@ -3,31 +3,44 @@ use crate::{
     sqlite_file::{SqliteFile, database_identity},
     valid_id,
 };
-use peer_protocol::{BotAccessPolicy, JsonLimits, LocalAccessLevel, decode_json_bounded};
+use peer_protocol::{BotAccessPolicy, JsonLimits, LocalAccessLevel, decode_unique_json};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
 mod initialize;
+pub(crate) mod progress;
 mod reader;
 #[cfg(test)]
 mod receipt_tests;
 pub mod vault_rules;
 pub(crate) mod vault_store;
 pub use initialize::PolicyInitialization;
-
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 struct ProfileSource {
+    pinned: progress::PinnedPolicyHome,
+    workspace_id: String,
+    projects_dir_id: (u64, u64),
+    ws_dir_id: (u64, u64),
     path: PathBuf,
     identity: files::FileIdentity,
     conversation: String,
+    is_global: bool,
     bytes: Vec<u8>,
 }
 impl ProfileSource {
     fn check(&self) -> Result<(), StoreError> {
+        self.pinned.check_current()?;
+        self.pinned.check_project_dir_identity(
+            &self.workspace_id,
+            self.projects_dir_id,
+            self.ws_dir_id,
+        )?;
         if files::raw_identity(&self.path)?.as_ref() != Some(&self.identity) {
             return Err(StoreError::VersionChanged);
         }
@@ -55,15 +68,22 @@ pub fn shrink_policy_reader_memory() {
     reader::shrink();
 }
 
-// The SQLite opener pins the canonical path. Also fence a retargeted
-// parent of the original logical path before committing or disclosing a row.
-struct PolicyTarget {
+// Pin both the canonical physical home, the verified non-symlink project-runtime
+// directory, and the database file identity before committing or disclosing a row.
+pub(super) struct PolicyTarget {
+    progress: progress::ProgressWitness,
+    pinned: progress::PinnedPolicyHome,
+    runtime_dir_id: (u64, u64),
     file: SqliteFile,
     path: PathBuf,
     id: (u64, u64),
 }
 impl PolicyTarget {
     fn check_current(&self) -> Result<(), StoreError> {
+        self.pinned.check_current()?;
+        self.pinned
+            .check_subdir_identity(progress::RUNTIME_DIR_NAME, self.runtime_dir_id)?;
+        self.progress.check(&self.pinned)?;
         self.file.check_current().map_err(sqlite_error)?;
         if database_identity(&self.path) != Some(self.id) {
             return Err(StoreError::VersionChanged);
@@ -99,15 +119,13 @@ impl PolicyStore {
         &self,
         workspace: &str,
     ) -> Result<(serde_json::Value, String), StoreError> {
-        let conversation = self.profile(workspace)?;
-        let path = self
-            .home
-            .join("projects")
-            .join(workspace)
-            .join("profile.json");
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        let profile_src = self.profile_source_pinned(&pinned, workspace)?;
+        let conversation = profile_src.conversation.clone();
+        let path = profile_src.path.clone();
         let before = files::identity(&path)?.ok_or(StoreError::NotFound)?;
         let bytes = files::read(&path, 1_048_576)?.ok_or(StoreError::NotFound)?;
-        let profile = decode_json_bounded(
+        let profile = decode_unique_json(
             &bytes,
             JsonLimits {
                 bytes: 1_048_576,
@@ -147,7 +165,8 @@ impl PolicyStore {
             p
         };
         if files::identity(&path)?.as_ref() != Some(&before)
-            || self.profile(workspace)? != conversation
+            || profile_src.check().is_err()
+            || self.profile_pinned(&pinned, workspace)? != conversation
         {
             return Err(StoreError::VersionChanged);
         }
@@ -155,25 +174,45 @@ impl PolicyStore {
     }
 
     fn profile(&self, workspace_id: &str) -> Result<String, StoreError> {
-        Ok(self.profile_source(workspace_id)?.conversation)
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        let conv = self.profile_pinned(&pinned, workspace_id)?;
+        pinned.check_current()?;
+        Ok(conv)
     }
 
-    fn profile_source(&self, workspace_id: &str) -> Result<ProfileSource, StoreError> {
-        self.profile_document(workspace_id, None)
-    }
-    fn profile_document(
+    fn profile_pinned(
         &self,
+        pinned: &progress::PinnedPolicyHome,
+        workspace_id: &str,
+    ) -> Result<String, StoreError> {
+        Ok(self
+            .profile_source_pinned(pinned, workspace_id)?
+            .conversation)
+    }
+
+    fn profile_source_pinned(
+        &self,
+        pinned: &progress::PinnedPolicyHome,
+        workspace_id: &str,
+    ) -> Result<ProfileSource, StoreError> {
+        self.profile_document_pinned(pinned, workspace_id, None)
+    }
+
+    fn profile_document_pinned(
+        &self,
+        pinned: &progress::PinnedPolicyHome,
         workspace_id: &str,
         prior: Option<&ProfileSource>,
     ) -> Result<ProfileSource, StoreError> {
         if !valid_id(workspace_id, true) {
             return Err(StoreError::InvalidInput);
         }
-        let path = self
-            .home
-            .join("projects")
-            .join(workspace_id)
-            .join("profile.json");
+        let Some((ws_dir, projects_dir_id, ws_dir_id)) =
+            pinned.verified_project_dir(workspace_id)?
+        else {
+            return Err(StoreError::NotFound);
+        };
+        let path = ws_dir.join("profile.json");
         use std::io::Read;
         let (file, identity) = files::open(&path, 1_048_576)?.ok_or(StoreError::NotFound)?;
         let mut bytes = Vec::with_capacity(identity.size as usize);
@@ -185,21 +224,29 @@ impl PolicyStore {
         {
             return Err(StoreError::VersionChanged);
         }
-        // The full bytes, physical identity and path must match. This skips
-        // parsing only, never opening the file or reading the policy row.
+        // The full bytes, physical directory/file identity, and path must match.
+        // This skips parsing only, never opening the file or reading the policy row.
         if let Some(old) = prior
+            && old.pinned == *pinned
+            && old.projects_dir_id == projects_dir_id
+            && old.ws_dir_id == ws_dir_id
             && old.identity == identity
             && old.path == path
             && old.bytes == bytes
         {
             return Ok(ProfileSource {
+                pinned: pinned.clone(),
+                workspace_id: workspace_id.to_owned(),
+                projects_dir_id,
+                ws_dir_id,
                 path,
                 identity,
                 bytes,
                 conversation: old.conversation.clone(),
+                is_global: old.is_global,
             });
         }
-        let profile = decode_json_bounded(
+        let profile = decode_unique_json(
             &bytes,
             JsonLimits {
                 bytes: 1_048_576,
@@ -219,42 +266,73 @@ impl PolicyStore {
         {
             return Err(StoreError::NotFound);
         }
+        let is_global = profile["kind"].as_str() == Some("global");
         let conversation = profile["agentConversationId"]
             .as_str()
             .filter(|id| valid_id(id, false))
             .map(str::to_owned)
             .ok_or(StoreError::NotFound)?;
         Ok(ProfileSource {
+            pinned: pinned.clone(),
+            workspace_id: workspace_id.to_owned(),
+            projects_dir_id,
+            ws_dir_id,
             path,
             identity,
             conversation,
+            is_global,
             bytes,
         })
     }
 
-    fn policy_file(&self) -> Result<PolicyTarget, StoreError> {
-        let path = self.home.join("project-runtime/bot-access.sqlite");
+    fn policy_file_pinned(
+        &self,
+        pinned: &progress::PinnedPolicyHome,
+    ) -> Result<PolicyTarget, StoreError> {
+        let Some((runtime_dir, runtime_dir_id)) =
+            pinned.verified_subdir(progress::RUNTIME_DIR_NAME)?
+        else {
+            return Err(StoreError::PolicyUnavailable);
+        };
+        let path = runtime_dir.join(progress::POLICY_DB_NAME);
         let id = database_identity(&path).ok_or(StoreError::PolicyUnavailable)?;
         let file = SqliteFile::existing(&path).map_err(sqlite_error)?;
-        let target = PolicyTarget { file, path, id };
+        let target = PolicyTarget {
+            progress: progress::ProgressWitness::capture(pinned)?,
+            pinned: pinned.clone(),
+            runtime_dir_id,
+            file,
+            path,
+            id,
+        };
         target.check_current()?;
         Ok(target)
     }
 
-    fn connect_writer(source: &SqliteFile) -> Result<Connection, StoreError> {
-        // Both opens must be admitted against the original physical file.
-        let preflight = source
+    fn policy_file(&self) -> Result<PolicyTarget, StoreError> {
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        self.policy_file_pinned(&pinned)
+    }
+
+    pub(super) fn connect_writer(&self, target: &PolicyTarget) -> Result<Connection, StoreError> {
+        // Both opens must be admitted against the original physical file and pinned home.
+        target.check_current()?;
+        let preflight = target
+            .file
             .open_policy_read(Duration::from_secs(3))
             .map_err(sqlite_error)?;
         preflight
             .execute_batch("BEGIN DEFERRED")
             .map_err(policy_sql_error)?;
-        initialize::require_initialized(&preflight)?;
+        let pre_epoch = initialize::require_initialized(&preflight)?;
+        progress::verify_progress_for_db(&target.pinned, pre_epoch.as_deref())?;
         drop(preflight);
-        let connection = source
+        let connection = target
+            .file
             .open(true, Duration::from_secs(3))
             .map_err(sqlite_error)?;
-        initialize::require_initialized(&connection)?;
+        let epoch = initialize::require_initialized(&connection)?;
+        progress::verify_progress_for_db(&target.pinned, epoch.as_deref())?;
         #[cfg(test)]
         if receipt_tests::ABORT_COMMIT.replace(false) {
             connection.commit_hook(Some(|| true));
@@ -279,22 +357,32 @@ impl PolicyStore {
         if expected_revision == 0 || expected_revision >= MAX_SAFE_INTEGER {
             return Err(StoreError::InvalidInput.into());
         }
-        let profile = self.profile_source(workspace_id)?;
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        let profile = self.profile_source_pinned(&pinned, workspace_id)?;
         let conversation = &profile.conversation;
-        let source = self.policy_file()?;
-        let mut connection = Self::connect_writer(&source.file)?;
+        let source = self.policy_file_pinned(&pinned)?;
+        let mut connection = self.connect_writer(&source)?;
         source.check_current()?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| StoreError::PolicyUnavailable)?;
-        initialize::require_initialized(&transaction)?;
+            .map_err(policy_sql_error)?;
+        let db_epoch = initialize::require_initialized(&transaction)?;
+        progress::verify_progress_for_db(&pinned, db_epoch.as_deref())?;
         let before = current(&transaction, workspace_id)?;
-        if &before.conversation_id != conversation || &self.profile(workspace_id)? != conversation {
+        if &before.conversation_id != conversation
+            || &self.profile_pinned(&pinned, workspace_id)? != conversation
+        {
             return Err(StoreError::OutOfScope.into());
         }
         if before.revision != expected_revision {
+            #[cfg(test)]
+            if let Some(hook) = ON_CONFLICT_RECHECK.take() {
+                hook();
+            }
             profile.check()?;
             source.check_current()?;
+            progress::verify_progress_for_db(&pinned, db_epoch.as_deref())?;
+            pinned.check_current()?;
             return Err(PolicyUpdateError::Conflict(before));
         }
         let changed = before.access_level != level;
@@ -315,9 +403,9 @@ impl PolicyStore {
         };
         profile.check()?;
         source.check_current()?;
-        transaction
-            .commit()
-            .map_err(|_| StoreError::PolicyUnavailable)?;
+        progress::verify_progress_for_db(&pinned, db_epoch.as_deref())?;
+        pinned.check_current()?;
+        transaction.commit().map_err(policy_sql_error)?;
         finish_policy_write(&connection);
         if changed {
             crate::authority_events::policy_committed(&self.home, workspace_id);
@@ -325,6 +413,7 @@ impl PolicyStore {
         // Recheck delivery identity, never substitute a later writer's head.
         source.check_current()?;
         profile.check()?;
+        pinned.check_current()?;
         Ok(receipt)
     }
 }
@@ -395,18 +484,32 @@ fn finish_policy_write(connection: &Connection) {
 }
 
 pub(super) fn policy_sql_error(err: rusqlite::Error) -> StoreError {
-    if matches!(
-        err.sqlite_error_code(),
-        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-    ) {
-        StoreError::LockBusy
-    } else {
-        StoreError::PolicyUnavailable
+    policy_read_sql_error(err, false)
+}
+
+/// Maps SQLite errors distinguishing busy/locked, proven deadline-triggered
+/// `OperationInterrupted` (ONLY when `deadline_hit == true`), and true
+/// corruption/unavailability. Unproven interrupts stay `PolicyUnavailable`.
+pub(super) fn policy_read_sql_error(err: rusqlite::Error, deadline_hit: bool) -> StoreError {
+    match err.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            StoreError::LockBusy
+        }
+        Some(rusqlite::ErrorCode::OperationInterrupted) if deadline_hit => StoreError::LockBusy,
+        _ => StoreError::PolicyUnavailable,
     }
 }
 
 fn current(connection: &Connection, workspace_id: &str) -> Result<BotAccessPolicy, StoreError> {
-    current_optional(connection, workspace_id)?.ok_or(StoreError::PolicyUnavailable)
+    current_with_deadline(connection, workspace_id, None)
+}
+fn current_with_deadline(
+    connection: &Connection,
+    workspace_id: &str,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<BotAccessPolicy, StoreError> {
+    current_optional_with_deadline(connection, workspace_id, deadline_hit)?
+        .ok_or(StoreError::PolicyUnavailable)
 }
 fn decode_policy_row(
     workspace_id: &str,
@@ -435,16 +538,171 @@ fn decode_policy_row(
         source: row.5,
     })
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PolicyRowSnapshot {
+    pub(super) policy: BotAccessPolicy,
+    pub(super) rowid: i64,
+    pub(super) workspace_row_count: i64,
+}
+
 fn current_optional(
     connection: &Connection,
     workspace_id: &str,
 ) -> Result<Option<BotAccessPolicy>, StoreError> {
-    let row: Option<(String, String, i64, String, String, String)> = connection.prepare_cached(
-        "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source FROM main.access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1").map_err(policy_sql_error)?.query_row(
-        [workspace_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?))).optional()
-        .map_err(policy_sql_error)?;
+    current_optional_with_deadline(connection, workspace_id, None)
+}
+fn current_optional_with_deadline(
+    connection: &Connection,
+    workspace_id: &str,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<Option<BotAccessPolicy>, StoreError> {
+    let map_err = |err| {
+        policy_read_sql_error(
+            err,
+            deadline_hit.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )
+    };
+    let row: Option<(String, String, i64, String, String, String)> = connection
+        .prepare_cached(
+            "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source FROM main.access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1",
+        )
+        .map_err(map_err)?
+        .query_row([workspace_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .optional()
+        .map_err(map_err)?;
     row.map(|row| decode_policy_row(workspace_id, row))
         .transpose()
+}
+
+pub(super) fn current_optional_with_row_meta_with_deadline(
+    connection: &Connection,
+    workspace_id: &str,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<Option<PolicyRowSnapshot>, StoreError> {
+    let map_err = |err| {
+        policy_read_sql_error(
+            err,
+            deadline_hit.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )
+    };
+    let row: Option<(String, String, i64, String, String, String, i64)> = connection
+        .prepare_cached(
+            "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source,rowid FROM main.access_policy WHERE workspaceId=?1 ORDER BY revision DESC LIMIT 1",
+        )
+        .map_err(map_err)?
+        .query_row([workspace_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .optional()
+        .map_err(map_err)?;
+    let Some((ws, conv, rev, level, updated, source, rowid)) = row else {
+        return Ok(None);
+    };
+    let policy = decode_policy_row(workspace_id, (ws, conv, rev, level, updated, source))?;
+    let workspace_row_count: i64 = connection
+        .prepare_cached("SELECT COUNT(*) FROM main.access_policy WHERE workspaceId=?1")
+        .map_err(map_err)?
+        .query_row([workspace_id], |row| row.get(0))
+        .map_err(map_err)?;
+    Ok(Some(PolicyRowSnapshot {
+        policy,
+        rowid,
+        workspace_row_count,
+    }))
+}
+
+pub(super) fn policies_by_workspace_digest_with_deadline(
+    connection: &Connection,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<std::collections::BTreeMap<String, [u8; 32]>, StoreError> {
+    let map_err = |err| {
+        policy_read_sql_error(
+            err,
+            deadline_hit.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )
+    };
+    let mut stmt = connection
+        .prepare_cached(
+            "SELECT workspaceId,conversationId,revision,accessLevel,updatedAt,source,rowid FROM main.access_policy ORDER BY workspaceId, revision, rowid",
+        )
+        .map_err(map_err)?;
+    let mut rows = stmt.query([]).map_err(map_err)?;
+    let mut out = std::collections::BTreeMap::new();
+    let mut current_ws: Option<String> = None;
+    let mut hasher = Sha256::new();
+    while let Some(row) = rows.next().map_err(map_err)? {
+        let ws: String = row.get(0).map_err(map_err)?;
+        if current_ws.as_deref() != Some(ws.as_str()) {
+            if let Some(prev_ws) = current_ws.replace(ws.clone()) {
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&hasher.finalize());
+                out.insert(prev_ws, digest);
+                hasher = Sha256::new();
+            }
+        }
+        hasher.update((ws.len() as u64).to_le_bytes());
+        hasher.update(ws.as_bytes());
+        for idx in [1usize, 3, 4, 5] {
+            let s: String = row.get(idx).map_err(map_err)?;
+            hasher.update((s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        let rev: i64 = row.get(2).map_err(map_err)?;
+        let rowid: i64 = row.get(6).map_err(map_err)?;
+        hasher.update(rev.to_le_bytes());
+        hasher.update(rowid.to_le_bytes());
+    }
+    if let Some(prev_ws) = current_ws {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&hasher.finalize());
+        out.insert(prev_ws, digest);
+    }
+    Ok(out)
+}
+
+pub(super) fn access_meta_digest_with_deadline(
+    connection: &Connection,
+    deadline_hit: Option<&AtomicBool>,
+) -> Result<[u8; 32], StoreError> {
+    let map_err = |err| {
+        policy_read_sql_error(
+            err,
+            deadline_hit.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        )
+    };
+    let mut stmt = connection
+        .prepare_cached("SELECT key, value FROM main.access_meta ORDER BY key")
+        .map_err(map_err)?;
+    let mut rows = stmt.query([]).map_err(map_err)?;
+    let mut hasher = Sha256::new();
+    while let Some(row) = rows.next().map_err(map_err)? {
+        let key: String = row.get(0).map_err(map_err)?;
+        let val: String = row.get(1).map_err(map_err)?;
+        hasher.update((key.len() as u64).to_le_bytes());
+        hasher.update(key.as_bytes());
+        hasher.update((val.len() as u64).to_le_bytes());
+        hasher.update(val.as_bytes());
+    }
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    Ok(digest)
 }
 
 impl PolicyStore {
@@ -455,15 +713,18 @@ impl PolicyStore {
         w: &str,
         locator: &str,
     ) -> Result<Option<serde_json::Value>, StoreError> {
-        if self.profile(w)? != locator {
+        let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
+        let profile_src = self.profile_source_pinned(&pinned, w)?;
+        if profile_src.conversation != locator {
             return Err(StoreError::OutOfScope);
         }
-        let root = self.home.join("projects");
-        let path = root.join(w).join("profile.json");
+        let Some((root, _)) = pinned.verified_subdir("projects")? else {
+            return Err(StoreError::NotFound);
+        };
+        let path = profile_src.path.clone();
         let before = files::identity(&path)?.ok_or(StoreError::NotFound)?;
-        let profile: serde_json::Value =
-            serde_json::from_slice(&files::read(&path, 1_048_576)?.ok_or(StoreError::NotFound)?)
-                .map_err(|_| StoreError::PolicyUnavailable)?;
+        let profile_bytes = files::read(&path, 1_048_576)?.ok_or(StoreError::NotFound)?;
+        let profile = progress::decode_unique_object(&profile_bytes, 1_048_576)?;
         if profile["registrationId"].is_null() {
             return Ok(None);
         }
@@ -471,15 +732,13 @@ impl PolicyStore {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or(StoreError::OutOfScope)?;
-        let l = crate::matter::MatterStore::new(&self.home)
+        let l = crate::matter::MatterStore::new(&pinned.physical)
             .require(w, crate::matter::MatterQuery::registered_logical(bot))
             .map_err(|_| StoreError::OutOfScope)?;
         let registry = root.join("registry.json");
         let id = files::identity(&registry)?.ok_or(StoreError::NotFound)?;
-        let data: serde_json::Value = serde_json::from_slice(
-            &files::read(&registry, 16 * 1024 * 1024)?.ok_or(StoreError::NotFound)?,
-        )
-        .map_err(|_| StoreError::PolicyUnavailable)?;
+        let reg_bytes = files::read(&registry, 16 * 1024 * 1024)?.ok_or(StoreError::NotFound)?;
+        let data = progress::decode_unique_object(&reg_bytes, 16 * 1024 * 1024)?;
         let mut rows = data["projects"]
             .as_array()
             .ok_or(StoreError::OutOfScope)?
@@ -494,7 +753,8 @@ impl PolicyStore {
             || std::fs::canonicalize(folder).ok().as_deref() != Some(Path::new(real))
             || files::identity(&registry)?.as_ref() != Some(&id)
             || files::identity(&path)?.as_ref() != Some(&before)
-            || self.profile(w)? != locator
+            || profile_src.check().is_err()
+            || self.profile_pinned(&pinned, w)? != locator
         {
             return Err(StoreError::OutOfScope);
         }
@@ -502,6 +762,12 @@ impl PolicyStore {
             serde_json::json!({"id":l,"workspaceId":w,"role":"project_agent","mode":"project_agent","workspacePath":folder,"registrationId":bot,"registrationLocator":locator}),
         ))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_CONFLICT_RECHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -649,8 +915,11 @@ mod r43_tests {
         assert_eq!(migrated.len(), 1);
         assert_eq!(migrated[0].id, rule.id);
         let vault_db = vault_store::vault_path(home);
-        assert!(vault_db.is_file());
         let backup = home.join("project-runtime/bot-access.sqlite.pre-vault-split.bak");
+        assert!(!vault_db.exists() && !backup.exists());
+        // Only the explicit migration entry may perform the split.
+        vault_store::migrate_vault_if_legacy_present(home).unwrap();
+        assert!(vault_db.is_file());
         assert!(backup.is_file());
 
         // Verify all 5 tables arrived in vault.sqlite and legacy rows stay intact.

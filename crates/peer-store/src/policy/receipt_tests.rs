@@ -3,6 +3,8 @@ use LocalAccessLevel::{AskBeforeLocal as Ask, RestrictedLocal as Restricted};
 use std::{cell::Cell, fs, sync::mpsc};
 
 thread_local! {
+    pub(super) static AFTER_VAULT_BEGIN: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    pub(super) static BEFORE_VAULT_COMMIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     pub(super) static AFTER_COMMIT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     pub(super) static FAIL_CLOSE: Cell<bool> = const { Cell::new(false) };
     pub(super) static FAIL_VAULT_CLOSE: Cell<bool> = const { Cell::new(false) };
@@ -313,6 +315,45 @@ fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
         assert_eq!(vault_counts(), (0, 0, 0, 0));
     }
 
+    // Same revision, different principal: even a real open approval must not
+    // be prepared under a successor's policy. Restore only the test fixture.
+    let rebind = |conv: &str| {
+        profile(home, conv);
+        let db = Connection::open(&policy_db_path).unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE access_policy SET conversationId=?1 WHERE workspaceId='ws'",
+                [conv]
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(store.read_existing("ws").unwrap().revision, 1);
+    };
+    rebind("other");
+    assert_eq!(
+        store.prepare_vault_choice("op-choice", &req_choice, &row_choice, 1),
+        Err(RuleError::ApprovalUnavailable)
+    );
+    assert_eq!(
+        store.prepare_vault_approval(
+            ApprovalIntent {
+                operation_id: "op-always".into(),
+                approval_id: "ap-always".into(),
+                workspace: "ws".into(),
+                policy_revision: 1,
+                observed: scope.clone(),
+                override_scope: None,
+            },
+            &row_always,
+            &req_always,
+            ws_dir.path(),
+            at
+        ),
+        Err(RuleError::ApprovalUnavailable)
+    );
+    assert!(!home.join("project-runtime/vault.sqlite").exists());
+    rebind("conv");
     // Prepare both intents cleanly while reader pool is free.
     store
         .prepare_vault_choice("op-choice", &req_choice, &row_choice, policy.revision)
@@ -346,8 +387,8 @@ fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
         )
         .unwrap();
 
-    // Phase 2: Started vault_write (`activate_vault_approval`) when 4-slot policy pool is saturated ->
-    // safe refusal LockBusy, rollback cleanly (intents still 2, rules 0, events 0, ops 0).
+    // Phase 2: A saturated pool must reject activation before the write.
+    AFTER_VAULT_BEGIN.set(Some(Box::new(|| panic!("entered writer while saturated"))));
     {
         let _loans = super::reader::hold_all_slots(&policy_db_path);
         assert_eq!(
@@ -357,11 +398,41 @@ fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
         assert_eq!(vault_counts(), (2, 0, 0, 0));
     }
 
+    assert!(AFTER_VAULT_BEGIN.take().is_some());
+    // Hold the three remaining slots throughout a real IMMEDIATE transaction.
+    // A nested acquire would block this very thread until its own deadline.
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let loans = held.clone();
+    let h = home.to_owned();
+    AFTER_VAULT_BEGIN.set(Some(Box::new(move || {
+        let other = Connection::open_with_flags(
+            h.join("project-runtime/vault.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let error = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        for _ in 0..3 {
+            loans
+                .borrow_mut()
+                .push(super::reader::reserve(&h, until).unwrap());
+        }
+        assert_eq!(super::reader::occupied_for_test(&h), 4);
+    })));
     // Activate cleanly, and remember choice result.
     let activated = store
         .activate_vault_approval(&row_always, &decided_always, &scope, at)
         .unwrap();
     assert_eq!(activated.decision, VaultRuleDecision::AllowAlways);
+    assert_eq!(held.borrow().len(), 3);
+    assert_eq!(super::reader::occupied_for_test(home), 3);
+    drop(held);
+    assert_eq!(super::reader::occupied_for_test(home), 0);
     let decided_choice = approvals
         .decide(
             &row_choice,
@@ -385,6 +456,14 @@ fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
     // MUST succeed without borrowing a policy reader slot and without mutating Vault tables.
     {
         let _loans = super::reader::hold_all_slots(&policy_db_path);
+        assert_eq!(super::reader::occupied_for_test(home), 4);
+        {
+            let _checking = super::reader::reserve_receipt(home).unwrap();
+            assert!(matches!(
+                store.approval_replay("op-choice", &req_choice),
+                Err(RuleError::Store(StoreError::LockBusy))
+            ));
+        }
         assert!(matches!(
             store.approval_replay("op-choice", &req_choice).unwrap(),
             ApprovalReplay::Completed(v) if v == choice_reply
@@ -403,6 +482,22 @@ fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
         );
         assert_eq!(vault_counts(), (0, 2, 1, 1));
     }
+
+    // Cold original-key replay must not re-enter activation or checkpoint writes.
+    let reopened = PolicyStore::new(home);
+    AFTER_VAULT_BEGIN.set(Some(Box::new(|| panic!("rewrote a committed operation"))));
+    assert_eq!(
+        reopened
+            .remember_approval_result("op-choice", &req_choice, &choice_reply)
+            .unwrap(),
+        choice_reply
+    );
+    assert_eq!(
+        reopened.activate_vault_approval(&row_always, &decided_always, &scope, at),
+        Err(RuleError::ApprovalUnavailable)
+    );
+    assert!(AFTER_VAULT_BEGIN.take().is_some());
+    assert_eq!(vault_counts(), (0, 2, 1, 1));
 
     // Phase 4: Post-commit Vault config close fault keeps independent Vault error channel intact
     // while committed rows remain visible on independent read-only cold read.
@@ -457,3 +552,5 @@ fn stage2_vault_pre_decision_vs_post_commit_receipt_and_close_fault() {
         Ok(None)
     );
 }
+
+mod receipt_boundary;
