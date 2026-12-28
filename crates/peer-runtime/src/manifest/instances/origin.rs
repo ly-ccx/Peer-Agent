@@ -103,15 +103,24 @@ pub(super) fn legacy(path: &Path) -> Result<(), InstanceStoreError> {
 pub(super) fn decode(
     path: &Path,
     bytes: &[u8],
+    immediate: bool,
 ) -> Result<(RuntimeInstanceStoreSnapshot, Option<Origins>), InstanceStoreError> {
     if let Ok(snapshot) = serde_json::from_slice::<RuntimeInstanceStoreSnapshot>(bytes) {
+        if immediate {
+            return Err(LOST);
+        }
         legacy(path)?;
         return Ok((snapshot, None));
     }
     let Catalog { snapshot, origins } = serde_json::from_slice(bytes)
         .map_err(|_| InstanceStoreError::new("RUNTIME_INSTANCE_STORE_INVALID"))?;
     let observed = witness(path, bytes)?;
-    if LIVE.lock().map_err(|_| LOST)?.get(path) != Some(&observed) {
+    let live = if immediate {
+        LIVE.try_lock().map_err(|_| LOST)?
+    } else {
+        LIVE.lock().map_err(|_| LOST)?
+    };
+    if live.get(path) != Some(&observed) {
         return Err(LOST);
     }
     Ok((snapshot, Some(origins)))
@@ -317,6 +326,37 @@ impl RuntimeInstanceStore {
             })
         })?;
         Ok(Some(start))
+    }
+
+    /// Exclude catalog rotation for this original launch only. This is not a
+    /// receiver, an authority grant, or a reason to open a delivery channel.
+    pub fn try_hold_worker_start(
+        &self,
+        start: &WorkerStart,
+        key: &WorkerKey,
+        workspace: &str,
+    ) -> Result<impl Drop + use<>, InstanceStoreError> {
+        let lock = DirectoryLock::acquire_recoverable(&self.path, Duration::ZERO, None)
+            .map_err(|_| LOST)?;
+        let (snapshot, origins) = self.load_catalog(true)?;
+        let origins = origins.ok_or(LOST)?;
+        let original = origins
+            .starts
+            .iter()
+            .rev()
+            .find(|s| s.key.session_id == start.session)
+            .ok_or(LOST)?;
+        find_enabled(&snapshot, &start.origin.instance)?;
+        if original.execution != start.execution
+            || original.key != *key
+            || original.workspace != workspace
+            || original.origin != start.origin
+            || origins.selection(&start.origin.instance, &start.origin.bot)? != start.origin
+        {
+            return Err(LOST);
+        }
+        lock.check_owned().map_err(|_| LOST)?;
+        Ok(lock)
     }
 
     pub fn check_worker_start(

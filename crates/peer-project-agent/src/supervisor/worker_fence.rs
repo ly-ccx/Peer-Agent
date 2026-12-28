@@ -2,7 +2,10 @@
 //! Never hold SQLite or the transition lock while waiting for process exit.
 use super::*;
 use crate::worktree::workbench::{binding_key, store_error};
-use peer_runtime::harness::WorkerProcesses;
+use peer_runtime::{
+    harness::WorkerProcesses,
+    manifest::{RuntimeInstanceStore, WorkerStart},
+};
 use peer_store::matter::{
     MatterStore,
     worktree_fences::{Binding, Stop, WorkerKey},
@@ -14,6 +17,9 @@ pub(super) struct Episode {
     pub(super) closed: Arc<std::sync::atomic::AtomicBool>,
     pub(super) processes: WorkerProcesses,
     pub(super) key: WorkerKey,
+    // Only the running launch owns the start. The episode registry must not
+    // keep an old launch alive or recreate it from a persisted launchRef.
+    start: Arc<OnceLock<std::sync::Weak<WorkerStart>>>,
     effects_settled: Arc<std::sync::atomic::AtomicBool>,
     done: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
@@ -36,6 +42,23 @@ impl Drop for Registration {
     }
 }
 impl Episode {
+    /// Call under the transition lock (stop admission). Exclude episode exit
+    /// and catalog changes, without waiting for a worker or a catalog writer.
+    pub(super) fn try_hold_start(&self, home: &Path, workspace: &str) -> Option<impl Sized + '_> {
+        let done = self.done.0.try_lock().ok()?;
+        if *done
+            || self.closed.load(std::sync::atomic::Ordering::Acquire)
+            || self.cancel.is_cancelled()
+        {
+            return None;
+        }
+        let start = self.start.get()?.upgrade()?;
+        let catalog = RuntimeInstanceStore::new(home)
+            .try_hold_worker_start(&start, &self.key, workspace)
+            .ok()?;
+        Some((catalog, done))
+    }
+
     fn proof(&self, k: &WorkerKey, wait: bool) -> Option<String> {
         if &self.key != k {
             return None;
@@ -105,6 +128,36 @@ fn worker_key(plan: &Value, tree: Option<String>) -> Result<WorkerKey, ProjectEr
 }
 
 impl SessionSupervisor {
+    pub(super) fn bind_episode_start(
+        &self,
+        key: &WorkerKey,
+        start: WorkerStart,
+    ) -> Result<Arc<WorkerStart>, ProjectError> {
+        let lost = || ProjectError::code("worker_delivery_unconfirmed");
+        let live = self.worker_episodes.lock().map_err(|_| lost())?;
+        let episode = live
+            .get(&key.generation)
+            .filter(|e| e.key == *key)
+            .ok_or_else(lost)?;
+        let start = Arc::new(start);
+        episode
+            .start
+            .set(Arc::downgrade(&start))
+            .map_err(|_| lost())?;
+        Ok(start)
+    }
+
+    pub(super) fn followup_episode(&self, session: &str, epoch: u64) -> Option<Episode> {
+        let live = self.worker_episodes.try_lock().ok()?;
+        let mut matching = live.values().filter(|e| {
+            e.key.session_id == session
+                && e.key.follow_up_epoch == epoch
+                && e.start.get().is_some_and(|start| start.strong_count() != 0)
+        });
+        let original = matching.next()?;
+        matching.next().is_none().then(|| original.clone())
+    }
+
     pub(super) fn register_episode(
         &self,
         plan: &Value,
@@ -130,6 +183,7 @@ impl SessionSupervisor {
             closed: Arc::default(),
             processes: WorkerProcesses::default(),
             key: key.clone(),
+            start: Arc::default(),
             effects_settled: Arc::default(),
             done: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         };

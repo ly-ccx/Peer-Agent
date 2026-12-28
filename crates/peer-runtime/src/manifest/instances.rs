@@ -99,9 +99,21 @@ impl RuntimeInstanceStore {
     fn read_catalog(
         &self,
     ) -> Result<(RuntimeInstanceStoreSnapshot, Option<origin::Origins>), InstanceStoreError> {
+        self.load_catalog(false)
+    }
+
+    fn load_catalog(
+        &self,
+        immediate: bool,
+    ) -> Result<(RuntimeInstanceStoreSnapshot, Option<origin::Origins>), InstanceStoreError> {
         match fs::symlink_metadata(&self.path) {
             Ok(metadata) if metadata.is_file() => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if immediate {
+                    return Err(InstanceStoreError::new(
+                        "RUNTIME_INSTANCE_CONTINUITY_UNKNOWN",
+                    ));
+                }
                 origin::legacy(&self.path)?;
                 return Ok((
                     RuntimeInstanceStoreSnapshot {
@@ -128,7 +140,7 @@ impl RuntimeInstanceStore {
         if bytes.len() as u64 > MAX_STORE_BYTES {
             return Err(corrupt);
         }
-        let (snapshot, origins) = origin::decode(&self.path, &bytes)?;
+        let (snapshot, origins) = origin::decode(&self.path, &bytes, immediate)?;
         let mut ids = HashSet::new();
         if snapshot.schema_version != RUNTIME_INSTANCE_SCHEMA_VERSION
             || snapshot.revision > MAX_REVISION

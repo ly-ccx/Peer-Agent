@@ -52,6 +52,23 @@ fn original_running_plan_matches_only_its_own_checkpoint_and_lease() {
         .recheck_worker_start(Some(&start), scope, instance)
         .unwrap();
     let original = observe().unwrap();
+    {
+        let _transition = supervisor.transitions.try_lock().unwrap();
+        let active = supervisor.followup_episode(session, 0).unwrap();
+        assert!(original.matches_episode(&active.key));
+        let mut replaced = active.key.clone();
+        replaced.generation.push_str("-next");
+        assert!(!original.matches_episode(&replaced));
+        assert!(supervisor.followup_episode(session, 1).is_none());
+        assert!(active.try_hold_start(&root, "another-workspace").is_none());
+        let _pin = active.try_hold_start(&root, scope).unwrap();
+        assert!(episode.0.try_hold_start(&root, scope).is_none());
+        assert!(
+            catalog
+                .try_hold_worker_start(&start, &episode.0.key, scope)
+                .is_err()
+        );
+    }
     assert!(
         store
             .require(scope, MatterQuery::worker_followup(matter, session, 1))
@@ -119,6 +136,10 @@ fn original_running_plan_matches_only_its_own_checkpoint_and_lease() {
             .recheck_worker_start(Some(&start), scope, instance)
             .is_err()
     );
+    {
+        let _transition = supervisor.transitions.try_lock().unwrap();
+        assert!(episode.0.try_hold_start(&root, scope).is_none());
+    }
     blocked();
     verify(&original).unwrap();
     assert_eq!(tickets(), initial);

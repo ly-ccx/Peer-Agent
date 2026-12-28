@@ -139,7 +139,7 @@ impl SessionSupervisor {
         plan: &Value,
         key: &peer_store::matter::worktree_fences::WorkerKey,
         workspace: &str,
-    ) -> Result<Option<WorkerStart>, ProjectError> {
+    ) -> Result<Option<std::sync::Arc<WorkerStart>>, ProjectError> {
         let source = &plan["delegationOrigin"];
         let selection = &source["workerRuntimeSelection"];
         let origin = selection
@@ -187,7 +187,9 @@ impl SessionSupervisor {
                     .as_str()
                     .unwrap_or_default(),
             )
-            .map_err(|e| ProjectError::code(e.code))
+            .map_err(|e| ProjectError::code(e.code))?
+            .map(|start| self.bind_episode_start(key, start))
+            .transpose()
     }
 
     fn active_worker_bot(&self, workspace: &str) -> Result<String, ProjectError> {

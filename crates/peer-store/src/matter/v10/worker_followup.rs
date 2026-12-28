@@ -18,6 +18,16 @@ pub struct WorkerFollowup {
     slot: v11::WorkerSchedulerSlot,
 }
 
+impl WorkerFollowup {
+    pub fn matches_episode(&self, key: &crate::matter::worktree_fences::WorkerKey) -> bool {
+        self.session == key.session_id
+            && self.epoch == key.follow_up_epoch
+            && self.plan["run"] == key.run_id
+            && self.plan["execution"] == key.generation
+            && self.plan["initial"] == key.attempt_id
+    }
+}
+
 impl MatterQuery<WorkerFollowup> {
     pub fn worker_followup(matter: &str, session: &str, epoch: u64) -> Self {
         let (matter, session) = (matter.to_owned(), session.to_owned());

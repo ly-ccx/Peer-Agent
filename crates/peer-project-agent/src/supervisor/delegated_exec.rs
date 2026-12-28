@@ -184,7 +184,7 @@ impl SessionSupervisor {
             let outcome = Box::pin(self.run_external_worker(
                 &plan,
                 (workspace_id, session_id),
-                start.as_ref(),
+                start.as_deref(),
                 &mut worker_lease,
                 permission,
                 output.as_mut().map(|port| {
@@ -299,13 +299,17 @@ impl SessionSupervisor {
             let profile = self.profiles.read_strict(workspace_id)?;
             let frozen_runtime = Box::pin(self.worker_runtime_identity(
                 &plan,
-                start.as_ref(),
+                start.as_deref(),
                 profile.as_ref(),
                 worker_model,
                 &owns_lease,
             ))
             .await?;
-            self.recheck_worker_start(start.as_ref(), workspace_id, &frozen_runtime.runtime_instance_id)?;
+            self.recheck_worker_start(
+                start.as_deref(),
+                workspace_id,
+                &frozen_runtime.runtime_instance_id,
+            )?;
             let bot_cap_policy = profile.and_then(|p| p.capability_policy);
             crate::extend_worker_allowlist_with_bot_capabilities(
                 &self.data_home,

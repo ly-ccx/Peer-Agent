@@ -456,17 +456,34 @@ impl SessionSupervisor {
         let Err(blocked) = self.reject_unbound_worker_write(kind) else {
             return Ok(());
         };
-        if kind == WorkerDeliveryTargetKind::MatterRun && followup
+        if kind == WorkerDeliveryTargetKind::MatterRun
+            && followup
             && blocked.code == "worker_delivery_unconfirmed"
             && let (Some(matter), Some(epoch)) = (matter, epoch)
         {
             let store = super::checkpoint::worker_store(&self.data_home);
             let query = peer_store::matter::MatterQuery::worker_followup(matter, target, epoch);
             if let Ok(original) = store.require(workspace, query) {
-                store.write(workspace, |tx| tx.verify_worker_followup(&original))
+                // Screen stale launches before borrowing the writer. Release
+                // all locks before the Actor wait. This can only rule out a
+                // launch, never authorize a commit or prove a connection.
+                {
+                    let Ok(_transition) = self.transitions.try_lock() else {
+                        return Err(blocked);
+                    };
+                    let Some(episode) = self
+                        .followup_episode(target, epoch)
+                        .filter(|episode| original.matches_episode(&episode.key))
+                    else {
+                        return Err(blocked);
+                    };
+                    let Some(_launch) = episode.try_hold_start(&self.data_home, workspace) else {
+                        return Err(blocked);
+                    };
+                }
+                store
+                    .write(workspace, |tx| tx.verify_worker_followup(&original))
                     .map_err(|_| ProjectError::code("session_state_changed"))?;
-                // Matching the plan does not fence a live receiver through commit.
-                // Keep the send blocked before issuing a ticket or changing the queue.
             }
         }
         Err(blocked)
