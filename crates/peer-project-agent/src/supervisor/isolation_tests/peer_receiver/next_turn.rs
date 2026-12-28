@@ -86,6 +86,25 @@ pub(super) fn observe(
             let first = opening(&home, &ws, &session);
             assert_eq!(first.command["native"], json!(native.identity));
             assert_eq!(native.phase, expected);
+            assert!(native.valid());
+            if expected == Stopped {
+                assert_eq!(native.stop.as_ref().unwrap().owner, native.owner);
+                assert!(native.handles.is_empty());
+                let busy = checkpoint::worker_store(&home)
+                    .require(
+                        &ws,
+                        MatterQuery::scoped_matter_queue(
+                            first.command["bot"].as_str().unwrap().into(),
+                            session.clone(),
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    busy.slot.active_turn_id.as_ref(),
+                    Some(&native.identity.stream_id)
+                );
+                assert_eq!(busy.slot.state_revision, 3);
+            }
             let db = rusqlite::Connection::open_with_flags(
                 home.join(MATTER_DATABASE),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -248,6 +267,50 @@ pub(super) fn check_exit(output: &Observe<'_>, requests: &[Value], status: &str)
             "worker_delivery_unconfirmed"
         };
         assert_eq!(before.slot.pause_reason.as_deref(), Some(code));
+        let failure: String = db
+            .query_row(
+                "SELECT verification_json->>'failureReasonCode' FROM matter_results WHERE run_id=?",
+                [&key.run_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(failure, code);
+        use peer_contract::worker_delivery::{
+            ExecutionSlotPhaseWire, QueueDrainPolicyWire, QueueListRequest,
+            WorkerDeliveryTargetKind,
+        };
+        let listed = supervisor
+            .list_worker_queue(
+                &QueueListRequest {
+                    workspace_id: key.workspace_id.clone(),
+                    target_kind: WorkerDeliveryTargetKind::MatterRun,
+                    target_id: key.run_id.clone(),
+                },
+                Some(&key.registration_id),
+            )
+            .unwrap();
+        assert_eq!(listed.slot_phase, Some(ExecutionSlotPhaseWire::Idle));
+        assert_eq!(
+            listed.drain_policy,
+            Some(QueueDrainPolicyWire::PausedAfterFailure)
+        );
+        assert_eq!(listed.drain_pause_reason, before.slot.pause_reason);
+        assert_eq!(listed.state_revision, Some(4));
+        assert!(listed.active_turn_id.is_none() && !listed.can_steer_live);
+        assert_eq!(listed.items.len(), 1);
+        let item = &listed.items[0];
+        assert_eq!(item.queue_id, key.operation_id);
+        assert_eq!(item.full_text, req.text);
+        assert_eq!(item.version, 1);
+        assert_eq!(item.attachments.len(), req.attachments.len());
+        for (visible, source) in item.attachments.iter().zip(&req.attachments) {
+            assert_eq!(visible.id, source.id);
+            assert_eq!(visible.data_url.as_ref(), Some(&source.data_url));
+        }
+        eprintln!(
+            "scoped list {:?} reason matches result {failure}, no active turn or steering",
+            listed.state_revision
+        );
     }
     assert_eq!((epoch, registered, results), (0, 1, 0));
     assert_eq!(before.items.len(), 1);
