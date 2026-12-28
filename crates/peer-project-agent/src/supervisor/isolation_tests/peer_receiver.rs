@@ -8,6 +8,7 @@ use peer_runtime::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
     During,
+    Followup,
     Before,
     Rotate,
     Archive,
@@ -189,6 +190,103 @@ impl ConversationOutput for Observe<'_> {
                 "live {kind:?} initial attempt and native stream matched, follow-up withheld, checkpoint={:?}",
                 before.2
             );
+            if self.stop == Stop::Followup {
+                use peer_contract::delivery_receipt::*;
+                let (rev, brief): (i64, i64) = db
+                    .query_row(
+                        "SELECT revision,brief_revision FROM matters WHERE matter_id=?",
+                        [matter.unwrap()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                let req = MatterFollowup {
+                    origin: FollowupOrigin {
+                        key: FollowupKey {
+                            workspace_id: ws.into(),
+                            registration_id: origin["workerRuntimeSelection"]["origin"]["bot"]
+                                .as_str()
+                                .unwrap()
+                                .into(),
+                            logical_conversation_id: origin["parentConversationId"]
+                                .as_str()
+                                .unwrap()
+                                .into(),
+                            matter_id: matter.unwrap().into(),
+                            run_id: plan["checkpointRun"].as_str().unwrap().into(),
+                            session_id: session.into(),
+                            epoch: "0".into(),
+                            operation_id: "followup-1".into(),
+                        },
+                        plan_id: self.plan.clone(),
+                        attempt_id: origin["initialAttemptId"].as_str().unwrap().into(),
+                        execution_generation: episode.key.generation.clone(),
+                        conversation_id: conversation_id.into(),
+                        matter_revision: rev.to_string(),
+                        brief_revision: brief.to_string(),
+                        checkpoint_version: plan["checkpointVersion"].to_string(),
+                        input_instance: "draft-A".into(),
+                        draft_revision: "1".into(),
+                    },
+                    text: "  next question  \n".into(),
+                    attachments: vec![],
+                };
+                let read = || {
+                    self.supervisor
+                        .read_matter_followup(&req.origin.key)
+                        .unwrap()
+                };
+                assert_eq!(read(), None);
+                drop(self.supervisor.submit_matter_followup(&req).unwrap());
+                let receipt = read().unwrap();
+                let after = snapshot();
+                assert_eq!(after.0.items.len(), 1);
+                let row = &after.0.items[0];
+                assert_eq!(row.delivery_id, req.origin.key.operation_id);
+                assert_eq!(row.version, 1);
+                assert_eq!(row.body_text, req.text);
+                assert!(row.claim_owner.is_none());
+                assert_eq!(after.1, before.1 + 1);
+                assert_eq!(after.2, before.2);
+                assert_eq!(receipt.origin, req.origin);
+                assert_eq!(
+                    receipt.decision,
+                    FollowupDecision::QueuedForNextTurn {
+                        delivery_id: row.delivery_id.clone(),
+                        version: "1".into(),
+                        seq: row.seq.to_string(),
+                        head_version: after.0.head.as_ref().unwrap().version.to_string(),
+                        state_revision: after.0.slot.state_revision.to_string(),
+                        queued: 1
+                    }
+                );
+                eprintln!(
+                    "original answer {:?}, one exact queue row, checkpoint {:?}",
+                    receipt.decision, after.2
+                );
+                assert_eq!(
+                    self.supervisor.submit_matter_followup(&req).unwrap(),
+                    receipt
+                );
+                let mut changed = req.clone();
+                changed.text.push(' ');
+                assert!(matches!(
+                    self.supervisor.submit_matter_followup(&changed),
+                    Err(peer_store::matter::MatterStoreError::OperationConflict)
+                ));
+                assert_eq!(snapshot(), after);
+                let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home);
+                let instance = origin["runtimeAdmission"]["identity"]["runtimeInstanceId"]
+                    .as_str()
+                    .unwrap();
+                catalog
+                    .begin_login(instance, catalog.list().unwrap().revision)
+                    .unwrap();
+                changed.origin.key.operation_id = "after-rotation".into();
+                changed.origin.matter_revision = (rev + 1).to_string();
+                assert!(self.supervisor.submit_matter_followup(&changed).is_err());
+                assert_eq!(read().unwrap(), receipt);
+                assert_eq!(snapshot(), after);
+            }
             let frozen = &origin["runtimeAdmission"]["identity"];
             assert_eq!(frozen["attemptId"], origin["initialAttemptId"]);
             assert_ne!(frozen["turnId"], execution.identity.stream_id);
@@ -467,4 +565,9 @@ async fn same_live_receiver_cannot_obtain_second_issue() {
 #[tokio::test]
 async fn lost_local_reply_cannot_repeat_original_body() {
     run_cut(Cut::LostReply).await;
+}
+
+#[tokio::test]
+async fn active_matter_followup_is_admitted_once() {
+    run_original(true, Stop::Followup).await;
 }

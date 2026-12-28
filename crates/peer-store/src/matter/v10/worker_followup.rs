@@ -1,6 +1,7 @@
 //! An observation of the original queue and running plan, never a send permit.
 //! Re-evaluate it inside the writer transaction. A queued follow-up does not
 //! consume a checkpoint version or change the execution lease.
+mod admission;
 mod opening;
 use super::{DispatchPreparation, hash};
 use crate::matter::{

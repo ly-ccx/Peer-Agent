@@ -1345,6 +1345,25 @@ pub(super) fn insert_fresh_delivery_in_tx(
     }
 }
 
+// Scoped follow-ups have no legacy claim, mutation or acknowledgment right.
+pub(crate) const FOLLOWUP_OWNER: &str = "owner:desktop:followup";
+
+fn guard_legacy_claim(
+    db: &Connection,
+    scope: &str,
+    kind: DeliveryTargetKind,
+    target: &str,
+) -> Result<()> {
+    if kind == DeliveryTargetKind::MatterRun
+        && db.prepare("SELECT 1 FROM worker_deliveries
+            WHERE scope=? AND target_kind='matter_run' AND target_id=? AND sender_ref=? AND delivery_status='queued'")?
+            .exists(params![scope, target, FOLLOWUP_OWNER])?
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 /// Atomic `running <-> settled` boundary check (ADR 175 §5).
 /// If any `queued` deliveries exist for the target, NEVER transitions to `settled`;
 /// instead claims the next FIFO batch (`priority_rank DESC, seq ASC`) while keeping
@@ -1353,6 +1372,7 @@ pub fn try_settle_or_continue(
     db: &Connection,
     cmd: &SettleOrContinueCmd,
 ) -> Result<SettleOrContinueOutcome> {
+    guard_legacy_claim(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
     let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
         .ok_or(Error::Unknown)?;
     if cmd.target_kind == DeliveryTargetKind::MainChat {
@@ -1622,8 +1642,8 @@ pub fn mark_deliveries_delivered(
             "UPDATE worker_deliveries
              SET delivery_status='delivered', delivery_mode=?2, acked_turn_id=COALESCE(?3, acked_turn_id),
                  claim_owner=NULL, claim_lease_until=NULL, version=version+1, updated_at=?4
-             WHERE delivery_id=?1 AND delivery_status IN ('claimed','queued','steered_live')",
-            params![id, mode.as_str(), acked_turn_id, now_ms],
+             WHERE delivery_id=?1 AND delivery_status IN ('claimed','queued','steered_live') AND NOT (target_kind='matter_run' AND sender_ref=?5)",
+            params![id, mode.as_str(), acked_turn_id, now_ms, FOLLOWUP_OWNER],
         )?;
     }
     Ok(count)
@@ -1698,6 +1718,7 @@ pub fn list_all_queued_for_scope(db: &Connection, scope: &str) -> Result<Vec<Wor
 
 /// CAS-protected queue controls (`SendNow`, `SendAll`, `Cancel`, `Edit`, `WithdrawToEdit`).
 pub fn apply_queue_action(db: &Connection, cmd: &QueueActionCmd) -> Result<QueueActionOutcome> {
+    guard_legacy_claim(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
     let head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?;
     if matches!(
         &cmd.action,

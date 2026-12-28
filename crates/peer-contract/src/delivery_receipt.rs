@@ -111,3 +111,6 @@ impl crate::RpcEndpoint for ScopedInput {
     type Request = ScopedInputRequest;
     type Response = crate::conversation::SubmitInputResponse;
 }
+
+mod followup;
+pub use followup::*;

@@ -73,7 +73,7 @@ impl MatterQuery<Option<OpeningRecord>> {
 }
 
 impl MatterRead<'_> {
-    fn opening(&self, matter: &str, op: &str) -> Stored<Option<OpeningRecord>> {
+    pub(super) fn opening(&self, matter: &str, op: &str) -> Stored<Option<OpeningRecord>> {
         // Do not reinterpret the answer using the latest run/queue. Check current
         // read rights and the original, immutable preparation instead.
         let run: String = self.db.query_row(

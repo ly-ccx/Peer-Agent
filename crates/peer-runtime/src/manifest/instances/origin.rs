@@ -74,7 +74,11 @@ impl WorkerStart {
         Some((receiver.observe(store)?, frozen))
     }
 
-    pub(crate) fn try_hold_peer(&self) -> Option<impl Sized + '_> {
+    pub fn peer_endpoint(&self) -> Option<&peer_store::PeerEndpoint> {
+        Some(&self.peer.get()?.0.endpoint)
+    }
+
+    pub fn try_hold_peer(&self) -> Option<impl Sized + '_> {
         self.peer.get()?.0.try_hold()
     }
 

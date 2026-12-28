@@ -1,0 +1,187 @@
+//! Local acceptance only. Neither the legacy send nor an input receipt
+//! negotiates this operation. A queue receipt conveys no dispatch authority.
+use serde::{Deserialize, Serialize};
+
+pub const MATTER_FOLLOWUP: &str = "deliveryReceipt.matterFollowup";
+pub const MATTER_FOLLOWUP_READ: &str = "deliveryReceipt.matterFollowupRead";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowupKey {
+    pub workspace_id: String,
+    pub registration_id: String,
+    pub logical_conversation_id: String,
+    pub matter_id: String,
+    pub run_id: String,
+    pub session_id: String,
+    pub epoch: String,
+    pub operation_id: String,
+}
+
+fn token(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && s.len() <= 512 && !s.chars().any(char::is_control)
+}
+fn positive(s: &str) -> bool {
+    s.parse::<i64>().is_ok_and(|v| v > 0 && v.to_string() == s)
+}
+impl FollowupKey {
+    pub fn valid(&self) -> bool {
+        self.epoch == "0"
+            && [
+                &self.workspace_id,
+                &self.registration_id,
+                &self.logical_conversation_id,
+                &self.matter_id,
+                &self.run_id,
+                &self.session_id,
+                &self.operation_id,
+            ]
+            .iter()
+            .all(|s| token(s))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowupOrigin {
+    pub key: FollowupKey,
+    pub plan_id: String,
+    pub attempt_id: String,
+    pub execution_generation: String,
+    pub conversation_id: String,
+    pub matter_revision: String,
+    pub brief_revision: String,
+    pub checkpoint_version: String,
+    pub input_instance: String,
+    pub draft_revision: String,
+}
+
+impl FollowupOrigin {
+    pub fn valid(&self) -> bool {
+        self.key.valid()
+            && [
+                &self.plan_id,
+                &self.attempt_id,
+                &self.execution_generation,
+                &self.conversation_id,
+                &self.input_instance,
+            ]
+            .iter()
+            .all(|s| token(s))
+            && [
+                &self.matter_revision,
+                &self.brief_revision,
+                &self.checkpoint_version,
+                &self.draft_revision,
+            ]
+            .iter()
+            .all(|s| positive(s))
+    }
+}
+
+// Inline user-owned images only. No filesystem path or unauthenticated blob key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowupImage {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub source_kind: String,
+    pub mime_type: String,
+    pub size_bytes: u32,
+    pub sha256: String,
+    pub data_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MatterFollowup {
+    pub origin: FollowupOrigin,
+    pub text: String,
+    pub attachments: Vec<FollowupImage>,
+}
+impl MatterFollowup {
+    pub fn valid(&self) -> bool {
+        self.origin.valid()
+            && self.text.len() <= 1024 * 1024
+            && !self.text.contains('\0')
+            && (!self.text.trim().is_empty() || !self.attachments.is_empty())
+            && self.attachments.len() <= 100
+            && self.attachments.iter().enumerate().all(|(i, a)| {
+                token(&a.id)
+                    && token(&a.name)
+                    && !a.name.contains(['/', '\\'])
+                    && a.kind == "image"
+                    && a.source_kind == "user_upload"
+                    && a.size_bytes > 0
+                    && a.sha256.len() == 64
+                    && a.sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    && matches!(a.mime_type.as_str(), "image/png" | "image/webp")
+                    && a.data_url
+                        .starts_with(&format!("data:{};base64,", a.mime_type))
+                    && !self.attachments[..i].iter().any(|b| b.id == a.id)
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "stage",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum FollowupDecision {
+    QueuedForNextTurn {
+        delivery_id: String,
+        version: String,
+        seq: String,
+        head_version: String,
+        state_revision: String,
+        queued: u32,
+    },
+    Refused {
+        reason: String,
+        head_version: String,
+        state_revision: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FollowupReceipt {
+    pub origin: FollowupOrigin,
+    pub decision: FollowupDecision,
+}
+impl FollowupReceipt {
+    pub fn matches(&self, key: &FollowupKey) -> bool {
+        self.origin.valid()
+            && &self.origin.key == key
+            && match &self.decision {
+                FollowupDecision::QueuedForNextTurn {
+                    delivery_id,
+                    version,
+                    seq,
+                    head_version,
+                    state_revision,
+                    queued,
+                } => {
+                    *delivery_id == key.operation_id
+                        && version == "1"
+                        && positive(seq)
+                        && positive(head_version)
+                        && positive(state_revision)
+                        && *queued > 0
+                }
+                FollowupDecision::Refused {
+                    reason,
+                    head_version,
+                    state_revision,
+                } => {
+                    reason == "effect_unknown" && positive(head_version) && positive(state_revision)
+                }
+            }
+    }
+}

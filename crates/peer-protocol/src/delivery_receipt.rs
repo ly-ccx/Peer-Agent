@@ -1,4 +1,8 @@
 //! Use the same bounded, duplicate-free JSON-RPC envelope on both ends.
+pub use peer_contract::delivery_receipt::{
+    FollowupDecision, FollowupImage, FollowupKey, FollowupOrigin, FollowupReceipt, MATTER_FOLLOWUP,
+    MATTER_FOLLOWUP_READ, MatterFollowup,
+};
 use peer_contract::delivery_receipt::{AdmissionReceipt, ReceiptQuery};
 use serde_json::Value;
 

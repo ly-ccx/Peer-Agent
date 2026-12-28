@@ -95,7 +95,7 @@ pub use conversation_crud::{
     IndexedConversationHistory,
 };
 pub use conversation_execution::{
-    ConversationClaimFailure, ConversationExecutionToken, ConversationHookRecord,
+    ConversationClaimFailure, ConversationExecutionToken, PeerEndpoint, ConversationHookRecord,
     ConversationMetadataPublication, ConversationRecovery, ConversationUsageReceipt,
     EmptyConversationClaim, NewConversationExecution, conversation_hook_observation,
     conversation_hook_process, is_project_direct_conversation,

@@ -532,7 +532,7 @@ impl BotProfileStore {
     pub(crate) fn try_hold_worker_registration(
         &self,
         workspace: &str,
-    ) -> Option<(String, impl Drop + use<>)> {
+    ) -> Option<(String, String, impl Drop + use<>)> {
         if !is_valid_workspace_id(workspace) {
             return None;
         }
@@ -547,7 +547,8 @@ impl BotProfileStore {
             return None;
         }
         lock.check_owned().ok()?;
-        Some((profile.registration_id?, lock))
+        let policy = profile.plan_approval_str().to_owned();
+        Some((profile.registration_id?, policy, lock))
     }
 
     fn read_profile_with_revision(

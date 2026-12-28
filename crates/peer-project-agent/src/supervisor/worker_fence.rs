@@ -52,6 +52,19 @@ impl Episode {
     /// Call under the transition lock (stop admission). Exclude episode exit
     /// and catalog changes, without waiting for a worker or a catalog writer.
     pub(super) fn try_hold_start(&self, home: &Path, workspace: &str) -> Option<impl Sized + '_> {
+        self.try_hold_policy(home, workspace, false)
+    }
+
+    pub(super) fn launch(&self) -> Option<Arc<WorkerStart>> {
+        self.start.get()?.upgrade()
+    }
+
+    pub(super) fn try_hold_policy(
+        &self,
+        home: &Path,
+        workspace: &str,
+        require_exempt: bool,
+    ) -> Option<impl Sized + '_> {
         let done = self.done.0.try_lock().ok()?;
         if *done
             || self.closed.load(std::sync::atomic::Ordering::Acquire)
@@ -60,8 +73,11 @@ impl Episode {
             return None;
         }
         let start = self.start.get()?.upgrade()?;
-        let (bot, profile) =
+        let (bot, policy, profile) =
             crate::BotProfileStore::new(home).try_hold_worker_registration(workspace)?;
+        if require_exempt && super::session_status::plan_approval_required(&policy, true) {
+            return None;
+        }
         let catalog = RuntimeInstanceStore::new(home)
             .try_hold_worker_start(&start, &self.key, workspace, &bot)
             .ok()?;

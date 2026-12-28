@@ -97,8 +97,7 @@ pub(crate) struct PeerReceiver {
     key: String,
     attempt: u64,
     external: CancellationToken,
-    execution: peer_protocol::ConversationExecutionIdentity,
-    owner: peer_protocol::NativeProcessRecorder,
+    pub(crate) endpoint: peer_store::PeerEndpoint,
 }
 
 impl PeerReceiver {
@@ -106,18 +105,9 @@ impl PeerReceiver {
         &self,
         store: &peer_store::ConversationStore,
     ) -> Option<&peer_protocol::ConversationExecutionIdentity> {
-        let run = store
-            .read_conversation_execution(&self.execution.conversation_id)
-            .ok()??;
-        if run.identity != self.execution
-            || run.owner != self.owner
-            || run.engine != "peer-native"
-            || run.phase != peer_protocol::ConversationExecutionPhase::Active
-        {
-            return None;
-        }
+        let identity = self.endpoint.observe(store)?;
         let _hold = self.try_hold()?;
-        Some(&self.execution)
+        Some(identity)
     }
 
     pub(crate) fn try_hold(&self) -> Option<impl Sized + '_> {
@@ -148,8 +138,7 @@ impl Attempt {
             key: self.key.clone(),
             attempt: self.id,
             external: external.clone(),
-            execution: run.identity().clone(),
-            owner: run.owner().clone(),
+            endpoint: run.peer_endpoint()?,
         })
     }
 

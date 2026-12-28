@@ -80,20 +80,29 @@ impl EmptyConversationClaim {
         Ok(())
     }
 }
-/// An owned run can be reopened after a Store-only uncertain publication. No
-/// public fields, Clone or Deserialize permit another run to mint this token.
-pub struct ConversationExecutionToken {
+/// Read-only identity of the original live execution. Unlike the token it
+/// cannot append conversation records, control the run or authorize dispatch.
+pub struct PeerEndpoint {
     directory: PathBuf,
-    identity: ConversationExecutionIdentity,
-    owner: NativeProcessRecorder,
+    pub(crate) identity: ConversationExecutionIdentity,
+    pub(crate) owner: NativeProcessRecorder,
     revision: u64,
-    // Present only inside the non-dispatchable recovery guard. This binds all
-    // control facts, including edits by writers that fail to bump revision.
-    recovery_control: Option<ConversationExecution>,
-    recovery_directory: Option<(u64, u64)>,
 }
-impl ConversationExecutionToken {
-    // Only the original delegated runner can supply this token. Exclude a
+impl PeerEndpoint {
+    pub fn observe(&self, store: &ConversationStore) -> Option<&ConversationExecutionIdentity> {
+        let run = store
+            .read_conversation_execution(&self.identity.conversation_id)
+            .ok()??;
+        (run.identity == self.identity
+            && run.owner == self.owner
+            && run.phase == Phase::Active
+            && run.engine == "peer-native"
+            && run.stop.is_none()
+            && run.revision == self.revision)
+            .then_some(&self.identity)
+    }
+
+    // Only a live token can bind this endpoint. Exclude a
     // concurrent stop or replacement using the same locks as locks(), in the
     // same order, but never wait with the Matter writer on loan.
     pub(crate) fn try_hold_opening(
@@ -101,10 +110,7 @@ impl ConversationExecutionToken {
         home: &std::path::Path,
     ) -> Option<[crate::DirectoryLock; 2]> {
         let store = ConversationStore::new(home);
-        if self.recovery_control.is_some()
-            || self.recovery_directory.is_some()
-            || store.directory.canonicalize().ok()? != self.directory
-        {
+        if store.directory.canonicalize().ok()? != self.directory {
             return None;
         }
         let id = &self.identity.conversation_id;
@@ -129,6 +135,38 @@ impl ConversationExecutionToken {
             return None;
         }
         Some(locks)
+    }
+}
+
+/// An owned run can be reopened after a Store-only uncertain publication. No
+/// public fields, Clone or Deserialize permit another run to mint this token.
+pub struct ConversationExecutionToken {
+    directory: PathBuf,
+    identity: ConversationExecutionIdentity,
+    owner: NativeProcessRecorder,
+    revision: u64,
+    // Present only inside the non-dispatchable recovery guard. This binds all
+    // control facts, including edits by writers that fail to bump revision.
+    recovery_control: Option<ConversationExecution>,
+    recovery_directory: Option<(u64, u64)>,
+}
+impl ConversationExecutionToken {
+    pub fn peer_endpoint(&self) -> Option<PeerEndpoint> {
+        (self.recovery_control.is_none() && self.recovery_directory.is_none()).then(|| {
+            PeerEndpoint {
+                directory: self.directory.clone(),
+                identity: self.identity.clone(),
+                owner: self.owner.clone(),
+                revision: self.revision,
+            }
+        })
+    }
+
+    pub(crate) fn try_hold_opening(
+        &self,
+        home: &std::path::Path,
+    ) -> Option<[crate::DirectoryLock; 2]> {
+        self.peer_endpoint()?.try_hold_opening(home)
     }
 
     fn check_recovery_directory(&self) -> Result<(), StoreError> {
