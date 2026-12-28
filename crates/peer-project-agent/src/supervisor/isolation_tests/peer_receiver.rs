@@ -11,6 +11,7 @@ enum Stop {
     Followup,
     Images,
     Revoke,
+    UnknownHead,
     Before,
     Rotate,
     Archive,
@@ -206,7 +207,10 @@ impl ConversationOutput for Observe<'_> {
                 "live {kind:?} initial attempt and native stream matched, follow-up withheld, checkpoint={:?}",
                 before.2
             );
-            if matches!(self.stop, Stop::Followup | Stop::Images | Stop::Revoke) {
+            if matches!(
+                self.stop,
+                Stop::Followup | Stop::Images | Stop::Revoke | Stop::UnknownHead
+            ) {
                 use peer_contract::delivery_receipt::*;
                 let (rev, brief): (i64, i64) = db
                     .query_row(
@@ -340,6 +344,59 @@ impl ConversationOutput for Observe<'_> {
                     Err(peer_store::matter::MatterStoreError::OperationConflict)
                 ));
                 assert_eq!(snapshot(), after);
+                if self.stop == Stop::UnknownHead {
+                    use peer_store::matter::{
+                        v10::actor_for,
+                        v11::{DeliveryHeadState, SyncHeadCmd},
+                    };
+                    let head = after.0.head.unwrap();
+                    actor_for(home)
+                        .unwrap()
+                        .sync_delivery_head(SyncHeadCmd {
+                            scope: head.scope,
+                            target_kind: head.target_kind,
+                            target_id: head.target_id,
+                            matter_id: head.matter_id,
+                            run_id: head.run_id,
+                            session_id: head.session_id,
+                            state: DeliveryHeadState::EffectUnknown,
+                            engine_kind: head.engine_kind,
+                            supports_mid_turn_steer: head.supports_mid_turn_steer,
+                            active_turn_id: head.active_turn_id,
+                            pending_approval: head.pending_approval,
+                            superseded_by_run_id: head.superseded_by_run_id,
+                            now_ms: chrono::Utc::now().timestamp_millis(),
+                        })
+                        .unwrap();
+                    let before_refusal = snapshot();
+                    let mut refused = req.clone();
+                    refused.origin.key.operation_id = "unknown-head".into();
+                    refused.origin.matter_revision = current_revision(&db, matter.unwrap());
+                    let rejection = self.supervisor.submit_matter_followup(&refused).unwrap();
+                    assert!(
+                        matches!(&rejection.decision,FollowupDecision::Refused{reason,..} if reason=="effect_unknown")
+                    );
+                    assert_eq!(
+                        self.supervisor
+                            .read_matter_followup(&refused.origin.key)
+                            .unwrap()
+                            .as_ref(),
+                        Some(&rejection)
+                    );
+                    assert_eq!(
+                        self.supervisor.submit_matter_followup(&refused).unwrap(),
+                        rejection
+                    );
+                    assert_eq!(read().unwrap(), receipt);
+                    let rejected = snapshot();
+                    assert_eq!(rejected.0, before_refusal.0);
+                    assert_eq!(rejected.1, before_refusal.1 + 1);
+                    assert_eq!(rejected.2, before_refusal.2);
+                    eprintln!(
+                        "one refusal {:?}, unchanged head, slot and queue, first answer still matches",
+                        rejection.decision
+                    );
+                }
                 if self.stop == Stop::Images {
                     images(self.supervisor, &db, &req);
                     assert_eq!(read().unwrap(), receipt);
@@ -815,4 +872,9 @@ fn images(
             assert_eq!(list(), view)
         }
     }
+}
+
+#[tokio::test]
+async fn followup_unknown_head_records_refusal_without_advancing_queue() {
+    run_original(true, Stop::UnknownHead).await;
 }

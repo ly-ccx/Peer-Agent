@@ -52,9 +52,10 @@ impl MatterRead<'_> {
                 .db
                 .prepare(
                     "SELECT 1 FROM matter_idempotency WHERE scope=? AND operation_id=?
-                UNION ALL SELECT 1 FROM worker_deliveries WHERE delivery_id=?",
+                UNION ALL SELECT 1 FROM worker_deliveries WHERE delivery_id=?
+                UNION ALL SELECT 1 FROM input_admissions WHERE input_id=? AND logical_conversation_id=?",
                 )?
-                .exists(params![self.scope, k.operation_id, k.operation_id])?
+                .exists(params![self.scope, k.operation_id, k.operation_id,k.operation_id,k.logical_conversation_id])?
             {
                 return Err(E::OperationConflict);
             }
@@ -72,9 +73,22 @@ impl MatterRead<'_> {
         if receipt.origin.key != *k {
             return Err(E::OperationConflict);
         }
+        let source = &record["source"];
+        let opening = self
+            .opening(
+                &k.matter_id,
+                source["operation"].as_str().ok_or(E::Invalid)?,
+            )?
+            .ok_or(E::Invalid)?;
         if !receipt.matches(k)
+            || opening.decision.as_deref() != Some("consumed")
+            || !opening.local
+            || source["issued"] != hash(opening.command.to_string().as_bytes())
+            || opening.command["session"] != k.session_id
+            || opening.command["run"] != k.run_id
+            || !matches!(&receipt.decision, Decision::QueuedForNextTurn { .. })
+                && source["headState"] != "effect_unknown"
             || record["request"] != fp
-            || record["source"].as_str().is_none_or(str::is_empty)
             || record["evidence"]
                 != hash(serde_json::to_string(&(&fp, &receipt, &record["source"]))?.as_bytes())
         {
@@ -90,7 +104,7 @@ impl MatterWrite<'_> {
         original: &WorkerFollowup,
         req: &MatterFollowup,
         endpoint: &PeerEndpoint,
-    ) -> Stored<String> {
+    ) -> Stored<Value> {
         self.verify_worker_followup(original)?;
         let p = &original.plan;
         let o = &req.origin;
@@ -145,7 +159,13 @@ impl MatterWrite<'_> {
         {
             return Err(E::SessionOwned);
         }
-        Ok(op.into())
+        // Refer to the immutable opening proof, never a reusable permit.
+        Ok(json!({
+            "operation":op, "issued":hash(cmd.to_string().as_bytes()),
+            "headState":original.head.as_ref().map(|h|h.state.as_str()),
+            "slotPhase":original.slot.slot_phase.as_str(),
+            "policy":original.slot.drain_policy.as_str()
+        }))
     }
 
     fn enqueue_followup(
@@ -166,7 +186,13 @@ impl MatterWrite<'_> {
                 .exists(params![scope,k.run_id,original.slot.state_revision])? {
                 return Err(E::SessionOwned)
             }
-            if h.state == DeliveryHeadState::EffectUnknown && original.slot.state_revision > 0 {
+            if h.active_turn_id.as_ref() != Some(stream)
+                || h.engine_kind != Peer
+                || original.slot.active_turn_id.as_ref() != Some(stream)
+            {
+                return Err(E::SessionOwned);
+            }
+            if h.state == DeliveryHeadState::EffectUnknown {
                 return Ok(Decision::Refused {
                     reason: "effect_unknown".into(),
                     head_version: h.version.to_string(),
@@ -174,10 +200,7 @@ impl MatterWrite<'_> {
                 });
             }
             if h.state != DeliveryHeadState::Running
-                || h.active_turn_id.as_ref() != Some(stream)
-                || h.engine_kind != Peer
                 || h.pending_approval
-                || original.slot.active_turn_id.as_ref() != Some(stream)
                 || original.slot.slot_phase != v11::ExecutionSlotPhase::StreamingOrTools
                 || original.slot.drain_policy != v11::QueueDrainPolicy::Auto
             {
@@ -333,10 +356,13 @@ impl MatterStore {
             }
             let evidence = hash(serde_json::to_string(&(&fp, &answer, &source))?.as_bytes());
             let record = json!({"answer":answer,"source":source,"request":fp,"evidence":evidence});
-            if tx.db.execute("INSERT INTO control_operations (scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
-                VALUES(?,?,?,?,?,'committed',?,?,?) ON CONFLICT DO NOTHING",
-                params![k.workspace_id,OWNER,k.operation_id,MATTER_FOLLOWUP,fp,k.run_id,record.to_string(),now])?!=1{
-                return Err(E::OperationConflict)
+            let inserted = tx.db.execute(
+                "INSERT INTO control_operations (scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
+                 VALUES(?,?,?,?,?,'committed',?,?,?) ON CONFLICT DO NOTHING",
+                params![k.workspace_id,OWNER,k.operation_id,MATTER_FOLLOWUP,fp,k.run_id,record.to_string(),now],
+            )?;
+            if inserted != 1 {
+                return Err(E::OperationConflict);
             }
             Ok(answer)
         };
