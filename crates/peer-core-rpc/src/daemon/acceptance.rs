@@ -49,7 +49,7 @@ pub(crate) fn verify(home: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
@@ -57,6 +57,81 @@ mod tests {
         let parent = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
         parent
+    }
+
+    /// In-process handler tests only. This never initializes a client.
+    pub(crate) struct Serving {
+        _parent: tempfile::TempDir,
+        root: PathBuf,
+        stop: CancellationToken,
+        serving: tokio::task::JoinHandle<io::Result<()>>,
+    }
+
+    impl Serving {
+        pub(crate) async fn start(version: &str) -> (Self, Arc<CoreEngine>) {
+            let parent = private_parent();
+            let root = parent.path().join("h");
+            assert!(!root.exists());
+            assert!(
+                root.join("run/core.sock")
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .len()
+                    <= MAX_UNIX_SOCKET_BYTES
+            );
+            let stop = CancellationToken::new();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let serving = tokio::spawn(serve_daemon(
+                CoreServerConfig::new(version, root.clone()),
+                DaemonOptions {
+                    handler_ready: Some(tx),
+                    ..Default::default()
+                },
+                stop.clone(),
+                None,
+            ));
+            let live = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .expect("daemon startup")
+                .upgrade()
+                .unwrap();
+            assert_eq!(live.config.data_home, root);
+            let d = read_daemon_descriptor(&root).unwrap().unwrap();
+            assert_eq!(d.pid, std::process::id());
+            assert_eq!(live.daemon_meta.as_ref().unwrap().endpoint, d.endpoint);
+            verify(&root).unwrap();
+            live.recovery
+                .admit(
+                    peer_contract::registry::PROJECT_BOT_CREATE,
+                    &serde_json::Value::Null,
+                )
+                .await
+                .unwrap();
+            eprintln!(
+                "fresh private root held by serving PID {} with project recovery ready",
+                d.pid
+            );
+            (
+                Self {
+                    _parent: parent,
+                    root,
+                    stop,
+                    serving,
+                },
+                live,
+            )
+        }
+        pub(crate) fn path(&self) -> &Path {
+            &self.root
+        }
+        pub(crate) async fn finish(self) {
+            verify(&self.root).unwrap();
+            self.stop.cancel();
+            self.serving.await.unwrap().unwrap();
+            assert!(read_daemon_descriptor(&self.root).unwrap().is_none());
+            eprintln!("daemon drained and descriptor removed");
+        }
     }
 
     #[test]

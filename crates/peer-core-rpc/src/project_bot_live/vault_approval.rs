@@ -335,20 +335,33 @@ async fn decide_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CoreEngine, CoreServerConfig};
     use peer_protocol::vault::VaultScopeConstraint;
-    use peer_runtime::CancellationToken;
     use peer_store::{HostApproval, ProjectTurnApproval};
-    use std::sync::Arc;
+
+    #[cfg(not(feature = "local-acceptance"))]
+    async fn approval_host() -> (tempfile::TempDir, std::sync::Arc<crate::CoreEngine>) {
+        let home = tempfile::tempdir().unwrap();
+        let config = crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned());
+        let engine =
+            crate::CoreEngine::new(config, peer_runtime::CancellationToken::new(), None).unwrap();
+        (home, engine)
+    }
+
+    #[cfg(feature = "local-acceptance")]
+    async fn approval_host() -> (
+        crate::daemon::acceptance::tests::Serving,
+        std::sync::Arc<crate::CoreEngine>,
+    ) {
+        crate::daemon::acceptance::tests::Serving::start("0.1.0-test").await
+    }
 
     #[tokio::test]
     async fn semantic_pending_retries_never_decide_or_reconstruct_a_grant() {
-        let home = tempfile::tempdir().unwrap();
+        let (home, engine) = approval_host().await;
         let workspace = tempfile::tempdir().unwrap();
-        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
-        let cancel = CancellationToken::new();
-        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
-        let ctx = engine.context_for_client(1);
+        // Internal domain handler, never a registered or negotiated desktop client.
+        let ctx = engine.context_for_client(0);
+        assert!(!ctx.input_negotiated() && !ctx.receipt_negotiated());
         let created = handle_create(
             &ctx,
             json!({"path":workspace.path(),"displayName":"Replay"}),
@@ -479,7 +492,10 @@ mod tests {
                 Some(decided)
             );
         }
-        cancel.cancel();
+        #[cfg(not(feature = "local-acceptance"))]
+        engine.shutdown.cancel();
+        #[cfg(feature = "local-acceptance")]
+        home.finish().await;
     }
 
     fn readonly_vault_counts(home: &Path) -> (i64, i64, i64, i64) {
@@ -508,12 +524,11 @@ mod tests {
     async fn stage2_vault_approval_read_errors_scope_and_receipts() {
         use peer_store::vault_rules::{ApprovalReplay, RuleError};
 
-        let home = tempfile::tempdir().unwrap();
+        let (home, engine) = approval_host().await;
         let workspace = tempfile::tempdir().unwrap();
-        let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
-        let cancel = CancellationToken::new();
-        let engine = Arc::new(CoreEngine::new(config, cancel.clone(), None).unwrap());
-        let ctx = engine.context_for_client(1);
+        // Internal domain handler, never a registered or negotiated desktop client.
+        let ctx = engine.context_for_client(0);
+        assert!(!ctx.input_negotiated() && !ctx.receipt_negotiated());
         let created = handle_create(
             &ctx,
             json!({"path":workspace.path(),"displayName":"ScopeAudit"}),
@@ -788,6 +803,9 @@ mod tests {
         assert_eq!(snapshot(), committed);
         assert_eq!(readonly_vault_counts(home.path()), counts_after_commit);
         drop(vault);
+        #[cfg(not(feature = "local-acceptance"))]
         engine.shutdown_and_drain().await;
+        #[cfg(feature = "local-acceptance")]
+        home.finish().await;
     }
 }

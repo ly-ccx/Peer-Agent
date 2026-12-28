@@ -50,6 +50,10 @@ pub struct DaemonDescriptor {
 #[derive(Debug, Clone, Default)]
 pub struct DaemonOptions {
     pub socket_override: Option<PathBuf>,
+    // Observe only the engine actually built by serve_daemon. No client slot,
+    // initialization result or lifetime extension is supplied by the observer.
+    #[cfg(all(test, feature = "local-acceptance"))]
+    handler_ready: Option<tokio::sync::mpsc::UnboundedSender<std::sync::Weak<CoreEngine>>>,
 }
 
 pub type DaemonReadyCallback = Box<dyn FnOnce(&DaemonDescriptor) + Send>;
@@ -543,6 +547,10 @@ pub async fn serve_daemon(
         callback(&descriptor);
     }
 
+    #[cfg(all(test, feature = "local-acceptance"))]
+    if let Some(ready) = options.handler_ready {
+        let _ = ready.send(Arc::downgrade(&engine));
+    }
     let mut connections = JoinSet::new();
 
     #[cfg(unix)]
