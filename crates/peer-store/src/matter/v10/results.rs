@@ -23,8 +23,18 @@ impl MatterKernelV10 {
         &mut self,
         op: Operation,
         r: Run,
+        evidence: Evidence,
+        review: Option<(&str, &Value)>,
+    ) -> Result<String> {
+        self.settle_turn(op, r, evidence, review, None)
+    }
+    pub(super) fn settle_turn(
+        &mut self,
+        op: Operation,
+        r: Run,
         mut evidence: Evidence,
         review: Option<(&str, &Value)>,
+        advance: Option<&mut worker_followup::Advance>,
     ) -> Result<String> {
         evidence.evidence_refs.sort();
         evidence.evidence_refs.dedup();
@@ -67,6 +77,9 @@ impl MatterKernelV10 {
                     ],
                 )?;
                 return Err(Error::EvidenceConflict);
+            }
+            if let Some(turn)=advance && let Some(claim)=turn.apply(db,op,r,&digest,evidence.report_digest,review.ok_or(Error::Invalid)?.1)? {
+                return Ok(claim)
             }
             // Freeze the exact indexed references covered by the result digest
             // before closing this run. A failed lease or slot CAS rolls both back.

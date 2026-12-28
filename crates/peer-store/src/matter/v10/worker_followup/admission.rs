@@ -10,7 +10,7 @@ use v11::{DeliveryEngineKind::Peer, DeliveryHeadState, DeliveryTargetKind::Matte
 
 const OWNER: &str = "owner:desktop";
 
-fn fingerprint(req: &MatterFollowup) -> Stored<String> {
+pub(super) fn fingerprint(req: &MatterFollowup) -> Stored<String> {
     Ok(hash(&serde_json::to_vec(&(MATTER_FOLLOWUP, OWNER, req))?))
 }
 
@@ -112,7 +112,8 @@ impl MatterWrite<'_> {
         let op = p["operation"].as_str().ok_or(E::Invalid)?;
         let issued = self.opening(&original.matter, op)?.ok_or(E::SessionOwned)?;
         let cmd = &issued.command;
-        if !issued.local
+        if !p["turn"].is_null()
+            || !issued.local
             || issued.decision.as_deref() != Some("consumed")
             || matches!(&o.sender,peer_protocol::delivery_receipt::FollowupSender::LocalOwner{writer} if cmd["writer"]!=*writer)
             || k.session_id != original.session

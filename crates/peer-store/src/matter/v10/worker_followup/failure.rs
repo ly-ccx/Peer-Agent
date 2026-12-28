@@ -183,7 +183,7 @@ impl StoppedOpening<'_> {
 impl WorkerFollowup {
     // The immutable last enqueue, not a newly observed version alone, must
     // account for both busy rows. Any later transition fences this callback.
-    fn last_admission_matches(&self, read: &MatterRead<'_>) -> Result<bool> {
+    pub(super) fn last_admission_matches(&self, read: &MatterRead<'_>) -> Result<bool> {
         use rusqlite::OptionalExtension;
         let head = self.head.as_ref().ok_or(Error::Invalid)?;
         let Some(id) = read

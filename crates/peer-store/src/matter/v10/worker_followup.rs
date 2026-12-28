@@ -2,7 +2,10 @@
 //! Re-evaluate it inside the writer transaction. A queued follow-up does not
 //! consume a checkpoint version or change the execution lease.
 mod admission;
+mod advance;
 mod failure;
+pub(super) use advance::Advance;
+pub use advance::{NextTurn, StartedTurn};
 pub(super) use failure::StoppedOpening;
 mod opening;
 use super::{DispatchPreparation, hash};
@@ -24,6 +27,12 @@ pub struct WorkerFollowup {
 }
 
 impl WorkerFollowup {
+    pub fn is_claimed_turn(&self) -> bool {
+        self.plan["turn"].is_object()
+    }
+    pub fn has_queue(&self) -> bool {
+        self.head.is_some()
+    }
     pub fn matches_claim(&self, run: &str, token: i64) -> bool {
         token > 0 && self.plan["run"] == run && self.plan["lease"] == token
     }
@@ -111,17 +120,34 @@ impl MatterRead<'_> {
                AND c.resume_json->>'parentConversationId'=m.logical_conversation_id
                AND c.resume_json->>'$.workerRuntimeSelection.origin.bot'=m.owner_bot_id
                AND c.resume_json->>'$.workerRuntimeSelection.origin.instance'=c.resume_json->>'$.workerRuntimeSelection.binding.instanceId'
-               AND (c.resume_json->>'activeAttemptId' IS NULL OR c.resume_json->>'activeAttemptId'=c.resume_json->>'initialAttemptId')
-               AND (c.progress_json->>'attemptId' IS NULL OR c.progress_json->>'attemptId'=c.resume_json->>'initialAttemptId')
+               AND (c.resume_json->>'activeAttemptId' IS NULL OR c.resume_json->>'activeAttemptId'=c.resume_json->>'initialAttemptId' OR c.resume_json->>'continueWorkerConversation'=1)
+               AND (c.progress_json->>'attemptId' IS NULL OR c.progress_json->>'attemptId'=coalesce(c.resume_json->>'activeAttemptId',c.resume_json->>'initialAttemptId'))
                AND c.progress_json->>'cancellationRequestedAt' IS NULL
                AND NOT EXISTS(SELECT 1 FROM worker_fences f WHERE f.scope=r.scope AND f.session_id=r.session_id
                    AND f.follow_up_epoch=r.epoch AND (f.fenced OR f.run_id<>r.run_id
-                   OR f.generation<>c.resume_json->>'executionGeneration' OR f.attempt_id<>c.resume_json->>'initialAttemptId'))
+                   OR f.generation<>c.resume_json->>'executionGeneration' OR f.attempt_id<>coalesce(c.resume_json->>'activeAttemptId',c.resume_json->>'initialAttemptId')))
                AND c.progress_json->>'supersededBy' IS NULL
                AND NOT EXISTS(SELECT 1 FROM matter_results t WHERE t.run_id=r.run_id)",
             params![self.scope,matter,session,epoch,chrono::Utc::now().timestamp_millis()],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
-        let plan: Value = serde_json::from_str(&raw).map_err(|_| E::Invalid)?;
+        let mut plan: Value = serde_json::from_str(&raw).map_err(|_| E::Invalid)?;
+        let active: Option<String> = self.db.query_row(
+            "SELECT resume_json->>'activeAttemptId' FROM worker_checkpoints WHERE run_id=?",
+            [session],
+            |r| r.get(0),
+        )?;
+        let next = active.as_ref().is_some_and(|id| plan["initial"] != *id);
+        if next {
+            let turn = self.turn(session, plan["execution"].as_str().ok_or(E::Invalid)?, true)?;
+            if turn["prepare"] != plan["operation"]
+                || turn["attempt"] != json!(active)
+                || receiver.is_none()
+            {
+                return Err(E::SessionOwned);
+            }
+            plan["initial"] = turn["attempt"].clone();
+            plan["turn"] = turn;
+        }
         match receiver {
             None if plan["admission"].is_null() => {}
             Some((conversation, admission))
@@ -175,10 +201,14 @@ impl MatterRead<'_> {
             h.matter_id.as_deref() != Some(matter)
                 || h.session_id.as_deref() != Some(session)
                 || h.run_id.as_deref() != plan["run"].as_str()
-                || h.current_epoch != 0
+                || h.current_epoch != plan["turn"]["epoch"].as_i64().unwrap_or(0)
                 || h.superseded_by_run_id.is_some()
         }) {
             return Err(E::SessionOwned);
+        }
+        if next {
+            plan["prepare"] = plan["operation"].clone();
+            plan["operation"] = plan["turn"]["operation"].clone();
         }
         Ok(WorkerFollowup {
             session: session.into(),

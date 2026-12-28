@@ -17,6 +17,7 @@ pub struct OpeningBody {
     goal: String,
     criteria: Vec<DelegatedCriterionFact>,
     binding: String,
+    member: Option<(String, Value)>,
 }
 
 impl OpeningBody {
@@ -38,10 +39,50 @@ impl OpeningBody {
             goal,
             criteria,
             binding,
+            member: None,
         })
     }
 
+    pub fn claimed(
+        mut self,
+        original: &WorkerFollowup,
+        store: &MatterStore,
+        workspace: &str,
+    ) -> Stored<Self> {
+        let claim = &original.plan["turn"];
+        let id = claim["delivery"].as_str().ok_or(E::Invalid)?.to_owned();
+        let row = store.require(
+            workspace,
+            MatterQuery::new(move |read| {
+                v11::get_delivery_by_id(read.db, &id)
+                    .map_err(|_| E::Unavailable)?
+                    .ok_or(E::NotFound)
+            }),
+        )?;
+        if row.claim_owner.as_deref() != claim["operation"].as_str()
+            || row.version != 2
+            || row.delivery_status != v11::DeliveryStatus::Claimed
+            || claim["content"]
+                != hash(serde_json::to_string(&(&row.body_text, &row.attachments_json))?.as_bytes())
+        {
+            return Err(E::Invalid);
+        }
+        self.prompt = row.body_text;
+        self.member = Some((
+            row.delivery_id,
+            serde_json::from_str(&row.attachments_json)?,
+        ));
+        Ok(self)
+    }
     fn digest(&self) -> Stored<String> {
+        if let Some(member) = &self.member {
+            return Ok(hash(&serde_json::to_vec(&(
+                &self.binding,
+                &self.goal,
+                &self.criteria,
+                member,
+            ))?));
+        }
         Ok(hash(&serde_json::to_vec(&(
             &self.binding,
             &self.goal,
@@ -76,6 +117,7 @@ impl MatterRead<'_> {
     pub(super) fn opening(&self, matter: &str, op: &str) -> Stored<Option<OpeningRecord>> {
         // Do not reinterpret the answer using the latest run/queue. Check current
         // read rights and the original, immutable preparation instead.
+        let prepare:Option<String>=self.db.query_row("SELECT receipt_json->>'prepare' FROM control_operations WHERE scope=? AND subject_id=? AND principal='worker-next' AND operation_id=? AND state='committed'",params![self.scope,matter,op],|r|r.get(0)).optional()?;
         let run: String = self.db.query_row(
             "SELECT p.run_id FROM dispatch_preparations p JOIN matters m USING(scope,matter_id)
              JOIN control_operations o ON o.scope=p.scope AND o.principal=p.principal AND o.operation_id=p.operation_id
@@ -84,7 +126,7 @@ impl MatterRead<'_> {
              AND i.receipt_json->>'runId'=p.session_id AND i.receipt_json->>'matterId'=p.matter_id
              AND m.owner_bot_id=(SELECT bot FROM caller) AND o.method='prepare_worker'
              AND o.state='committed' AND o.subject_id=p.matter_id AND o.receipt_json->>'runId'=p.run_id",
-            params![self.scope,matter,op],|r|r.get(0))?;
+            params![self.scope,matter,prepare.as_deref().unwrap_or(op)],|r|r.get(0))?;
         let phase = |key: &str| -> Stored<Option<Value>> {
             let row:Option<(String,String,String,String,String)>=self.db.query_row(
                 "SELECT subject_id,method,state,fingerprint,receipt_json FROM control_operations
@@ -151,6 +193,29 @@ impl MatterWrite<'_> {
         self.verify_worker_followup(original)?;
         let p = &original.plan;
         let op = p["operation"].as_str().ok_or(E::Invalid)?;
+        if p["turn"].is_object() {
+            let c = &p["turn"];
+            let row =
+                self.checked_member(original, c["delivery"].as_str().ok_or(E::Invalid)?, 2)?;
+            if row.claim_owner.as_deref() != Some(op)
+                || row.target_epoch != c["epoch"]
+                || row.delivery_status != v11::DeliveryStatus::Claimed
+                || c["content"]
+                    != hash(
+                        serde_json::to_string(&(&row.body_text, &row.attachments_json))?.as_bytes(),
+                    )
+                || original.slot.slot_phase != v11::ExecutionSlotPhase::Preparing
+                || original.slot.state_revision != c["revision"]
+                || original.slot.drain_policy != v11::QueueDrainPolicy::Auto
+                || original
+                    .head
+                    .as_ref()
+                    .is_none_or(|h| h.version != c["head"])
+            {
+                return Err(E::SessionOwned);
+            }
+            return Ok(json!({"turn":c,"head":original.head,"slot":original.slot}));
+        }
         let (anchor,fingerprint):(String,String)=self.db.query_row(
             "SELECT s.anchor_key,s.fingerprint FROM matter_dispatch_slots s JOIN matter_idempotency i
                   ON i.scope=s.scope AND i.operation_id=s.operation AND i.receipt_json=s.receipt
@@ -219,6 +284,7 @@ impl MatterStore {
             || !(p["approvalRequired"].is_null() || p["approvalRequired"] == false)
             || !p["approval"].is_null()
             || !p["gate"].is_null()
+            || body.member.as_ref().map(|m| m.0.as_str()) != p["turn"]["delivery"].as_str()
             || original.epoch != 0
         {
             return Err(E::SessionOwned);
@@ -239,7 +305,7 @@ impl MatterStore {
                 AND c.resume_json->>'pendingSteerSeq' IS NULL AND c.resume_json->>'followUpDirectHandoff' IS NULL
                 AND NOT EXISTS(SELECT 1 FROM matter_runs a WHERE a.scope=r.scope AND a.matter_id=r.matter_id
                     AND a.run_id<>r.run_id AND a.state IN ('reserved','running','waiting'))")?
-                .exists(params![scope,p["run"].as_str(),p["plan"].as_str(),p["version"].as_i64(),op,body.goal])? {
+                .exists(params![scope,p["run"].as_str(),p["plan"].as_str(),p["version"].as_i64(),p["prepare"].as_str().unwrap_or(op),body.goal])? {
                 return Err(E::SessionOwned)
             }
             let deadline:i64=tx.db.query_row("SELECT min(w.lease_until,l.heartbeat_at_ms+l.ttl_ms)
@@ -350,11 +416,12 @@ impl OpeningUse {
         pin: impl FnOnce() -> Option<G>,
         body: OpeningBody,
         contract: &mut DelegatedTaskContract,
-        slot: &mut Value,
+        message: &mut Value,
         cancelled: impl FnOnce() -> bool,
     ) -> Stored<OpeningTransfer> {
         self.0.recipient(token)?;
-        if !slot.is_null()
+        if !message["content"].is_null()
+            || !message["attachments"].is_null()
             || self.0.record["bodyDigest"] != hash(body.prompt.as_bytes())
             || self.0.record["binding"] != body.digest()?
             || body.binding != hash(&serde_json::to_vec(contract)?)
@@ -372,11 +439,16 @@ impl OpeningUse {
                 if chrono::Utc::now().timestamp_millis() < until && !cancelled() {
                     contract.goal = body.goal;
                     contract.success_criteria = body.criteria;
-                    *slot = Value::String(body.prompt);
+                    message["content"] = Value::String(body.prompt);
+                    if let Some((_, attachments)) = body.member
+                        && attachments.as_array().is_some_and(|a| !a.is_empty())
+                    {
+                        message["attachments"] = attachments;
+                    }
                 }
             },
         )?;
-        if slot.is_null() {
+        if message["content"].is_null() {
             return Err(E::SessionOwned);
         }
         Ok(OpeningTransfer(self.0))
@@ -401,7 +473,15 @@ impl OpeningTransfer {
                     &self.0.original,
                     LOCAL,
                     &evidence(&self.0.record, "local-append"),
-                )
+                )?;
+                let c=&self.0.original.plan["turn"];
+                if c.is_object(){
+                    let now=chrono::Utc::now().timestamp_millis();
+                    let stream=&token.identity().stream_id;
+                    if tx.db.execute("UPDATE worker_deliveries SET delivery_status='delivered',acked_turn_id=?,claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE delivery_id=? AND version=2 AND claim_owner=? AND delivery_status='claimed'",params![stream,now,c["delivery"].as_str(),c["operation"].as_str()])?!=1{return Err(E::OperationConflict)}
+                    v11::set_slot_phase(tx.db,scope,v11::DeliveryTargetKind::MatterRun,&self.0.original.session,v11::ExecutionSlotPhase::StreamingOrTools,Some(stream),Some(false),None,None,None,v11::DeliveryEngineKind::Peer,false,now).map_err(|_|E::Unavailable)?;
+                }
+                Ok(())
             },
             |_| {},
         )
