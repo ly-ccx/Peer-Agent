@@ -676,6 +676,14 @@ impl SessionSupervisor {
             let steer_ws = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
             let receiver = start.clone();
+            let opening_source = opening.as_ref().map(|_| {
+                (
+                    precreated_worker_cid.clone(),
+                    frozen_runtime.clone(),
+                    episode.0.clone(),
+                    self.transitions.clone(),
+                )
+            });
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
                 .with_peer_worker_start(start.clone())
                 .with_capability_overrides(worker_cap_overrides)
@@ -713,9 +721,22 @@ impl SessionSupervisor {
                     // A registration is not an authenticated receiver. Never claim a
                     // legacy boundary item for the isolated command protocol.
                     if let Some(start) = &receiver {
-                        let (active, frozen) = start.observe_peer_receiver(&mailbox)
-                            .ok_or(peer_runtime::capability::CapabilityError("worker_delivery_unconfirmed"))?;
-                        if origin["workerConversationId"] != active.conversation_id
+                        let lost = peer_runtime::capability::CapabilityError("worker_delivery_unconfirmed");
+                        let (conversation, frozen) = match &opening_source {
+                            // The native Host checks the same live token at this boundary.
+                            Some((cid, frozen, episode, transitions)) => {
+                                let _transition = transitions.try_lock().map_err(|_| lost)?;
+                                let _launch = episode.try_hold_policy(
+                                    &self_home_for_steer, &steer_ws, true,
+                                ).ok_or(lost)?;
+                                (cid.as_deref().ok_or(lost)?, frozen)
+                            }
+                            None => {
+                                let (active, frozen) = start.observe_peer_receiver(&mailbox).ok_or(lost)?;
+                                (active.conversation_id.as_str(), frozen)
+                            }
+                        };
+                        if origin["workerConversationId"] != conversation
                             || origin["runtimeAdmission"] != super::runtime_identity::admission(
                                 input_generation.as_str().unwrap_or_default(), epoch, frozen, Some(start),
                             )

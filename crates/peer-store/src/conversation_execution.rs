@@ -102,6 +102,24 @@ impl PeerEndpoint {
             .then_some(&self.identity)
     }
 
+    /// Read-only continuity at a native loop boundary. Usage publication can
+    /// advance the Host's token after opening. Do not refresh the original
+    /// endpoint or allow this observation to pin a dispatch.
+    pub fn matches_live_token(
+        &self,
+        store: &ConversationStore,
+        token: &ConversationExecutionToken,
+    ) -> bool {
+        self.directory == token.directory
+            && store.directory.canonicalize().as_ref().ok() == Some(&self.directory)
+            && self.identity == token.identity
+            && self.owner == token.owner
+            && self.revision <= token.revision
+            && token
+                .peer_endpoint()
+                .is_some_and(|current| current.observe(store).is_some())
+    }
+
     // Only a live token can bind this endpoint. Exclude a
     // concurrent stop or replacement using the same locks as locks(), in the
     // same order, but never wait with the Matter writer on loan.

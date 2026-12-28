@@ -503,6 +503,11 @@ type DelegatedActionGate = Arc<dyn Fn() -> Result<(), HostError> + Send + Sync>;
 type DelegatedInputReader =
     Arc<dyn Fn(u64) -> Result<Vec<DelegatedInput>, HostError> + Send + Sync>;
 
+struct BoundInputs {
+    read: DelegatedInputReader,
+    opening: Option<Arc<crate::manifest::WorkerStart>>,
+}
+
 pub struct DelegatedInput {
     /// Durable receipt for actor-owned boundary deliveries. These do not
     /// share the legacy mailbox sequence or advance its watermark.
@@ -609,7 +614,10 @@ impl NativeConversationRuntime {
         self.worker_launch = proof;
         self
     }
-    pub fn with_peer_worker_start(mut self, start: Option<Arc<crate::manifest::WorkerStart>>) -> Self {
+    pub fn with_peer_worker_start(
+        mut self,
+        start: Option<Arc<crate::manifest::WorkerStart>>,
+    ) -> Self {
         self.peer_start = start;
         self
     }
@@ -1718,7 +1726,10 @@ impl NativeConversationRuntime {
             delegated_memory: self.delegated_memory.clone().filter(|_| delegated),
             delegated_action_gate: self.delegated_action_gate.clone().filter(|_| delegated),
             delegated_inputs: if delegated {
-                self.delegated_inputs.clone()
+                self.delegated_inputs.clone().map(|read| BoundInputs {
+                    read,
+                    opening: self.peer_start.clone().filter(|_| opening),
+                })
             } else {
                 None
             },
@@ -2807,7 +2818,7 @@ struct Host<'a> {
     working_plan_prefix: Option<WorkingPlanSnapshot>,
     completion_guard_used: bool,
     pending_guard_input: Option<String>,
-    delegated_inputs: Option<DelegatedInputReader>,
+    delegated_inputs: Option<BoundInputs>,
     delegated_memory: Option<DelegatedMemory>,
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_input_seq: u64,
@@ -3586,15 +3597,32 @@ impl crate::turn_loop::TurnHost for Host<'_> {
     }
 
     fn ingest_pending_user_input(&mut self) -> Result<bool, HostError> {
-        let Some(read) = self.delegated_inputs.as_ref() else {
+        let Some(BoundInputs { read, opening }) = self.delegated_inputs.as_ref() else {
             return Ok(false);
         };
+        let inputs = read(self.delegated_input_seq)?;
+        if let Some(start) = opening {
+            // Probe only the current Host. A completed model call has already
+            // published usage and advanced its execution control revision.
+            self.source_current()?;
+            let lost = HostError("worker_delivery_unconfirmed");
+            if !inputs.is_empty()
+                || !start
+                    .peer_endpoint()
+                    .ok_or(lost)?
+                    .matches_live_token(&self.store, &self.run)
+            {
+                return Err(lost);
+            }
+            let _live = start.try_hold_peer().ok_or(lost)?;
+            return Ok(false);
+        }
         let mut added = false;
         for DelegatedInput {
             message,
             model_context,
             after_append,
-        } in read(self.delegated_input_seq)?
+        } in inputs
         {
             if let Some(commit) = after_append {
                 if message["role"] != "user"
