@@ -241,12 +241,7 @@ async fn standalone_question_keeps_its_own_ordered_first_answer() {
     run_original(false, Stop::SoloQuestion).await;
 }
 
-pub(super) fn question(
-    s: &SessionSupervisor,
-    plan: &Value,
-    db: &rusqlite::Connection,
-    rotate: bool,
-) {
+pub(super) fn question(s: &SessionSupervisor, plan: &Value, db: &rusqlite::Connection, stop: Stop) {
     use peer_contract::delivery_receipt::FollowupDecision;
     use peer_store::matter::v10::StandaloneQuestion;
     use sha2::{Digest, Sha256};
@@ -326,7 +321,27 @@ pub(super) fn question(
     assert_eq!(s.submit_standalone_followup(&q).unwrap(), answer);
     q.attachments.reverse();
     assert!(s.submit_standalone_followup(&q).is_err());
-    if !rotate {
+    if stop == Stop::SoloSeries {
+        q.operation = "solo-C".into();
+        q.input = "solo-editor-c".into();
+        q.draft_revision = 3;
+        q.text = THIRD.into();
+        q.attachments.clear();
+        let second = s.submit_standalone_followup(&q).unwrap();
+        assert!(
+            matches!(&second,FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,..} if delivery_id=="solo-C" && version=="1" && seq=="2")
+        );
+        assert_eq!(
+            s.read_standalone_followup(ws, sid, "solo-C").unwrap(),
+            Some(second.clone())
+        );
+        assert_eq!(read().unwrap(), answer);
+        assert_eq!(query(), original);
+        pending_c(db, ws, sid);
+        eprintln!("A running, B and C both queued, B={answer:?}, C={second:?}");
+        return;
+    }
+    if stop != Stop::SoloQuestion {
         return;
     }
     let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(&s.data_home);
@@ -540,7 +555,7 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
     .unwrap();
     let row=db.query_row("SELECT delivery_status,version,body_text,attachments_json,claim_owner,acked_turn_id FROM worker_deliveries WHERE scope=? AND target_kind='standalone_worker' AND target_id=? AND delivery_id='solo-B'",[ws,sid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?))).unwrap();
     eprintln!(
-        "session={sid} cid={cid} phase={} starts={} users={} requests={} answer={answer:?} state={} version={} claim={:?} ack={:?}",
+        "session={sid} cid={cid} phase={} started_events={} users={} requests={} answer={answer:?} state={} version={} claim={:?} ack={:?}",
         o["phase"],
         output.seen,
         users.len(),
@@ -558,7 +573,7 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
     assert_eq!(row.2, "  original question  \n");
     assert_eq!(row.3, serde_json::to_string(&ordered_images()).unwrap());
     assert!(
-        matches!(answer.unwrap(),Some(peer_contract::delivery_receipt::FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,..}) if delivery_id=="solo-B" && version=="1" && seq=="1")
+        matches!(answer.unwrap(),Some(peer_contract::delivery_receipt::FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,head_version,state_revision,queued}) if delivery_id=="solo-B" && version=="1" && seq=="1" && head_version=="2" && state_revision=="3" && queued==1)
     );
     let phases = |name: &str| {
         db.query_row("SELECT count(*) FROM control_operations WHERE scope=? AND subject_id=? AND principal=? AND state='committed'",[ws,sid,name],|r|r.get::<_,usize>(0)).unwrap()
@@ -570,18 +585,65 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
         phases("worker-opening-use"),
         phases("worker-opening-local")
     );
-    let starts = 1 + usize::from(appended || CUT.get() == Cut::StopConsumed);
+    let series = output.stop == Stop::SoloSeries;
+    let extra = usize::from(series && success);
+    if series {
+        let c = s.read_standalone_followup(ws, sid, "solo-C").unwrap();
+        assert!(
+            matches!(&c,Some(peer_contract::delivery_receipt::FollowupDecision::QueuedForNextTurn{delivery_id,version,seq,head_version,state_revision,queued}) if delivery_id=="solo-C" && version=="1" && seq=="2" && head_version=="3" && state_revision=="4" && *queued==2)
+        );
+        if !success {
+            pending_c(&db, ws, sid);
+            eprintln!("blocked at B, C still unclaimed {c:?}");
+        }
+    }
+    let queue = crate::supervisor::checkpoint::worker_store(&s.data_home)
+        .require(
+            ws,
+            peer_store::matter::MatterQuery::scoped_standalone_queue(
+                o["workerRuntimeSelection"]["origin"]["bot"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                sid.to_owned(),
+            ),
+        )
+        .unwrap();
+    let mut expected = Vec::new();
+    if !acknowledged {
+        expected.push(("solo-B", 2))
+    }
+    if series && !success {
+        expected.push(("solo-C", 1))
+    }
+    assert_eq!(
+        queue
+            .items
+            .iter()
+            .map(|r| (r.delivery_id.as_str(), r.version))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        queue.slot.slot_phase == peer_store::matter::v11::ExecutionSlotPhase::Idle,
+        success
+    );
+    eprintln!(
+        "scoped projection revision={} phase={:?} items={expected:?}",
+        queue.slot.state_revision, queue.slot.slot_phase
+    );
+    let starts = 1 + extra + usize::from(appended || CUT.get() == Cut::StopConsumed);
     assert_eq!(phases("standalone-start"), starts);
     assert_eq!(phases("worker-opening"), starts);
     assert_eq!(phases("worker-opening-use"), starts);
     assert_eq!(
         phases("worker-opening-local"),
-        1 + usize::from(acknowledged)
+        1 + extra + usize::from(acknowledged)
     );
-    assert_eq!(phases("standalone-next"), 1);
-    assert_eq!(users.len(), 1 + usize::from(appended));
-    assert_eq!(last.len(), 1 + usize::from(success));
-    assert_eq!(output.seen, 1 + usize::from(success));
+    assert_eq!(phases("standalone-next"), 1 + extra);
+    assert_eq!(users.len(), 1 + extra + usize::from(appended));
+    assert_eq!(last.len(), 1 + extra + usize::from(success));
+    assert_eq!(output.seen, 1 + extra + usize::from(success));
     assert_eq!(o["phase"] == "completed", success);
     if !success {
         assert!(o["terminalEvent"].is_null());
@@ -608,7 +670,7 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
     if acknowledged {
         assert_eq!(cmd["native"]["streamId"], row.5.unwrap());
     }
-    let first:String=db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND subject_id=? AND principal='worker-opening' AND operation_id!='solo-B'",[ws,sid],|r|r.get(0)).unwrap();
+    let first:String=db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND subject_id=? AND principal='worker-opening' AND operation_id NOT IN ('solo-B','solo-C')",[ws,sid],|r|r.get(0)).unwrap();
     let prior: Value = serde_json::from_str(&first).unwrap();
     assert_eq!(prior["message"], users[0]["id"]);
     assert_eq!(cmd["source"]["native"], prior["native"]);
@@ -640,10 +702,88 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
             original.sha256
         );
     }
+    if success && series {
+        let third:String=db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND subject_id=? AND principal='worker-opening' AND operation_id='solo-C'",[ws,sid],|r|r.get(0)).unwrap();
+        let c: Value = serde_json::from_str(&third).unwrap();
+        assert_eq!(c["source"]["native"], cmd["native"]);
+        assert_eq!(c["source"]["prior"], "solo-B");
+        assert_eq!(c["native"]["conversationId"], cid);
+        assert_eq!(c["message"], users[2]["id"]);
+        assert_eq!(users[2]["content"], THIRD);
+        assert_eq!(last[2]["content"], THIRD);
+        for past in [&cmd, &prior] {
+            assert_ne!(c["native"]["streamId"], past["native"]["streamId"]);
+            assert_ne!(c["attempt"], past["attempt"]);
+            assert_ne!(c["execution"], past["execution"]);
+        }
+        assert!(db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_id=? AND seq=2 AND delivery_id='solo-C' AND delivery_status='delivered' AND version=3 AND acked_turn_id=? AND body_text=? AND target_epoch=2").unwrap().exists([ws,sid,c["native"]["streamId"].as_str().unwrap(),THIRD]).unwrap());
+        eprintln!("solo-C {} acknowledged after B", c["native"]["streamId"]);
+    }
     if success {
         assert_eq!(
             last[1]["content"],
             json!([{"type":"text","text":row.2},{"type":"image_url","image_url":{"url":a.data_url}},{"type":"image_url","image_url":{"url":b.data_url}}])
         );
     }
+}
+
+const THIRD: &str = "  last question C\n";
+fn pending_c(db: &rusqlite::Connection, ws: &str, sid: &str) {
+    assert!(db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_id=? AND target_kind='standalone_worker' AND seq=2 AND delivery_id='solo-C' AND version=1 AND delivery_status='queued' AND claim_owner IS NULL AND acked_turn_id IS NULL AND body_text=? AND attachments_json='[]'").unwrap().exists([ws,sid,THIRD]).unwrap());
+    assert_eq!(db.query_row("SELECT count(*) FROM control_operations WHERE scope=? AND subject_id=? AND operation_id='solo-C'",[ws,sid],|r|r.get::<_,usize>(0)).unwrap(),1);
+}
+
+pub(super) fn observe(home: &std::path::Path, ws: &str, sid: &str) -> impl Drop + use<> {
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let ws = ws.to_owned();
+    let sid = sid.to_owned();
+    let calls = std::cell::Cell::new(0);
+    peer_runtime::conversation_host::execution_fixture::install(move |phase, _, _, _| {
+        if phase == "before_opening_ack" {
+            calls.set(calls.get() + 1);
+        }
+        if calls.get() == 2 && matches!(phase, "before_opening_ack" | "loop_finished" | "cleanup") {
+            pending_c(&db, &ws, &sid);
+            let status:String=db.query_row("SELECT delivery_status FROM worker_deliveries WHERE scope=? AND target_id=? AND delivery_id='solo-B' AND seq=1",[&ws,&sid],|r|r.get(0)).unwrap();
+            eprintln!("B {phase} status={status}, C queued v1 without start or claim");
+            if phase == "before_opening_ack" {
+                assert_eq!(status, "claimed");
+                if CUT.get() == Cut::BeforeAck {
+                    return Err(CapabilityError("worker_delivery_unconfirmed"));
+                }
+            } else if CUT.get() == Cut::Repeat {
+                assert_eq!(status, "delivered");
+            }
+        }
+        Ok(())
+    })
+}
+async fn series(cut: Cut) {
+    CUT.set(cut);
+    run_original(false, Stop::SoloSeries).await;
+    CUT.set(Cut::None);
+}
+#[tokio::test]
+async fn two_queued_questions_advance_one_per_native_exit() {
+    series(Cut::Repeat).await
+}
+#[tokio::test]
+async fn revoked_front_does_not_start_the_second_question() {
+    series(Cut::RotateClaim).await
+}
+#[tokio::test]
+async fn lost_front_claim_does_not_start_the_second_question() {
+    series(Cut::LoseClaim).await
+}
+#[tokio::test]
+async fn unknown_front_receipt_does_not_start_the_second_question() {
+    series(Cut::BeforeAck).await
+}
+#[tokio::test]
+async fn lost_front_reply_does_not_start_the_second_question() {
+    series(Cut::LostReply).await
 }

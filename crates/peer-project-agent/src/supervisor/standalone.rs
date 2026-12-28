@@ -76,7 +76,7 @@ impl SessionSupervisor {
             return Ok(None);
         };
         #[cfg(test)]
-        if CUT.get() == Cut::Repeat {
+        if CUT.get() != Cut::None {
             assert!(settle().is_err());
         }
         #[cfg(test)]

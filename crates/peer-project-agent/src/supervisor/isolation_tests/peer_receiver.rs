@@ -10,6 +10,7 @@ enum Stop {
     During,
     SoloQuestion,
     SoloFinish,
+    SoloSeries,
     SoloEmpty,
     Followup,
     Finish,
@@ -53,8 +54,8 @@ impl ConversationOutput for Observe<'_> {
             let ConversationEvent::Started { conversation_id } = event else {
                 return Ok(());
             };
-            if self.seen > 0 && self.stop == Stop::SoloFinish {
-                assert_eq!(self.seen, 1);
+            if self.seen > 0 && matches!(self.stop, Stop::SoloFinish | Stop::SoloSeries) {
+                assert!(self.seen == 1 || (self.stop == Stop::SoloSeries && self.seen == 2));
                 let plan = self.supervisor.read_plan(&self.plan).unwrap();
                 let o = &plan["delegationOrigin"];
                 assert_eq!(o["workerConversationId"], conversation_id);
@@ -234,7 +235,7 @@ impl ConversationOutput for Observe<'_> {
             assert_eq!(blocked(), "worker_delivery_unconfirmed");
             assert_eq!(snapshot(), before);
             eprintln!(
-                "live {kind:?} initial attempt and native stream matched, follow-up withheld, checkpoint={:?}",
+                "live {kind:?} initial attempt and native stream matched, legacy write withheld, checkpoint={:?}",
                 before.2
             );
             if matches!(
@@ -490,8 +491,11 @@ impl ConversationOutput for Observe<'_> {
                 assert_eq!(read().unwrap(), receipt);
                 assert_eq!(snapshot(), after);
             }
-            if matches!(self.stop, Stop::SoloQuestion | Stop::SoloFinish) {
-                standalone::question(self.supervisor, &plan, &db, self.stop == Stop::SoloQuestion);
+            if matches!(
+                self.stop,
+                Stop::SoloQuestion | Stop::SoloFinish | Stop::SoloSeries
+            ) {
+                standalone::question(self.supervisor, &plan, &db, self.stop);
             }
             let frozen = &origin["runtimeAdmission"]["identity"];
             assert_eq!(frozen["attemptId"], origin["initialAttemptId"]);
@@ -518,7 +522,10 @@ impl ConversationOutput for Observe<'_> {
                 );
             }
             self.seen += 1;
-            if matches!(self.stop, Stop::SoloFinish | Stop::SoloEmpty) {
+            if matches!(
+                self.stop,
+                Stop::SoloFinish | Stop::SoloSeries | Stop::SoloEmpty
+            ) {
                 return Ok(());
             }
             if self.stop == Stop::Rotate {
@@ -578,7 +585,7 @@ mod target;
 
 async fn run_original(matter: bool, stop: Stop) {
     let advancing = matches!(stop, Stop::Next | Stop::Series | Stop::Finish);
-    let finish = matches!(stop, Stop::SoloFinish | Stop::SoloEmpty)
+    let finish = matches!(stop, Stop::SoloFinish | Stop::SoloSeries | Stop::SoloEmpty)
         || advancing
         || matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
     let home = tempdir().unwrap();
@@ -617,7 +624,7 @@ async fn run_original(matter: bool, stop: Stop) {
         request.read_only = true;
         request.kind = "research".into();
         request.required_capabilities = vec!["local.file.read".into()];
-        if matches!(stop, Stop::SoloFinish | Stop::SoloEmpty) {
+        if matches!(stop, Stop::SoloFinish | Stop::SoloSeries | Stop::SoloEmpty) {
             request.brief = "Verify the sample file exists.".into();
             std::fs::write(f.workspace.path().join("file"), "sample").unwrap();
         }
@@ -661,6 +668,8 @@ async fn run_original(matter: bool, stop: Stop) {
             }
         });
     }
+    let _series =
+        (stop == Stop::SoloSeries).then(|| standalone::observe(&root, &f.scope, &session));
     let trace = (matter && finish && (!advancing || stop == Stop::Finish))
         .then(|| next_turn::observe(&root, &f.scope, &session));
     let result = f
@@ -677,7 +686,7 @@ async fn run_original(matter: bool, stop: Stop) {
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
-    if stop == Stop::SoloFinish {
+    if matches!(stop, Stop::SoloFinish | Stop::SoloSeries) {
         eprintln!("solo outcome {:?}", result.as_ref().map(|out| out.status));
         if CUT.get() == Cut::DropIssued {
             assert_eq!(result.err().unwrap().code, "worker_delivery_unconfirmed");
