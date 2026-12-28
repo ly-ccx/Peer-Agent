@@ -625,6 +625,9 @@ impl LocalCoreClient {
     pub async fn connect(config: LocalCoreClientConfig) -> Result<Self, LocalCoreError> {
         start_phase::enter(start_phase::StartPhase::Signature);
         let (bundle, verified_bundle) = resolve_bundle_async(&config).await?;
+        #[cfg(feature = "local-acceptance")]
+        let established = lifecycle::connect_acceptance(&config, bundle.as_ref()).await?;
+        #[cfg(not(feature = "local-acceptance"))]
         let established = match config.transport {
             TransportMode::Daemon => {
                 lifecycle::connect_or_spawn_daemon(&config, bundle.as_ref()).await?
@@ -633,8 +636,8 @@ impl LocalCoreClient {
                 lifecycle::spawn_stdio_and_initialize(&config, bundle.as_ref()).await?
             }
         };
-        let allow_reconnect =
-            config.transport == TransportMode::Daemon && config.max_reconnect_attempts > 0;
+        let allow_reconnect = !cfg!(feature = "local-acceptance")
+            && config.transport == TransportMode::Daemon && config.max_reconnect_attempts > 0;
         Ok(Self::from_established(
             config,
             established,

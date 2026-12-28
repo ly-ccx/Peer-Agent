@@ -1044,6 +1044,13 @@ impl CoreEngine {
         daemon_meta: Option<DaemonRuntimeMeta>,
         computer_use: Option<crate::ComputerUseRuntimeConfig>,
     ) -> io::Result<Arc<Self>> {
+        #[cfg(feature = "local-acceptance")]
+        {
+            if daemon_meta.is_none() {
+                return Err(io::Error::other("isolated daemon required"));
+            }
+            crate::daemon::acceptance::verify(&config.data_home)?;
+        }
         let computer_use =
             crate::computer_use_rpc::ComputerUseService::new(&config.data_home, computer_use)?;
         let memory_root_at_startup = memory_root_status(&config.data_home);
@@ -1482,6 +1489,14 @@ impl ServerContext {
         .spawn(spawn_fn)
     }
 
+    #[cfg(feature = "local-acceptance")]
+    fn require_acceptance_root(&self) -> Result<(), RpcError> {
+        crate::daemon::acceptance::verify(&self.config.data_home).map_err(|_| {
+            self.engine.shutdown.cancel();
+            RpcError::shutting_down()
+        })
+    }
+
     async fn authenticate_bundle(
         &self,
         bundle: crate::protocol::BundleIdentity,
@@ -1545,6 +1560,12 @@ impl ServerContext {
         let receipt_query = peer_protocol::delivery_receipt::select(
             offer.as_deref(), bound_cdhash.is_some() && params.client.name == "peer-desktop",
         );
+        #[cfg(feature = "local-acceptance")]
+        self.require_acceptance_root()?;
+        #[cfg(feature = "local-acceptance")]
+        if !receipt_query || !input_offer {
+            return Err(RpcError::unauthorized("BINDING_INVALID"));
+        }
         // Older Desktop clients can still connect with their other capabilities.
         // Retired external-browser tools cannot re-enter the runtime projection.
         params.external_capabilities.retain(|cap| {
@@ -1690,6 +1711,8 @@ impl ServerContext {
         params: Value,
         directory: Option<(CancellationToken, Instant)>,
     ) -> Result<Value, RpcError> {
+        #[cfg(feature = "local-acceptance")]
+        self.require_acceptance_root()?;
         if self.engine.daemon_meta.is_some()
             && self.engine.hub.is_client_initialized(self.client_id)
         {

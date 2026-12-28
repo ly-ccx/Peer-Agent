@@ -1141,6 +1141,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             let isolated = surface == "desktop" && ctx.input_negotiated()
                 && peer_runtime::manifest::RuntimeInstanceStore::new(host.data_home())
                     .requires_worker_origin().map_err(|_| unconfirmed())?;
+            #[cfg(feature = "local-acceptance")]
+            if !isolated {
+                return Err(unconfirmed());
+            }
             let queued = if isolated {
                 use peer_store::matter::v10::actor::send_record::{QueueAnswer, QueueDecision};
                 let registration = params["registrationId"].as_str().ok_or_else(unconfirmed)?;

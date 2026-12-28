@@ -6,6 +6,9 @@ license-file.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+local-acceptance = ["peer-runtime/local-acceptance"]
+
 [dependencies]
 peer-contract = { path = "../peer-contract" }
 base64 = "0.22"

@@ -20,6 +20,8 @@ use peer_project_agent::memory::migration::{
 };
 use peer_runtime::CancellationToken;
 use serde_json::{Value, json};
+#[cfg(not(feature = "local-acceptance"))]
+use std::sync::{Arc, Mutex};
 use std::{
     cmp::Ordering,
     fs::{self, File, OpenOptions},
@@ -27,7 +29,6 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -35,6 +36,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(windows)]
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(not(feature = "local-acceptance"))]
 const STDIO_STDERR_LINE_LIMIT: usize = 8 * 1024;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -828,7 +830,9 @@ fn spawn_daemon_process(
         // flushes one JSON readiness line immediately after publishing core-daemon.json.
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(false);
+        .kill_on_drop(cfg!(feature = "local-acceptance"));
+    #[cfg(feature = "local-acceptance")]
+    cmd.arg("--local-acceptance").env("PEER_DATA_HOME", &config.data_home);
     for (k, v) in &config.extra_env {
         cmd.env(k, v);
     }
@@ -872,11 +876,58 @@ fn detach_spawned_daemon(mut child: tokio::process::Child) {
     });
 }
 
+// No discovery, handoff, retries, stdio or explicit bundle in the dedicated
+// build. The daemon must own its descriptor and pass the normal P01 handshake.
+#[cfg(feature = "local-acceptance")]
+pub(super) async fn connect_acceptance(
+    config: &LocalCoreClientConfig,
+    bundle: Option<&BundleIdentity>,
+) -> Result<EstablishedTransport, LocalCoreError> {
+    use peer_contract::delivery_receipt::{ADMISSION_QUERY, SCOPED_INPUT};
+    let invalid = || LocalCoreError::BundleBindingInvalid {
+        message: "isolated desktop and fresh Core required".into(),
+    };
+    let bundle = bundle.ok_or_else(invalid)?;
+    if config.transport != super::TransportMode::Daemon
+        || config.client_name != "peer-desktop"
+        || config.explicit_bundle.is_some()
+        || config.binary_path.is_some()
+        || !config.extra_env.is_empty()
+        || config.expected_version.as_ref() != Some(&config.client_version)
+        || crate::daemon::acceptance::destination(&config.data_home).is_err()
+    {
+        return Err(invalid());
+    }
+    let binary = bundle.resources.join("bin/peer-native");
+    let (descriptor, child) = spawn_daemon_and_wait(&binary, config, None).await?;
+    let child = child.ok_or_else(invalid)?;
+    let home = config.data_home.clone();
+    let discovered = tokio::task::spawn_blocking(move || crate::daemon::discover_signed(&home))
+        .await;
+    if !matches!(discovered, Ok(Ok(Some(ref d))) if *d == descriptor) {
+        reap_spawned_daemon(child, &config.data_home, None).await;
+        return Err(invalid());
+    }
+    let result = connect_and_validate_descriptor(&descriptor, config, Some(bundle), false).await;
+    match result {
+        Ok(Some(transport)) if [ADMISSION_QUERY, SCOPED_INPUT].iter().all(|domain|
+            transport.initialize_result.capabilities.domains.iter().any(|s|s == *domain)) => {
+            detach_spawned_daemon(child);
+            Ok(transport)
+        }
+        failure => {
+            reap_spawned_daemon(child, &config.data_home, None).await;
+            Err(failure.err().unwrap_or_else(invalid))
+        }
+    }
+}
+
 async fn spawn_daemon_and_wait(
     binary: &Path,
     config: &LocalCoreClientConfig,
     previous_descriptor: Option<&DaemonDescriptor>,
 ) -> Result<(DaemonDescriptor, Option<tokio::process::Child>), LocalCoreError> {
+    #[cfg(not(feature = "local-acceptance"))]
     fs::create_dir_all(&config.data_home).map_err(|err| LocalCoreError::Io {
         message: format!(
             "failed to create data_home {}: {err}",
@@ -928,6 +979,12 @@ async fn spawn_daemon_and_wait(
                     // Transfer ownership of the spawned child so the caller kills and
                     // reaps it if post-spawn verification or handshake fails.
                     return Ok((candidate, Some(child)));
+                }
+                if cfg!(feature = "local-acceptance") {
+                    reap_spawned_daemon(child, &config.data_home, None).await;
+                    return Err(LocalCoreError::BundleBindingInvalid {
+                        message: "unexpected daemon owner".into(),
+                    });
                 }
                 detach_spawned_daemon(child);
                 return Ok((candidate, None));
@@ -1554,6 +1611,7 @@ pub(super) async fn connect_or_spawn_daemon(
     }))
 }
 
+#[cfg(not(feature = "local-acceptance"))]
 pub(super) async fn spawn_stdio_and_initialize(
     config: &LocalCoreClientConfig,
     bundle: Option<&BundleIdentity>,

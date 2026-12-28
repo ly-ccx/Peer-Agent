@@ -62,10 +62,21 @@ fn run() -> io::Result<CliExit> {
             let result = peer_runtime::harness::run_claude_hook(io::stdin().lock());
             finish_stdout(writeln!(out, "{result}"))?;
         }
+        #[cfg(feature = "local-acceptance")]
+        Command::CoreAcceptance => {
+            drop(out);
+            return peer_cli::core_rpc::run_daemon(None, false);
+        }
+        #[cfg(feature = "local-acceptance")]
+        Command::CoreStdio | Command::CoreDaemon { .. } => {
+            return Err(io::Error::other("isolated launch required"));
+        }
+        #[cfg(not(feature = "local-acceptance"))]
         Command::CoreStdio => {
             drop(out);
             return peer_cli::core_rpc::run();
         }
+        #[cfg(not(feature = "local-acceptance"))]
         Command::CoreDaemon { socket, quiet } => {
             drop(out);
             return peer_cli::core_rpc::run_daemon(socket, quiet);

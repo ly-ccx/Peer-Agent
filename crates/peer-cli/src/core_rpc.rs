@@ -85,6 +85,7 @@ pub fn run_daemon(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<C
 fn run_daemon_inner(socket_override: Option<PathBuf>, quiet: bool) -> io::Result<CliExit> {
     let data_home =
         peer_protocol::data_home().ok_or_else(|| io::Error::other("data home unavailable"))?;
+    #[cfg(not(feature = "local-acceptance"))]
     report_memory_guard(&data_home);
     let config = CoreServerConfig::new(crate::VERSION.trim(), data_home);
     let on_ready: Option<DaemonReadyCallback> = if quiet {

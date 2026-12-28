@@ -67,6 +67,8 @@ impl WorkerStart {
 // witness is deliberately neither persisted nor reconstructed from the file.
 #[derive(PartialEq)]
 struct Witness {
+    #[cfg(feature = "local-acceptance")]
+    pid: u32,
     directory: (u64, u64),
     file: (u64, u64),
     digest: [u8; 32],
@@ -74,7 +76,17 @@ struct Witness {
 static LIVE: LazyLock<Mutex<BTreeMap<PathBuf, Witness>>> = LazyLock::new(Default::default);
 
 fn witness(path: &Path, bytes: &[u8]) -> Result<Witness, InstanceStoreError> {
+    #[cfg(feature = "local-acceptance")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = fs::symlink_metadata(path.parent().ok_or(LOST)?).map_err(|_| LOST)?;
+        if !root.is_dir() || root.mode() & 0o077 != 0 {
+            return Err(LOST);
+        }
+    }
     Ok(Witness {
+        #[cfg(feature = "local-acceptance")]
+        pid: std::process::id(),
         directory: peer_store::path_dev_ino(path.parent().ok_or(LOST)?).map_err(|_| LOST)?,
         file: peer_store::path_dev_ino(path).map_err(|_| LOST)?,
         digest: Sha256::digest(bytes).into(),
@@ -152,9 +164,15 @@ impl Origins {
 
 impl RuntimeInstanceStore {
     // No RPC, discovery or startup may turn an existing directory into this format.
-    #[cfg(any(test, feature = "test-fixtures"))]
+    #[cfg(any(test, feature = "test-fixtures", feature = "local-acceptance"))]
     pub fn create_isolated_worker_root(home: &Path) -> Result<Self, InstanceStoreError> {
-        fs::create_dir(home).map_err(|_| CONFLICT)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(home).map_err(|_| CONFLICT)?;
         let store = Self::new(home);
         let lock =
             DirectoryLock::acquire_recoverable(&store.path, Duration::from_millis(750), None)

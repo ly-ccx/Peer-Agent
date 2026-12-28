@@ -7,6 +7,10 @@
 
 #[cfg(unix)]
 mod settings_recovery;
+#[cfg(feature = "local-acceptance")]
+pub(crate) mod acceptance;
+#[cfg(feature = "local-acceptance")]
+pub use acceptance::destination as check_acceptance_destination;
 
 use crate::{
     client::DaemonClient,
@@ -448,6 +452,9 @@ pub async fn serve_daemon(
     shutdown: CancellationToken,
     on_ready: Option<DaemonReadyCallback>,
 ) -> io::Result<()> {
+    #[cfg(feature = "local-acceptance")]
+    acceptance::provision(&config.data_home, &options)?;
+    #[cfg(not(feature = "local-acceptance"))]
     fs::create_dir_all(&config.data_home)?;
     // Hold the same cross-process lock while binding, publishing and draining.
     // Never unlink the lock file: waiters must lock the same file identity.

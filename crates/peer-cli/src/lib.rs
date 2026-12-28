@@ -37,6 +37,8 @@ pub enum Command {
     Version,
     Acp,
     CoreStdio,
+    #[cfg(feature = "local-acceptance")]
+    CoreAcceptance,
     CoreMemoryWriterFloor,
     ClaudePreToolUse,
     CoreDaemon {
@@ -300,6 +302,8 @@ fn parse_core_command(args: &[String]) -> Command {
         "--stdio" if args.len() == 1 => Command::CoreStdio,
         "--claude-pre-tool-use" if args.len() == 1 => Command::ClaudePreToolUse,
         "memory-writer-floor" if args.len() == 1 => Command::CoreMemoryWriterFloor,
+        #[cfg(feature = "local-acceptance")]
+        "--daemon" if args.len() == 2 && args[1] == "--local-acceptance" => Command::CoreAcceptance,
         "--daemon" => {
             let mut socket = None;
             let mut quiet = false;
@@ -340,6 +344,15 @@ fn parse_core_command(args: &[String]) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_acceptance_requires_a_dedicated_build() {
+        let parsed = command(&["core".into(), "--daemon".into(), "--local-acceptance".into()]);
+        #[cfg(feature = "local-acceptance")]
+        assert_eq!(parsed, Command::CoreAcceptance);
+        #[cfg(not(feature = "local-acceptance"))]
+        assert!(matches!(parsed, Command::Usage(_)));
+    }
 
     #[test]
     fn matter_alias_shares_parser_and_help_with_bots() {

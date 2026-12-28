@@ -456,6 +456,9 @@ impl HelperClient {
         if cancel.is_cancelled() {
             return Err(CredentialError::Cancelled);
         }
+        if cfg!(feature = "local-acceptance") {
+            return Err(CredentialError::Unavailable);
+        }
         if bytes.len() > MAX_REQUEST {
             return Err(CredentialError::InvalidSecret);
         }

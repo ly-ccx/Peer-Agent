@@ -1,0 +1,176 @@
+//! Local macOS acceptance build only. A path selects the destination. Only
+//! exclusive creation and the live catalog witness establish continuity.
+use super::*;
+use peer_runtime::manifest::RuntimeInstanceStore;
+use std::os::unix::fs::MetadataExt;
+
+fn denied() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "isolated Core root required",
+    )
+}
+
+pub fn destination(home: &Path) -> io::Result<()> {
+    let parent = home.parent().ok_or_else(denied)?;
+    let temp = std::env::temp_dir().canonicalize()?;
+    let meta = fs::symlink_metadata(parent)?;
+    if !home.is_absolute()
+        || home.file_name().is_none()
+        || !meta.is_dir()
+        || meta.mode() & 0o077 != 0
+        || parent.canonicalize()? != parent
+        || !parent.starts_with(temp)
+        || !matches!(fs::symlink_metadata(home), Err(e) if e.kind()==io::ErrorKind::NotFound)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(super) fn provision(home: &Path, options: &DaemonOptions) -> io::Result<()> {
+    if options.socket_override.is_some() {
+        return Err(denied());
+    }
+    destination(home)?;
+    RuntimeInstanceStore::create_isolated_worker_root(home).map_err(|_| denied())?;
+    verify(home)
+}
+
+pub(crate) fn verify(home: &Path) -> io::Result<()> {
+    if RuntimeInstanceStore::new(home)
+        .requires_worker_origin()
+        .map_err(|_| denied())?
+    {
+        Ok(())
+    } else {
+        Err(denied())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn private_parent() -> tempfile::TempDir {
+        let parent = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        parent
+    }
+
+    #[test]
+    fn exclusive_root_never_falls_back_after_loss() {
+        let parent = private_parent();
+        let root = parent.path().join("home");
+        let options = DaemonOptions::default();
+        assert!(verify(&root).is_err());
+        provision(&root, &options).unwrap();
+        assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o700);
+        verify(&root).unwrap();
+        let catalog = root.join("runtime-instances.json");
+        let original = fs::read(&catalog).unwrap();
+        assert!(provision(&root, &options).is_err());
+        assert_eq!(fs::read(&catalog).unwrap(), original);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(verify(&root).is_err());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&catalog, root.join("original")).unwrap();
+        assert!(verify(&root).is_err());
+        fs::write(&catalog, &original).unwrap();
+        assert!(verify(&root).is_err());
+        assert!(
+            RuntimeInstanceStore::new(&root)
+                .requires_worker_origin()
+                .is_err()
+        );
+        let copy = parent.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(copy.join("runtime-instances.json"), original).unwrap();
+        assert!(verify(&copy).is_err());
+        assert!(provision(&copy, &options).is_err());
+        for method in ["worker.delivery.send", "worker.queue.action"] {
+            assert!(peer_protocol::delivery_receipt::legacy_write(method));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serving_daemon_owns_fresh_root() {
+        let parent = private_parent();
+        let root = parent.path().join("home");
+        let stop = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let path = root.clone();
+        let ready = Box::new(move |d: &DaemonDescriptor| {
+            assert_eq!(d.pid, std::process::id());
+            verify(&path).unwrap();
+            assert_eq!(read_daemon_descriptor(&path).unwrap().unwrap().pid, d.pid);
+            eprintln!("serving PID {} holds the fresh catalog", d.pid);
+            tx.send(d.clone()).unwrap();
+        });
+        let config = CoreServerConfig::new(env!("CARGO_PKG_VERSION"), root.clone());
+        let serving = tokio::spawn(serve_daemon(
+            config.clone(),
+            DaemonOptions::default(),
+            stop.clone(),
+            Some(ready),
+        ));
+        let d = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conn = crate::client::RawDaemonConnection::connect(&d.endpoint, &d.transport)
+            .await
+            .unwrap();
+        let params = json!({
+            "protocolVersion":crate::protocol::PROTOCOL_VERSION,
+            "client":{"name":"peer-desktop","version":env!("CARGO_PKG_VERSION")},
+            "externalCapabilities":[],"authToken":d.auth_token,
+            "deliveryReceipt":peer_contract::delivery_receipt::ADMISSION_QUERY,
+            "desktopInput":peer_contract::delivery_receipt::SCOPED_INPUT
+        });
+        let error = conn
+            .send_raw_request("core.initialize", params.clone(), Duration::from_secs(5))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.message.contains("BINDING_INVALID"), "{error:?}");
+        conn.finish().await;
+        assert!(!stop.is_cancelled());
+        fs::rename(root.join("runtime-instances.json"), root.join("original")).unwrap();
+        let mut after_loss = crate::client::RawDaemonConnection::connect(&d.endpoint, &d.transport)
+            .await
+            .unwrap();
+        // Shutdown can close the socket before the error frame arrives.
+        let result = after_loss
+            .send_raw_request("core.initialize", params, Duration::from_secs(5))
+            .await;
+        assert!(!matches!(result, Ok(Ok(_))));
+        tokio::time::timeout(Duration::from_secs(5), stop.cancelled())
+            .await
+            .unwrap();
+        after_loss.finish().await;
+        serving.await.unwrap().unwrap();
+        assert!(!root.join("runtime-instances.json").exists());
+        assert!(
+            serve_daemon(config, DaemonOptions::default(), stop, None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn unsigned_client_stops_before_creating_the_root() {
+        let parent = private_parent();
+        let root = parent.path().join("home");
+        let cfg = crate::LocalCoreClientConfig::new(&root)
+            .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
+            .with_expected_version(env!("CARGO_PKG_VERSION"));
+        assert!(matches!(
+            crate::LocalCoreClient::connect(cfg).await,
+            Err(crate::LocalCoreError::BundleBindingInvalid { .. })
+        ));
+        assert!(!root.exists());
+    }
+}
