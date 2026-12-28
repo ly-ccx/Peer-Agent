@@ -278,3 +278,6 @@ pub(super) fn prepare_list(core: &QueueCore, workspace: &str) {
     assert_eq!(paused.slot.drain_policy, QueueDrainPolicy::PausedAfterStop);
     assert_eq!(phase(QueueDrainPolicy::Auto, at + 1), 11);
 }
+
+#[cfg(feature = "local-acceptance")]
+pub(crate) mod owner;

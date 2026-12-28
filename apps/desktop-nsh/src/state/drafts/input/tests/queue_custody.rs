@@ -133,8 +133,22 @@ fn desktop_offer_without_bundle_stops_before_host_and_keeps_pasted_image() {
 }
 
 fn scenario(mode: &str) {
+    #[cfg(not(feature = "local-acceptance"))]
     let mut core = QueueCore::new("w", "main");
-    let b = attach(&mut core);
+    #[cfg(not(feature = "local-acceptance"))]
+    let (b, root) = (attach(&mut core), core.home.path());
+
+    // The dedicated daemon refuses all unsigned clients at initialize. Read
+    // through the same supervisor behind queue.list, without a client grant.
+    #[cfg(feature = "local-acceptance")]
+    let core = crate::ui::queue_fixture::owner::QueueOwner::new("w", "main");
+    #[cfg(feature = "local-acceptance")]
+    let (b, root) = {
+        let b = bridge();
+        b.update_snapshot(|s| core.mount(s));
+        assert!(!b.has_rpc_client());
+        (b, core.root.as_path())
+    };
     let editor = {
         let mut book = b.drafts.lock().unwrap();
         let key = book.bot("w", &core.registration, Some(core.logical.clone()));
@@ -160,7 +174,7 @@ fn scenario(mode: &str) {
     let (id, src, text) = parts(&cmd);
     assert_eq!(id, operation);
     eprintln!("case={mode} operation={id}");
-    let actor = actor_for(core.home.path()).unwrap();
+    let actor = actor_for(root).unwrap();
     let now = chrono::Utc::now().timestamp_millis();
     actor
         .with_kernel(true, |k| {
@@ -257,7 +271,7 @@ fn scenario(mode: &str) {
     }
     assert_eq!(
         read_queue_answer(
-            core.home.path(),
+            root,
             "w".into(),
             core.registration.clone(),
             core.logical.clone(),
@@ -268,7 +282,7 @@ fn scenario(mode: &str) {
         Some(answer)
     );
     let verified = read_scoped_desktop_queue(
-        core.home.path(),
+        root,
         "w".into(),
         core.registration.clone(),
         core.logical.clone(),
@@ -277,14 +291,18 @@ fn scenario(mode: &str) {
     assert_eq!(verified.items.len(), 1);
     assert_eq!(verified.items[0].delivery_id, id);
     let key = QueueTargetKey::main_chat("w", &core.logical);
+    let request = QueueListRequest {
+        workspace_id: "w".into(),
+        target_kind: key.target_kind,
+        target_id: core.logical.clone(),
+    };
+    #[cfg(not(feature = "local-acceptance"))]
     let list = core
         .rt
-        .block_on(core.rpc.worker_queue_list(&QueueListRequest {
-            workspace_id: "w".into(),
-            target_kind: key.target_kind,
-            target_id: core.logical.clone(),
-        }))
+        .block_on(core.rpc.worker_queue_list(&request))
         .unwrap();
+    #[cfg(feature = "local-acceptance")]
+    let list = core.list(&request);
     assert!(list.ok && list.items.len() == 1);
     assert_eq!(list.items[0].queue_id, id);
     assert_eq!(
@@ -304,11 +322,13 @@ fn scenario(mode: &str) {
     let state = b.worker_queues.get(&key);
     assert!(state.has_authoritative_projection());
     // Unbound client must remain unable to clear even a byte-identical row.
+    #[cfg(not(feature = "local-acceptance"))]
     b.confirm_queue_custody(&core.rpc, src, id, revision);
     assert_eq!(
         b.drafts.lock().unwrap().read(&editor.key),
         Some(draft.clone())
     );
+    assert!(!b.clear_editor(&editor, &draft));
     let mut book = b.drafts.lock().unwrap();
     assert!(book.submissions.contains_key(id));
     let changed = body("later");
