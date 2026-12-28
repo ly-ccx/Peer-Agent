@@ -484,7 +484,7 @@ mod tests {
 
     fn readonly_vault_counts(home: &Path) -> (i64, i64, i64, i64) {
         let path = home.join("project-runtime/vault.sqlite");
-        if !path.exists() {
+        if !path.try_exists().unwrap() {
             return (0, 0, 0, 0);
         }
         let db = rusqlite::Connection::open_with_flags(
@@ -494,7 +494,7 @@ mod tests {
         .unwrap();
         let count = |table: &str| -> i64 {
             db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-                .unwrap_or(0)
+                .unwrap()
         };
         (
             count("vault_approval_intents"),
@@ -506,6 +506,8 @@ mod tests {
 
     #[tokio::test]
     async fn stage2_vault_approval_read_errors_scope_and_receipts() {
+        use peer_store::vault_rules::{ApprovalReplay, RuleError};
+
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let config = CoreServerConfig::new("0.1.0-test", home.path().to_owned());
@@ -711,36 +713,81 @@ mod tests {
         let counts_after_commit = readonly_vault_counts(home.path());
         assert_eq!(counts_after_commit, (0, 1, 0, 0));
 
-        // 7. While policy DB is unavailable post-commit (corrupted migration marker):
-        //    direct original-key read-only receipt check succeeds without touching bot-access.sqlite,
-        //    and RPC pre-check refuses safely without overwriting the committed receipt.
-        {
-            let db =
-                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
-                    .unwrap();
-            db.execute("UPDATE access_meta SET value='0' WHERE key='migrated'", [])
+        // Keep one read-only observer so data_version also catches same-value rewrites.
+        let vault = rusqlite::Connection::open_with_flags(
+            home.path().join("project-runtime/vault.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let snapshot = || {
+            let version: i64 = vault
+                .query_row("PRAGMA data_version", [], |row| row.get(0))
                 .unwrap();
-
+            let row: (String, String) = vault
+                .query_row(
+                    "SELECT fingerprint, receipt FROM vault_rule_operations WHERE operation_id=?1",
+                    ["op-busy-1"],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            (version, row)
+        };
+        let committed = snapshot();
+        let assert_completed = || {
             assert!(matches!(
                 store.approval_replay("op-busy-1", &req).unwrap(),
-                peer_store::vault_rules::ApprovalReplay::Completed(v) if v == saved_receipt
+                ApprovalReplay::Completed(v) if v == saved_receipt
             ));
             assert_eq!(
                 store.vault_approval_receipt("op-busy-1", &req).unwrap(),
                 Some(saved_receipt.clone())
             );
+        };
+        assert_completed();
+
+        // 7. A reserved receipt slot cannot establish authority with a bad migration marker.
+        {
+            let db =
+                rusqlite::Connection::open(home.path().join("project-runtime/bot-access.sqlite"))
+                    .unwrap();
+            let set_marker = |from: &str, to: &str| {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE access_meta SET value=?2 WHERE key='migrated' AND value=?1",
+                        [from, to],
+                    )
+                    .unwrap(),
+                    1
+                );
+            };
+            set_marker("1", "0");
+            assert!(matches!(
+                store.approval_replay("op-busy-1", &req),
+                Err(RuleError::Store(StoreError::PolicyUnavailable))
+            ));
+            assert_eq!(
+                store.vault_approval_receipt("op-busy-1", &req),
+                Err(RuleError::Store(StoreError::PolicyUnavailable))
+            );
             let rpc_during_unavail = handle_decide_approval(&ctx, req.clone()).await.unwrap();
             assert_eq!(rpc_during_unavail["code"], "POLICY_UNAVAILABLE");
+            assert_eq!(
+                rpc_during_unavail,
+                json!({"ok": false, "code": "POLICY_UNAVAILABLE"})
+            );
+            assert_eq!(snapshot(), committed);
             assert_eq!(readonly_vault_counts(home.path()), counts_after_commit);
-            db.execute("UPDATE access_meta SET value='1' WHERE key='migrated'", [])
-                .unwrap();
+            set_marker("0", "1");
         }
-        // Unlocked replay returns original committed receipt with zero mutations.
+        // Restoring the original authority allows replay without a new decision or write.
+        assert_completed();
         assert_eq!(
             handle_decide_approval(&ctx, req).await.unwrap(),
             saved_receipt
         );
+        assert_eq!(snapshot(), committed);
         assert_eq!(readonly_vault_counts(home.path()), counts_after_commit);
+        drop(vault);
         engine.shutdown_and_drain().await;
     }
 }
