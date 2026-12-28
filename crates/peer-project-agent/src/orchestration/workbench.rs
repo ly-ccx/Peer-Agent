@@ -470,12 +470,17 @@ impl Request<'_> {
             if self.method == "project.worker.send" {
                 // An isolated worker needs its original plan and receiver.
                 // Fail before issuing an independently executable control ticket.
-                self.supervisor.reject_unbound_worker_write(
+                self.supervisor.guard_worker_send(
                     if p["matterId"].is_string() {
                         peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun
                     } else {
                         peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker
                     },
+                    &ws,
+                    p["matterId"].as_str(),
+                    p["runId"].as_str().unwrap_or_default(),
+                    p["expectedEpoch"].as_u64(),
+                    matches!(p.get("intent").and_then(Value::as_str), None | Some("followup")),
                 )?;
             }
             let subject = ["matterId", "runId", "worktreeId"]

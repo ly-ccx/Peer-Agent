@@ -444,6 +444,34 @@ impl SessionSupervisor {
         Ok(())
     }
 
+    pub(crate) fn guard_worker_send(
+        &self,
+        kind: WorkerDeliveryTargetKind,
+        workspace: &str,
+        matter: Option<&str>,
+        target: &str,
+        epoch: Option<u64>,
+        followup: bool,
+    ) -> Result<(), ProjectError> {
+        let Err(blocked) = self.reject_unbound_worker_write(kind) else {
+            return Ok(());
+        };
+        if kind == WorkerDeliveryTargetKind::MatterRun && followup
+            && blocked.code == "worker_delivery_unconfirmed"
+            && let (Some(matter), Some(epoch)) = (matter, epoch)
+        {
+            let store = super::checkpoint::worker_store(&self.data_home);
+            let query = peer_store::matter::MatterQuery::worker_followup(matter, target, epoch);
+            if let Ok(original) = store.require(workspace, query) {
+                store.write(workspace, |tx| tx.verify_worker_followup(&original))
+                    .map_err(|_| ProjectError::code("session_state_changed"))?;
+                // Matching the plan does not fence a live receiver through commit.
+                // Keep the send blocked before issuing a ticket or changing the queue.
+            }
+        }
+        Err(blocked)
+    }
+
     /// Unified single delivery kernel for all 4 callers (built-in lead, MCP `worker_send`,
     /// CLI `peer worker send`, desktop `worker.delivery.send`).
     pub fn deliver_worker_message(
@@ -456,7 +484,10 @@ impl SessionSupervisor {
         if req.operation_id.trim().is_empty() || req.interrupt_current == Some(true) {
             return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
-        self.reject_unbound_worker_write(req.target_kind)?;
+        self.guard_worker_send(
+            req.target_kind, &req.workspace_id, req.matter_id.as_deref(), &req.target_id,
+            req.expected_epoch, matches!(req.intent, None | Some(WorkerDeliveryIntent::Followup)),
+        )?;
         let trimmed = req.text.trim();
         if trimmed.is_empty() && req.attachments.is_empty() {
             return Err(ProjectError::code("invalid_input"));
@@ -2001,3 +2032,6 @@ mod u13_settlement {
         peer_store::matter::v10::evict_actor(home.path());
     }
 }
+
+#[cfg(test)]
+mod matter_tests;

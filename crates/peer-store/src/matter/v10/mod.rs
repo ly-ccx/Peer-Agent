@@ -6,6 +6,8 @@ pub use actor::{
 };
 mod heartbeat;
 mod worker_launch;
+mod worker_followup;
+pub use worker_followup::WorkerFollowup;
 mod worker_recovery;
 pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
