@@ -334,6 +334,20 @@ fn action_with_view(
     Ok((action, view, wire_count(queued)?))
 }
 
+/// Only the self-contained occurrence accepted by the scoped main composer
+/// can be read back as an original. A locator is never resolved on this path.
+pub fn complete_main_images(parts: &[QueuedAttachmentMeta]) -> bool {
+    let mut ids = std::collections::HashSet::new();
+    parts.len() <= crate::INPUT_ATTACHMENT_LIMIT
+        && parts.iter().all(|part| {
+            part.kind == "image"
+                && part.path.is_none()
+                && ids.insert(&part.id)
+                && serde_json::to_value(part)
+                    .is_ok_and(|value| crate::attachments::restored_upload(&value).is_ok())
+        })
+}
+
 fn projected_steer_items(
     snap: &peer_store::matter::v11::ProjectedSlotSnapshot,
 ) -> (bool, Vec<QueuedMessageItem>) {
@@ -860,6 +874,21 @@ impl SessionSupervisor {
             ).map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?,
         };
         let (can_steer_live, items) = projected_steer_items(&snap);
+        if scoped.is_some() && req.target_kind == WorkerDeliveryTargetKind::MainChat {
+            // The Store verified the original fingerprint in this snapshot.
+            // V1 display projection alone can drop undecodable attachments
+            // or clamp a missing version. Neither can become custody evidence.
+            for (row, item) in snap.items.iter().zip(&items) {
+                if row.version <= 0 || row.seq <= 0
+                    || (row.version == 1 && row.delivery_status == v11::DeliveryStatus::Queued
+                        && (!complete_main_images(&item.attachments)
+                            || !serde_json::to_string(&item.attachments)
+                                .is_ok_and(|raw| raw == row.attachments_json)))
+                {
+                    return Err(ProjectError::code("QUEUE_UNAVAILABLE"));
+                }
+            }
+        }
         let head = snap.head;
         let slot = snap.slot;
         let engine_kind = head

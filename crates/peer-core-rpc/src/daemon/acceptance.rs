@@ -126,11 +126,16 @@ pub(crate) mod tests {
             &self.root
         }
         pub(crate) async fn finish(self) {
+            drop(self.drain().await);
+        }
+
+        pub(crate) async fn drain(self) -> tempfile::TempDir {
             verify(&self.root).unwrap();
             self.stop.cancel();
             self.serving.await.unwrap().unwrap();
             assert!(read_daemon_descriptor(&self.root).unwrap().is_none());
             eprintln!("daemon drained and descriptor removed");
+            self._parent
         }
     }
 

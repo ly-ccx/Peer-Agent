@@ -871,11 +871,11 @@ fn queue_material_complete(
     parts: &[peer_contract::worker_delivery::QueuedAttachmentMeta],
 ) -> bool {
     let originals = params["attachments"].as_array().map_or(&[][..], Vec::as_slice);
-    originals.len() == parts.len() && originals.iter().zip(parts).all(|(original, part)| {
-        part.kind == "image" && part.path.is_none()
-            && part.data_url.as_deref().is_some_and(|s| s.starts_with("data:image/"))
-            && serde_json::to_value(part).is_ok_and(|encoded| encoded == *original)
-    })
+    originals.len() == parts.len()
+        && peer_project_agent::supervisor::delivery::complete_main_images(parts)
+        && originals.iter().zip(parts).all(|(original, part)| {
+            serde_json::to_value(part).is_ok_and(|encoded| encoded == *original)
+        })
 }
 
 pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
