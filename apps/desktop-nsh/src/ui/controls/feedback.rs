@@ -517,7 +517,7 @@ mod tests {
             "clicking × must immediately dismiss the toast even after repeated emits"
         );
         assert!(
-            !app.shows("id:peer-feedback-toast"),
+            !app.screen().matches("id:peer-feedback-toast").unwrap(),
             "toast container must unmount after clicking ×"
         );
 

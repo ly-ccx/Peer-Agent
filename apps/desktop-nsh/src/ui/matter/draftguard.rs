@@ -257,7 +257,7 @@ fn exercise(standalone: bool) {
         let mut app = mount(&bridge, standalone);
         app.wait_for("id:queued-messages-tray").unwrap();
         assert!(app.shows("原队列"));
-        assert!(!app.shows("id:queued-row-0-edit"));
+        assert!(!app.screen().matches("id:queued-row-0-edit").unwrap());
         let text = "独立的草稿";
         app.type_text(editor, text).unwrap();
         app.wait_for(send).unwrap();
@@ -339,7 +339,7 @@ fn local_case(standalone: bool, body: &str, files: Vec<QueuedAttachmentMeta>, cu
         app.type_text(editor, current).unwrap();
     }
     assert_eq!(app.screen().input_text(editor).unwrap(), Some(current));
-    assert!(!app.shows("id:queue-draft-blocked"));
+    assert!(!app.screen().matches("id:queue-draft-blocked").unwrap());
     app.press("id:queued-row-0-edit").unwrap();
     if !current.is_empty() || !files.is_empty() {
         app.wait_for("id:queue-draft-blocked").unwrap();

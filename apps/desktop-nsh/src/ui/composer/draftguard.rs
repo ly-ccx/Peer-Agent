@@ -85,7 +85,7 @@ fn check_editor(
     let key = b.drafts.lock().unwrap().bot("w", "r", Some("L".into()));
     let read = || b.drafts.lock().unwrap().read(&key).unwrap_or_default();
     assert_eq!(read(), current);
-    assert!(!app.shows("id:queue-draft-blocked"));
+    assert!(!app.screen().matches("id:queue-draft-blocked").unwrap());
     if compose {
         app.compose("id:message-editor", "组字").unwrap();
         assert_eq!(read(), current);

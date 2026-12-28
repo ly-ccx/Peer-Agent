@@ -1169,7 +1169,7 @@ fn trace_bar_clears_filter_and_reveals_grouped_step() {
     app.press("已查看 2 处文件或代码定义，未作修改").unwrap();
     app.wait_for("id:process-step-1").unwrap();
     app.press("1 处失败").unwrap();
-    assert!(!app.shows("id:process-step-1"));
+    assert!(!app.screen().matches("id:process-step-1").unwrap());
     app.press("id:trace-bar-19").unwrap();
     app.wait_for("完整工具名").unwrap();
     app.wait(Duration::from_millis(250)).unwrap();
@@ -1555,7 +1555,7 @@ fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
         );
     });
     app.wait_for("id:composer-stop").unwrap();
-    assert!(!app.shows("id:composer-send"));
+    assert!(!app.screen().matches("id:composer-send").unwrap());
     (app, bridge, ws)
 }
 
@@ -3177,7 +3177,7 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
     app.press("id:bubble-fail-1 >> id:failure-details").unwrap();
     app.wait_for("原地重试").unwrap();
     assert!(app.shows("填回输入框"));
-    assert!(!app.shows("id:bubble-fail-1 >> 隐藏未发送项"));
+    assert!(!app.screen().matches("id:bubble-fail-1 >> 隐藏未发送项").unwrap());
 
     // 1. In-place retry on fail-1 reuses the EXACT same input_id & row slot (ZERO duplicate bubble!).
     b.send_worker_command(AppCommand::RetryInput(ws.clone(), "fail-1".into()));

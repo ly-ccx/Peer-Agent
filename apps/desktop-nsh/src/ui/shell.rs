@@ -4570,14 +4570,14 @@ fn r45f_chat_matter_link_click_opens_detail_with_zero_error_toast() {
         "matter: link must route in-app with zero out-of-workspace error toast"
     );
     assert!(
-        !app.shows("id:peer-feedback-toast"),
+        !app.screen().matches("id:peer-feedback-toast").unwrap(),
         "zero toast should appear on valid matter: link click"
     );
     // Also click `#87` number-ref link and assert it navigates cleanly to #87 with zero toast!
     app.press("#87 系统级排查").unwrap();
     app.wait_for("#87 追查任务列表与详情状态冲突及多次执行中断")
         .unwrap();
-    assert!(!app.shows("id:peer-feedback-toast"));
+    assert!(!app.screen().matches("id:peer-feedback-toast").unwrap());
     // Also verify composer placeholder sits clear of x=0 caret!
     let editor_node = app
         .screen()
@@ -4805,7 +4805,7 @@ fn r45f_flow_error_banner_close_button_unclipped_and_clickable() {
     app.press("id:center-notice-close").unwrap();
     app.wait(std::time::Duration::from_millis(80)).unwrap();
     assert!(
-        !app.shows("id:center-notice"),
+        !app.screen().matches("id:center-notice").unwrap(),
         "clicking center-notice-close must dismiss the inline error banner immediately"
     );
 }
@@ -6474,7 +6474,7 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_6pt_above_trigger() {
         std::time::Duration::from_secs(2),
     )
     .unwrap();
-    assert!(!app.shows("id:message-editor-occluded-mirror"));
+    assert!(!app.screen().matches("id:message-editor-occluded-mirror").unwrap());
     assert_eq!(
         app.screen().input_text("id:message-editor").unwrap(),
         Some(draft)

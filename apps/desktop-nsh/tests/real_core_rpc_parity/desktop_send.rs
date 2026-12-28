@@ -519,7 +519,7 @@ fn busy_controls(bridge: Arc<RuntimeBridge>, ws: String) {
         &mut app,
         "first turn must stream and the exact plain input must clear",
         |a| {
-            a.shows(stop)
+            a.screen().matches(stop).unwrap()
                 && a.screen().input_text(edit).unwrap() == Some("")
                 && bridge.snapshot().conversations.get(&ws).is_some_and(|c| {
                     c.live_turn.is_some()
@@ -577,7 +577,7 @@ fn busy_controls(bridge: Arc<RuntimeBridge>, ws: String) {
                 q.has_authoritative_projection()
                     && q.state_revision > revision
                     && q.queued_count() == Some(i + 1)
-                    && a.shows("id:queued-messages-tray")
+                    && a.screen().matches("id:queued-messages-tray").unwrap()
                     && !s.conversations[&ws]
                         .messages
                         .iter()

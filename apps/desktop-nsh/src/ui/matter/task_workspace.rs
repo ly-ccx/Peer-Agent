@@ -1328,7 +1328,7 @@ fn r45f_subworker_step_progression_zero_remount_and_zero_flicker() {
     for expected in 2..=20 {
         app.press("id:r45f-advance-step").unwrap();
         app.wait_for(&format!("{expected} 步")).unwrap();
-        assert!(!app.shows("id:worker-live-warning"));
+        assert!(!app.screen().matches("id:worker-live-warning").unwrap());
         let cur_y = app
             .screen()
             .layout_nodes()
