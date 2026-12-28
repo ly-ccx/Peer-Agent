@@ -44,6 +44,13 @@ struct Entry {
     attempts: BTreeMap<u64, CancellationToken>,
     handles: BTreeMap<String, Handle>,
 }
+impl Entry {
+    fn admission_open(&self) -> bool {
+        !self.closed && !self.uncertain && !self.attempts.is_empty()
+            && !self.handles.values().any(|h| h.state == HandleState::Unknown)
+    }
+}
+
 struct Handle {
     registration: u64,
     tool_call: String,
@@ -78,7 +85,58 @@ pub struct Attempt {
     cancellation: CancellationToken,
     finished: bool,
 }
+/// A link back to the actual native execution. It never owns an attempt,
+/// opens admission or reconstructs a receiver from persisted identifiers.
+pub(crate) struct PeerReceiver {
+    inner: Arc<Inner>,
+    key: String,
+    attempt: u64,
+    external: CancellationToken,
+    execution: peer_protocol::ConversationExecutionIdentity,
+    owner: peer_protocol::NativeProcessRecorder,
+}
+
+impl PeerReceiver {
+    pub(crate) fn observe(&self, store: &peer_store::ConversationStore)
+        -> Option<&peer_protocol::ConversationExecutionIdentity>
+    {
+        let run = store.read_conversation_execution(&self.execution.conversation_id).ok()??;
+        if run.identity != self.execution || run.owner != self.owner
+            || run.engine != "peer-native" || run.phase != peer_protocol::ConversationExecutionPhase::Active
+        {
+            return None;
+        }
+        let state = self.inner.state.try_lock().ok()?;
+        let entry = state.entries.get(&self.key)?;
+        if !entry.admission_open() || entry.attempts.len() != 1
+            || entry.attempts.get(&self.attempt)?.is_cancelled()
+            || self.external.is_cancelled()
+        {
+            return None;
+        }
+        Some(&self.execution)
+    }
+}
+
 impl Attempt {
+    pub(crate) fn peer_receiver(
+        &self,
+        run: &peer_store::ConversationExecutionToken,
+        external: &CancellationToken,
+    ) -> Option<PeerReceiver> {
+        if key(run.identity()).ok()? != self.key || !run.owner().complete() {
+            return None;
+        }
+        Some(PeerReceiver {
+            inner: self.inner.clone(),
+            key: self.key.clone(),
+            attempt: self.id,
+            external: external.clone(),
+            execution: run.identity().clone(),
+            owner: run.owner().clone(),
+        })
+    }
+
     pub fn cancellation(&self) -> CancellationToken {
         self.cancellation.clone()
     }
@@ -165,12 +223,7 @@ impl ExecutionRegistry {
     ) -> Result<bool, LiveError> {
         let key = key(execution)?;
         let state = self.inner.state.lock().map_err(|_| LiveError::Unknown)?;
-        Ok(state.entries.get(&key).is_some_and(|e| {
-            !e.closed
-                && !e.uncertain
-                && !e.attempts.is_empty()
-                && !e.handles.values().any(|h| h.state == HandleState::Unknown)
-        }))
+        Ok(state.entries.get(&key).is_some_and(Entry::admission_open))
     }
     pub fn ownership(
         &self,

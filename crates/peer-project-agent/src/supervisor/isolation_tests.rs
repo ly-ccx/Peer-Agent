@@ -838,3 +838,5 @@ fn standalone_followup_holds_original_plan_and_index_but_not_a_receiver() {
     assert_eq!(send(), "worker_delivery_unconfirmed");
     assert_eq!((queue(), tickets()), before);
 }
+
+mod peer_receiver;

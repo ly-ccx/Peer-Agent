@@ -545,9 +545,29 @@ impl SessionSupervisor {
                         "accepted" | "cancelled" | "paused" | "superseded" | "awaiting_outcome"
                     )
                 {
+                    if let Some(start) = &start {
+                        let origin = &live_plan["delegationOrigin"];
+                        let admission = &origin["runtimeAdmission"];
+                        if !owns_lease() || cancel.is_cancelled()
+                            || origin["sessionId"] != session_id
+                            || origin["executionGeneration"] != episode.0.key.generation
+                            || admission["generation"] != origin["executionGeneration"]
+                            || admission["epoch"] != episode.0.key.follow_up_epoch
+                            || admission["launchRef"] != start.execution_ref()
+                            || admission["identity"] != json!(frozen_runtime)
+                            || !origin["workerConversationId"].is_null()
+                        {
+                            return Err(ProjectError::code("session_state_changed"));
+                        }
+                    }
                     live_plan["delegationOrigin"]["workerConversationId"] = json!(wcid);
                     live_plan["updatedAt"] = json!(now_iso());
-                    let _ = self.write_plan(&live_plan);
+                    let published = self.write_plan(&live_plan);
+                    if isolated_start {
+                        published?;
+                    }
+                } else if isolated_start {
+                    return Err(ProjectError::code("worker_delivery_unconfirmed"));
                 }
                 created
             } else {
@@ -640,7 +660,9 @@ impl SessionSupervisor {
             let self_home_for_steer = self.data_home.clone();
             let steer_ws = workspace_id.to_owned();
             let input_generation = plan["delegationOrigin"]["executionGeneration"].clone();
+            let receiver = start.clone();
             let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
+                .with_peer_worker_start(start.clone())
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)
                 .with_worker_runtime(
@@ -675,7 +697,14 @@ impl SessionSupervisor {
                     }
                     // A registration is not an authenticated receiver. Never claim a
                     // legacy boundary item for the isolated command protocol.
-                    if isolated_start {
+                    if let Some(start) = &receiver {
+                        let active = start.observe_peer_receiver(&mailbox)
+                            .ok_or(peer_runtime::capability::CapabilityError("worker_delivery_unconfirmed"))?;
+                        if origin["workerConversationId"] != active.conversation_id
+                            || origin["runtimeAdmission"]["launchRef"] != start.execution_ref()
+                        {
+                            return Err(peer_runtime::capability::CapabilityError("session_state_changed"));
+                        }
                         return Ok(Vec::new());
                     }
                     if origin["pendingSteerEpoch"]

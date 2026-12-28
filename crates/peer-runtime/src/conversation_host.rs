@@ -51,6 +51,7 @@ mod foreground_shell;
 mod goal_inspect;
 mod goal_intake;
 mod hooks;
+mod peer_receiver;
 mod permission;
 mod readonly_worker;
 mod recovery;
@@ -524,6 +525,7 @@ pub struct NativeConversationRuntime {
     delegated_action_gate: Option<DelegatedActionGate>,
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
+    peer_start: Option<Arc<crate::manifest::WorkerStart>>,
     worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,
@@ -579,6 +581,7 @@ impl NativeConversationRuntime {
             delegated_materials: None,
             delegated_contract: None,
             foreground: None,
+            peer_start: None,
             worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
@@ -603,6 +606,11 @@ impl NativeConversationRuntime {
         self.worker_launch = proof;
         self
     }
+    pub fn with_peer_worker_start(mut self, start: Option<Arc<crate::manifest::WorkerStart>>) -> Self {
+        self.peer_start = start;
+        self
+    }
+
     pub fn with_worker_runtime(
         mut self,
         identity: peer_protocol::runtime_harness::RuntimeFrozenIdentity,
@@ -1723,6 +1731,7 @@ impl NativeConversationRuntime {
         let result = async {
             host.reserve_worker_checkout()?;
             host.admit_worker_checkout()?;
+            self.bind_peer_receiver(&host, options, model)?;
             host.append(&user_message)?;
             drop(user_message);
             host.publish(ConversationEvent::Started {

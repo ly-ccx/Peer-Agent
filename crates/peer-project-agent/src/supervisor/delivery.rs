@@ -463,13 +463,16 @@ impl SessionSupervisor {
             && let Some(epoch) = epoch
             && let Some(original) = self.standalone_followup(workspace, target, epoch)
         {
-            let Some(_plan) = self.try_hold_standalone(&original) else {
-                return Err(ProjectError::code("session_state_changed"));
-            };
             let Some(episode) = self.followup_episode(target, epoch) else {
                 return Err(blocked);
             };
-            if !original.matches_episode(&episode.key) {
+            let Some(receiver) = episode.peer_receiver(&self.conversations) else {
+                return Err(blocked);
+            };
+            let Some(_plan) = self.try_hold_standalone(&original) else {
+                return Err(ProjectError::code("session_state_changed"));
+            };
+            if !original.matches_episode(&episode.key) || !original.matches_receiver(&receiver) {
                 return Err(ProjectError::code("session_state_changed"));
             }
             let Some(_launch) = episode.try_hold_start(&self.data_home, workspace) else {

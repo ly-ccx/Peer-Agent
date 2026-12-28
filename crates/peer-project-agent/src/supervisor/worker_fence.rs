@@ -61,6 +61,21 @@ impl Episode {
         Some((catalog, profile, done))
     }
 
+    pub(super) fn peer_receiver(
+        &self,
+        store: &ConversationStore,
+    ) -> Option<peer_protocol::ConversationExecutionIdentity> {
+        let start = self.start.get()?.upgrade()?;
+        let receiver = start.observe_peer_receiver(store)?;
+        if self.closed.load(std::sync::atomic::Ordering::Acquire)
+            || self.cancel.is_cancelled()
+            || *self.done.0.try_lock().ok()?
+        {
+            return None;
+        }
+        Some(receiver.clone())
+    }
+
     fn proof(&self, k: &WorkerKey, wait: bool) -> Option<String> {
         if &self.key != k {
             return None;

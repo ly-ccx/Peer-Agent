@@ -51,12 +51,44 @@ struct Start {
 /// Only a reference, never authority to dispatch. A connection cannot be
 /// inferred here. It must be established by the actual protocol endpoint.
 pub struct WorkerStart {
-    session: String,
+    key: WorkerKey,
+    peer: std::sync::OnceLock<crate::live_execution::PeerReceiver>,
     origin: WorkerOrigin,
     execution: String,
 }
 
 impl WorkerStart {
+    /// Read-only correlation with the one live Peer Host. A positive
+    /// observation cannot be used as a dispatch or commit permit.
+    pub fn observe_peer_receiver(
+        &self,
+        store: &peer_store::ConversationStore,
+    ) -> Option<&peer_protocol::ConversationExecutionIdentity> {
+        self.peer.get()?.observe(store)
+    }
+
+    pub(crate) fn bind_peer_receiver(
+        &self,
+        catalog: &RuntimeInstanceStore,
+        workspace: &str,
+        contract: &peer_protocol::runtime_harness::DelegatedTaskContract,
+        runtime: &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+        receiver: crate::live_execution::PeerReceiver,
+    ) -> Result<(), InstanceStoreError> {
+        if runtime.run_runtime_kind != RuntimeKind::Peer
+            || self.origin.instance != runtime.runtime_instance_id
+            || self.key.session_id != contract.session_id
+            || self.key.follow_up_epoch != contract.follow_up_epoch
+            || self.key.attempt_id != runtime.attempt_id
+            || contract.plan_id.as_deref() != Some(runtime.run_id.as_str())
+        {
+            return Err(LOST);
+        }
+        let _catalog = catalog.try_hold_worker_start(self, &self.key, workspace, &self.origin.bot)?;
+        self.peer.set(receiver).map_err(|_| LOST)
+    }
+
+
     /// Correlation only. Neither an authority token nor a delivery receipt.
     pub fn execution_ref(&self) -> &str {
         &self.execution
@@ -320,7 +352,8 @@ impl RuntimeInstanceStore {
                 parent_conversation: parent_conversation.into(),
             });
             Ok(WorkerStart {
-                session: key.session_id.clone(),
+                key: key.clone(),
+                peer: std::sync::OnceLock::new(),
                 origin: chosen.clone(),
                 execution,
             })
@@ -345,7 +378,7 @@ impl RuntimeInstanceStore {
             .starts
             .iter()
             .rev()
-            .find(|s| s.key.session_id == start.session)
+            .find(|s| s.key.session_id == start.key.session_id)
             .ok_or(LOST)?;
         find_enabled(&snapshot, &start.origin.instance)?;
         if original.execution != start.execution
@@ -374,7 +407,7 @@ impl RuntimeInstanceStore {
                 .starts
                 .iter()
                 .rev()
-                .find(|s| s.key.session_id == start.session)
+                .find(|s| s.key.session_id == start.key.session_id)
                 .is_none_or(|s| s.execution != start.execution || s.origin != start.origin)
         {
             return Err(LOST);
