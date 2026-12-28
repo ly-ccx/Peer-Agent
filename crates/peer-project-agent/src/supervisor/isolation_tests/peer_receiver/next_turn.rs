@@ -79,6 +79,11 @@ pub(super) fn observe(
                 "cleanup" => Stopped,
                 _ => return Ok(()),
             };
+            // The observation ends at the first actual cleanup. Later rounds
+            // have distinct identities, checked by claimed() and finished().
+            if seen.borrow().last() == Some(&Stopped) {
+                return Ok(());
+            }
             let native = ConversationStore::new(&home)
                 .read_conversation_execution(cid)
                 .unwrap()
@@ -103,7 +108,22 @@ pub(super) fn observe(
                     busy.slot.active_turn_id.as_ref(),
                     Some(&native.identity.stream_id)
                 );
-                assert_eq!(busy.slot.state_revision, 3);
+                use peer_store::matter::v11::{
+                    DeliveryHeadState, DeliveryStatus, ExecutionSlotPhase, QueueDrainPolicy,
+                };
+                let head = busy.head.as_ref().unwrap();
+                assert_eq!(head.current_epoch, 0);
+                assert_eq!(head.state, DeliveryHeadState::Running);
+                assert_eq!(head.active_turn_id, busy.slot.active_turn_id);
+                assert_eq!(busy.slot.slot_phase, ExecutionSlotPhase::StreamingOrTools);
+                assert_eq!(busy.slot.drain_policy, QueueDrainPolicy::Auto);
+                assert_eq!((head.version, busy.slot.state_revision), (2, 3));
+                assert_eq!(busy.items.len(), 1);
+                let queued = &busy.items[0];
+                assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
+                assert_eq!(queued.version, 1);
+                assert_eq!(queued.delivery_id, "followup-1");
+                assert!(queued.claim_owner.is_none() && queued.acked_turn_id.is_none());
             }
             let db = rusqlite::Connection::open_with_flags(
                 home.join(MATTER_DATABASE),
@@ -237,19 +257,7 @@ pub(super) fn check_exit(output: &Observe<'_>, requests: &[Value], status: &str)
         before.slot.pause_reason,
         req.attachments.len()
     );
-    if output.stop == Stop::Finish {
-        assert_eq!(head.state, DeliveryHeadState::Running);
-        assert_eq!(before.slot.slot_phase, ExecutionSlotPhase::StreamingOrTools);
-        assert_eq!(before.slot.drain_policy, QueueDrainPolicy::Auto);
-        assert_eq!(
-            before.slot.active_turn_id.as_deref(),
-            first.command["native"]["streamId"].as_str()
-        );
-        assert_eq!((head.version, before.slot.state_revision), (2, 3));
-        assert_eq!(status, "completed");
-        assert_eq!(execution, "completed");
-        assert_eq!(verification, "passed");
-    } else {
+    {
         assert_eq!(status, "failed");
         assert_eq!(execution, "failed");
         assert_eq!(verification, "skipped");
@@ -354,5 +362,276 @@ pub(super) fn check_exit(output: &Observe<'_>, requests: &[Value], status: &str)
     assert_eq!(messages(), users);
     eprintln!(
         "initial user=1 followup user=0 followup at model=0; same receipt, queued v1 without claim or ack"
+    );
+}
+
+#[tokio::test]
+async fn one_claimed_followup_reaches_the_original_conversation() {
+    run_original(true, Stop::Next).await;
+}
+#[tokio::test]
+async fn ordered_followups_each_consume_a_distinct_turn() {
+    run_original(true, Stop::Series).await;
+}
+
+pub(super) fn claimed(output: &Observe<'_>, cid: &str) {
+    let supervisor = output.supervisor;
+    let (req, answer) = output.recorded.as_ref().unwrap();
+    let k = &req.origin.key;
+    assert_eq!(cid, req.origin.conversation_id);
+    let db = rusqlite::Connection::open_with_flags(
+        supervisor.data_home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let plan = supervisor.read_plan(&output.plan).unwrap();
+    let origin = &plan["delegationOrigin"];
+    assert_eq!(origin["initialAttemptId"], req.origin.attempt_id);
+    assert_ne!(origin["activeAttemptId"], req.origin.attempt_id);
+    assert_ne!(
+        origin["executionGeneration"],
+        req.origin.execution_generation
+    );
+    assert!(supervisor.bound_worker_preflight(&plan).is_err());
+    let execution = supervisor
+        .conversations
+        .read_conversation_execution(cid)
+        .unwrap()
+        .unwrap();
+    let n = output.seen;
+    let count:i64=db.query_row("SELECT count(*) FROM worker_deliveries d JOIN worker_delivery_heads h USING(scope,target_kind,target_id) JOIN matter_runs r ON r.run_id=d.run_id JOIN matter_run_leases l ON l.run_id=d.run_id
+        WHERE d.run_id=?1 AND h.current_epoch=?2 AND d.target_epoch=?2 AND d.version=3 AND d.delivery_status='delivered' AND d.acked_turn_id=?3
+         AND r.state='running' AND r.epoch=0 AND l.state='active' AND NOT EXISTS(SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND kind='settled')
+         AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=?1)",rusqlite::params![k.run_id,n,execution.identity.stream_id],|r|r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        supervisor.read_matter_followup(k).unwrap().as_ref(),
+        Some(answer)
+    );
+    eprintln!(
+        "turn {n} conversation {cid} attempt={} execution={} stream={} same run, no final result or mail",
+        origin["activeAttemptId"], origin["executionGeneration"], execution.identity.stream_id
+    );
+}
+
+pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
+    let supervisor = output.supervisor;
+    let (req, answer) = output.recorded.as_ref().unwrap();
+    let k = &req.origin.key;
+    let expected = if output.stop == Stop::Series { 5 } else { 2 };
+    let rows = supervisor
+        .conversations
+        .fold_committed(&req.origin.conversation_id, Vec::new, |out, row, _| {
+            if row["role"] == "user" {
+                out.push(row)
+            }
+            Ok(())
+        })
+        .unwrap()
+        .0;
+    assert_eq!(output.seen, expected);
+    assert_eq!(rows.len(), expected);
+    assert_eq!(requests.len(), expected);
+    assert_eq!(rows[1]["content"], req.text);
+    let [a, b] = ordered_images();
+    let inputs = [
+        ("followup-1", req.text.as_str(), vec![]),
+        ("pure-image", "", vec![a.clone()]),
+        ("mixed", "  image with text\n ", vec![b.clone()]),
+        ("ordered", "  A then B ", vec![a, b]),
+    ];
+    for i in 1..expected {
+        let msg = requests[i]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .unwrap();
+        let (id, text, attachments) = &inputs[i - 1];
+        assert_eq!(rows[i]["content"], *text);
+        if attachments.is_empty() {
+            assert!(rows[i]["attachments"].is_null());
+            assert_eq!(msg["content"], *text);
+        } else {
+            assert_eq!(rows[i]["attachments"], json!(attachments));
+            let mut parts = Vec::new();
+            if !text.is_empty() {
+                parts.push(json!({"type":"text","text":text}));
+            }
+            for image in attachments {
+                parts.push(json!({"type":"image_url","image_url":{"url":image.data_url}}));
+            }
+            assert_eq!(msg["content"], json!(parts));
+        }
+        let mut key = k.clone();
+        key.operation_id = (*id).into();
+        let receipt = supervisor.read_matter_followup(&key).unwrap().unwrap();
+        assert!(
+            matches!(receipt.decision,peer_contract::delivery_receipt::FollowupDecision::QueuedForNextTurn{version,seq,..} if version=="1" && seq==i.to_string())
+        );
+        eprintln!(
+            "epoch {i} {id} v1 unchanged, local + latest model input exact: {} bytes {} images",
+            text.len(),
+            attachments.len()
+        );
+    }
+    assert!(!requests[0].to_string().contains(req.text.trim()));
+    assert!(requests[1].to_string().contains(req.text.trim()));
+    let db = rusqlite::Connection::open_with_flags(
+        supervisor.data_home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let count = |sql: &str| {
+        db.query_row(sql, [&k.run_id], |r| r.get::<_, usize>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM matter_results WHERE run_id=? AND execution_outcome='completed' AND verification_status='passed'"
+        ),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM worker_mailbox WHERE run_id=? AND kind='settled'"),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(DISTINCT sha256) FROM matter_artifacts WHERE kind='report' AND run_id=?"
+        ),
+        if output.stop == Stop::Series {
+            expected
+        } else {
+            1
+        }
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM matter_artifacts WHERE kind='report' AND run_id=?"),
+        expected
+    );
+    for col in [
+        "attempt",
+        "execution",
+        "lease",
+        "priorLease",
+        "delivery",
+        "prior",
+    ] {
+        assert_eq!(
+            count(&format!(
+                "SELECT count(DISTINCT c.receipt_json->>'{col}') FROM control_operations c JOIN control_operations s USING(scope,operation_id) WHERE c.principal='worker-next' AND c.receipt_json->>'run'=? AND s.principal='worker-next-start' AND c.receipt_json->>'lease'=(c.receipt_json->>'priorLease')+1"
+            )),
+            expected - 1
+        );
+    }
+    assert_eq!(
+        count("SELECT count(*) FROM worker_epoch_results WHERE run_id=?"),
+        expected - 1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM worker_deliveries WHERE run_id=? AND version=3 AND delivery_status='delivered'"
+        ),
+        expected - 1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM matter_run_leases WHERE run_id=? AND state='released'"),
+        1
+    );
+    assert_eq!(
+        supervisor.read_matter_followup(k).unwrap().as_ref(),
+        Some(answer)
+    );
+    eprintln!(
+        "same run {} users={} transport={} one final answer and mail",
+        k.run_id,
+        rows.len(),
+        requests.len()
+    );
+}
+
+#[tokio::test]
+async fn lost_claim_cannot_restart_or_release_a_later_member() {
+    CUT.set(Cut::LoseClaim);
+    run_original(true, Stop::Series).await;
+    CUT.set(Cut::None);
+}
+#[tokio::test]
+async fn rotation_before_start_cannot_recover_a_claim() {
+    CUT.set(Cut::RotateClaim);
+    run_original(true, Stop::Next).await;
+    CUT.set(Cut::None);
+}
+#[tokio::test]
+async fn prior_attempt_and_repeated_preflight_are_refused() {
+    CUT.set(Cut::RepeatStart);
+    run_original(true, Stop::Next).await;
+    CUT.set(Cut::None);
+}
+pub(super) fn interrupted(output: &Observe<'_>, requests: &[Value]) {
+    let (req, answer) = output.recorded.as_ref().unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        output.supervisor.data_home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let k = &req.origin.key;
+    let count = |sql: &str| {
+        db.query_row(sql, [&k.run_id], |r| r.get::<_, usize>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count("SELECT count(*) FROM matter_results WHERE run_id=?"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM worker_mailbox WHERE run_id=? AND kind='settled'"),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM worker_deliveries WHERE run_id=? AND version=2 AND delivery_status='claimed' AND delivery_id='followup-1' AND acked_turn_id IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM worker_deliveries WHERE run_id=? AND version=1 AND delivery_status='queued'"
+        ),
+        if output.stop == Stop::Series { 3 } else { 0 }
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM control_operations s JOIN control_operations c USING(scope,operation_id) WHERE c.principal='worker-next' AND c.receipt_json->>'run'=? AND s.principal='worker-next-start'"
+        ),
+        0
+    );
+    assert_eq!(
+        output.supervisor.read_matter_followup(k).unwrap().as_ref(),
+        Some(answer)
+    );
+    assert_eq!(output.seen, 1);
+    assert_eq!(requests.len(), 1);
+    let users = output
+        .supervisor
+        .conversations
+        .fold_committed(
+            &req.origin.conversation_id,
+            || 0,
+            |n, row, _| {
+                if row["role"] == "user" {
+                    *n += 1
+                }
+                Ok(())
+            },
+        )
+        .unwrap()
+        .0;
+    assert_eq!(users, 1);
+    eprintln!(
+        "claim interrupted {:?} users={users} requests=1 no start, no final or mail",
+        CUT.get()
     );
 }

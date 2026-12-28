@@ -12,6 +12,8 @@ enum Stop {
     Finish,
     Incomplete,
     RotateReply,
+    Next,
+    Series,
     Images,
     Revoke,
     UnknownHead,
@@ -40,6 +42,7 @@ impl ConversationOutput for Observe<'_> {
     {
         Box::pin(async move {
             if let ConversationEvent::AssistantText(_) = event
+                && self.seen == 1
                 && matches!(self.stop, Stop::Finish | Stop::RotateReply)
             {
                 next_turn::after_reply(self);
@@ -47,6 +50,11 @@ impl ConversationOutput for Observe<'_> {
             let ConversationEvent::Started { conversation_id } = event else {
                 return Ok(());
             };
+            if self.seen > 0 && matches!(self.stop, Stop::Next | Stop::Series | Stop::Finish) {
+                next_turn::claimed(self, conversation_id);
+                self.seen += 1;
+                return Ok(());
+            }
             let plan = self.supervisor.read_plan(&self.plan).unwrap();
             let origin = &plan["delegationOrigin"];
             assert_eq!(origin["workerConversationId"], conversation_id);
@@ -224,6 +232,8 @@ impl ConversationOutput for Observe<'_> {
                     | Stop::Finish
                     | Stop::Incomplete
                     | Stop::RotateReply
+                    | Stop::Next
+                    | Stop::Series
             ) {
                 use peer_contract::delivery_receipt::*;
                 let (rev, brief): (i64, i64) = db
@@ -365,7 +375,7 @@ impl ConversationOutput for Observe<'_> {
                 assert_eq!(snapshot(), after);
                 if matches!(
                     self.stop,
-                    Stop::Finish | Stop::Incomplete | Stop::RotateReply
+                    Stop::Finish | Stop::Incomplete | Stop::RotateReply | Stop::Next | Stop::Series
                 ) {
                     assert!(self.supervisor.bound_worker_preflight(&plan).is_err());
                     let detail = crate::matter::MatterService::new(home)
@@ -380,6 +390,9 @@ impl ConversationOutput for Observe<'_> {
                     eprintln!(
                         "active read-only run with original plan, native attempt and conversation, no second preflight"
                     );
+                    if self.stop == Stop::Series {
+                        images(self.supervisor, &db, &req);
+                    }
                     self.seen += 1;
                     return Ok(());
                 }
@@ -544,7 +557,8 @@ mod next_turn;
 mod target;
 
 async fn run_original(matter: bool, stop: Stop) {
-    let finish = matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
+    let advancing = matches!(stop, Stop::Next | Stop::Series | Stop::Finish);
+    let finish = advancing || matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
     let home = tempdir().unwrap();
     let root = home.path().join("isolated");
     let _catalog =
@@ -610,11 +624,19 @@ async fn run_original(matter: bool, stop: Stop) {
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial result\"}}]}\n\n"
                     .into()
             } else {
-                sse_text("The native conversation is running.")
+                if stop == Stop::Series {
+                    sse_text(&format!(
+                        "The native conversation is running, part {}.",
+                        capture.lock().unwrap().len()
+                    ))
+                } else {
+                    sse_text("The native conversation is running.")
+                }
             }
         });
     }
-    let trace = finish.then(|| next_turn::observe(&root, &f.scope, &session));
+    let trace = (finish && (!advancing || stop == Stop::Finish))
+        .then(|| next_turn::observe(&root, &f.scope, &session));
     let result = f
         .host
         .run_promoted_session_with_output(
@@ -629,6 +651,48 @@ async fn run_original(matter: bool, stop: Stop) {
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
+    if advancing && matches!(CUT.get(), Cut::LoseClaim | Cut::RotateClaim) {
+        assert!(result.is_err());
+        let retry = f
+            .host
+            .run_promoted_session_with_output(
+                &f.scope,
+                &session,
+                &model,
+                None,
+                &mut AutoAllowPermission,
+                Some(&mut output),
+                8,
+                &cancel,
+            )
+            .await;
+        assert!(retry.is_err());
+        next_turn::interrupted(&output, &requests.lock().unwrap());
+    } else if advancing {
+        let result = result.as_ref().unwrap();
+        eprintln!(
+            "outcome {} stop={:?} sources={}",
+            result.status,
+            result.stop,
+            requests.lock().unwrap().len()
+        );
+        assert_eq!(result.status, "completed");
+        let retry = f
+            .host
+            .run_promoted_session_with_output(
+                &f.scope,
+                &session,
+                &model,
+                None,
+                &mut AutoAllowPermission,
+                Some(&mut output),
+                8,
+                &cancel,
+            )
+            .await;
+        assert!(retry.is_err());
+        next_turn::finished(&output, &requests.lock().unwrap());
+    }
     if let Some((_hook, phases)) = trace {
         use peer_protocol::ConversationExecutionPhase::{Active, Stopped};
         let outcome = result.as_ref().unwrap();
@@ -651,7 +715,9 @@ async fn run_original(matter: bool, stop: Stop) {
         }
         // Delegated execution stores the loop turn count in this field.
         assert_eq!(outcome.tool_calls, 1);
-        next_turn::check_exit(&output, &requests.lock().unwrap(), outcome.status);
+        if stop != Stop::Finish {
+            next_turn::check_exit(&output, &requests.lock().unwrap(), outcome.status);
+        }
         if stop == Stop::Finish {
             assert_eq!(outcome.content, "The native conversation is running.");
         }
