@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "local-acceptance")]
+mod images;
 mod submission;
 use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
@@ -156,7 +158,7 @@ pub(super) fn composer(
         editor_guard.changed();
     });
     let change = Rc::new(move |mut next: Draft| {
-        if next.text.trim().is_empty() {
+        if next.empty() {
             next.op.clear();
         }
         drafts.update(|map| {
@@ -176,7 +178,7 @@ pub(super) fn composer(
         if (session.is_some() && !readable.get_untracked())
             || current.instance != instance
             || current.pending
-            || current.text.trim().is_empty()
+            || current.empty()
             || ime.with_untracked(|g| g.is_composing())
             || (matches!(current.mode, Mode::Worker | Mode::Bot) && !current.op.is_empty())
         {
@@ -406,10 +408,11 @@ pub(super) fn composer(
     let identity = task.and_then(|_| use_context::<super::worker_stream::WorkerLabel>());
     let controls = dynamic(move || {
         let stop = draft.with(|v| {
-            show_stop(
-                run.as_ref().is_some_and(|(_, active, _, _)| *active),
-                &v.text,
-            )
+            v.files.is_empty()
+                && show_stop(
+                    run.as_ref().is_some_and(|(_, active, _, _)| *active),
+                    &v.text,
+                )
         });
         let send = send.clone();
         let b = bridge.clone();
@@ -456,7 +459,7 @@ pub(super) fn composer(
             .child({
                 let stopping = signal(false);
                 let is_active = run.as_ref().is_some_and(|(_, active, _, _)| *active);
-                let has_text = draft.with(|v| !v.text.trim().is_empty());
+                let has_text = draft.with(|v| !v.empty());
                 let stop_only = stop;
                 effect(move || {
                     if !is_active && stopping.get_untracked() {
@@ -564,9 +567,17 @@ pub(super) fn composer(
     let status = computed(move || draft.with(|d| d.status.clone()));
     let mode = computed(move || draft.with(|d| d.mode));
     let body = crate::ui::composer::dock_card(theme, signal(false))
-        .when(session.is_some(), |v| v.test_id("worker-composer-card"))
+        .when(session.is_some(), |v| v.test_id("worker-composer-card"));
+    let field = editor_guard.track(input());
+    #[cfg(feature = "local-acceptance")]
+    let (body, field) = if session.is_some() {
+        worker_editor.with_images(body, field, theme, draft, readable, zh)
+    } else {
+        (body, field)
+    };
+    let body = body
         .child(
-            editor_guard.track(input())
+            field
                 .w_full()
                 .h(px(if session.is_some() { 28. } else { 42. }))
                 .text_size(px(14.))
@@ -639,6 +650,16 @@ pub(super) fn composer(
                                 crate::ui::controls::peer_pressable(theme, name, move || {
                                     let mut v = draft.get_untracked();
                                     if !v.pending && v.mode != ty {
+                                        if !v.files.is_empty() {
+                                            v.status = if zh {
+                                                "请先移除图片再切换发送目标。"
+                                            } else {
+                                                "Remove the images before changing recipients."
+                                            }
+                                            .into();
+                                            cb(v);
+                                            return;
+                                        }
                                         v.mode = ty;
                                         v.op.clear();
                                         v.status.clear();
@@ -730,6 +751,7 @@ pub(super) fn composer(
                         || current.mode != Mode::Worker
                         || !current.expanded
                         || !current.text.is_empty()
+                        || !current.files.is_empty()
                         || current.pending
                         || !current.op.is_empty()
                         || !ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
@@ -852,6 +874,7 @@ pub(super) fn standalone_worker_composer(
                 if !readable.get_untracked()
                     || row.instance != restore.instance
                     || !row.text.is_empty()
+                    || !row.files.is_empty()
                     || !row.op.is_empty()
                     || !row.originals.is_empty()
                     || !ime.with_untracked(|g| g.should_submit_on_enter(false, false, now_ms()))
@@ -879,9 +902,13 @@ pub(super) fn standalone_worker_composer(
     };
 
     let body = crate::ui::composer::dock_card(theme, signal(false))
-        .test_id("standalone-worker-composer")
+        .test_id("standalone-worker-composer");
+    let field = editor_guard.track(input());
+    #[cfg(feature = "local-acceptance")]
+    let (body, field) = worker_editor.with_images(body, field, theme, current, readable, zh);
+    let body = body
         .child(
-            editor_guard.track(input())
+            field
                 .w_full()
                 .h(px(30.))
                 .text_size(px(14.))

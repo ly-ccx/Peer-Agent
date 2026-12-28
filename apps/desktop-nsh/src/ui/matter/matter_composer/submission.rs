@@ -38,7 +38,7 @@ impl WorkerEditor {
         }
     }
 
-    fn update(&self, change: impl FnOnce(&mut Draft)) {
+    pub(super) fn update(&self, change: impl FnOnce(&mut Draft)) {
         self.drafts.update(|map| {
             if let Some(row) = map.get_mut(&self.key)
                 && row.instance == self.instance
@@ -86,7 +86,7 @@ impl WorkerEditor {
         self.update(|row| {
             if row.pending
                 || !row.op.is_empty()
-                || row.text.trim().is_empty()
+                || row.empty()
                 || row.mode != Mode::Worker
             {
                 return;

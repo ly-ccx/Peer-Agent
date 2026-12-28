@@ -538,3 +538,69 @@ fn refused_standalone_button() {
 fn refused_standalone_enter() {
     refused_feedback(true, true);
 }
+
+#[cfg(feature = "local-acceptance")]
+#[test]
+fn worker_image_only_uses_send_and_keeps_the_whole_unbound_edit() {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for standalone in [false, true] {
+        let bridge = RuntimeBridge::new_isolated();
+        let (target, editor, send) = parts(standalone);
+        worker_source(&bridge, standalone);
+        let before = bridge.worker_queues.get(&target);
+        let (tx, rx) = std::sync::mpsc::channel();
+        *OBSERVE.lock().unwrap() = Some(tx);
+        let mut app = mount(&bridge, standalone);
+        let mut ev = nsh_core::PasteEvent::new("");
+        for red in [19, 107] {
+            ev.files.push(nsh_core::PastedFile::new(
+                "same.png",
+                "image/png",
+                nsh_core::image::rgba_png(1, 1, &[red, 57, 53, 255]),
+            ));
+        }
+        app.paste(editor, &ev).unwrap();
+        app.wait_for(send).unwrap();
+        let zh = standalone || bridge.snapshot().locale.starts_with("zh");
+        app.press(send).unwrap();
+        app.wait_for(crate::state::send_check::unsupported(zh)).unwrap();
+        let original = rx.try_iter().last().unwrap();
+        assert!(original.text.is_empty() && original.op.is_empty() && !original.pending);
+        assert_eq!(original.files.len(), 2);
+        assert_ne!(original.files[0].id, original.files[1].id);
+        for (file, input) in original.files.iter().zip(&ev.files) {
+            assert_eq!(file.name, "same.png");
+            assert!(file.local_path.is_none());
+            let bytes = crate::ui::bot_settings::encode_base64(&input.data);
+            assert_eq!(file.data_url, Some(format!("data:image/png;base64,{bytes}")));
+        }
+        let text = "  原文  ";
+        app.paste(editor, &nsh_core::PasteEvent::new(text)).unwrap();
+        app.wait_for(send).unwrap();
+        app.press_key("Enter").unwrap();
+        app.wait_for(crate::state::send_check::unsupported(zh)).unwrap();
+        let after = rx.try_iter().last().unwrap();
+        assert_eq!(after.text, text);
+        assert_eq!(after.files, original.files);
+        assert!(after.revision > original.revision);
+        assert!(after.originals.is_empty() && after.op.is_empty());
+        if !standalone {
+            app.press("id:worker-mode-bot").unwrap();
+            let now = rx.try_iter().last().unwrap();
+            assert_eq!(now.mode, crate::state::matter_input::Mode::Worker);
+            assert_eq!(now.files, original.files);
+            assert_eq!(now.text, text);
+        }
+        let mut bad = ev.clone();
+        bad.files[1].len += 1;
+        bad.text = "partial".into();
+        app.paste(editor, &bad).unwrap();
+        let retained = rx.try_iter().last().unwrap();
+        assert_eq!(retained.text, text);
+        assert_eq!(retained.files, original.files);
+        assert_eq!(retained.revision, after.revision);
+        assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
+        assert_eq!(bridge.worker_queues.get(&target), before);
+        assert!(!bridge.has_rpc_client());
+    }
+}
