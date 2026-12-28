@@ -740,3 +740,86 @@ fn borrower_sealing_own_queue_does_not_join_its_waiting_writer() {
     assert_eq!(revision(&next), before + 1);
     assert_eq!(next.current_seq(), 0);
 }
+
+#[test]
+fn registration_change_is_visible_on_held_directory_and_reopened_actor() {
+    use crate::{PolicyStore, StoreError};
+    use serde_json::json;
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    let (bot, _) = seed_actor_fixture(&home, "scope", 0);
+    let next = uuid::Uuid::new_v4().to_string();
+    fs::create_dir_all(home.join("projects/scope")).unwrap();
+    fs::write(home.join("projects/scope/profile.json"),json!({"workspaceId":"scope","registrationId":bot,"agentConversationId":"locator","displayName":"fixture","avatar":{}}).to_string()).unwrap();
+    fs::write(
+        home.join("projects/registry.json"),
+        json!({"projects":[{"workspaceId":"scope","path":home,"realPath":home}]}).to_string(),
+    )
+    .unwrap();
+    let actor = MatterActor::open(&home).unwrap();
+    let directory = DirectoryReader::open(&home).unwrap();
+    let policy = PolicyStore::new(&home);
+    let logical = actor.read_logical_for_bot("scope", &bot).unwrap().unwrap();
+    let epoch = actor.subscribe_auth_epoch();
+    let before = revision(&actor);
+    let lookup = |id: &str| {
+        directory
+            .lookup(&[("scope", id)], false)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap()
+            .map(|row| row.0)
+    };
+    let metadata = || policy.registered_bot_metadata("scope", "locator");
+    assert_eq!(lookup(&bot).as_ref(), Some(&logical));
+    assert!(metadata().unwrap().unwrap()["id"] == logical);
+    let change = |rollback: bool| {
+        let from = bot.clone();
+        let to = next.clone();
+        actor.write(Durability::Strong,move |db|{
+            assert!(!db.is_autocommit());
+            assert_eq!(db.execute("UPDATE logical_conversations SET bot_id=?1 WHERE workspace_id='scope' AND bot_id=?2",params![to,from]).unwrap(),1);
+            assert_eq!(db.execute(ADVANCE,[]).unwrap(),1);
+            if rollback {return Err(store_error("test_veto"));}
+            Ok(((),true))
+        })
+    };
+    assert_eq!(change(true).unwrap_err().message, "test_veto");
+    assert_eq!(revision(&actor), before);
+    assert_eq!(*epoch.borrow(), 0);
+    assert!(metadata().unwrap().unwrap()["id"] == logical);
+    assert_eq!(lookup(&bot).as_ref(), Some(&logical));
+    change(false).unwrap();
+    assert_eq!(revision(&actor), before + 1);
+    assert_eq!(*epoch.borrow(), 1);
+    assert_eq!(lookup(&bot), None);
+    assert_eq!(lookup(&next).as_ref(), Some(&logical));
+    assert_eq!(metadata(), Err(StoreError::OutOfScope));
+    assert_eq!(actor.read_logical_for_bot("scope", &bot).unwrap(), None);
+    let snap = actor.snapshot_checked().unwrap();
+    assert!(!snap.roster.contains_key(&("scope".into(), bot.clone())));
+    assert_eq!(
+        snap.roster.get(&("scope".into(), next.clone())),
+        Some(&logical)
+    );
+    drop(directory);
+    actor.shutdown();
+    drop(actor);
+    let reopened = MatterActor::open(&home).unwrap();
+    assert_eq!(reopened.read_logical_for_bot("scope", &bot).unwrap(), None);
+    assert_eq!(
+        reopened.read_logical_for_bot("scope", &next).unwrap(),
+        Some(logical)
+    );
+    assert_eq!(
+        PolicyStore::new(&home).registered_bot_metadata("scope", "locator"),
+        Err(StoreError::OutOfScope)
+    );
+    assert_eq!(revision(&reopened), before + 1);
+    assert_eq!(reopened.current_seq(), 0);
+    eprintln!(
+        "rollback kept old registration and epoch, commit advanced once, held and reopened old registration denied, successor mapped, no rewrite"
+    );
+}

@@ -163,8 +163,9 @@ pub fn read_queue_answer(
         logical,
         operation,
     };
-    RoPool::route(home)?
-        .run(crate::ReadDeadline::restrict(deadline), move |k| {
+    let deadline = crate::ReadDeadline::restrict(deadline);
+    RoPool::route_until(home, deadline)?
+        .run(deadline, move |k| {
             k.read_versioned(|k| match input.lookup(&k.db, None)? {
                 Some(QueueDecision::Replay(answer)) => Ok(Some(answer)),
                 None => Ok(None),

@@ -126,7 +126,7 @@ fn lookup(
 ) -> Result<Option<DesktopAdmission>> {
     let deadline = crate::ReadDeadline::restrict(deadline);
     super::super::remaining(deadline)?;
-    RoPool::route(home)?
+    RoPool::route_until(home, deadline)?
         .run(deadline, move |k| {
             k.read_versioned(|k| {
                 let db = &k.db;
@@ -212,7 +212,7 @@ fn read_queue(
     registration: Option<String>,
 ) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
     let until = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
-    RoPool::route(home)?.run(until, move |k| {
+    RoPool::route_until(home,until)?.run(until, move |k| {
         k.read_versioned(|k| {
             if !v11::delivery::check_schema_and_v11_completeness(&k.db)? {
                 return Err(Error::Conflict);
