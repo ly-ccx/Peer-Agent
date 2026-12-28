@@ -560,3 +560,6 @@ fn inline_custody_keeps_local_locator_out_of_submit_and_requires_exact_images() 
         scenario_with_locator(mode, true);
     }
 }
+
+#[cfg(feature = "local-acceptance")]
+mod edited;
