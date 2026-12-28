@@ -467,6 +467,17 @@ impl Request<'_> {
             if !valid_operation(op) {
                 return Err(invalid());
             }
+            if self.method == "project.worker.send" {
+                // An isolated worker needs its original plan and receiver.
+                // Fail before issuing an independently executable control ticket.
+                self.supervisor.reject_unbound_worker_write(
+                    if p["matterId"].is_string() {
+                        peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun
+                    } else {
+                        peer_contract::worker_delivery::WorkerDeliveryTargetKind::StandaloneWorker
+                    },
+                )?;
+            }
             let subject = ["matterId", "runId", "worktreeId"]
                 .iter()
                 .find_map(|key| p[*key].as_str());

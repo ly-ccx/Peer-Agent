@@ -433,7 +433,7 @@ pub fn validate_delivery_security(
 }
 
 impl SessionSupervisor {
-    fn reject_unbound_worker_write(&self, kind: WorkerDeliveryTargetKind) -> Result<(), ProjectError> {
+    pub(crate) fn reject_unbound_worker_write(&self, kind: WorkerDeliveryTargetKind) -> Result<(), ProjectError> {
         if kind != WorkerDeliveryTargetKind::MainChat
             && peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
                 .requires_worker_origin()

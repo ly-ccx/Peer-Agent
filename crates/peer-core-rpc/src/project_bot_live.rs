@@ -864,6 +864,20 @@ pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, 
     Ok(result)
 }
 
+// A text/file summary cannot stand in for its body. Only complete inline
+// images round-trip through this tray without another attachment owner.
+fn queue_material_complete(
+    params: &Value,
+    parts: &[peer_contract::worker_delivery::QueuedAttachmentMeta],
+) -> bool {
+    let originals = params["attachments"].as_array().map_or(&[][..], Vec::as_slice);
+    originals.len() == parts.len() && originals.iter().zip(parts).all(|(original, part)| {
+        part.kind == "image" && part.path.is_none()
+            && part.data_url.as_deref().is_some_and(|s| s.starts_with("data:image/"))
+            && serde_json::to_value(part).is_ok_and(|encoded| encoded == *original)
+    })
+}
+
 pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     if params["answerTo"]
         .as_str()
@@ -1099,40 +1113,80 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                     Some(&target_conv_id),
                 );
             let now_ms = chrono::Utc::now().timestamp_millis();
-            let decision = actor.enqueue_main_chat_if_active(
-                peer_store::matter::v11::EnqueueDeliveryCmd {
-                    delivery_id: input_id.clone(),
-                    scope: workspace_id.to_owned(),
-                    target_kind: peer_store::matter::v11::DeliveryTargetKind::MainChat,
-                    target_id: target_conv_id.clone(),
-                    matter_id: None,
-                    run_id: None,
-                    session_id: Some(target_conv_id.clone()),
-                    sender_kind: peer_store::matter::v11::DeliverySenderKind::User,
-                    sender_ref: format!("owner:{surface}"),
-                    intent: peer_store::matter::v11::DeliveryIntent::Followup,
-                    body_text: text.to_owned(),
-                    attachments_json,
-                    engine_kind,
-                    supports_mid_turn_steer,
-                    ack_unknown_risk: false,
-                    interrupt_requested: false,
-                    write_mode: false,
-                    claim_owner: format!("submit_input:{}", std::process::id()),
-                    claim_ttl_ms: 120_000,
-                    now_ms,
-                },
-                Some(target_conv_id.clone()),
-                hint_active,
-            ).map_err(|_| RpcError::internal_error("DELIVERY_UNCONFIRMED".to_owned()))?;
-            if let Some(outcome) = decision {
-                use peer_store::matter::v11::EnqueueDeliveryOutcome as Admission;
-                match outcome {
-                    Admission::QueuedForNextTurn { .. } | Admission::QueuedTurnBoundary { .. } => {}
-                    Admission::OperationConflict => return Ok(ok_fail("OPERATION_CONFLICT")),
-                    Admission::EffectUnknownRequiresAck => return Ok(ok_fail("EFFECT_UNKNOWN_REQUIRES_ACK")),
-                    _ => return Err(RpcError::internal_error("DELIVERY_UNCONFIRMED".to_owned())),
+            let cmd = peer_store::matter::v11::EnqueueDeliveryCmd {
+                delivery_id: input_id.clone(),
+                scope: workspace_id.to_owned(),
+                target_kind: peer_store::matter::v11::DeliveryTargetKind::MainChat,
+                target_id: target_conv_id.clone(),
+                matter_id: None,
+                run_id: None,
+                session_id: Some(target_conv_id.clone()),
+                sender_kind: peer_store::matter::v11::DeliverySenderKind::User,
+                sender_ref: format!("owner:{surface}"),
+                intent: peer_store::matter::v11::DeliveryIntent::Followup,
+                body_text: text.to_owned(),
+                attachments_json,
+                engine_kind,
+                supports_mid_turn_steer,
+                ack_unknown_risk: false,
+                interrupt_requested: false,
+                write_mode: false,
+                claim_owner: format!("submit_input:{}", std::process::id()),
+                claim_ttl_ms: 120_000,
+                now_ms,
+            };
+            let unconfirmed = || RpcError::internal_error("DELIVERY_UNCONFIRMED");
+            // Only newly provisioned isolated roots can carry terminal queue
+            // observations. Neither a client field nor a legacy catalog opts in.
+            let isolated = surface == "desktop" && ctx.input_negotiated()
+                && peer_runtime::manifest::RuntimeInstanceStore::new(host.data_home())
+                    .requires_worker_origin().map_err(|_| unconfirmed())?;
+            let queued = if isolated {
+                use peer_store::matter::v10::actor::send_record::{QueueAnswer, QueueDecision};
+                let registration = params["registrationId"].as_str().ok_or_else(unconfirmed)?;
+                if !host.holds_lease(workspace_id)
+                    || !peer_protocol::delivery_receipt::valid_input(&params)
+                    || !queue_material_complete(&params, &queued_atts)
+                {
+                    return Err(unconfirmed());
                 }
+                let decision = actor.decide_desktop_queue(cmd, registration.into(), host.host_id().into(),
+                    ctx.project_host.owner_epoch().into(), hint_active).map_err(|_| unconfirmed())?;
+                if let QueueDecision::Committed(answer) | QueueDecision::Replay(answer) = &decision {
+                    let stored = peer_store::matter::v10::actor::send_record::read_queue_answer(
+                        host.data_home(), workspace_id.into(), registration.into(), target_conv_id.clone(),
+                        input_id.clone(), peer_store::ReadDeadline::after(Duration::from_secs(5)),
+                    ).map_err(|_| unconfirmed())?;
+                    if stored.as_ref() != Some(answer) || !ctx.input_negotiated()
+                        || !host.profiles().read_strict(workspace_id).ok().flatten().is_some_and(|profile|
+                            profile.is_active() && profile.registration_id.as_deref() == Some(registration))
+                    {
+                        return Err(unconfirmed());
+                    }
+                }
+                match decision {
+                    QueueDecision::DirectEligible => false,
+                    QueueDecision::Committed(QueueAnswer::Queued { .. }) => true,
+                    QueueDecision::Committed(QueueAnswer::Refused { reason, .. })
+                    | QueueDecision::Replay(QueueAnswer::Refused { reason, .. }) =>
+                        return Ok(ok_fail(&reason)),
+                    QueueDecision::Conflict => return Ok(ok_fail("OPERATION_CONFLICT")),
+                    // No re-publication or new custody claim on the legacy reply.
+                    QueueDecision::Replay(QueueAnswer::Queued { .. }) => return Err(unconfirmed()),
+                }
+            } else {
+                use peer_store::matter::v11::EnqueueDeliveryOutcome as Admission;
+                match actor.enqueue_main_chat_if_active(cmd, Some(target_conv_id.clone()), hint_active)
+                    .map_err(|_| unconfirmed())?
+                {
+                    None => false,
+                    Some(Admission::QueuedForNextTurn { .. } | Admission::QueuedTurnBoundary { .. }) => true,
+                    Some(Admission::OperationConflict) => return Ok(ok_fail("OPERATION_CONFLICT")),
+                    Some(Admission::EffectUnknownRequiresAck) => return Ok(ok_fail("EFFECT_UNKNOWN_REQUIRES_ACK")),
+                    _ => return Err(unconfirmed()),
+                }
+            };
+            if queued {
                 crate::worker_delivery_rpc::emit_queue_delta(
                     &ctx.project_host,
                     workspace_id,

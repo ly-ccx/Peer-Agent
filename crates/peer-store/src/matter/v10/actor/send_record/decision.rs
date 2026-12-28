@@ -253,84 +253,160 @@ impl MatterActor {
             Ok(o) => o,
         };
         self.write(Durability::Strong, move |db| {
-            let decide = || -> Result<QueueDecision> {
-                if let Some(reply) = input.lookup(db,Some(&fingerprint))? {
-                    return Ok(reply);
-                }
-                if input.original(db,&writer)? != original { return Err(Error::Fenced); }
-                let fence = Fence { workspace:&input.workspace, owner:&writer,
-                    generation:original.generation, now:chrono::Utc::now().timestamp_millis() };
-                fence.check(db)?;
-                if v11::get_delivery_by_id(db,&input.operation)?.is_some()
-                    || db.prepare("SELECT 1 FROM input_admissions WHERE input_id=? AND logical_conversation_id=?")?
-                        .exists(params![input.operation,input.logical])? {
-                    return Err(Error::Conflict);
-                }
-                let slot = &original.slot;
-                if let Some(h) = &original.head
-                    && (h.state == DeliveryHeadState::Superseded || h.engine_kind != cmd.engine_kind
-                        || h.supports_mid_turn_steer != cmd.supports_mid_turn_steer
-                        || h.active_turn_id != slot.active_turn_id
-                        || h.pending_approval != (slot.slot_phase == ExecutionSlotPhase::AwaitingApproval)) {
-                    return Err(Error::Fenced);
-                }
-                // D10 is evaluated before D12 mutates a head. All unexpected
-                // outcomes abort this item, including a missing association.
-                let decision = v11::decide_and_apply(db, v11::MainChatDecisionMode::TrayIfActiveOrEnqueue {
-                    cmd:&cmd, logical_hint:Some(&input.logical), hint_active_in_memory:active,
-                })?;
-                if matches!(decision, Admission::IdleDirectEligible { .. }) {
-                    return Ok(QueueDecision::DirectEligible);
-                }
-                let head = original.head.as_ref().ok_or(Error::Fenced)?;
-                if slot.owner_epoch.as_ref()!=Some(&owner_epoch) || slot.state_revision<=0 {
-                    return Err(Error::Fenced);
-                }
-                let answer = match decision {
-                    Admission::Blocked { .. } => {
-                        let basis = if slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked {
-                            RefusalBasis::RecoveryBlocked
-                        } else if head.state == DeliveryHeadState::EffectUnknown {
-                            RefusalBasis::UnknownHead
-                        } else {
-                            db.query_row("SELECT attempt_id,version FROM turn_attempts
+            let decision = input
+                .decide(
+                    db,
+                    &cmd,
+                    &fingerprint,
+                    &writer,
+                    &owner_epoch,
+                    active,
+                    original,
+                )
+                .map_err(ActorError::from_kernel)?;
+            Ok((decision, false))
+        })
+    }
+}
+
+impl Input {
+    #[allow(clippy::too_many_arguments)]
+    fn decide(
+        &self,
+        db: &Connection,
+        cmd: &EnqueueDeliveryCmd,
+        fingerprint: &str,
+        writer: &str,
+        owner_epoch: &str,
+        active: bool,
+        original: Original,
+    ) -> Result<QueueDecision> {
+        if let Some(reply) = self.lookup(db, Some(fingerprint))? {
+            return Ok(reply);
+        }
+        if self.original(db, writer)? != original {
+            return Err(Error::Fenced);
+        }
+        let fence = Fence {
+            workspace: &self.workspace,
+            owner: writer,
+            generation: original.generation,
+            now: chrono::Utc::now().timestamp_millis(),
+        };
+        fence.check(db)?;
+        if v11::get_delivery_by_id(db, &self.operation)?.is_some()
+            || db
+                .prepare(
+                    "SELECT 1 FROM input_admissions WHERE input_id=? AND logical_conversation_id=?",
+                )?
+                .exists(params![self.operation, self.logical])?
+        {
+            return Err(Error::Conflict);
+        }
+        let slot = &original.slot;
+        if original.head.is_some()
+            && (slot.owner_epoch.as_deref() != Some(owner_epoch) || slot.state_revision <= 0)
+        {
+            return Err(Error::Fenced);
+        }
+        if let Some(h) = &original.head
+            && (h.state == DeliveryHeadState::Superseded
+                || (h.state != DeliveryHeadState::EffectUnknown
+                    && h.state != slot.slot_phase.to_head_state(MAIN))
+                || h.session_id.as_ref() != Some(&self.logical)
+                || h.engine_kind != cmd.engine_kind
+                || h.supports_mid_turn_steer != cmd.supports_mid_turn_steer
+                || h.active_turn_id != slot.active_turn_id
+                || h.pending_approval != (slot.slot_phase == ExecutionSlotPhase::AwaitingApproval))
+        {
+            return Err(Error::Fenced);
+        }
+        // D10 is evaluated before D12 mutates a head. All unexpected
+        // outcomes abort this item, including a missing association.
+        let decision = v11::decide_and_apply(
+            db,
+            v11::MainChatDecisionMode::TrayIfActiveOrEnqueue {
+                cmd,
+                logical_hint: Some(&self.logical),
+                hint_active_in_memory: active,
+            },
+        )?;
+        if matches!(decision, Admission::IdleDirectEligible { .. }) {
+            return Ok(QueueDecision::DirectEligible);
+        }
+        let head = original.head.as_ref().ok_or(Error::Fenced)?;
+        let answer = match decision {
+            Admission::Blocked { .. } => {
+                let basis = if slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked {
+                    RefusalBasis::RecoveryBlocked
+                } else if head.state == DeliveryHeadState::EffectUnknown {
+                    RefusalBasis::UnknownHead
+                } else {
+                    db.query_row(
+                        "SELECT attempt_id,version FROM turn_attempts
                                 WHERE logical_conversation_id=? AND attempt_kind='foreground'
                                 AND superseded_by_attempt_id IS NULL AND state='effect_unknown'
-                                ORDER BY attempt_id LIMIT 1", [&input.logical],
-                                |r| Ok(RefusalBasis::UnknownForeground {attempt:r.get(0)?,version:r.get(1)?}))?
-                        };
-                        QueueAnswer::Refused { reason:"EFFECT_UNKNOWN_REQUIRES_ACK".into(), basis }
-                    }
-                    Admission::QueuedTray { outcome,slot_revision } => {
-                        let row=match *outcome {
-                            EnqueueDeliveryOutcome::QueuedForNextTurn {row,..}
-                            | EnqueueDeliveryOutcome::QueuedTurnBoundary {row,..} => row,
-                            _ => return Err(Error::Fenced)
-                        };
-                        let count=measure(db,&cmd.scope,MAIN,&cmd.target_id)?;
-                        if row.delivery_id!=input.operation || row.version!=1 || row.seq!=head.next_seq
-                            || row.delivery_status!=v11::DeliveryStatus::Queued
-                            || count.state_revision!=slot_revision || slot_revision<=slot.state_revision || count.queued==0 {
-                            return Err(Error::Corrupt);
-                        }
-                        QueueAnswer::Queued {seq:row.seq, version:row.version,state_revision:slot_revision,queued:count.queued}
-                    }
-                    _ => return Err(Error::Conflict)
+                                ORDER BY attempt_id LIMIT 1",
+                        [&self.logical],
+                        |r| {
+                            Ok(RefusalBasis::UnknownForeground {
+                                attempt: r.get(0)?,
+                                version: r.get(1)?,
+                            })
+                        },
+                    )?
                 };
-                let receipt=serde_json::to_string(&Record {registration:input.registration.clone(),
-                    writer:writer.clone(),generation:original.generation,owner_epoch:owner_epoch.clone(),
-                    turn:slot.active_turn_id.clone(),head_version:head.version,slot_revision:slot.state_revision,
-                    answer:answer.clone()})?;
-                let now=chrono::Utc::now().timestamp_millis();
-                if db.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,
-                    state,subject_id,receipt_json,updated_at_ms) VALUES(?,?,?,?,?,'committed',?,?,?)",
-                    params![input.workspace,PRINCIPAL,input.operation,METHOD,fingerprint,input.logical,receipt,now])? != 1 {
+                QueueAnswer::Refused {
+                    reason: "EFFECT_UNKNOWN_REQUIRES_ACK".into(),
+                    basis,
+                }
+            }
+            Admission::QueuedTray {
+                outcome,
+                slot_revision,
+            } => {
+                let row = match *outcome {
+                    EnqueueDeliveryOutcome::QueuedForNextTurn { row, .. }
+                    | EnqueueDeliveryOutcome::QueuedTurnBoundary { row, .. } => row,
+                    _ => return Err(Error::Fenced),
+                };
+                let count = measure(db, &cmd.scope, MAIN, &cmd.target_id)?;
+                if row.delivery_id != self.operation
+                    || row.version != 1
+                    || row.seq != head.next_seq
+                    || row.delivery_status != v11::DeliveryStatus::Queued
+                    || count.state_revision != slot_revision
+                    || slot_revision <= slot.state_revision
+                    || count.queued == 0
+                {
                     return Err(Error::Corrupt);
                 }
-                Fence {now,..fence}.advance(db)?;
-                Ok(QueueDecision::Committed(answer))
-            };
-            Ok((decide().map_err(ActorError::from_kernel)?,false))
-        })
+                QueueAnswer::Queued {
+                    seq: row.seq,
+                    version: row.version,
+                    state_revision: slot_revision,
+                    queued: count.queued,
+                }
+            }
+            _ => return Err(Error::Conflict),
+        };
+        let receipt = serde_json::to_string(&Record {
+            registration: self.registration.clone(),
+            writer: writer.to_owned(),
+            generation: original.generation,
+            owner_epoch: owner_epoch.to_owned(),
+            turn: slot.active_turn_id.clone(),
+            head_version: head.version,
+            slot_revision: slot.state_revision,
+            answer: answer.clone(),
+        })?;
+        let now = chrono::Utc::now().timestamp_millis();
+        if db.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,
+                    state,subject_id,receipt_json,updated_at_ms) VALUES(?,?,?,?,?,'committed',?,?,?)",
+                    params![self.workspace,PRINCIPAL,self.operation,METHOD,fingerprint,self.logical,receipt,now])? != 1 {
+                    return Err(Error::Corrupt);
+                }
+        Fence { now, ..fence }.advance(db)?;
+        Ok(QueueDecision::Committed(answer))
     }
 }

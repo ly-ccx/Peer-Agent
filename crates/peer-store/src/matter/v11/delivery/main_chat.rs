@@ -1622,6 +1622,16 @@ pub(in crate::matter) fn decide_and_apply(
     }
 
     // -------------------------------------------------------------------------
+    // An isolated scoped refusal owns its input key without owning a tray
+    // row. A later direct submission must not treat that absence as fresh.
+    if db.prepare("SELECT 1 FROM control_operations WHERE scope=? AND principal='owner:desktop'
+        AND operation_id=? AND method='project.bot.submitInput'")?.exists(params![scope, key])?
+    {
+        return Ok(MainChatAdmissionOutcome::Conflict(
+            MainChatConflictKind::MissingEquivalenceProof,
+        ));
+    }
+
     // D10: New request — Blocker check (`RecoveryBlocked`, unconfirmed handoff,
     // `effect_unknown` attempt or head)
     // -------------------------------------------------------------------------
