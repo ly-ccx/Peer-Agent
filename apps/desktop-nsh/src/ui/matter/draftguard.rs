@@ -486,7 +486,10 @@ fn refused_feedback(standalone: bool, enter: bool) {
     assert_eq!(settled.revision, submitted.revision);
     assert!(!settled.pending && settled.op.is_empty() && settled.originals.is_empty());
     assert_eq!(settled.status, hint);
-    eprintln!("{} settled pending={} {}", submitted.op, settled.pending, hint);
+    eprintln!(
+        "{} settled pending={} {}",
+        submitted.op, settled.pending, hint
+    );
     assert_eq!(settled.text, text);
     assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
     assert!(app.screen().matches(send).unwrap());
@@ -500,6 +503,20 @@ fn refused_feedback(standalone: bool, enter: bool) {
     for term in ["UPGRADE_REQUIRED", "worker.delivery", "Protocol", "RPC"] {
         assert!(!app.screen().texts().iter().any(|t| t.contains(term)));
     }
+
+    app.type_text(editor, "再核一项").unwrap();
+    let revised = format!("{text}再核一项");
+    app.wait_for_gone(hint, Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        app.screen().input_text(editor).unwrap(),
+        Some(revised.as_str())
+    );
+    let edits: Vec<_> = rx.try_iter().collect();
+    assert!(edits.iter().all(|d| !d.pending && d.op.is_empty()));
+    let latest = edits.last().unwrap();
+    assert_eq!(latest.instance, submitted.instance);
+    assert_eq!(latest.text, revised);
+    assert!(latest.status.is_empty());
 }
 
 #[test]
