@@ -831,19 +831,27 @@ impl SessionSupervisor {
         scoped_registration: Option<&str>,
     ) -> Result<QueueListResponse, ProjectError> {
         use peer_store::matter::v10::actor::send_record;
-        let snap = if let Some(registration) = scoped_registration
-            && req.target_kind == WorkerDeliveryTargetKind::MainChat
-            && peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
-                .requires_worker_origin().map_err(|e| ProjectError::code(e.code))?
-        {
-            send_record::read_scoped_desktop_queue(
-                &self.data_home, req.workspace_id.clone(), registration.into(), req.target_id.clone(),
-            )
-        } else {
-            send_record::read_current_queue(
+        let scoped = match scoped_registration {
+            Some(registration) if peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                .requires_worker_origin().map_err(|e| ProjectError::code(e.code))? => Some(registration),
+            _ => None,
+        };
+        let snap = match (scoped, req.target_kind) {
+            (Some(registration), WorkerDeliveryTargetKind::MatterRun) => {
+                super::checkpoint::worker_store(&self.data_home).require(
+                    &req.workspace_id, peer_store::matter::MatterQuery::scoped_matter_queue(
+                        registration.into(), req.target_id.clone(),
+                    ),
+                ).map_err(|_| ProjectError::code("QUEUE_UNAVAILABLE"))?
+            }
+            (Some(registration), WorkerDeliveryTargetKind::MainChat) =>
+                send_record::read_scoped_desktop_queue(
+                    &self.data_home, req.workspace_id.clone(), registration.into(), req.target_id.clone(),
+                ).map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?,
+            _ => send_record::read_current_queue(
                 &self.data_home, req.workspace_id.clone(), map_target_kind(req.target_kind), req.target_id.clone(),
-            )
-        }.map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+            ).map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?,
+        };
         let (can_steer_live, items) = projected_steer_items(&snap);
         let head = snap.head;
         let slot = snap.slot;

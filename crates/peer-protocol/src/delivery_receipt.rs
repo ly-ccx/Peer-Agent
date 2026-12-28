@@ -125,3 +125,14 @@ fn authenticated_input_needs_the_original_target_and_preserves_the_ordinary_rout
     p["unknown"] = serde_json::json!(true);
     assert!(!valid_input(&p));
 }
+
+
+/// Freeze exact text, metadata, payload bytes and occurrence order before
+/// transport. This binds a draft, never grants access to it.
+pub fn followup_digest(text: &str, images: &[FollowupImage]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut state = Sha256::new();
+    // Only strings, fixed-width integers and arrays are serialized here.
+    serde_json::to_writer(&mut state, &(text, images)).expect("hash follow-up content");
+    format!("{:x}", state.finalize())
+}

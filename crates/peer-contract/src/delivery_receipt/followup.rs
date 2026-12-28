@@ -18,6 +18,11 @@ pub struct FollowupKey {
     pub operation_id: String,
 }
 
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
 fn token(s: &str) -> bool {
     !s.is_empty() && s.trim() == s && s.len() <= 512 && !s.chars().any(char::is_control)
 }
@@ -54,11 +59,13 @@ pub struct FollowupOrigin {
     pub checkpoint_version: String,
     pub input_instance: String,
     pub draft_revision: String,
+    pub content_sha256: String,
 }
 
 impl FollowupOrigin {
     pub fn valid(&self) -> bool {
         self.key.valid()
+            && digest(&self.content_sha256)
             && [
                 &self.plan_id,
                 &self.attempt_id,
@@ -103,7 +110,7 @@ pub struct MatterFollowup {
 impl MatterFollowup {
     pub fn valid(&self) -> bool {
         self.origin.valid()
-            && self.text.len() <= 1024 * 1024
+            && self.text.len() <= 200_000
             && !self.text.contains('\0')
             && (!self.text.trim().is_empty() || !self.attachments.is_empty())
             && self.attachments.len() <= 100
@@ -114,10 +121,7 @@ impl MatterFollowup {
                     && a.kind == "image"
                     && a.source_kind == "user_upload"
                     && a.size_bytes > 0
-                    && a.sha256.len() == 64
-                    && a.sha256
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    && digest(&a.sha256)
                     && matches!(a.mime_type.as_str(), "image/png" | "image/webp")
                     && a.data_url
                         .starts_with(&format!("data:{};base64,", a.mime_type))

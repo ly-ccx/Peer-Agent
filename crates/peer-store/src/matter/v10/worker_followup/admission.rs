@@ -263,11 +263,42 @@ impl MatterStore {
         original: WorkerFollowup,
         req: &MatterFollowup,
         endpoint: &PeerEndpoint,
+        decode: impl Fn(&peer_protocol::delivery_receipt::FollowupImage) -> Stored<Vec<u8>>,
         pin: impl FnOnce() -> Option<G>,
     ) -> Stored<FollowupReceipt> {
         let k = &req.origin.key;
         if !req.valid() || req.text.len() > v11::MAX_DELIVERY_BODY_BYTES {
             return Err(E::Invalid);
+        }
+        if req.origin.content_sha256
+            != peer_protocol::delivery_receipt::followup_digest(&req.text, &req.attachments)
+        {
+            return Err(E::Invalid);
+        }
+        // Bound and decode before borrowing the writer. Inline bytes stay in
+        // the same immutable request through the INSERT and exact read-back.
+        for image in &req.attachments {
+            let bytes = decode(image)?;
+            if bytes.len() != image.size_bytes as usize || hash(&bytes) != image.sha256 {
+                return Err(E::Invalid);
+            }
+            let format = match image.mime_type.as_str() {
+                "image/png" if bytes.ends_with(b"\x00\x00\x00\x00IEND\xaeB`\x82") => {
+                    image::ImageFormat::Png
+                }
+                "image/webp"
+                    if bytes.len() >= 12
+                        && bytes[4..8] == ((bytes.len() - 8) as u32).to_le_bytes() =>
+                {
+                    image::ImageFormat::WebP
+                }
+                _ => return Err(E::Invalid),
+            };
+            let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(64 * 1024 * 1024);
+            reader.limits(limits);
+            reader.decode().map_err(|_| E::Invalid)?;
         }
         let home = self
             .path
@@ -306,5 +337,56 @@ impl MatterStore {
             Ok(answer)
         };
         self.pinned_command(&k.workspace_id, hold, apply, |_| {})
+    }
+}
+
+impl MatterQuery<v11::ProjectedSlotSnapshot> {
+    /// The current tray has its own read right. Never turn a missing image
+    /// into a text-only projection or use a later row to answer an old send.
+    pub fn scoped_matter_queue(registration: String, run: String) -> Self {
+        Self::new(move |r| {
+            let snap = v11::read_projected_slot_snapshot(r.db, r.scope, MatterRun, &run)
+                .map_err(|_| E::Unavailable)?;
+            let Some(head) = &snap.head else {
+                return Err(E::NotFound);
+            };
+            if !r.db.prepare("SELECT 1 FROM matters WHERE scope=? AND matter_id=? AND owner_bot_id=? AND owner_bot_id=(SELECT bot FROM caller)")?
+                .exists(params![r.scope,head.matter_id,registration])? || !r.db.prepare("SELECT 1 FROM worker_scheduler_slots
+                WHERE scope=? AND target_kind='matter_run' AND target_id=? AND state_revision=? AND state_revision>0")?
+                .exists(params![r.scope,run,snap.slot.state_revision])? {return Err(E::SessionOwned)}
+            for row in &snap.items {
+                let raw:String=r.db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND principal=? AND operation_id=? AND method=?",
+                    params![r.scope,OWNER,row.delivery_id,MATTER_FOLLOWUP],|v|v.get(0))?;
+                let answer: FollowupReceipt =
+                    serde_json::from_value(serde_json::from_str::<Value>(&raw)?["answer"].clone())?;
+                let key = &answer.origin.key;
+                let req = MatterFollowup {
+                    origin: answer.origin.clone(),
+                    text: row.body_text.clone(),
+                    attachments: serde_json::from_str(&row.attachments_json)?,
+                };
+                if !req.valid()
+                    || row.sender_ref != v11::FOLLOWUP_OWNER
+                    || row.sender_kind != v11::DeliverySenderKind::User
+                    || row.intent != v11::DeliveryIntent::Followup
+                    || row.target_epoch != 0
+                    || row.version != 1
+                    || row.claim_owner.is_some()
+                    || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
+                    || key.operation_id != row.delivery_id
+                    || key.registration_id != registration
+                    || key.run_id != run
+                    || Some(&key.matter_id) != row.matter_id.as_ref()
+                    || row.matter_id != head.matter_id
+                    || Some(&key.session_id) != head.session_id.as_ref()
+                    || row.run_id.as_ref() != Some(&run)
+                    || !matches!(&answer.decision, Decision::QueuedForNextTurn{seq,..} if *seq==row.seq.to_string())
+                    || r.followup_answer(key, Some(&fingerprint(&req)?))?.as_ref() != Some(&answer)
+                {
+                    return Err(E::Invalid);
+                }
+            }
+            Ok(snap)
+        })
     }
 }

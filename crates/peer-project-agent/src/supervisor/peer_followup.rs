@@ -29,7 +29,10 @@ impl SessionSupervisor {
         {
             return Err(E::SessionOwned);
         }
-        super::delivery::validate_delivery_security(home, ws, &req.text, &[])
+        let metadata = serde_json::from_value::<
+            Vec<peer_contract::worker_delivery::QueuedAttachmentMeta>,
+        >(serde_json::to_value(&req.attachments)?)?;
+        super::delivery::validate_delivery_security(home, ws, &req.text, &metadata)
             .map_err(|_| E::Invalid)?;
         let episode = self
             .followup_episode(&k.session_id, 0)
@@ -46,13 +49,28 @@ impl SessionSupervisor {
                 observed.admission,
             ),
         )?;
-        if !original.matches_episode(&episode.key) || !req.attachments.is_empty() {
+        if !original.matches_episode(&episode.key) {
             return Err(E::SessionOwned);
         }
         store.admit_peer_followup(
             original,
             req,
             start.peer_endpoint().ok_or(E::SessionOwned)?,
+            |image| {
+                let item = crate::attachments::normalize_user_upload(&serde_json::to_value(image)?)
+                    .map_err(|_| E::Invalid)?;
+                if item["id"] != image.id
+                    || item["name"] != image.name
+                    || item["dataUrl"] != image.data_url
+                    || item["size"] != image.size_bytes
+                    || item["mimeType"] != image.mime_type
+                {
+                    return Err(E::Invalid);
+                }
+                crate::attachments::read_verified_attachment_bytes(home, ws, &item)
+                    .map(|(_, bytes)| bytes)
+                    .map_err(|_| E::Invalid)
+            },
             || {
                 Some((
                     self.transitions.try_lock().ok()?,

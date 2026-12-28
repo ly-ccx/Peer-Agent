@@ -9,6 +9,8 @@ use peer_runtime::{
 enum Stop {
     During,
     Followup,
+    Images,
+    Revoke,
     Before,
     Rotate,
     Archive,
@@ -190,7 +192,7 @@ impl ConversationOutput for Observe<'_> {
                 "live {kind:?} initial attempt and native stream matched, follow-up withheld, checkpoint={:?}",
                 before.2
             );
-            if self.stop == Stop::Followup {
+            if matches!(self.stop, Stop::Followup | Stop::Images | Stop::Revoke) {
                 use peer_contract::delivery_receipt::*;
                 let (rev, brief): (i64, i64) = db
                     .query_row(
@@ -226,6 +228,10 @@ impl ConversationOutput for Observe<'_> {
                         checkpoint_version: plan["checkpointVersion"].to_string(),
                         input_instance: "draft-A".into(),
                         draft_revision: "1".into(),
+                        content_sha256: peer_protocol::delivery_receipt::followup_digest(
+                            "  next question  \n",
+                            &[],
+                        ),
                     },
                     text: "  next question  \n".into(),
                     attachments: vec![],
@@ -236,6 +242,31 @@ impl ConversationOutput for Observe<'_> {
                         .unwrap()
                 };
                 assert_eq!(read(), None);
+                if self.stop == Stop::Revoke {
+                    self.supervisor.profiles.archive(ws).unwrap();
+                    assert!(self.supervisor.submit_matter_followup(&req).is_err());
+                    assert!(
+                        self.supervisor
+                            .read_matter_followup(&req.origin.key)
+                            .is_err()
+                    );
+                    assert_eq!(snapshot(), before);
+                    self.seen += 1;
+                    self.cancel.cancel();
+                    return Err(CapabilityError("CANCELLED"));
+                }
+                for mut stale in [req.clone(), req.clone(), req.clone()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    match stale.0 {
+                        0 => stale.1.origin.execution_generation.push('x'),
+                        1 => stale.1.origin.attempt_id.push('x'),
+                        _ => stale.1.origin.checkpoint_version = "1".into(),
+                    }
+                    assert!(self.supervisor.submit_matter_followup(&stale.1).is_err());
+                    assert_eq!(snapshot(), before);
+                }
                 drop(self.supervisor.submit_matter_followup(&req).unwrap());
                 let receipt = read().unwrap();
                 let after = snapshot();
@@ -274,6 +305,19 @@ impl ConversationOutput for Observe<'_> {
                     Err(peer_store::matter::MatterStoreError::OperationConflict)
                 ));
                 assert_eq!(snapshot(), after);
+                if self.stop == Stop::Images {
+                    images(self.supervisor, &db, &req);
+                    assert_eq!(read().unwrap(), receipt);
+                }
+                let after = snapshot();
+                assert_eq!(after.2, before.2);
+                assert!(
+                    crate::supervisor::delivery_resume::settle_or_drain_worker(
+                        home, ws, kind, session
+                    )
+                    .is_none()
+                );
+                assert_eq!(snapshot(), after);
                 let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home);
                 let instance = origin["runtimeAdmission"]["identity"]["runtimeInstanceId"]
                     .as_str()
@@ -282,7 +326,8 @@ impl ConversationOutput for Observe<'_> {
                     .begin_login(instance, catalog.list().unwrap().revision)
                     .unwrap();
                 changed.origin.key.operation_id = "after-rotation".into();
-                changed.origin.matter_revision = (rev + 1).to_string();
+                changed.origin.matter_revision = current_revision(&db, matter.unwrap());
+                changed.text = req.text.clone();
                 assert!(self.supervisor.submit_matter_followup(&changed).is_err());
                 assert_eq!(read().unwrap(), receipt);
                 assert_eq!(snapshot(), after);
@@ -306,6 +351,11 @@ impl ConversationOutput for Observe<'_> {
                 )
                 .unwrap();
             assert_eq!(count, 1);
+            if matches!(self.stop, Stop::Followup | Stop::Images) {
+                eprintln!(
+                    "single initial user record, zero follow-up appends, unchanged checkpoint, no legacy claim"
+                );
+            }
             self.seen += 1;
             if self.stop == Stop::Rotate {
                 let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home);
@@ -570,4 +620,149 @@ async fn lost_local_reply_cannot_repeat_original_body() {
 #[tokio::test]
 async fn active_matter_followup_is_admitted_once() {
     run_original(true, Stop::Followup).await;
+}
+
+#[tokio::test]
+async fn followup_profile_revoked_before_admission_leaves_no_operation() {
+    run_original(true, Stop::Revoke).await;
+}
+
+#[tokio::test]
+async fn active_matter_followup_preserves_complete_ordered_uploads() {
+    run_original(true, Stop::Images).await;
+}
+
+fn current_revision(db: &rusqlite::Connection, matter: &str) -> String {
+    db.query_row(
+        "SELECT revision FROM matters WHERE matter_id=?",
+        [matter],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+    .to_string()
+}
+
+fn images(
+    supervisor: &SessionSupervisor,
+    db: &rusqlite::Connection,
+    first: &peer_contract::delivery_receipt::MatterFollowup,
+) {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use peer_contract::{
+        delivery_receipt::*,
+        worker_delivery::{QueueListRequest, WorkerDeliveryTargetKind},
+    };
+    use peer_protocol::delivery_receipt::followup_digest;
+    use sha2::{Digest, Sha256};
+    let image = |id: &str, data: &str| {
+        let bytes = STANDARD.decode(data).unwrap();
+        FollowupImage {
+            id: id.into(),
+            name: "same.png".into(),
+            kind: "image".into(),
+            source_kind: "user_upload".into(),
+            mime_type: "image/png".into(),
+            size_bytes: bytes.len() as u32,
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            data_url: format!("data:image/png;base64,{data}"),
+        }
+    };
+    let a = image(
+        "a",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgMSgBAAD8ALHFwLIdAAAAAElFTkSuQmCC",
+    );
+    let b = image(
+        "b",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    );
+    let k = &first.origin.key;
+    let list = || {
+        supervisor
+            .list_worker_queue(
+                &QueueListRequest {
+                    workspace_id: k.workspace_id.clone(),
+                    target_id: k.run_id.clone(),
+                    target_kind: WorkerDeliveryTargetKind::MatterRun,
+                },
+                Some(&k.registration_id),
+            )
+            .unwrap()
+    };
+    for (operation, text, attachments) in [
+        ("pure-image", "", vec![a.clone()]),
+        ("mixed", "  image with text\n ", vec![b.clone()]),
+        ("ordered", "  A then B ", vec![a.clone(), b.clone()]),
+    ] {
+        let before = list();
+        let mut req = first.clone();
+        req.origin.key.operation_id = operation.into();
+        req.origin.input_instance = format!("draft-{operation}");
+        req.origin.matter_revision = current_revision(db, &k.matter_id);
+        req.text = text.into();
+        req.attachments = attachments;
+        req.origin.content_sha256 = followup_digest(&req.text, &req.attachments);
+        for n in 0..4 {
+            let mut bad = req.clone();
+            match n {
+                0 => {
+                    bad.attachments.pop();
+                }
+                1 => bad.attachments[0].data_url = b.data_url.clone() + "AA==",
+                2 => {
+                    bad.attachments[0] = image("cut", "iVBORw0KGgoAAAAN");
+                    bad.origin.content_sha256 = followup_digest(&bad.text, &bad.attachments);
+                }
+                _ => {
+                    bad.attachments[0].sha256 = "0".repeat(64);
+                    bad.origin.content_sha256 = followup_digest(&bad.text, &bad.attachments);
+                }
+            }
+            assert!(supervisor.submit_matter_followup(&bad).is_err());
+            assert_eq!(
+                supervisor.read_matter_followup(&req.origin.key).unwrap(),
+                None
+            );
+            assert_eq!(list(), before)
+        }
+        let ans = supervisor.submit_matter_followup(&req).unwrap();
+        assert_eq!(
+            supervisor
+                .read_matter_followup(&req.origin.key)
+                .unwrap()
+                .unwrap(),
+            ans
+        );
+        let view = list();
+        assert!(view.state_revision > before.state_revision);
+        assert_eq!(view.items.len(), before.items.len() + 1);
+        let row = view.items.last().unwrap();
+        assert_eq!(row.queue_id, operation);
+        assert_eq!(row.version, 1);
+        assert_eq!(row.full_text, text);
+        assert_eq!(row.attachments.len(), req.attachments.len());
+        for (saved, image) in row.attachments.iter().zip(&req.attachments) {
+            assert_eq!(saved.id, image.id);
+            assert_eq!(saved.name, image.name);
+            assert_eq!(saved.data_url.as_ref(), Some(&image.data_url));
+            assert_eq!(saved.size_bytes, Some(image.size_bytes.into()));
+            assert!(saved.path.is_none());
+        }
+        eprintln!(
+            "{operation} seq={} version={} state={:?} total={} images={}",
+            row.seq,
+            row.version,
+            view.state_revision,
+            view.items.len(),
+            row.attachments.len()
+        );
+        if operation == "ordered" {
+            req.attachments.reverse();
+            req.origin.content_sha256 = followup_digest(&req.text, &req.attachments);
+            assert!(matches!(
+                supervisor.submit_matter_followup(&req),
+                Err(peer_store::matter::MatterStoreError::OperationConflict)
+            ));
+            assert_eq!(list(), view)
+        }
+    }
 }
