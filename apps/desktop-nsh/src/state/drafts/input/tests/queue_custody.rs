@@ -8,7 +8,9 @@ use base64::Engine as _;
 use peer_contract::worker_delivery::QueueListRequest;
 use peer_store::matter::{
     v10::{
-        actor::send_record::{QueueAnswer, QueueDecision, read_queue_answer},
+        actor::send_record::{
+            QueueAnswer, QueueDecision, read_queue_answer, read_scoped_desktop_queue,
+        },
         actor_for,
     },
     v11::*,
@@ -66,10 +68,13 @@ fn scenario(mode: &str) {
     ];
     edit(&b, &editor, draft.clone());
     let mut rx = b.test_worker();
-    assert!(b.submit_editor(point(&b, &editor), "original".into(), draft.clone()));
+    let operation = crate::ui::shell::next_op_id("inp");
+    assert!(b.submit_editor(point(&b, &editor), operation.clone(), draft.clone()));
     let cmd = one(&mut rx);
     assert!(send_check::claim(&b, &cmd));
     let (id, src, text) = parts(&cmd);
+    assert_eq!(id, operation);
+    eprintln!("case={mode} operation={id}");
     let actor = actor_for(core.home.path()).unwrap();
     let now = chrono::Utc::now().timestamp_millis();
     actor
@@ -94,8 +99,11 @@ fn scenario(mode: &str) {
             now,
         )
         .unwrap();
-    let mut files = draft
-        .files
+    let AppCommand::SendBotMessage { attachments, .. } = &cmd else {
+        unreachable!()
+    };
+    assert_eq!(attachments, &draft.files);
+    let mut files = attachments
         .iter()
         .map(payload_to_queued_meta)
         .collect::<Vec<_>>();
@@ -174,6 +182,15 @@ fn scenario(mode: &str) {
         .unwrap(),
         Some(answer)
     );
+    let verified = read_scoped_desktop_queue(
+        core.home.path(),
+        "w".into(),
+        core.registration.clone(),
+        core.logical.clone(),
+    )
+    .unwrap();
+    assert_eq!(verified.items.len(), 1);
+    assert_eq!(verified.items[0].delivery_id, id);
     let key = QueueTargetKey::main_chat("w", &core.logical);
     let list = core
         .rt
@@ -190,6 +207,14 @@ fn scenario(mode: &str) {
         if mode == "next_version" { 2 } else { 1 }
     );
     let revision = list.state_revision.unwrap();
+    assert_eq!(verified.slot.state_revision as u64, revision);
+    assert_eq!(verified.items[0].seq as u64, list.items[0].seq);
+    assert_eq!(verified.items[0].version as u64, list.items[0].version);
+    assert_eq!(verified.items[0].body_text, list.items[0].full_text);
+    assert_eq!(
+        verified.items[0].attachments_json,
+        serde_json::to_string(&list.items[0].attachments).unwrap()
+    );
     b.worker_queues.apply_list_response(list);
     let state = b.worker_queues.get(&key);
     assert!(state.has_authoritative_projection());

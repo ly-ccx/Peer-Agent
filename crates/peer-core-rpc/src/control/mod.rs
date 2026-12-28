@@ -52,6 +52,12 @@ pub(crate) fn local_only(method: &str) -> bool {
     .iter()
     .any(|s| method.starts_with(s))
 }
+// Control failures travel in Ok(Value). Only an explicit first acceptance
+// may publish a delivery change or wake a successor.
+pub(crate) fn fresh_worker_send(result: &Value) -> bool {
+    result["ok"] == true && result["replayed"] == false && result["deduped"] == false
+}
+
 pub(crate) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Value, RpcError> {
     if !ctx.daemon_runtime() {
         return Ok(failure("DAEMON_REQUIRED"));

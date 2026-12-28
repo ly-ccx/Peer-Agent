@@ -762,7 +762,7 @@ pub(crate) fn handle_list(ctx: &ServerContext, params: Value) -> Result<Value, R
     let unavailable = || RpcError::internal_error("QUEUE_UNAVAILABLE");
     let before = current().ok_or_else(unavailable)?;
     let resp: QueueListResponse = host.supervisor()
-        .list_worker_queue(&req)
+        .list_worker_queue(&req, ctx.input_negotiated().then_some(before.0.as_str()))
         .map_err(|_| unavailable())?;
     if current().as_ref() != Some(&before) || peer_store::ReadDeadline::expired() {
         return Err(unavailable());

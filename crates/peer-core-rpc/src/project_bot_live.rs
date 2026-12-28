@@ -1144,6 +1144,13 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             let queued = if isolated {
                 use peer_store::matter::v10::actor::send_record::{QueueAnswer, QueueDecision};
                 let registration = params["registrationId"].as_str().ok_or_else(unconfirmed)?;
+                let current = || {
+                    let (profile, revision) = host.profiles().read_strict_with_revision(workspace_id).ok()??;
+                    (ctx.input_negotiated() && profile.is_active() && profile.workspace_id == workspace_id
+                        && profile.registration_id.as_deref() == Some(registration)
+                        && !peer_store::ReadDeadline::expired()).then_some(revision)
+                };
+                let before = current().ok_or_else(unconfirmed)?;
                 if !host.holds_lease(workspace_id)
                     || !peer_protocol::delivery_receipt::valid_input(&params)
                     || !queue_material_complete(&params, &queued_atts)
@@ -1157,10 +1164,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                         host.data_home(), workspace_id.into(), registration.into(), target_conv_id.clone(),
                         input_id.clone(), peer_store::ReadDeadline::after(Duration::from_secs(5)),
                     ).map_err(|_| unconfirmed())?;
-                    if stored.as_ref() != Some(answer) || !ctx.input_negotiated()
-                        || !host.profiles().read_strict(workspace_id).ok().flatten().is_some_and(|profile|
-                            profile.is_active() && profile.registration_id.as_deref() == Some(registration))
-                    {
+                    if stored.as_ref() != Some(answer) || current().as_ref() != Some(&before) {
                         return Err(unconfirmed());
                     }
                 }

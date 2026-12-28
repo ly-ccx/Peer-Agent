@@ -743,11 +743,22 @@ impl SessionSupervisor {
     pub fn list_worker_queue(
         &self,
         req: &QueueListRequest,
+        scoped_registration: Option<&str>,
     ) -> Result<QueueListResponse, ProjectError> {
-        let snap = peer_store::matter::v10::actor::send_record::read_current_queue(
-            &self.data_home, req.workspace_id.clone(), map_target_kind(req.target_kind), req.target_id.clone(),
-        )
-            .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
+        use peer_store::matter::v10::actor::send_record;
+        let snap = if let Some(registration) = scoped_registration
+            && req.target_kind == WorkerDeliveryTargetKind::MainChat
+            && peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+                .requires_worker_origin().map_err(|e| ProjectError::code(e.code))?
+        {
+            send_record::read_scoped_desktop_queue(
+                &self.data_home, req.workspace_id.clone(), registration.into(), req.target_id.clone(),
+            )
+        } else {
+            send_record::read_current_queue(
+                &self.data_home, req.workspace_id.clone(), map_target_kind(req.target_kind), req.target_id.clone(),
+            )
+        }.map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
         let (can_steer_live, items) = projected_steer_items(&snap);
         let head = snap.head;
         let slot = snap.slot;

@@ -39,7 +39,9 @@ pub(super) fn handle(ctx: &ServerContext, method: &str, p: Value) -> Result<Valu
         return Err(failure("PERMISSION_DENIED"));
     }
     let result = host.owner_workbench(ws, revision, method, &p)?;
-    if write && result["replayed"] != true {
+    if write && result["replayed"] != true
+        && (method != "project.worker.send" || super::fresh_worker_send(&result))
+    {
         if let Some((matter, revision)) =
             result["matterId"].as_str().zip(result["revision"].as_u64())
         {

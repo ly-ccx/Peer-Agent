@@ -183,7 +183,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
             let ws = p["workspaceId"].as_str().map(str::to_owned);
             let run_id = p["runId"].as_str().map(str::to_owned);
             let out = crate::control::handle(ctx, "project.worker.send", p);
-            if let (Ok(val), Some(ws), Some(run_id)) = (&out, ws.as_deref(), run_id.as_deref()) {
+            if let (Ok(val), Some(ws), Some(run_id)) = (&out, ws.as_deref(), run_id.as_deref())
+                && crate::control::fresh_worker_send(val)
+            {
                 let is_matter =
                     val.get("targetKind").and_then(Value::as_str) != Some("standalone_worker");
                 crate::worker_delivery_rpc::emit_worker_send_delta_from_control(

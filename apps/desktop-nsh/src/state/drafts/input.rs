@@ -365,7 +365,8 @@ impl RuntimeBridge {
             return false;
         }
         if let Some(version) = book.accepted[&editor.key].queue.as_ref()
-            && !version.current(&self.worker_queues, &source, draft)
+            && (!self.read_client.get().is_some_and(|(rpc, _)| rpc.supports_scoped_input())
+                || !version.current(&self.worker_queues, &source, draft))
         {
             return false;
         }
