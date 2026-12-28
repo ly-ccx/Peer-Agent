@@ -1514,7 +1514,12 @@ impl SessionSupervisor {
                 let token = worker_lease
                     .as_ref()
                     .and_then(super::worker_lease::WorkerRunLease::token);
-                self.persist_matter_terminal(&mut updated, token)?;
+                let failed_opening = (isolated_start
+                    && !cancel.is_cancelled()
+                    && final_status == "failed"
+                    && outcome.stop["error"] == updated["failure"]["code"])
+                    .then_some(&episode.0.key);
+                self.persist_episode_terminal(&mut updated, token, failed_opening)?;
             } else {
                 self.persist_terminal_transition(&mut updated, "worker")?;
             }

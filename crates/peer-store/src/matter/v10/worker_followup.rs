@@ -2,6 +2,8 @@
 //! Re-evaluate it inside the writer transaction. A queued follow-up does not
 //! consume a checkpoint version or change the execution lease.
 mod admission;
+mod failure;
+pub(super) use failure::StoppedOpening;
 mod opening;
 use super::{DispatchPreparation, hash};
 use crate::matter::{

@@ -26,7 +26,7 @@ impl MatterQuery<Option<FollowupReceipt>> {
 }
 
 impl MatterRead<'_> {
-    fn followup_answer(
+    pub(super) fn followup_answer(
         &self,
         k: &FollowupKey,
         expected: Option<&str>,

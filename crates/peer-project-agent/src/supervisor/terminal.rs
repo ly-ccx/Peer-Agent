@@ -126,6 +126,15 @@ impl SessionSupervisor {
         plan: &mut Value,
         token: Option<i64>,
     ) -> Result<(), ProjectError> {
+        self.persist_episode_terminal(plan, token, None)
+    }
+
+    pub(super) fn persist_episode_terminal(
+        &self,
+        plan: &mut Value,
+        token: Option<i64>,
+        failed_opening: Option<&peer_store::matter::worktree_fences::WorkerKey>,
+    ) -> Result<(), ProjectError> {
         use db::TerminationKind::*;
         let origin = &plan["delegationOrigin"];
         let workspace = required(&origin["workspaceId"])?;
@@ -393,17 +402,39 @@ impl SessionSupervisor {
                 receipt_digest: &digest,
             };
             let receipt = format!("proof:{key}");
-            k.record_termination(
-                db::Operation {
-                    fence,
-                    key: &receipt,
-                },
-                run,
-                proof,
-            )
-            .map_err(|_| unconfirmed())?;
-            k.terminate_without_report(op, run, &receipt, proof)
+            // Only a live isolated episode can offer its original binding.
+            // A receipt replay, recovery scan or cancellation cannot supply one.
+            let original = failed_opening.and_then(|episode| {
+                let query = peer_store::matter::MatterQuery::peer_worker_followup(
+                    matter,
+                    session,
+                    episode.follow_up_epoch,
+                    origin["workerConversationId"].as_str()?.to_owned(),
+                    origin["runtimeAdmission"].clone(),
+                );
+                super::checkpoint::worker_store(&self.data_home)
+                    .require(workspace, query)
+                    .ok()
+                    .filter(|observed| observed.matches_episode(episode))
+            });
+            if let Some(original) = original {
+                db::actor_for(&self.data_home)
+                    .map_err(|_| unconfirmed())?
+                    .settle_peer_failure(op, run, &receipt, proof, original)
+                    .map_err(|_| unconfirmed())?;
+            } else {
+                k.record_termination(
+                    db::Operation {
+                        fence,
+                        key: &receipt,
+                    },
+                    run,
+                    proof,
+                )
                 .map_err(|_| unconfirmed())?;
+                k.terminate_without_report(op, run, &receipt, proof)
+                    .map_err(|_| unconfirmed())?;
+            }
         } else {
             k.retain_unknown_execution(
                 db::Operation {

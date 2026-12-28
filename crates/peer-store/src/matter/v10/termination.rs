@@ -129,6 +129,17 @@ impl MatterKernelV10 {
         receipt: &str,
         proof: HostTermination,
     ) -> Result<String> {
+        self.terminate_with_opening(op, r, receipt, proof, None)
+    }
+
+    pub(super) fn terminate_with_opening(
+        &mut self,
+        op: Operation,
+        r: Run,
+        receipt: &str,
+        proof: HostTermination,
+        stopped: Option<worker_followup::StoppedOpening<'_>>,
+    ) -> Result<String> {
         use TerminationKind::*;
         let (method, outcome, token) = match proof.kind {
             ParkedCancelled { .. } => ("settle_without_report", "cancelled", None),
@@ -184,6 +195,9 @@ impl MatterKernelV10 {
                 return r.finish_released(db,op,&evidence,outcome,"skipped","waiting")
             }
             if let Some(token)=token {
+                if let Some(stop) = stopped {
+                    stop.pause_queue(db, op, r, token)?;
+                }
                 let evidence=hash(&serde_json::to_vec(&(Option::<String>::None,receipt,digest,outcome))?);
                 let result=r.settle(db,op,&evidence,outcome,token,"skipped")?;
                 if let Some(code)=proof.failure_code {results::record_review(db,&result,1,"skipped",&json!({"failureReasonCode":code}))?;}
