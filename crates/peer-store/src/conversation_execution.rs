@@ -93,6 +93,44 @@ pub struct ConversationExecutionToken {
     recovery_directory: Option<(u64, u64)>,
 }
 impl ConversationExecutionToken {
+    // Only the original delegated runner can supply this token. Exclude a
+    // concurrent stop or replacement using the same locks as locks(), in the
+    // same order, but never wait with the Matter writer on loan.
+    pub(crate) fn try_hold_opening(
+        &self,
+        home: &std::path::Path,
+    ) -> Option<[crate::DirectoryLock; 2]> {
+        let store = ConversationStore::new(home);
+        if self.recovery_control.is_some()
+            || self.recovery_directory.is_some()
+            || store.directory.canonicalize().ok()? != self.directory
+        {
+            return None;
+        }
+        let id = &self.identity.conversation_id;
+        let acquire = |file: &str| {
+            crate::DirectoryLock::acquire(
+                &self.directory.join(file),
+                std::time::Duration::ZERO,
+                None,
+            )
+            .ok()
+        };
+        let locks = [acquire("index.jsonl")?, acquire(&format!("{id}.jsonl"))?];
+        let run = store.read_conversation_execution(id).ok()??;
+        if run.phase != Phase::Active
+            || run.stop.is_some()
+            || run.engine != "peer-native"
+            || run.identity != self.identity
+            || run.owner != self.owner
+            || run.revision != self.revision
+            || locks.iter().any(|lock| lock.check_owned().is_err())
+        {
+            return None;
+        }
+        Some(locks)
+    }
+
     fn check_recovery_directory(&self) -> Result<(), StoreError> {
         if let Some(expected) = self.recovery_directory
             && crate::platform::directory_path_identity(&self.directory)

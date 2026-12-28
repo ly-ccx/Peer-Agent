@@ -149,6 +149,18 @@ impl MatterStore {
         scope: &str,
         apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, X>,
     ) -> std::result::Result<T, X> {
+        self.pinned_command(scope, || Ok(()), apply, |_| ())
+    }
+
+    // Borrow the original writer first. Never queue behind it with a receiver,
+    // a catalog or a plan locked. No lock acquisition or handoff inside SQL.
+    pub(in crate::matter) fn pinned_command<T, X: From<E>, G>(
+        &self,
+        scope: &str,
+        pin: impl FnOnce() -> std::result::Result<G, X>,
+        apply: impl FnOnce(&MatterWrite<'_>) -> std::result::Result<T, X>,
+        committed: impl FnOnce(&T),
+    ) -> std::result::Result<T, X> {
         let home = self.home()?;
         let bot = self.bot(scope)?;
         let lease = crate::HostLeaseStore::new(home)
@@ -185,6 +197,7 @@ impl MatterStore {
                 now: chrono::Utc::now().timestamp_millis(),
             };
             let res: std::result::Result<(T, bool), X> = (|| {
+                let guard = pin()?;
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(E::from)?;
@@ -210,6 +223,8 @@ impl MatterStore {
                     .map_err(local)?;
                 }
                 tx.commit().map_err(E::from)?;
+                committed(&result);
+                drop(guard);
                 if changed {
                     crate::matter::observe_write(conn, &self.path, started.elapsed());
                 }

@@ -5,9 +5,11 @@ pub use actor::{
     MatterSummary, SnapshotSlot, actor_for, evict_actor,
 };
 mod heartbeat;
-mod worker_launch;
 mod worker_followup;
-pub use worker_followup::WorkerFollowup;
+mod worker_launch;
+pub use worker_followup::{
+    OpeningBody, OpeningIssue, OpeningRecord, OpeningTransfer, OpeningUse, WorkerFollowup,
+};
 mod worker_recovery;
 pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};

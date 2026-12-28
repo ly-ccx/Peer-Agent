@@ -1,10 +1,12 @@
 //! An observation of the original queue and running plan, never a send permit.
 //! Re-evaluate it inside the writer transaction. A queued follow-up does not
 //! consume a checkpoint version or change the execution lease.
+mod opening;
 use super::{DispatchPreparation, hash};
 use crate::matter::{
     MatterQuery, MatterRead, MatterStoreError as E, MatterStoreResult as Stored, MatterWrite, v11,
 };
+pub use opening::*;
 use rusqlite::params;
 use serde_json::{Value, json};
 
@@ -19,6 +21,10 @@ pub struct WorkerFollowup {
 }
 
 impl WorkerFollowup {
+    pub fn matches_claim(&self, run: &str, token: i64) -> bool {
+        token > 0 && self.plan["run"] == run && self.plan["lease"] == token
+    }
+
     pub fn matches_episode(&self, key: &crate::matter::worktree_fences::WorkerKey) -> bool {
         self.session == key.session_id
             && self.epoch == key.follow_up_epoch
