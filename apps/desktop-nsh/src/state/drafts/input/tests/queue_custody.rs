@@ -34,8 +34,7 @@ fn image(id: &str, data: &str) -> ComposerAttachmentPayload {
     }
 }
 
-fn scenario(mode: &str) {
-    let mut core = QueueCore::new("w", "main");
+fn attach(core: &mut QueueCore) -> Arc<RuntimeBridge> {
     let b = bridge();
     let (access, access_revision) = core.read_policy_before_mount("w");
     b.update_snapshot(|s| {
@@ -50,6 +49,92 @@ fn scenario(mode: &str) {
     });
     core.attach(&b);
     core.forward(None);
+    b
+}
+
+#[test]
+fn desktop_offer_without_bundle_stops_before_host_and_keeps_pasted_image() {
+    use peer_contract::delivery_receipt::{ADMISSION_QUERY, SCOPED_INPUT};
+    use peer_core_rpc::local_client::{DEFAULT_MACOS_TEAM_OU, collect_current_bundle_verified};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(
+        collect_current_bundle_verified(DEFAULT_MACOS_TEAM_OU, Some(env!("CARGO_PKG_VERSION")))
+            .unwrap()
+            .is_none()
+    );
+    let mut core = QueueCore::unbound_desktop("w", "main");
+    let init = core.rpc.inner().initialize_result().unwrap();
+    assert!(init.bound_cdhash.is_none());
+    assert!(
+        !init
+            .capabilities
+            .domains
+            .iter()
+            .any(|d| d == ADMISSION_QUERY || d == SCOPED_INPUT)
+    );
+    let b = attach(&mut core);
+    let mut app = shell(&b);
+    let mut rx = b.test_worker();
+    let png = nsh_core::image::rgba_png(1, 1, &[229, 57, 53, 255]);
+    let mut paste = nsh_core::PasteEvent::new("");
+    paste.files.push(nsh_core::PastedFile::new(
+        "clip.png",
+        "image/png",
+        png.clone(),
+    ));
+    app.paste(EDIT, &paste).unwrap();
+    app.type_text(EDIT, "  原图  ").unwrap();
+    app.wait_for(SEND).unwrap();
+    app.press_key("Enter").unwrap();
+    let cmd = one(&mut rx);
+    let (id, src, text) = parts(&cmd);
+    assert_eq!(text, "  原图  ");
+    let binding = src.binding.as_ref().unwrap();
+    let key = &binding.editor.key;
+    let draft = b.drafts.lock().unwrap().read(key).unwrap();
+    assert_eq!(draft.text, text);
+    assert_eq!(draft.files.len(), 1);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+    assert_eq!(
+        draft.files[0].data_url.as_ref().unwrap(),
+        &format!("data:image/png;base64,{encoded}")
+    );
+    assert!(send_check::claim(&b, &cmd));
+    let s = b.snapshot();
+    assert!(src.matches(&s, "w") && src.origin.current(&s, &core.rpc));
+    assert!(send_check::identity(&s, "w", id).is_some());
+    assert!(!s.send_checks.contains_key(id));
+    assert!(send_check::preflight(&b, &core.rpc, &s, src, "w", id).is_none());
+    assert_eq!(
+        b.snapshot().command_error.as_deref(),
+        Some(send_check::unsupported(true))
+    );
+    assert!(!send_check::claim(&b, &cmd));
+    assert!(!b.clear_editor(&binding.editor, &draft));
+    assert_eq!(app.screen().input_text(EDIT).unwrap(), Some(text));
+    assert_eq!(b.drafts.lock().unwrap().read(key), Some(draft));
+    assert!(drain(&mut rx).is_empty());
+    assert!(
+        read_queue_answer(
+            core.home.path(),
+            "w".into(),
+            core.registration.clone(),
+            core.logical.clone(),
+            id.into(),
+            Instant::now() + Duration::from_secs(5)
+        )
+        .unwrap()
+        .is_none()
+    );
+    eprintln!(
+        "operation={id} offered=both bound=false negotiated=none claim=once preflight=withheld retained=inline_png"
+    );
+}
+
+fn scenario(mode: &str) {
+    let mut core = QueueCore::new("w", "main");
+    let b = attach(&mut core);
     let editor = {
         let mut book = b.drafts.lock().unwrap();
         let key = book.bot("w", &core.registration, Some(core.logical.clone()));

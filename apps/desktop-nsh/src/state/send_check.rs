@@ -308,6 +308,24 @@ pub(super) fn claim(bridge: &RuntimeBridge, command: &AppCommand) -> bool {
     valid
 }
 
+/// After claim, stop before host activation when the original reader cannot
+/// submit. Publication and the last check before the RPC still recheck it.
+pub(super) fn preflight(
+    bridge: &RuntimeBridge,
+    rpc: &PeerRpcClient,
+    snapshot: &RuntimeSnapshot,
+    source: &ClickSource,
+    ws: &str,
+    id: &str,
+) -> Option<ReceiptQuery> {
+    let scope = identity(snapshot, ws, id)
+        .filter(|_| admissible(bridge, rpc, snapshot, source, ws, id));
+    if scope.is_none() {
+        withheld(bridge, ws, id, Some(source), drafts::Phase::Consuming);
+    }
+    scope
+}
+
 pub(super) fn admissible(
     bridge: &RuntimeBridge,
     rpc: &PeerRpcClient,

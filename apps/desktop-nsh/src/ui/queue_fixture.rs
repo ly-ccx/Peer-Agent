@@ -17,6 +17,14 @@ pub(crate) struct QueueCore {
 
 impl QueueCore {
     pub fn new(workspace: &str, conversation: &str) -> Self {
+        Self::connect(workspace, conversation, false)
+    }
+
+    pub fn unbound_desktop(workspace: &str, conversation: &str) -> Self {
+        Self::connect(workspace, conversation, true)
+    }
+
+    fn connect(workspace: &str, conversation: &str, desktop: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
         let (profile, _) = BotProfileStore::new(home.path())
             .create(&CreateBotProfile {
@@ -53,7 +61,15 @@ impl QueueCore {
                 response,
             ));
             let mut reader = BufReader::new(observe);
-            let config = LocalCoreClientConfig::new(home.path()).with_heartbeat_interval(None);
+            let config = if desktop {
+                crate::rpc::build_client_config(
+                    home.path().into(),
+                    peer_core_rpc::DefaultReverseHostHandler::new(),
+                )
+            } else {
+                LocalCoreClientConfig::new(home.path())
+            }
+            .with_heartbeat_interval(None);
             let init = async {
                 let mut line = String::new();
                 reader.read_line(&mut line).await.unwrap();
@@ -61,6 +77,15 @@ impl QueueCore {
                     serde_json::from_str::<serde_json::Value>(&line).unwrap()["method"],
                     "core.initialize"
                 );
+                if desktop {
+                    use peer_contract::delivery_receipt::{ADMISSION_QUERY, SCOPED_INPUT};
+                    let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let params = &frame["params"];
+                    assert_eq!(params["client"]["name"], "peer-desktop");
+                    assert_eq!(params["deliveryReceipt"], ADMISSION_QUERY);
+                    assert_eq!(params["desktopInput"], SCOPED_INPUT);
+                    assert!(params["bundle"].is_null());
+                }
                 pass.write_all(line.as_bytes()).await.unwrap();
             };
             let (rpc, ()) = tokio::join!(PeerRpcClient::connect_io(incoming, out, config), init);

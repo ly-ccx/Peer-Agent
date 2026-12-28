@@ -2179,12 +2179,9 @@ impl RuntimeBridge {
                                         let host_c = Arc::clone(&host);
                                         tokio::spawn(async move {
                                             let snap_now = bridge_c.snapshot();
-                                            let Some(scope) = send_check::identity(&snap_now, &workspace_id, &input_id)
-                                                .filter(|_| send_check::admissible(&bridge_c, &rpc_c, &snap_now, &source, &workspace_id, &input_id))
-                                            else {
-                                                send_check::withheld(&bridge_c, &workspace_id, &input_id, Some(&source), drafts::Phase::Consuming);
-                                                return;
-                                            };
+                                            let Some(scope) = send_check::preflight(
+                                                &bridge_c, &rpc_c, &snap_now, &source, &workspace_id, &input_id,
+                                            ) else { return };
                                             let need_host_ensure = snap_now.host_activating
                                                 || snap_now.host_error.is_some()
                                                 || snap_now
