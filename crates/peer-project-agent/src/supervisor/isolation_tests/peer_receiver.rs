@@ -4,7 +4,16 @@ use peer_runtime::{
     conversation_host::{ConversationEvent, ConversationOutput},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    During,
+    Before,
+    Rotate,
+    Archive,
+}
+
 struct Observe<'a> {
+    stop: Stop,
     supervisor: &'a SessionSupervisor,
     plan: String,
     cancel: CancellationToken,
@@ -41,9 +50,124 @@ impl ConversationOutput for Observe<'_> {
                 .supervisor
                 .followup_episode(origin["sessionId"].as_str().unwrap(), 0)
                 .unwrap();
-            assert_eq!(
-                episode.peer_receiver(&self.supervisor.conversations),
-                Some(execution.identity.clone())
+            let ws = origin["workspaceId"].as_str().unwrap();
+            let observe = || episode.peer_receiver(self.supervisor, ws);
+            let observed = observe().expect("original live Host");
+            assert_eq!(observed.execution, execution.identity);
+            assert_eq!(observed.admission, origin["runtimeAdmission"]);
+            let matter = origin["matterId"].as_str();
+            let session = origin["sessionId"].as_str().unwrap();
+            let home = &self.supervisor.data_home;
+            if let Some(matter) = matter {
+                use peer_store::matter::MatterQuery;
+                let store = crate::supervisor::checkpoint::worker_store(home);
+                let compare = |cid: &str| {
+                    store.require(
+                        ws,
+                        MatterQuery::peer_worker_followup(
+                            matter,
+                            session,
+                            0,
+                            cid.into(),
+                            observed.admission.clone(),
+                        ),
+                    )
+                };
+                assert!(
+                    store
+                        .require(ws, MatterQuery::worker_followup(matter, session, 0))
+                        .is_err()
+                );
+                assert!(compare("other").is_err());
+                let mut replaced = observed.admission.clone();
+                replaced["launchRef"] = json!("different-start");
+                assert!(
+                    store
+                        .require(
+                            ws,
+                            MatterQuery::peer_worker_followup(
+                                matter,
+                                session,
+                                0,
+                                conversation_id.to_owned(),
+                                replaced,
+                            )
+                        )
+                        .is_err()
+                );
+                let original = compare(conversation_id).unwrap();
+                assert!(original.matches_episode(&episode.key));
+                store
+                    .write(ws, |tx| tx.verify_worker_followup(&original))
+                    .unwrap();
+            } else {
+                let original = self.supervisor.standalone_followup(ws, session, 0).unwrap();
+                assert!(original.matches_episode(&episode.key));
+                assert!(original.matches_receiver(&observed));
+                let _plan = self.supervisor.try_hold_standalone(&original).unwrap();
+                let _launch = episode.try_hold_start(home, ws).unwrap();
+            }
+            use peer_contract::worker_delivery::{WorkerDeliveryTargetKind, WorkerSendRequest};
+            use peer_store::matter::{
+                v10::actor::send_record::read_current_queue,
+                v11::{DeliverySenderKind, DeliveryTargetKind},
+            };
+            let (kind, target) = if matter.is_some() {
+                (
+                    DeliveryTargetKind::MatterRun,
+                    WorkerDeliveryTargetKind::MatterRun,
+                )
+            } else {
+                (
+                    DeliveryTargetKind::StandaloneWorker,
+                    WorkerDeliveryTargetKind::StandaloneWorker,
+                )
+            };
+            let db = rusqlite::Connection::open_with_flags(
+                home.join(peer_store::matter::MATTER_DATABASE),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let snapshot = || {
+                (
+                    read_current_queue(home, ws.into(), kind, session.into()).unwrap(),
+                    db.query_row("SELECT count(*) FROM control_operations", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap(),
+                    db.query_row("SELECT max(version) FROM worker_checkpoints", [], |r| {
+                        r.get::<_, Option<i64>>(0)
+                    })
+                    .unwrap(),
+                )
+            };
+            let before = snapshot();
+            let request = WorkerSendRequest {
+                workspace_id: ws.into(),
+                target_id: session.into(),
+                matter_id: matter.map(str::to_owned),
+                target_kind: target,
+                operation_id: "during-native-execution".into(),
+                text: "  keep this draft  ".into(),
+                expected_epoch: Some(0),
+                ..Default::default()
+            };
+            let blocked = || {
+                self.supervisor
+                    .deliver_worker_message(
+                        &request,
+                        DeliverySenderKind::User,
+                        "owner:desktop",
+                        false,
+                    )
+                    .unwrap_err()
+                    .code
+            };
+            assert_eq!(blocked(), "worker_delivery_unconfirmed");
+            assert_eq!(snapshot(), before);
+            eprintln!(
+                "live {kind:?} initial attempt and native stream matched, follow-up withheld, checkpoint={:?}",
+                before.2
             );
             let frozen = &origin["runtimeAdmission"]["identity"];
             assert_eq!(frozen["attemptId"], origin["initialAttemptId"]);
@@ -65,12 +189,22 @@ impl ConversationOutput for Observe<'_> {
                 .unwrap();
             assert_eq!(count, 1);
             self.seen += 1;
+            if self.stop == Stop::Rotate {
+                let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home);
+                let instance = frozen["runtimeInstanceId"].as_str().unwrap();
+                catalog
+                    .begin_login(instance, catalog.list().unwrap().revision)
+                    .unwrap();
+            } else if self.stop == Stop::Archive {
+                self.supervisor.profiles.archive(ws).unwrap();
+            }
+            if matches!(self.stop, Stop::Rotate | Stop::Archive) {
+                assert!(observe().is_none());
+                assert_eq!(blocked(), "worker_delivery_unconfirmed");
+                assert_eq!(snapshot(), before);
+            }
             self.cancel.cancel();
-            assert!(
-                episode
-                    .peer_receiver(&self.supervisor.conversations)
-                    .is_none()
-            );
+            assert!(observe().is_none());
             Err(CapabilityError("CANCELLED"))
         })
     }
@@ -78,15 +212,36 @@ impl ConversationOutput for Observe<'_> {
 
 #[tokio::test]
 async fn peer_worker_owns_native_conversation_before_model_request() {
-    run_original(false).await;
+    run_original(false, Stop::During).await;
 }
 
 #[tokio::test]
 async fn matter_worker_owns_native_conversation_before_model_request() {
-    run_original(true).await;
+    run_original(true, Stop::During).await;
 }
 
-async fn run_original(matter: bool) {
+#[tokio::test]
+async fn original_catalog_rotation_retires_both_live_receivers() {
+    for matter in [false, true] {
+        run_original(matter, Stop::Rotate).await;
+    }
+}
+
+#[tokio::test]
+async fn archiving_original_bot_retires_both_live_receivers() {
+    for matter in [false, true] {
+        run_original(matter, Stop::Archive).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_before_launch_never_opens_either_conversation() {
+    for matter in [false, true] {
+        run_original(matter, Stop::Before).await;
+    }
+}
+
+async fn run_original(matter: bool, stop: Stop) {
     let home = tempdir().unwrap();
     let root = home.path().join("isolated");
     let _catalog =
@@ -122,7 +277,11 @@ async fn run_original(matter: bool) {
     };
     supervisor.promote_queued(&f.scope, true).unwrap();
     let cancel = CancellationToken::new();
+    if stop == Stop::Before {
+        cancel.cancel();
+    }
     let mut output = Observe {
+        stop,
         supervisor,
         plan,
         cancel: cancel.clone(),
@@ -141,6 +300,16 @@ async fn run_original(matter: bool) {
             &cancel,
         )
         .await;
+    assert!(supervisor.followup_episode(&session, 0).is_none());
+    if stop == Stop::Before {
+        assert_eq!(output.seen, 0);
+        assert!(
+            supervisor.read_plan(&output.plan).unwrap()["delegationOrigin"]["workerConversationId"]
+                .is_null()
+        );
+        assert!(result.is_err());
+        return;
+    }
     assert_eq!(
         output.seen,
         1,

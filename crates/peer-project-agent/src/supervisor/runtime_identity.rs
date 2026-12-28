@@ -461,12 +461,21 @@ impl SessionSupervisor {
             return read(&latest["delegationOrigin"]["runtimeAdmission"]);
         }
         latest["delegationOrigin"]["runtimeAdmission"] =
-            json!({"generation":generation,"epoch":epoch,"identity":frozen});
-        if let Some(start) = start {
-            latest["delegationOrigin"]["runtimeAdmission"]["launchRef"] =
-                json!(start.execution_ref());
-        }
+            admission(generation, epoch, &frozen, start);
         self.write_plan(&latest)?;
         Ok(frozen)
     }
+}
+
+pub(super) fn admission(
+    generation: &str,
+    epoch: u64,
+    frozen: &RuntimeFrozenIdentity,
+    start: Option<&WorkerStart>,
+) -> Value {
+    let mut value = json!({"generation":generation,"epoch":epoch,"identity":frozen});
+    if let Some(start) = start {
+        value["launchRef"] = json!(start.execution_ref());
+    }
+    value
 }

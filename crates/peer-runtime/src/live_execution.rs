@@ -46,8 +46,13 @@ struct Entry {
 }
 impl Entry {
     fn admission_open(&self) -> bool {
-        !self.closed && !self.uncertain && !self.attempts.is_empty()
-            && !self.handles.values().any(|h| h.state == HandleState::Unknown)
+        !self.closed
+            && !self.uncertain
+            && !self.attempts.is_empty()
+            && !self
+                .handles
+                .values()
+                .any(|h| h.state == HandleState::Unknown)
     }
 }
 
@@ -97,18 +102,24 @@ pub(crate) struct PeerReceiver {
 }
 
 impl PeerReceiver {
-    pub(crate) fn observe(&self, store: &peer_store::ConversationStore)
-        -> Option<&peer_protocol::ConversationExecutionIdentity>
-    {
-        let run = store.read_conversation_execution(&self.execution.conversation_id).ok()??;
-        if run.identity != self.execution || run.owner != self.owner
-            || run.engine != "peer-native" || run.phase != peer_protocol::ConversationExecutionPhase::Active
+    pub(crate) fn observe(
+        &self,
+        store: &peer_store::ConversationStore,
+    ) -> Option<&peer_protocol::ConversationExecutionIdentity> {
+        let run = store
+            .read_conversation_execution(&self.execution.conversation_id)
+            .ok()??;
+        if run.identity != self.execution
+            || run.owner != self.owner
+            || run.engine != "peer-native"
+            || run.phase != peer_protocol::ConversationExecutionPhase::Active
         {
             return None;
         }
         let state = self.inner.state.try_lock().ok()?;
         let entry = state.entries.get(&self.key)?;
-        if !entry.admission_open() || entry.attempts.len() != 1
+        if !entry.admission_open()
+            || entry.attempts.len() != 1
             || entry.attempts.get(&self.attempt)?.is_cancelled()
             || self.external.is_cancelled()
         {

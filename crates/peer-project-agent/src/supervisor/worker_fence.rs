@@ -41,6 +41,13 @@ impl Drop for Registration {
         }
     }
 }
+// This snapshot is deliberately not a permit. Neither the registry nor
+// the conversation store is locked across an Actor wait.
+pub(super) struct PeerObservation {
+    pub(super) execution: peer_protocol::ConversationExecutionIdentity,
+    pub(super) admission: Value,
+}
+
 impl Episode {
     /// Call under the transition lock (stop admission). Exclude episode exit
     /// and catalog changes, without waiting for a worker or a catalog writer.
@@ -63,17 +70,22 @@ impl Episode {
 
     pub(super) fn peer_receiver(
         &self,
-        store: &ConversationStore,
-    ) -> Option<peer_protocol::ConversationExecutionIdentity> {
+        supervisor: &SessionSupervisor,
+        workspace: &str,
+    ) -> Option<PeerObservation> {
         let start = self.start.get()?.upgrade()?;
-        let receiver = start.observe_peer_receiver(store)?;
-        if self.closed.load(std::sync::atomic::Ordering::Acquire)
-            || self.cancel.is_cancelled()
-            || *self.done.0.try_lock().ok()?
-        {
-            return None;
-        }
-        Some(receiver.clone())
+        let (execution, frozen) = start.observe_peer_receiver(&supervisor.conversations)?;
+        let _transition = supervisor.transitions.try_lock().ok()?;
+        let _launch = self.try_hold_start(&supervisor.data_home, workspace)?;
+        Some(PeerObservation {
+            execution: execution.clone(),
+            admission: super::runtime_identity::admission(
+                &self.key.generation,
+                self.key.follow_up_epoch,
+                frozen,
+                Some(&start),
+            ),
+        })
     }
 
     fn proof(&self, k: &WorkerKey, wait: bool) -> Option<String> {

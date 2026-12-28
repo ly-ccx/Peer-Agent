@@ -548,7 +548,8 @@ impl SessionSupervisor {
                     if let Some(start) = &start {
                         let origin = &live_plan["delegationOrigin"];
                         let admission = &origin["runtimeAdmission"];
-                        if !owns_lease() || cancel.is_cancelled()
+                        if !owns_lease()
+                            || cancel.is_cancelled()
                             || origin["sessionId"] != session_id
                             || origin["executionGeneration"] != episode.0.key.generation
                             || admission["generation"] != origin["executionGeneration"]
@@ -698,10 +699,12 @@ impl SessionSupervisor {
                     // A registration is not an authenticated receiver. Never claim a
                     // legacy boundary item for the isolated command protocol.
                     if let Some(start) = &receiver {
-                        let active = start.observe_peer_receiver(&mailbox)
+                        let (active, frozen) = start.observe_peer_receiver(&mailbox)
                             .ok_or(peer_runtime::capability::CapabilityError("worker_delivery_unconfirmed"))?;
                         if origin["workerConversationId"] != active.conversation_id
-                            || origin["runtimeAdmission"]["launchRef"] != start.execution_ref()
+                            || origin["runtimeAdmission"] != super::runtime_identity::admission(
+                                input_generation.as_str().unwrap_or_default(), epoch, frozen, Some(start),
+                            )
                         {
                             return Err(peer_runtime::capability::CapabilityError("session_state_changed"));
                         }

@@ -52,7 +52,10 @@ struct Start {
 /// inferred here. It must be established by the actual protocol endpoint.
 pub struct WorkerStart {
     key: WorkerKey,
-    peer: std::sync::OnceLock<crate::live_execution::PeerReceiver>,
+    peer: std::sync::OnceLock<(
+        crate::live_execution::PeerReceiver,
+        peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+    )>,
     origin: WorkerOrigin,
     execution: String,
 }
@@ -63,8 +66,12 @@ impl WorkerStart {
     pub fn observe_peer_receiver(
         &self,
         store: &peer_store::ConversationStore,
-    ) -> Option<&peer_protocol::ConversationExecutionIdentity> {
-        self.peer.get()?.observe(store)
+    ) -> Option<(
+        &peer_protocol::ConversationExecutionIdentity,
+        &peer_protocol::runtime_harness::RuntimeFrozenIdentity,
+    )> {
+        let (receiver, frozen) = self.peer.get()?;
+        Some((receiver.observe(store)?, frozen))
     }
 
     pub(crate) fn bind_peer_receiver(
@@ -84,10 +91,10 @@ impl WorkerStart {
         {
             return Err(LOST);
         }
-        let _catalog = catalog.try_hold_worker_start(self, &self.key, workspace, &self.origin.bot)?;
-        self.peer.set(receiver).map_err(|_| LOST)
+        let _catalog =
+            catalog.try_hold_worker_start(self, &self.key, workspace, &self.origin.bot)?;
+        self.peer.set((receiver, runtime.clone())).map_err(|_| LOST)
     }
-
 
     /// Correlation only. Neither an authority token nor a delivery receipt.
     pub fn execution_ref(&self) -> &str {

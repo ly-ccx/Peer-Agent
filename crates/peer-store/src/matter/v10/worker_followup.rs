@@ -31,12 +31,33 @@ impl WorkerFollowup {
 impl MatterQuery<WorkerFollowup> {
     pub fn worker_followup(matter: &str, session: &str, epoch: u64) -> Self {
         let (matter, session) = (matter.to_owned(), session.to_owned());
-        Self::new(move |r| r.worker_followup(&matter, &session, epoch))
+        Self::new(move |r| r.worker_followup(&matter, &session, epoch, None))
+    }
+
+    /// Read-only comparison with the original live Peer execution. The
+    /// ordinary pre-launch query must still reject a frozen admission.
+    pub fn peer_worker_followup(
+        matter: &str,
+        session: &str,
+        epoch: u64,
+        conversation: String,
+        admission: Value,
+    ) -> Self {
+        let (matter, session) = (matter.to_owned(), session.to_owned());
+        Self::new(move |r| {
+            r.worker_followup(&matter, &session, epoch, Some((&conversation, &admission)))
+        })
     }
 }
 
 impl MatterRead<'_> {
-    fn worker_followup(&self, matter: &str, session: &str, epoch: u64) -> Stored<WorkerFollowup> {
+    fn worker_followup(
+        &self,
+        matter: &str,
+        session: &str,
+        epoch: u64,
+        receiver: Option<(&str, &Value)>,
+    ) -> Stored<WorkerFollowup> {
         // Only the initial isolated launch has an original attempt. A resumed
         // execution or an unactivated replacement cannot inherit its identity.
         if epoch != 0
@@ -54,6 +75,7 @@ impl MatterRead<'_> {
                 'plan',c.plan_id,'version',c.version,'resource',x.resource_revision,
                 'binding',x.resource_json->'deliveryBinding','digest',r.contract_digest,
                 'selection',c.resume_json->'workerRuntimeSelection',
+                'conversation',c.resume_json->>'workerConversationId','admission',c.resume_json->'runtimeAdmission',
                 'initial',c.resume_json->>'initialAttemptId','execution',c.resume_json->>'executionGeneration',
                 'approvalRequired',c.resume_json->'approvalRequired',
                 'approval',c.resume_json->>'planApprovalId','phase',c.progress_json->>'phase',
@@ -86,11 +108,29 @@ impl MatterRead<'_> {
                AND NOT EXISTS(SELECT 1 FROM worker_fences f WHERE f.scope=r.scope AND f.session_id=r.session_id
                    AND f.follow_up_epoch=r.epoch AND (f.fenced OR f.run_id<>r.run_id
                    OR f.generation<>c.resume_json->>'executionGeneration' OR f.attempt_id<>c.resume_json->>'initialAttemptId'))
-               AND c.resume_json->>'runtimeAdmission' IS NULL AND c.progress_json->>'supersededBy' IS NULL
+               AND c.progress_json->>'supersededBy' IS NULL
                AND NOT EXISTS(SELECT 1 FROM matter_results t WHERE t.run_id=r.run_id)",
             params![self.scope,matter,session,epoch,chrono::Utc::now().timestamp_millis()],
             |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         let plan: Value = serde_json::from_str(&raw).map_err(|_| E::Invalid)?;
+        match receiver {
+            None if plan["admission"].is_null() => {}
+            Some((conversation, admission))
+                if !conversation.trim().is_empty()
+                    && plan["conversation"] == conversation
+                    && plan["admission"] == *admission
+                    && admission["epoch"] == epoch
+                    && admission["generation"] == plan["execution"]
+                    && admission["launchRef"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                    && admission["identity"]["runRuntimeKind"] == "peer"
+                    && admission["identity"]["runId"] == plan["plan"]
+                    && admission["identity"]["runtimeInstanceId"]
+                        == plan["selection"]["origin"]["instance"]
+                    && admission["identity"]["attemptId"] == plan["initial"] => {}
+            _ => return Err(E::SessionOwned),
+        }
         let preparation = DispatchPreparation {
             operation: plan["operation"].as_str().ok_or(E::Invalid)?,
             matter,
@@ -144,9 +184,17 @@ impl MatterRead<'_> {
 
 impl MatterWrite<'_> {
     pub fn verify_worker_followup(&self, original: &WorkerFollowup) -> Stored<()> {
+        let receiver = original.plan["conversation"]
+            .as_str()
+            .filter(|_| !original.plan["admission"].is_null())
+            .map(|id| (id, &original.plan["admission"]));
         if self.fence.is_none()
-            || self.worker_followup(&original.matter, &original.session, original.epoch)?
-                != *original
+            || self.worker_followup(
+                &original.matter,
+                &original.session,
+                original.epoch,
+                receiver,
+            )? != *original
         {
             return Err(E::SessionOwned);
         }

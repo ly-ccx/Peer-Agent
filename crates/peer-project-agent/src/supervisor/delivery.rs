@@ -466,7 +466,7 @@ impl SessionSupervisor {
             let Some(episode) = self.followup_episode(target, epoch) else {
                 return Err(blocked);
             };
-            let Some(receiver) = episode.peer_receiver(&self.conversations) else {
+            let Some(receiver) = episode.peer_receiver(self, workspace) else {
                 return Err(blocked);
             };
             let Some(_plan) = self.try_hold_standalone(&original) else {
@@ -478,7 +478,7 @@ impl SessionSupervisor {
             let Some(_launch) = episode.try_hold_start(&self.data_home, workspace) else {
                 return Err(blocked);
             };
-            // Neither the plan nor this launch proves an actual receiver.
+            // Live execution and plan equality do not prove command consumption.
             return Err(blocked);
         }
         if kind == WorkerDeliveryTargetKind::MatterRun
@@ -487,7 +487,19 @@ impl SessionSupervisor {
             && let (Some(matter), Some(epoch)) = (matter, epoch)
         {
             let store = super::checkpoint::worker_store(&self.data_home);
-            let query = peer_store::matter::MatterQuery::worker_followup(matter, target, epoch);
+            let Some(receiver) = self
+                .followup_episode(target, epoch)
+                .and_then(|episode| episode.peer_receiver(self, workspace))
+            else {
+                return Err(blocked);
+            };
+            let query = peer_store::matter::MatterQuery::peer_worker_followup(
+                matter,
+                target,
+                epoch,
+                receiver.execution.conversation_id,
+                receiver.admission,
+            );
             if let Ok(original) = store.require(workspace, query) {
                 // Screen stale launches before borrowing the writer. Release
                 // all locks before the Actor wait. This can only rule out a

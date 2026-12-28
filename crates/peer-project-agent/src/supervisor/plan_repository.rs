@@ -19,10 +19,11 @@ pub(super) struct StandaloneFollowup {
 }
 
 impl StandaloneFollowup {
-    pub(super) fn matches_receiver(&self, receiver: &peer_protocol::ConversationExecutionIdentity) -> bool {
-        self.plan["delegationOrigin"]["workerConversationId"] == receiver.conversation_id
+    pub(super) fn matches_receiver(&self, receiver: &super::worker_fence::PeerObservation) -> bool {
+        let origin = &self.plan["delegationOrigin"];
+        origin["workerConversationId"] == receiver.execution.conversation_id
+            && origin["runtimeAdmission"] == receiver.admission
     }
-
 
     pub(super) fn matches_episode(
         &self,
