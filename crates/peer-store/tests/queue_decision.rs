@@ -2,6 +2,7 @@ use peer_store::matter::v10::{
     Durability, Fence, MatterActor, MatterKernelV10,
     actor::send_record::{
         QueueAnswer, QueueDecision, RefusalBasis, read_current_queue, read_queue_answer,
+        read_scoped_desktop_queue,
     },
 };
 use peer_store::matter::v11::*;
@@ -92,6 +93,10 @@ fn scoped_queue_decision_survives_reopen_without_reissuing() {
     slot(ExecutionSlotPhase::AwaitingApproval);
     let first = send("accepted", " A ").unwrap();
     let original = view();
+    let scoped =
+        |bot: &str| read_scoped_desktop_queue(home.path(), "w".into(), bot.into(), logical.clone());
+    assert_eq!(scoped("bot").unwrap(), original);
+    assert!(scoped("other").is_err());
     assert_eq!(original.items.len(), 1);
     assert_eq!(original.items[0].delivery_id, "accepted");
     assert_eq!(original.items[0].body_text, " A ");
@@ -164,11 +169,31 @@ fn scoped_queue_decision_survives_reopen_without_reissuing() {
         0
     );
     assert_eq!(count("SELECT COUNT(*) FROM turn_attempts"), 0);
+    let target = logical.clone();
+    actor
+        .write(Durability::Strong, move |db| {
+            db.execute(
+                "INSERT INTO control_operations(scope,principal,operation_id,method,
+            fingerprint,state,subject_id,receipt_json,updated_at_ms)
+            VALUES('w','owner:desktop','legacy','project.bot.submitInput',?,'committed',?,'{}',?)",
+                rusqlite::params!["a".repeat(64), target, now()],
+            )
+            .unwrap();
+            Ok(((), false))
+        })
+        .unwrap();
+    let committed = actor.stats().ops_committed;
+    assert!(read("legacy", "bot").is_err());
+    assert!(send("legacy", " A ").is_err());
+    assert_eq!(committed, actor.stats().ops_committed);
+    assert_eq!(blocked, view());
     actor.shutdown();
     drop(actor);
     let v = count("PRAGMA data_version");
     assert_eq!(read("refused", "bot").unwrap(), Some(denied));
     assert_eq!(read("accepted", "bot").unwrap(), Some(accepted));
     assert_eq!(read("never", "bot").unwrap(), None);
+    assert_eq!(scoped("bot").unwrap(), blocked);
+    assert!(read("legacy", "bot").is_err());
     assert_eq!(v, count("PRAGMA data_version"));
 }

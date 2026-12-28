@@ -186,6 +186,31 @@ pub fn read_current_queue(
     kind: DeliveryTargetKind,
     target: String,
 ) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
+    read_queue(home, workspace, kind, target, None)
+}
+
+pub fn read_scoped_desktop_queue(
+    home: &Path,
+    workspace: String,
+    registration: String,
+    logical: String,
+) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
+    read_queue(
+        home,
+        workspace,
+        DeliveryTargetKind::MainChat,
+        logical,
+        Some(registration),
+    )
+}
+
+fn read_queue(
+    home: &Path,
+    workspace: String,
+    kind: DeliveryTargetKind,
+    target: String,
+    registration: Option<String>,
+) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
     let until = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
     RoPool::route(home)?.run(until, move |k| {
         k.read_versioned(|k| {
@@ -200,6 +225,9 @@ pub fn read_current_queue(
                 .exists(params![workspace,kind.as_str(),target,projection.slot.state_revision])?
             {
                 projection.slot.state_revision = 0;
+            }
+            if let Some(registration) = &registration {
+                decision::verify_initial_rows(&k.db, registration, &projection)?;
             }
             Ok(projection)
         }).map_err(ActorError::from_kernel)

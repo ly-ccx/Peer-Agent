@@ -62,6 +62,13 @@ struct Input {
 }
 
 impl Input {
+    fn fingerprint(&self, body: &str, attachments: &str) -> String {
+        v11::body_sha256_hex(
+            &serde_json::json!([METHOD, self.logical, self.registration, body, attachments])
+                .to_string(),
+        )
+    }
+
     fn lookup(&self, db: &Connection, fingerprint: Option<&str>) -> Result<Option<QueueDecision>> {
         if !v11::check_schema_and_v11_completeness(db)?
             || [
@@ -227,16 +234,7 @@ impl MatterActor {
             logical: cmd.target_id.clone(),
             operation: cmd.delivery_id.clone(),
         };
-        let fingerprint = v11::body_sha256_hex(
-            &serde_json::json!([
-                METHOD,
-                input.logical,
-                input.registration,
-                cmd.body_text,
-                cmd.attachments_json
-            ])
-            .to_string(),
-        );
+        let fingerprint = input.fingerprint(&cmd.body_text, &cmd.attachments_json);
         let before = self.observe({
             let input = input.clone();
             let fingerprint = fingerprint.clone();
@@ -401,12 +399,69 @@ impl Input {
             answer: answer.clone(),
         })?;
         let now = chrono::Utc::now().timestamp_millis();
-        if db.execute("INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,
-                    state,subject_id,receipt_json,updated_at_ms) VALUES(?,?,?,?,?,'committed',?,?,?)",
-                    params![self.workspace,PRINCIPAL,self.operation,METHOD,fingerprint,self.logical,receipt,now])? != 1 {
-                    return Err(Error::Corrupt);
-                }
+        let inserted = db.execute(
+            "INSERT INTO control_operations(scope,principal,operation_id,method,fingerprint,
+                state,subject_id,receipt_json,updated_at_ms) VALUES(?,?,?,?,?,'committed',?,?,?)",
+            params![
+                self.workspace,
+                PRINCIPAL,
+                self.operation,
+                METHOD,
+                fingerprint,
+                self.logical,
+                receipt,
+                now
+            ],
+        )?;
+        if inserted != 1 {
+            return Err(Error::Corrupt);
+        }
         Fence { now, ..fence }.advance(db)?;
         Ok(QueueDecision::Committed(answer))
     }
+}
+
+// Any original queued row on this scoped list could be used as custody
+// evidence. Fail closed if the same WAL snapshot cannot substantiate it.
+pub(super) fn verify_initial_rows(
+    db: &Connection,
+    registration: &str,
+    snap: &v11::ProjectedSlotSnapshot,
+) -> Result<()> {
+    if !db
+        .prepare(
+            "SELECT 1 FROM logical_conversations WHERE workspace_id=?
+                   AND bot_id=? AND logical_conversation_id=?",
+        )?
+        .exists(params![snap.slot.scope, registration, snap.slot.target_id])?
+    {
+        return Err(Error::Fenced);
+    }
+    for row in snap
+        .items
+        .iter()
+        .filter(|r| r.version == 1 && r.delivery_status == v11::DeliveryStatus::Queued)
+    {
+        if row.sender_ref != PRINCIPAL
+            || row.sender_kind != v11::DeliverySenderKind::User
+            || row.intent != v11::DeliveryIntent::Followup
+            || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
+        {
+            return Err(Error::Fenced);
+        }
+        let input = Input {
+            workspace: row.scope.clone(),
+            registration: registration.into(),
+            logical: row.target_id.clone(),
+            operation: row.delivery_id.clone(),
+        };
+        let fingerprint = input.fingerprint(&row.body_text, &row.attachments_json);
+        if !matches!(input.lookup(db, Some(&fingerprint))?,
+            Some(QueueDecision::Replay(QueueAnswer::Queued {seq, version, state_revision, ..}))
+                if seq == row.seq && version == row.version && state_revision <= snap.slot.state_revision)
+        {
+            return Err(Error::Fenced);
+        }
+    }
+    Ok(())
 }
