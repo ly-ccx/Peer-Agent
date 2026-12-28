@@ -18,6 +18,7 @@ enum Stop {
     RotateReply,
     Next,
     Series,
+    MatterPair,
     Images,
     Revoke,
     UnknownHead,
@@ -249,6 +250,7 @@ impl ConversationOutput for Observe<'_> {
                     | Stop::RotateReply
                     | Stop::Next
                     | Stop::Series
+                    | Stop::MatterPair
             ) {
                 use peer_contract::delivery_receipt::*;
                 let (rev, brief): (i64, i64) = db
@@ -258,7 +260,7 @@ impl ConversationOutput for Observe<'_> {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
-                let attachments = if self.stop == Stop::RotateReply {
+                let attachments = if matches!(self.stop, Stop::RotateReply | Stop::MatterPair) {
                     ordered_images().to_vec()
                 } else {
                     Vec::new()
@@ -390,7 +392,12 @@ impl ConversationOutput for Observe<'_> {
                 assert_eq!(snapshot(), after);
                 if matches!(
                     self.stop,
-                    Stop::Finish | Stop::Incomplete | Stop::RotateReply | Stop::Next | Stop::Series
+                    Stop::Finish
+                        | Stop::Incomplete
+                        | Stop::RotateReply
+                        | Stop::Next
+                        | Stop::Series
+                        | Stop::MatterPair
                 ) {
                     assert!(self.supervisor.bound_worker_preflight(&plan).is_err());
                     let detail = crate::matter::MatterService::new(home)
@@ -407,6 +414,8 @@ impl ConversationOutput for Observe<'_> {
                     );
                     if self.stop == Stop::Series {
                         images(self.supervisor, &db, &req);
+                    } else if self.stop == Stop::MatterPair {
+                        cold_queue::enqueue_c(self.supervisor, &db, &req);
                     }
                     self.seen += 1;
                     return Ok(());
@@ -580,11 +589,19 @@ async fn cancelled_before_launch_never_opens_either_conversation() {
     }
 }
 
+mod cold_queue;
 mod next_turn;
 mod target;
 
 async fn run_original(matter: bool, stop: Stop) {
-    let advancing = matches!(stop, Stop::Next | Stop::Series | Stop::Finish);
+    run_sample(matter, stop, None).await;
+}
+
+async fn run_sample(matter: bool, stop: Stop, cold: Option<bool>) {
+    let advancing = matches!(
+        stop,
+        Stop::Next | Stop::Series | Stop::Finish | Stop::MatterPair
+    );
     let finish = matches!(stop, Stop::SoloFinish | Stop::SoloSeries | Stop::SoloEmpty)
         || advancing
         || matches!(stop, Stop::Finish | Stop::Incomplete | Stop::RotateReply);
@@ -670,6 +687,7 @@ async fn run_original(matter: bool, stop: Stop) {
     }
     let _series =
         (stop == Stop::SoloSeries).then(|| standalone::observe(&root, &f.scope, &session));
+    let _interrupt = cold.filter(|_| matter).map(cold_queue::interrupt_b);
     let trace = (matter && finish && (!advancing || stop == Stop::Finish))
         .then(|| next_turn::observe(&root, &f.scope, &session));
     let result = f
@@ -686,6 +704,21 @@ async fn run_original(matter: bool, stop: Stop) {
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
+    if let Some(confirmed) = cold {
+        eprintln!(
+            "exit={:?} requests={} started_events={}",
+            result.as_ref().map(|v| (v.status, &v.stop)),
+            requests.lock().unwrap().len(),
+            output.seen
+        );
+        assert_eq!(result.err().unwrap().code, "worker_delivery_unconfirmed");
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(output.seen, 1);
+        cold_queue::capture(&output, confirmed);
+        let _ = f.workspace.keep();
+        let _ = f._home.keep();
+        return;
+    }
     if matches!(stop, Stop::SoloFinish | Stop::SoloSeries) {
         eprintln!("solo outcome {:?}", result.as_ref().map(|out| out.status));
         if CUT.get() == Cut::DropIssued {
