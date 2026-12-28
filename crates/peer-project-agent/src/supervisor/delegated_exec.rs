@@ -159,6 +159,9 @@ impl SessionSupervisor {
             || !episode.0.closed.load(std::sync::atomic::Ordering::Acquire) && owns_lease();
         let registration = crate::bot_bus::worker(&plan, workspace_id, session_id);
         let Some(_host_resource_permit) = self.scheduler.bus()?.register(registration)? else {
+            if scheduled.is_some() || super::standalone::isolated(&plan) {
+                return Err(ProjectError::code("worker_delivery_unconfirmed"));
+            }
             let _transition = self.transition_lock()?;
             let mut current = self.read_plan(&plan_id)?;
             if owns_lease()
@@ -987,10 +990,6 @@ impl SessionSupervisor {
                 self.start_bound_worker_lease(&plan, cancel)?
             };
             if let Some(claim) = standalone {
-                #[cfg(test)]
-                if super::peer_opening::CUT.get() == super::peer_opening::Cut::DropStandalone {
-                    return Err(super::standalone::lost());
-                }
                 let snapshot = self
                     .standalone_followup(workspace_id, session_id, 0)
                     .ok_or_else(super::standalone::lost)?;

@@ -152,7 +152,7 @@ pub struct ExecutionScheduler {
     global_turns: Arc<Semaphore>,
     // Transient handoff only. Never populated by a scan, replay or restart.
     pub(crate) standalone_starts:
-        std::sync::Mutex<HashMap<String, peer_store::matter::v10::StandaloneWinner>>,
+        std::sync::Mutex<HashMap<String, (peer_store::matter::v10::StandaloneWinner, String)>>,
     concurrency: usize,
     bus: std::sync::OnceLock<Arc<crate::bot_bus::BotBus>>,
 }

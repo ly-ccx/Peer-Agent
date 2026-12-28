@@ -110,16 +110,57 @@ async fn lost_selection_or_binding_never_launches_again() {
         let c = create(&f);
         let item = s.create_session(&c, true, None).unwrap();
         CUT.set(cut);
+        let interrupted = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = interrupted.clone();
+        let home = s.data_home.clone();
+        let _hook =
+            peer_runtime::conversation_host::execution_fixture::install(move |phase, cid, _, _| {
+                if phase == "before_standalone_bind" {
+                    assert_eq!(cut, Cut::DropStandalone);
+                    let store = ConversationStore::new(&home);
+                    let execution = store.read_conversation_execution(cid).unwrap().unwrap();
+                    assert_eq!(
+                        execution.phase,
+                        peer_protocol::ConversationExecutionPhase::Active
+                    );
+                    assert_eq!(
+                        store
+                            .fold_committed(
+                                cid,
+                                || 0,
+                                |n, row, _| {
+                                    if row["role"] == "user" {
+                                        *n += 1;
+                                    }
+                                    Ok(())
+                                }
+                            )
+                            .unwrap()
+                            .0,
+                        0
+                    );
+                    seen.set(seen.get() + 1);
+                    eprintln!("interrupt active native before binding {cid}, no user input");
+                    return Err(CapabilityError("worker_delivery_unconfirmed"));
+                }
+                Ok(())
+            });
         let result = s.promote_queued(&f.scope, true);
         assert_eq!(result.is_err(), cut == Cut::LostSelection);
         assert_eq!(counts(&f, &c), CLAIM);
-        assert_eq!(run(&f, &item.session_id, &item.plan_id).await, (0, true));
+        let first = run(&f, &item.session_id, &item.plan_id).await;
+        assert_eq!(first.0, 0);
+        if cut == Cut::LostSelection {
+            assert!(first.1)
+        }
+        assert_eq!(interrupted.get(), usize::from(cut == Cut::DropStandalone));
         CUT.set(Cut::None);
         assert!(
             s.promote_queued(&f.scope, true)
                 .map_or(true, |v| v.start.is_empty())
         );
         assert_eq!(run(&f, &item.session_id, &item.plan_id).await, (0, true));
+        assert_eq!(interrupted.get(), usize::from(cut == Cut::DropStandalone));
         let after = counts(&f, &c);
         if cut == Cut::LostSelection {
             assert_eq!(after, CLAIM)

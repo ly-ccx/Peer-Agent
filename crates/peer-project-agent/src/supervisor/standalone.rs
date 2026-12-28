@@ -83,7 +83,7 @@ impl SessionSupervisor {
         plan: &Value,
         ep: &worker_fence::Episode,
     ) -> Result<StandaloneStart, ProjectError> {
-        let claim = self
+        let (claim, published) = self
             .scheduler
             .standalone_starts
             .try_lock()
@@ -91,7 +91,7 @@ impl SessionSupervisor {
             .remove(&ep.key.session_id)
             .ok_or_else(lost)?;
         let snapshot = self.confirm_standalone(plan)?;
-        if !snapshot.matches_episode(&ep.key) {
+        if !snapshot.matches_episode(&ep.key) || crate::sha256_json(&snapshot.plan) != published {
             return Err(lost());
         }
         let ws = plan["delegationOrigin"]["workspaceId"]

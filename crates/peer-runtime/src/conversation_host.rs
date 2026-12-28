@@ -1767,6 +1767,19 @@ impl NativeConversationRuntime {
         let result = async {
             host.reserve_worker_checkout()?;
             host.admit_worker_checkout()?;
+            #[cfg(feature = "test-fixtures")]
+            if opening
+                && host
+                    .delegated_contract
+                    .as_ref()
+                    .is_some_and(|c| c.matter_id.is_none())
+            {
+                execution_fixture::at(
+                    "before_standalone_bind",
+                    &host.identity.conversation_id,
+                    "",
+                )?;
+            }
             self.bind_peer_receiver(&host, options, model)?;
             if opening {
                 user_message["content"] = Value::Null;

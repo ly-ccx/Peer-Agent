@@ -266,7 +266,9 @@ impl SessionSupervisor {
             return Err(ProjectError::code("worker_delivery_unconfirmed"));
         }
         let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
-        let isolated = selection.origin.is_some() && matter.is_none();
+        // Only this initial read-only Peer subset can produce a new claim.
+        // Other plans retain their normal preparation and cannot start from a scan.
+        let isolated = selection.origin.is_some() && matter.is_none() && !external && req.read_only;
         let op = if isolated {
             let owner = creation.ok_or_else(super::standalone::lost)?;
             let id = uuid::Uuid::new_v4().to_string();
@@ -911,7 +913,7 @@ impl SessionSupervisor {
                     return Err(ProjectError::code("coordination_request_stale"));
                 }
                 self.authorize_plan(&plan)?;
-                if super::standalone::isolated(&plan) {
+                let selected = if super::standalone::isolated(&plan) {
                     if &plan != candidate {
                         return Err(super::standalone::lost());
                     }
@@ -925,12 +927,18 @@ impl SessionSupervisor {
                     if super::peer_opening::CUT.get() == super::peer_opening::Cut::LostSelection {
                         return Err(super::standalone::lost());
                     }
-                    wins.push((sid.clone(), winner));
-                }
+                    Some(winner)
+                } else {
+                    None
+                };
                 plan["delegationOrigin"]["phase"] = json!("running");
                 plan["status"] = json!("executing");
                 plan["updatedAt"] = json!(at);
                 self.write_plan(&plan)?;
+                if let Some(winner) = selected {
+                    let published = self.confirm_standalone(&plan)?;
+                    wins.push((sid.clone(), (winner, crate::sha256_json(&published.plan))));
+                }
                 if plan["delegationOrigin"]["matterId"].is_null() {
                     self.emit_event(
                         workspace_id,
