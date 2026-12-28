@@ -17,7 +17,7 @@ use peer_protocol::memory::MemoryRef;
 pub(super) use pending::Pending;
 pub use review::ReviewSnapshot;
 use std::{sync::Arc, time::Instant};
-use v10::actor::{ActorError, ActorErrorKind, RoPool};
+use v10::actor::{ActorError, ActorErrorKind, HeldPool, Loan, RoPool, RoutedPool};
 
 fn unavailable(error: ActorError) -> E {
     match error.kind {
@@ -32,9 +32,27 @@ fn unavailable(error: ActorError) -> E {
 
 #[derive(Clone)]
 pub(super) struct ReadRequest {
-    pool: Arc<RoPool>,
+    pool: HeldPool,
     pub(super) present: bool,
     pub(super) deadline: Instant,
+}
+
+enum RouteTarget {
+    Held(HeldPool),
+    Routed(RoutedPool),
+}
+
+impl RouteTarget {
+    fn bounded_hold<T: Send + 'static, X: Send + 'static>(
+        self,
+        deadline: Instant,
+        run: impl FnOnce(&mut Loan<'_>) -> Result<T, X> + Send + 'static,
+    ) -> Result<Result<(T, HeldPool), X>, ActorError> {
+        match self {
+            Self::Held(pool) => pool.bounded_hold(deadline, run),
+            Self::Routed(pool) => pool.bounded_hold(deadline, run),
+        }
+    }
 }
 fn budget() -> MatterStoreResult<()> {
     if ReadDeadline::expired() {
@@ -50,20 +68,18 @@ impl MatterStore {
         self.path.parent().and_then(Path::parent).ok_or(E::Invalid)
     }
 
-    fn present(&self, pool: &RoPool) -> MatterStoreResult<bool> {
+    fn present(&self, loan: &mut Loan<'_>) -> MatterStoreResult<bool> {
         budget()?;
         if database_identity(&self.path)?.is_none() {
-            if pool.bound() {
-                return Err(E::Unavailable);
-            }
+            loan.confirm_missing().map_err(unavailable)?;
             return Ok(false);
         }
         self.admitted_path()?;
-        pool.verify().map_err(unavailable)?;
+        loan.verify_source().map_err(unavailable)?;
         Ok(true)
     }
 
-    fn route(&self) -> MatterStoreResult<(Arc<RoPool>, Instant)> {
+    fn route(&self) -> MatterStoreResult<(RouteTarget, Instant)> {
         let deadline = self.read_request.as_ref().map_or_else(
             || ReadDeadline::after(Duration::from_secs(5)),
             |r| ReadDeadline::restrict(r.deadline),
@@ -71,37 +87,40 @@ impl MatterStore {
         if Instant::now() >= deadline {
             return Err(E::Busy);
         }
-        let pool = match &self.read_request {
-            Some(request) => request.pool.clone(),
-            None => RoPool::route(self.root()?).map_err(unavailable)?,
+        let target = match &self.read_request {
+            Some(request) => RouteTarget::Held(request.pool.clone()),
+            None => RouteTarget::Routed(
+                RoPool::route_until(self.root()?, deadline).map_err(unavailable)?,
+            ),
         };
-        Ok((pool, deadline))
+        Ok((target, deadline))
     }
     pub fn begin_read_request(&mut self) -> MatterStoreResult<()> {
         self.read_request = Some(self.read_source()?);
         Ok(())
     }
     pub(super) fn read_source(&self) -> MatterStoreResult<ReadRequest> {
-        let (pool, deadline) = self.route()?;
+        let (target, deadline) = self.route()?;
         let store = self.clone();
-        let pinned = pool.clone();
-        pool.bounded(deadline, move |_| {
-            store.present(&pinned).and_then(|present| {
-                if store
-                    .read_request
-                    .as_ref()
-                    .is_some_and(|request| request.present != present)
-                {
-                    return Err(E::Unavailable);
-                }
-                Ok(ReadRequest {
-                    pool: pinned,
-                    present,
-                    deadline,
+        let (present, pool) = target
+            .bounded_hold(deadline, move |loan| {
+                store.present(loan).and_then(|present| {
+                    if store
+                        .read_request
+                        .as_ref()
+                        .is_some_and(|request| request.present != present)
+                    {
+                        return Err(E::Unavailable);
+                    }
+                    Ok(present)
                 })
             })
+            .map_err(unavailable)??;
+        Ok(ReadRequest {
+            pool,
+            present,
+            deadline,
         })
-        .map_err(unavailable)?
     }
     pub fn query<T: Send + 'static>(
         &self,
@@ -164,20 +183,19 @@ impl MatterStore {
         query: MatterQuery<T>,
         admit: Option<MemoryCheck<X>>,
     ) -> Result<(Option<T>, ReadReceipt), X> {
-        let (pool, deadline) = self.route()?;
+        let (target, deadline) = self.route()?;
         let store = self.clone();
-        let pinned = pool.clone();
         let scope = scope.to_string();
         #[cfg(test)]
         let hook = HOOK.take();
-        let (value, ticket) = pool
-            .bounded(deadline, move |loan| {
+        let ((value, ticket), pool) = target
+            .bounded_hold(deadline, move |loan| {
                 let run = || -> Result<_, X> {
                     #[cfg(test)]
                     if let Some(f) = &hook {
                         f("source");
                     }
-                    let present = store.present(&pinned)?;
+                    let present = store.present(loan)?;
                     if store
                         .read_request
                         .as_ref()
@@ -191,7 +209,7 @@ impl MatterStore {
                             f("missing");
                         }
                         budget()?;
-                        if store.present(&pinned)? {
+                        if store.present(loan)? {
                             return Err(E::Unavailable.into());
                         }
                         return Ok((None, pending::Ticket::Missing));
@@ -203,8 +221,8 @@ impl MatterStore {
                     }
                     let principal = store
                         .principal(&scope)
-                        .inspect_err(|_| pinned.registrations.invalidate(&scope))?;
-                    let ticket = pinned.registrations.observe(&scope, &principal)?;
+                        .inspect_err(|_| loan.registrations().invalidate(&scope))?;
+                    let ticket = loan.registrations().observe(&scope, &principal)?;
                     let missing = matches!(principal, Some((None, _)));
                     let bot = principal.as_ref().and_then(|(id, _)| id.clone());
                     let mut refs = None;
@@ -270,12 +288,12 @@ impl MatterStore {
                     }
                     let current = store
                         .principal(&scope)
-                        .inspect_err(|_| pinned.registrations.invalidate(&scope))?;
+                        .inspect_err(|_| loan.registrations().invalidate(&scope))?;
                     if principal != current {
-                        pinned.registrations.invalidate(&scope);
+                        loan.registrations().invalidate(&scope);
                         return Err(E::Unavailable.into());
                     }
-                    if !store.present(&pinned)? {
+                    if !store.present(loan)? {
                         return Err(E::Unavailable.into());
                     }
                     budget()?;
@@ -310,7 +328,7 @@ impl MatterStore {
 
 #[must_use]
 pub struct ReadReceipt {
-    pool: Arc<RoPool>,
+    pool: HeldPool,
     ticket: pending::Ticket,
     deadline: Instant,
 }

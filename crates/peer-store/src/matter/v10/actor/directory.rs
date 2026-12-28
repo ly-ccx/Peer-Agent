@@ -2,24 +2,32 @@
 use super::super::{ForegroundHead, LogicalTimelinePage, Result as StoreResult};
 use super::*;
 
-pub struct DirectoryReader(Arc<RoPool>);
+pub struct DirectoryReader(HeldPool);
 pub type DirectoryEntry = (String, Option<(LogicalTimelinePage, ForegroundHead)>);
 type Entry = StoreResult<Option<DirectoryEntry>>;
 
 impl DirectoryReader {
     pub fn open(data_home: &Path) -> StoreResult<Self> {
         let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
-        let pool = RoPool::route(data_home)?;
-        let owner = pool.clone();
-        pool.bounded(deadline, move |_| owner.verify())??;
+        if crate::sqlite_file::read_pool::remaining(deadline, Instant::now()).is_none() {
+            return Err(readers::unavailable(crate::sqlite_file::read_pool::Failure::Busy).into());
+        }
+        let routed = RoPool::route_until(data_home, deadline)?;
+        let pool = routed
+            .bounded_hold(deadline, move |loan| loan.verify_source())??
+            .1;
         Ok(Self(pool))
     }
 
     /// Entries retain input order, including missing and individually unusable
     /// registrations. An interrupted cursor or lost transaction fails the batch.
     pub fn lookup(&self, keys: &[(&str, &str)], details: bool) -> StoreResult<Vec<Entry>> {
-        if keys.is_empty() && !crate::ReadDeadline::expired() {
-            return Ok(Vec::new());
+        if keys.is_empty() {
+            return if crate::ReadDeadline::expired() {
+                Err(readers::unavailable(crate::sqlite_file::read_pool::Failure::Busy).into())
+            } else {
+                Ok(Vec::new())
+            };
         }
         let budget = if details {
             Duration::from_secs(5)
@@ -38,12 +46,16 @@ impl DirectoryReader {
         deadline: Instant,
     ) -> StoreResult<Vec<Entry>> {
         let deadline = crate::ReadDeadline::restrict(deadline);
+        let now = Instant::now();
+        if crate::sqlite_file::read_pool::remaining(deadline, now).is_none() {
+            return Err(readers::unavailable(crate::sqlite_file::read_pool::Failure::Busy).into());
+        }
         let wait = if details {
             Duration::from_millis(50)
         } else {
             Duration::from_millis(1)
         };
-        let wait_until = deadline.min(Instant::now() + wait);
+        let wait_until = deadline.min(now + wait);
         let keys: Vec<_> = keys
             .iter()
             .map(|(w, b)| (w.to_string(), b.to_string()))

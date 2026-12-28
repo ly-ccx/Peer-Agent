@@ -38,18 +38,19 @@ impl<'a> WaitLedger<'a> {
     ) -> Stored<T> {
         let deadline = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
         let scope = ws.to_owned();
-        let pool = actor::RoPool::route(self.home).map_err(unavailable)?;
-        pool.run(deadline, move |k| {
-            k.read_versioned(move |k| {
-                Ok(query(&MatterRead {
-                    db: &k.db,
-                    scope: &scope,
-                    version: 10,
-                }))
+        let routed = actor::RoPool::route_until(self.home, deadline).map_err(unavailable)?;
+        routed
+            .run(deadline, move |k| {
+                k.read_versioned(move |k| {
+                    Ok(query(&MatterRead {
+                        db: &k.db,
+                        scope: &scope,
+                        version: 10,
+                    }))
+                })
+                .map_err(ActorError::from_kernel)
             })
-            .map_err(ActorError::from_kernel)
-        })
-        .map_err(unavailable)?
+            .map_err(unavailable)?
     }
     pub fn wait(&self, ws: &str, key: &str) -> Stored<EventWait> {
         let key = key.to_owned();

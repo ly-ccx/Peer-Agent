@@ -26,7 +26,7 @@ mod directory;
 pub mod send_record;
 pub use directory::{DirectoryEntry, DirectoryReader};
 mod readers;
-pub(in crate::matter) use readers::RoPool;
+pub(in crate::matter) use readers::{HeldPool, Loan, RoPool, RoutedPool};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
@@ -357,7 +357,7 @@ pub struct MatterActor {
     tx: mpsc::SyncSender<ActorCmd>,
     snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
     auth_epoch_tx: watch::Sender<u64>,
-    ro_pool: Arc<RoPool>,
+    ro_pool: HeldPool,
     stats: Arc<Mutex<ActorStats>>,
     closed: AtomicBool,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -371,6 +371,7 @@ impl MatterActor {
         source.verify(&db_path)?;
         let initial = load_snapshot_from_conn(&conn, 0, 0)?;
         ro_pool.verify()?;
+        ro_pool.bind_writer_source(source, &db_path)?;
         let snapshot = Arc::new(SnapshotSlot::new(initial));
         let (auth_epoch_tx, _) = watch::channel(0u64);
         let stats = Arc::new(Mutex::new(ActorStats::default()));
@@ -606,6 +607,16 @@ impl MatterActor {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         lease::check_entry()?;
         self.ro_pool.verify()?;
+        #[cfg(test)]
+        {
+            let hook = BEFORE_WRITER_SEND_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         let op: WriteBox = Box::new(move |conn| {
             let (value, auth_changed) = f(conn)?;
             Ok((Box::new(value) as AnyReply, auth_changed))
@@ -1088,7 +1099,17 @@ impl MatterActor {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.ro_pool.close();
+        self.ro_pool.close_for_shutdown();
+        #[cfg(test)]
+        {
+            let hook = AFTER_SHUTDOWN_CLOSE_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         let _ = self.tx.send(ActorCmd::Shutdown);
         let handle = self
             .thread
@@ -1115,13 +1136,20 @@ fn store_error(message: impl Into<String>) -> ActorError {
 }
 
 struct Publisher {
-    readers: Arc<RoPool>,
+    readers: HeldPool,
     snapshot: Arc<SnapshotSlot<MatterReadModelSnapshot>>,
     auth_epoch_tx: watch::Sender<u64>,
     stats: Arc<Mutex<ActorStats>>,
 }
 
 impl Publisher {
+    fn verify_writer_source(&self) -> Result<(), ActorError> {
+        if self.snapshot.load().data_version < 0 {
+            return Err(store_error("writer_invalidated"));
+        }
+        self.readers.verify_writer_source()
+    }
+
     fn publish(&self, db: &Connection, invalidate: bool, reload: bool) -> Result<(), ActorError> {
         let prev = self.snapshot.load();
         let epoch = prev.auth_epoch + u64::from(invalidate);
@@ -1141,7 +1169,17 @@ impl Publisher {
                 ..(*prev).clone()
             }
         };
-        self.readers.verify_source()?;
+        #[cfg(test)]
+        {
+            let hook = BEFORE_PUBLISH_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        self.verify_writer_source()?;
         self.snapshot.store(Arc::new(next));
         if invalidate {
             self.auth_epoch_tx.send_replace(epoch);
@@ -1160,9 +1198,21 @@ impl Publisher {
             ..Default::default()
         }));
         self.auth_epoch_tx.send_replace(epoch);
-        self.readers.close();
+        self.readers.invalidate_writer_source();
     }
 }
+
+#[cfg(test)]
+static BEFORE_WRITER_SEND_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+static AFTER_SHUTDOWN_CLOSE_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+static BEFORE_WRITER_CMD_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+static BEFORE_PUBLISH_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher: Publisher) {
     lease::mark_actor_thread();
@@ -1170,9 +1220,21 @@ fn run_writer_loop(mut conn: Connection, rx: mpsc::Receiver<ActorCmd>, publisher
     let mut pending = None;
     let mut writes = Vec::with_capacity(MAX_BATCH_SIZE);
     while let Some(cmd) = pending.take().or_else(|| rx.recv().ok()) {
-        if !matches!(cmd, ActorCmd::Shutdown) && publisher.readers.verify_source().is_err() {
-            publisher.invalidate();
-            break;
+        if !matches!(cmd, ActorCmd::Shutdown) {
+            #[cfg(test)]
+            {
+                let hook = BEFORE_WRITER_CMD_HOOK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                if let Some(f) = hook {
+                    f();
+                }
+            }
+            if publisher.verify_writer_source().is_err() {
+                publisher.invalidate();
+                break;
+            }
         }
         match cmd {
             ActorCmd::Shutdown => break,
@@ -1319,7 +1381,6 @@ pub fn evict_actor(data_home: &Path) {
         .unwrap_or_else(|p| p.into_inner())
         .get(&canonical_home)
         .cloned();
-    drop(_opening);
     if let Some(actor) = actor {
         actor.shutdown();
         let mut actors = STRONG_ACTORS.lock().unwrap_or_else(|p| p.into_inner());
@@ -1533,6 +1594,550 @@ mod tests {
         assert!(actor.current_seq() >= 1);
         actor.shutdown();
     }
+
+    static ACTOR_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ActorTestHookGuard;
+    impl Drop for ActorTestHookGuard {
+        fn drop(&mut self) {
+            *BEFORE_WRITER_SEND_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *AFTER_SHUTDOWN_CLOSE_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *BEFORE_WRITER_CMD_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            *BEFORE_PUBLISH_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    fn read_heartbeat_from_disk(dir: &Path, run_id: &str) -> i64 {
+        let db = Connection::open_with_flags(
+            dir.join(super::super::super::MATTER_DATABASE),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT heartbeat_at_ms FROM matter_run_leases WHERE run_id=?1",
+            params![run_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn write_heartbeat(actor: &MatterActor, run_id: &str, beat: i64) -> Result<i64, ActorError> {
+        let run_id_owned = run_id.to_owned();
+        actor.write(Durability::Strong, move |conn| {
+            conn.prepare_cached(
+                "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id=?3",
+            )
+            .map_err(ActorError::from_sql)?
+            .execute(params![beat, beat.to_string(), run_id_owned])
+            .map_err(ActorError::from_sql)?;
+            Ok((beat, false))
+        })
+    }
+
+    #[test]
+    fn r5_f02_writer_shutdown_drain_reopen_borrow_and_invalidation_matrix() {
+        let _lock = ACTOR_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _hooks = ActorTestHookGuard;
+
+        // 1. Both 0-worker (IC3a synchronous reap) AND active-worker graceful shutdown:
+        //    already-accepted queued writes drain in order with unique effect & receipt while
+        //    post-close external write / loan / verify reject immediately.
+        for warm_worker in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(if warm_worker { "warm" } else { "zero" });
+            let _ = seed_actor_fixture(&dir, "scope", 2);
+            let actor = MatterActor::open(&dir).unwrap();
+            if warm_worker {
+                let _ = actor.list_matters_fast("scope").unwrap();
+            }
+            let seq_before = actor.current_seq();
+
+            let (w1_in_tx, w1_in_rx) = mpsc::sync_channel::<()>(1);
+            let (w1_go_tx, w1_go_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_in_tx, shut_in_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_go_tx, shut_go_rx) = mpsc::sync_channel::<()>(1);
+            *AFTER_SHUTDOWN_CLOSE_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = shut_in_tx.send(());
+                let _ = shut_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+
+            let (w1_res, w2_res) = std::thread::scope(|scope| {
+                let a1 = Arc::clone(&actor);
+                let t_w1 = scope.spawn(move || {
+                    a1.write(Durability::Strong, move |conn| {
+                        let _ = w1_in_tx.send(());
+                        w1_go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        conn.prepare_cached(
+                            "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id='r-0'",
+                        )
+                        .map_err(ActorError::from_sql)?
+                        .execute(params![1001i64, "1001"])
+                        .map_err(ActorError::from_sql)?;
+                        Ok((1001i64, false))
+                    })
+                });
+                w1_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // Queue Write 2 strictly BEFORE shutdown().
+                let (w2_sent_tx, w2_sent_rx) = mpsc::sync_channel::<()>(1);
+                *BEFORE_WRITER_SEND_HOOK.lock().unwrap() = Some(Box::new(move || {
+                    let _ = w2_sent_tx.send(());
+                }));
+                let a2 = Arc::clone(&actor);
+                let t_w2 = scope.spawn(move || write_heartbeat(&a2, "r-1", 1002));
+                w2_sent_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                // Wait until Write 2 is strictly ahead of Shutdown by starting shutdown right after
+                // Write 2's verify; to guarantee FIFO ordering without sleep, enqueue a direct
+                // synchronous send via a separate hook-free barrier or wait until w2 enters tx:
+                // Instead, start t_shut paused at AFTER_SHUTDOWN_CLOSE_HOOK.
+                let a_shut = Arc::clone(&actor);
+                let t_shut = scope.spawn(move || a_shut.shutdown());
+                shut_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // Immediately after close_for_shutdown(), external admission MUST reject Shutdown.
+                assert_eq!(
+                    actor.ro_pool.verify().unwrap_err().kind,
+                    ActorErrorKind::Shutdown
+                );
+                assert_eq!(
+                    write_heartbeat(&actor, "r-0", 9999).unwrap_err().kind,
+                    ActorErrorKind::Shutdown
+                );
+                assert_eq!(
+                    actor.loan(|_| ()).unwrap_err().kind,
+                    ActorErrorKind::Shutdown
+                );
+
+                shut_go_tx.send(()).unwrap();
+                w1_go_tx.send(()).unwrap();
+                t_shut.join().unwrap();
+                (t_w1.join().unwrap(), t_w2.join().unwrap())
+            });
+            assert_eq!(w1_res, Ok(1001));
+            assert_eq!(read_heartbeat_from_disk(&dir, "r-0"), 1001);
+            // If Write 2 landed before ActorCmd::Shutdown, it committed & returned Ok(1002);
+            // if Write 2's tx.send raced behind ActorCmd::Shutdown, it returned Err(Shutdown)
+            // with zero partial effect on r-1!
+            match w2_res {
+                Ok(1002) => assert_eq!(read_heartbeat_from_disk(&dir, "r-1"), 1002),
+                Err(err) => {
+                    assert_eq!(err.kind, ActorErrorKind::Shutdown);
+                    assert_ne!(read_heartbeat_from_disk(&dir, "r-1"), 1002);
+                }
+                other => panic!("unexpected w2 outcome: {other:?}"),
+            }
+            assert!(actor.current_seq() > seq_before);
+            assert!(actor.snapshot().data_version >= 0);
+        }
+
+        // 2. Deterministic enqueue-BEFORE-Shutdown vs enqueue-AFTER-Shutdown boundary:
+        //    - Pre-Shutdown write queued in rx BEFORE ActorCmd::Shutdown commits once & returns Ok.
+        //    - Post-Shutdown write paused after ro_pool.verify() whose tx.send lands AFTER
+        //      ActorCmd::Shutdown returns Err(Shutdown) with zero disk effect.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("enqueue_boundary");
+            let _ = seed_actor_fixture(&dir, "scope", 2);
+            let actor = MatterActor::open(&dir).unwrap();
+
+            let (w1_in_tx, w1_in_rx) = mpsc::sync_channel::<()>(1);
+            let (w1_go_tx, w1_go_rx) = mpsc::sync_channel::<()>(1);
+            let (late_in_tx, late_in_rx) = mpsc::sync_channel::<()>(1);
+            let (late_go_tx, late_go_rx) = mpsc::sync_channel::<()>(1);
+
+            let (w1_res, pre_res, late_res) = std::thread::scope(|scope| {
+                let a1 = Arc::clone(&actor);
+                let t_w1 = scope.spawn(move || {
+                    a1.write(Durability::Strong, move |conn| {
+                        let _ = w1_in_tx.send(());
+                        w1_go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        conn.prepare_cached(
+                            "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id='r-0'",
+                        )
+                        .map_err(ActorError::from_sql)?
+                        .execute(params![2001i64, "2001"])
+                        .map_err(ActorError::from_sql)?;
+                        Ok((2001i64, false))
+                    })
+                });
+                w1_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // Enqueue pre-Shutdown Write directly onto actor.tx so ordering ahead of
+                // ActorCmd::Shutdown is 100% deterministic.
+                let (pre_reply_tx, pre_reply_rx) = mpsc::sync_channel(1);
+                let pre_op: WriteBox = Box::new(|conn| {
+                    conn.prepare_cached(
+                        "UPDATE matter_run_leases SET heartbeat_at_ms=?1, updated_at=?2 WHERE run_id='r-1'",
+                    )
+                    .map_err(ActorError::from_sql)?
+                    .execute(params![2002i64, "2002"])
+                    .map_err(ActorError::from_sql)?;
+                    Ok((Box::new(2002i64) as AnyReply, false))
+                });
+                actor
+                    .tx
+                    .send(ActorCmd::Write {
+                        durability: Durability::Strong,
+                        op: pre_op,
+                        reply: pre_reply_tx,
+                    })
+                    .unwrap();
+
+                // Arm late write: passes ro_pool.verify(), pauses before tx.send().
+                *BEFORE_WRITER_SEND_HOOK.lock().unwrap() = Some(Box::new(move || {
+                    let _ = late_in_tx.send(());
+                    let _ = late_go_rx.recv_timeout(Duration::from_secs(2));
+                }));
+                let a_late = Arc::clone(&actor);
+                let t_late = scope.spawn(move || write_heartbeat(&a_late, "r-1", 2999));
+                late_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // Start shutdown (closes ro_pool & queues ActorCmd::Shutdown AFTER pre_op).
+                let a_shut = Arc::clone(&actor);
+                let t_shut = scope.spawn(move || a_shut.shutdown());
+
+                // Release w1 -> writer executes w1 & pre_op, hits ActorCmd::Shutdown, exits.
+                w1_go_tx.send(()).unwrap();
+                t_shut.join().unwrap();
+
+                // Now release late write -> tx.send sees closed channel -> Shutdown, zero effect!
+                late_go_tx.send(()).unwrap();
+                let pre_val = pre_reply_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .map(|b| *b.downcast::<i64>().unwrap());
+                (t_w1.join().unwrap(), pre_val, t_late.join().unwrap())
+            });
+            assert_eq!(w1_res, Ok(2001));
+            assert_eq!(pre_res, Ok(2002));
+            assert_eq!(late_res.unwrap_err().kind, ActorErrorKind::Shutdown);
+            assert_eq!(read_heartbeat_from_disk(&dir, "r-0"), 2001);
+            assert_eq!(read_heartbeat_from_disk(&dir, "r-1"), 2002);
+        }
+
+        // 3. Borrowed writer (`actor.loan`) return racing with clean `shutdown()` succeeds and
+        //    publishes once; physical DB replacement during borrow rejects and invalidates.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("loan_shutdown");
+            let _ = seed_actor_fixture(&dir, "scope", 1);
+            let actor = MatterActor::open(&dir).unwrap();
+            let (in_tx, in_rx) = mpsc::sync_channel::<()>(1);
+            let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_in_tx, shut_in_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_go_tx, shut_go_rx) = mpsc::sync_channel::<()>(1);
+            *AFTER_SHUTDOWN_CLOSE_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = shut_in_tx.send(());
+                let _ = shut_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+            let loan_res = std::thread::scope(|scope| {
+                let a1 = Arc::clone(&actor);
+                let t_loan = scope.spawn(move || {
+                    a1.loan(move |k| {
+                        let _ = in_tx.send(());
+                        go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        k.db.execute(
+                            "UPDATE matter_run_leases SET heartbeat_at_ms=3001, updated_at='3001' WHERE run_id='r-0'",
+                            [],
+                        )
+                        .unwrap();
+                        3001i64
+                    })
+                });
+                in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let a_shut = Arc::clone(&actor);
+                let t_shut = scope.spawn(move || a_shut.shutdown());
+                shut_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                shut_go_tx.send(()).unwrap();
+                go_tx.send(()).unwrap();
+                t_shut.join().unwrap();
+                t_loan.join().unwrap()
+            });
+            assert_eq!(loan_res, Ok((3001, true)));
+            assert_eq!(read_heartbeat_from_disk(&dir, "r-0"), 3001);
+            assert!(actor.snapshot().data_version >= 0);
+        }
+
+        // 4. Physical equality NEVER substitutes for writer validity: after Publisher::invalidate()
+        //    (and even if close_for_shutdown() is called afterwards) with an UNCHANGED disk file,
+        //    verify_writer_source() MUST reject `writer_invalidated`.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("invalidated_same_file");
+            let _ = seed_actor_fixture(&dir, "scope", 1);
+            let actor = MatterActor::open(&dir).unwrap();
+            let pub_probe = Publisher {
+                readers: actor.ro_pool.clone(),
+                snapshot: actor.snapshot.clone(),
+                auth_epoch_tx: actor.auth_epoch_tx.clone(),
+                stats: actor.stats.clone(),
+            };
+            assert_eq!(pub_probe.verify_writer_source(), Ok(()));
+            pub_probe.invalidate();
+            assert_eq!(actor.snapshot().data_version, -1);
+            assert_eq!(
+                pub_probe.verify_writer_source().unwrap_err().message,
+                "writer_invalidated"
+            );
+            actor.ro_pool.close_for_shutdown();
+            assert_eq!(
+                pub_probe.verify_writer_source().unwrap_err().message,
+                "writer_invalidated"
+            );
+            actor.shutdown();
+        }
+
+        // 5. Same-path, SAME-FILE reopen (`actor2 = MatterActor::open`) during `actor1.shutdown()`
+        //    drain — BOTH while `actor2` is alive AND after `actor2` closes/reaps: old Gen 1 MUST
+        //    be rejected before commit with zero effect, leaving Gen 2 completely unaffected.
+        for close_gen2_first in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join(if close_gen2_first {
+                "reopen_gen2_reaped"
+            } else {
+                "reopen_gen2_alive"
+            });
+            let _ = seed_actor_fixture(&dir, "scope", 2);
+            let actor1 = MatterActor::open(&dir).unwrap();
+
+            let (cmd_in_tx, cmd_in_rx) = mpsc::sync_channel::<()>(1);
+            let (cmd_go_tx, cmd_go_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_in_tx, shut_in_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_go_tx, shut_go_rx) = mpsc::sync_channel::<()>(1);
+            *BEFORE_WRITER_CMD_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = cmd_in_tx.send(());
+                let _ = cmd_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+            *AFTER_SHUTDOWN_CLOSE_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = shut_in_tx.send(());
+                let _ = shut_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+
+            let old_write_res = std::thread::scope(|scope| {
+                let a1_w = Arc::clone(&actor1);
+                let t_old_w = scope.spawn(move || write_heartbeat(&a1_w, "r-0", 5111));
+                cmd_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                let a1_shut = Arc::clone(&actor1);
+                let t_shut1 = scope.spawn(move || a1_shut.shutdown());
+                shut_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                // actor1's ro_pool is closed & reaped; open actor2 on the EXACT SAME path & file!
+                let actor2 = MatterActor::open(&dir).unwrap();
+                assert_eq!(write_heartbeat(&actor2, "r-1", 5222), Ok(5222));
+                if close_gen2_first {
+                    actor2.shutdown();
+                    drop(actor2);
+                    // Resume actor1 AFTER actor2 already shut down & reaped -> still fenced!
+                    shut_go_tx.send(()).unwrap();
+                    cmd_go_tx.send(()).unwrap();
+                    t_shut1.join().unwrap();
+                    t_old_w.join().unwrap()
+                } else {
+                    // Resume actor1 WHILE actor2 is alive -> actor1 fenced, actor2 unaffected!
+                    shut_go_tx.send(()).unwrap();
+                    cmd_go_tx.send(()).unwrap();
+                    t_shut1.join().unwrap();
+                    let old_res = t_old_w.join().unwrap();
+                    assert_eq!(write_heartbeat(&actor2, "r-1", 5333), Ok(5333));
+                    assert!(actor2.snapshot().data_version >= 0);
+                    actor2.shutdown();
+                    old_res
+                }
+            });
+            assert!(old_write_res.is_err());
+            assert_eq!(actor1.snapshot().data_version, -1);
+            assert_ne!(read_heartbeat_from_disk(&dir, "r-0"), 5111);
+            assert_eq!(
+                read_heartbeat_from_disk(&dir, "r-1"),
+                if close_gen2_first { 5222 } else { 5333 }
+            );
+        }
+
+        // 5b. Post-commit, pre-publish same-path same-file reopen during actor1.shutdown():
+        //     actor1's already-committed write MUST report `committed_unpublished` (never publish
+        //     into actor2 or silently succeed) while actor2 remains unaffected.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("reopen_post_commit");
+            let _ = seed_actor_fixture(&dir, "scope", 2);
+            let actor1 = MatterActor::open(&dir).unwrap();
+            let seq1_before = actor1.current_seq();
+
+            let (pub_in_tx, pub_in_rx) = mpsc::sync_channel::<()>(1);
+            let (pub_go_tx, pub_go_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_in_tx, shut_in_rx) = mpsc::sync_channel::<()>(1);
+            let (shut_go_tx, shut_go_rx) = mpsc::sync_channel::<()>(1);
+            *BEFORE_PUBLISH_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = pub_in_tx.send(());
+                let _ = pub_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+            *AFTER_SHUTDOWN_CLOSE_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = shut_in_tx.send(());
+                let _ = shut_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+
+            let post_reopen_res = std::thread::scope(|scope| {
+                let a1_w = Arc::clone(&actor1);
+                let t_w1 = scope.spawn(move || write_heartbeat(&a1_w, "r-0", 5444));
+                pub_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                let a1_shut = Arc::clone(&actor1);
+                let t_shut1 = scope.spawn(move || a1_shut.shutdown());
+                shut_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                let actor2 = MatterActor::open(&dir).unwrap();
+                let seq2_before = actor2.current_seq();
+                shut_go_tx.send(()).unwrap();
+                pub_go_tx.send(()).unwrap();
+                t_shut1.join().unwrap();
+                let w1_res = t_w1.join().unwrap();
+
+                // Old gen1 write must NOT advance actor2's snapshot seq; actor2 writes cleanly.
+                assert_eq!(actor2.current_seq(), seq2_before);
+                assert_eq!(write_heartbeat(&actor2, "r-1", 5555), Ok(5555));
+                assert!(actor2.current_seq() > seq2_before);
+                actor2.shutdown();
+                w1_res
+            });
+            let err = post_reopen_res.unwrap_err();
+            assert!(
+                err.message.contains("committed_unpublished"),
+                "expected committed_unpublished on post-commit reopen, got {err:?}"
+            );
+            assert_eq!(actor1.current_seq(), seq1_before);
+            assert_eq!(actor1.snapshot().data_version, -1);
+            assert_eq!(read_heartbeat_from_disk(&dir, "r-0"), 5444);
+            assert_eq!(read_heartbeat_from_disk(&dir, "r-1"), 5555);
+        }
+
+        // 6. Pre-commit rejection vs post-commit-pre-publish (`committed_unpublished`) under real
+        //    on-disk DB replacement (Unix): zero fake rollback, zero cross-DB bleed, invalidation.
+        #[cfg(unix)]
+        {
+            // 6a. Pre-commit replacement (between cmd dequeue & COMMIT): rejected before COMMIT.
+            let tmp = tempfile::tempdir().unwrap();
+            let live = tmp.path().join("replace_pre_live");
+            let next = tmp.path().join("replace_pre_next");
+            let old = tmp.path().join("replace_pre_old");
+            let _ = seed_actor_fixture(&live, "scope", 1);
+            let _ = seed_actor_fixture(&next, "scope", 1);
+            let actor = MatterActor::open(&live).unwrap();
+
+            let (in_tx, in_rx) = mpsc::sync_channel::<()>(1);
+            let (go_tx, go_rx) = mpsc::sync_channel::<()>(1);
+            let pre_res = std::thread::scope(|scope| {
+                let a = Arc::clone(&actor);
+                let t = scope.spawn(move || {
+                    a.write(Durability::Strong, move |conn| {
+                        let _ = in_tx.send(());
+                        go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        conn.prepare_cached(
+                            "UPDATE matter_run_leases SET heartbeat_at_ms=6111, updated_at='6111' WHERE run_id='r-0'",
+                        )
+                        .map_err(ActorError::from_sql)?
+                        .execute([])
+                        .map_err(ActorError::from_sql)?;
+                        Ok((6111i64, false))
+                    })
+                });
+                in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::fs::rename(&live, &old).unwrap();
+                std::fs::rename(&next, &live).unwrap();
+                go_tx.send(()).unwrap();
+                t.join().unwrap()
+            });
+            let pre_err = pre_res.unwrap_err();
+            assert!(
+                pre_err.message.contains("rolled_back")
+                    && pre_err.message.contains("matter_source_changed"),
+                "expected rolled_back + matter_source_changed pre-commit, got {pre_err:?}"
+            );
+            assert!(actor.ro_pool.verify().is_err());
+            assert_ne!(read_heartbeat_from_disk(&old, "r-0"), 6111);
+            assert_ne!(read_heartbeat_from_disk(&live, "r-0"), 6111);
+            actor.shutdown();
+
+            // 6b. Post-commit, pre-publish replacement (in BEFORE_PUBLISH_HOOK): reports
+            //     `committed_unpublished` without fake rollback and invalidates writer.
+            let live2 = tmp.path().join("replace_post_live");
+            let next2 = tmp.path().join("replace_post_next");
+            let old2 = tmp.path().join("replace_post_old");
+            let _ = seed_actor_fixture(&live2, "scope", 1);
+            let _ = seed_actor_fixture(&next2, "scope", 1);
+            let actor2 = MatterActor::open(&live2).unwrap();
+
+            let (pub_in_tx, pub_in_rx) = mpsc::sync_channel::<()>(1);
+            let (pub_go_tx, pub_go_rx) = mpsc::sync_channel::<()>(1);
+            *BEFORE_PUBLISH_HOOK.lock().unwrap() = Some(Box::new(move || {
+                let _ = pub_in_tx.send(());
+                let _ = pub_go_rx.recv_timeout(Duration::from_secs(2));
+            }));
+            let post_res = std::thread::scope(|scope| {
+                let a = Arc::clone(&actor2);
+                let t = scope.spawn(move || write_heartbeat(&a, "r-0", 6222));
+                pub_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::fs::rename(&live2, &old2).unwrap();
+                std::fs::rename(&next2, &live2).unwrap();
+                pub_go_tx.send(()).unwrap();
+                t.join().unwrap()
+            });
+            let post_err = post_res.unwrap_err();
+            assert!(
+                post_err.message.contains("committed_unpublished"),
+                "expected committed_unpublished, got {post_err:?}"
+            );
+            assert_eq!(actor2.snapshot().data_version, -1);
+            // Old DB holds the real committed write (no fake rollback); new DB untouched.
+            assert_eq!(read_heartbeat_from_disk(&old2, "r-0"), 6222);
+            assert_ne!(read_heartbeat_from_disk(&live2, "r-0"), 6222);
+            actor2.shutdown();
+
+            // 6c. Borrowed writer (`actor.loan`) under real DB replacement rejects & invalidates.
+            let live3 = tmp.path().join("replace_loan_live");
+            let next3 = tmp.path().join("replace_loan_next");
+            let old3 = tmp.path().join("replace_loan_old");
+            let _ = seed_actor_fixture(&live3, "scope", 1);
+            let _ = seed_actor_fixture(&next3, "scope", 1);
+            let actor3 = MatterActor::open(&live3).unwrap();
+            let (l_in_tx, l_in_rx) = mpsc::sync_channel::<()>(1);
+            let (l_go_tx, l_go_rx) = mpsc::sync_channel::<()>(1);
+            let loan_replace_res = std::thread::scope(|scope| {
+                let a = Arc::clone(&actor3);
+                let t = scope.spawn(move || {
+                    a.loan(move |k| {
+                        let _ = l_in_tx.send(());
+                        l_go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        k.db.execute(
+                            "UPDATE matter_run_leases SET heartbeat_at_ms=6333, updated_at='6333' WHERE run_id='r-0'",
+                            [],
+                        )
+                        .unwrap();
+                        6333i64
+                    })
+                });
+                l_in_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                std::fs::rename(&live3, &old3).unwrap();
+                std::fs::rename(&next3, &live3).unwrap();
+                l_go_tx.send(()).unwrap();
+                t.join().unwrap()
+            });
+            assert_eq!(loan_replace_res.unwrap_err().kind, ActorErrorKind::Fenced);
+            assert_eq!(actor3.snapshot().data_version, -1);
+            assert_ne!(read_heartbeat_from_disk(&live3, "r-0"), 6333);
+            actor3.shutdown();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1544,10 +2149,12 @@ pub(super) fn read_source(path: &Path) -> super::Result<Source> {
 }
 type LogicalMap = HashMap<(String, String), String>;
 pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
-    let pool = RoPool::route(home)?;
-    let prior = pool.prior.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let deadline = crate::ReadDeadline::after(Duration::from_secs(5));
+    let routed = RoPool::route_until(home, deadline)?;
+    let prior_slot = routed.prior_slot();
+    let prior = prior_slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let previous = prior.clone();
-    let observed=pool.run(crate::ReadDeadline::after(Duration::from_secs(5)), move |k| {
+    let observed = routed.run(deadline, move |k| {
         let tx=k.db.unchecked_transaction().map_err(ActorError::from_sql)?;
         version(&tx).map_err(ActorError::from_kernel)?;
         // The legacy API needs every key. Compare the complete current cursor
@@ -1567,7 +2174,7 @@ pub(super) fn all_logical(home: &Path) -> super::Result<Arc<LogicalMap>> {
         }
         k.logical_for_bots_unchecked().map(Arc::new).map_err(ActorError::from_kernel)
     })?;
-    let mut latest = pool.prior.lock().unwrap_or_else(|p| p.into_inner());
+    let mut latest = prior_slot.lock().unwrap_or_else(|p| p.into_inner());
     if Weak::ptr_eq(&prior, &latest) {
         *latest = Arc::downgrade(&observed);
     }

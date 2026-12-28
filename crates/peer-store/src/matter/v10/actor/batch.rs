@@ -149,7 +149,7 @@ fn apply_all(
     }
     tx.check()?;
     if out.iter().any(Result::is_ok) {
-        publisher.readers.verify_source()?;
+        publisher.verify_writer_source()?;
         tx.db
             .execute_batch("COMMIT")
             .map_err(ActorError::from_sql)?;

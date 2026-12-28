@@ -140,7 +140,7 @@ pub(super) fn serve(
         // Installing a WAL hook replaces SQLite's automatic checkpoint.
         db.pragma_update(None, "wal_autocheckpoint", checkpoint)
             .map_err(|e| store_error(format!("writer_restore_failed: {e}")))?;
-        publisher.readers.verify_source()?;
+        publisher.verify_writer_source()?;
         if committed {
             if checkpoint > 0 && pages.is_some_and(|n| i64::from(n) >= checkpoint) {
                 // As with SQLite auto-checkpoint, a busy reader can defer
