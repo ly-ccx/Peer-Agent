@@ -1012,6 +1012,7 @@ impl SessionSupervisor {
                     }
                 }
             }
+            let continuing_matter = successor.is_some();
             worker_lease = if let Some(claim) = successor.take() {
                 let token = claim.lease();
                 runtime = runtime.with_claimed_turn(claim);
@@ -1108,6 +1109,17 @@ impl SessionSupervisor {
                 ),
             )
             .await;
+            // A claimed Peer turn may already have appended the whole member.
+            // A missing handoff reply is not a verdict on the run. Keep the
+            // committed claim/receipt for inspection, without settling or waking.
+            if continuing_matter
+                && match &conv_res {
+                    Ok(out) => out.error == Some("worker_delivery_unconfirmed"),
+                    Err(err) => err.0 == "worker_delivery_unconfirmed",
+                }
+            {
+                return Err(ProjectError::code("worker_delivery_unconfirmed"));
+            }
             if continuing_solo && conv_res.is_err() {
                 return Err(super::standalone::lost());
             }
