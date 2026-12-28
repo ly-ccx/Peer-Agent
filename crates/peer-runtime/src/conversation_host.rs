@@ -533,6 +533,7 @@ pub struct NativeConversationRuntime {
     delegated_contract: Option<DelegatedTaskContract>,
     peer_start: Option<Arc<crate::manifest::WorkerStart>>,
     opening: Option<Box<dyn PeerOpening>>,
+    claimed_turn: Option<peer_store::matter::v10::StartedTurn>,
     worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,
@@ -590,6 +591,7 @@ impl NativeConversationRuntime {
             foreground: None,
             peer_start: None,
             opening: None,
+            claimed_turn: None,
             worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
@@ -1314,7 +1316,7 @@ impl NativeConversationRuntime {
             && (!delegated
                 || self.opening.is_none()
                 || options.conversation_id.is_none()
-                || options.resume_from.is_some()
+                || !self.matches_opening_predecessor(options)
                 || !options.prompt.is_empty()
                 || !options.image_paths.is_empty()
                 || self
@@ -1368,6 +1370,10 @@ impl NativeConversationRuntime {
             } else {
                 "parent_steer"
             });
+        }
+        if self.claimed_turn.is_some() {
+            user_message["senderRole"] = json!("user");
+            user_message["senderKind"] = json!("user_direct_followup");
         }
         if options.resume_from.is_none()
             && let Some(materials) = delegated_materials

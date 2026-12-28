@@ -45,6 +45,11 @@ impl PeerOpening for Opening {
         if !original.matches_episode(key) || !original.matches_claim(&self.run, self.token) {
             return Err(lost);
         }
+        let body = if original.is_claimed_turn() {
+            body.claimed(&original, &store, ws).map_err(|_| lost)?
+        } else {
+            body
+        };
         let hold = || {
             Some((
                 (!self.lost.is_cancelled()).then_some(())?,
@@ -103,8 +108,84 @@ pub(super) enum Cut {
     RotateConsumed,
     Repeat,
     LostReply,
+    LoseClaim,
+    RotateClaim,
+    RepeatStart,
 }
 #[cfg(test)]
 thread_local! {
     pub(super) static CUT: std::cell::Cell<Cut> = const {std::cell::Cell::new(Cut::None)};
+}
+
+// Not constructible from a resumed plan, a queue snapshot or a replayed exit.
+pub(super) struct PendingTurn {
+    pub claim: peer_store::matter::v10::NextTurn,
+    pub prior: Arc<peer_runtime::manifest::WorkerStart>,
+    pub key: peer_store::matter::worktree_fences::WorkerKey,
+}
+
+impl PendingTurn {
+    pub(super) fn preflight(
+        self,
+        supervisor: &SessionSupervisor,
+        episode: &worker_fence::Episode,
+        plan: &Value,
+        workspace: &str,
+    ) -> Result<peer_store::matter::v10::StartedTurn, ProjectError> {
+        let lost = || ProjectError::code("worker_delivery_unconfirmed");
+        let home = &supervisor.data_home;
+        let previous = supervisor.load_worker_checkpoint(plan)?.ok_or_else(lost)?;
+        #[cfg(test)]
+        match CUT.get() {
+            Cut::LoseClaim => return Err(lost()),
+            Cut::RotateClaim => {
+                let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home);
+                let id =
+                    plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["instanceId"]
+                        .as_str()
+                        .unwrap();
+                catalog
+                    .begin_login(id, catalog.list().unwrap().revision)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let consume = |key| {
+            self.claim
+                .consume(
+                    &checkpoint::worker_store(home),
+                    key,
+                    plan["checkpointVersion"].as_u64().ok_or_else(lost)?,
+                    &previous,
+                    || {
+                        let transition = supervisor.transitions.try_lock().ok()?;
+                        if episode.cancel.is_cancelled()
+                            || episode.closed.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            return None;
+                        }
+                        let (bot, policy, profile) = crate::BotProfileStore::new(home)
+                            .try_hold_worker_registration(workspace)?;
+                        if super::session_status::plan_approval_required(&policy, true) {
+                            return None;
+                        }
+                        let catalog = peer_runtime::manifest::RuntimeInstanceStore::new(home)
+                            .try_hold_worker_start(&self.prior, &self.key, workspace, &bot)
+                            .ok()?;
+                        Some((transition, profile, catalog))
+                    },
+                )
+                .map_err(|_| lost())
+        };
+        #[cfg(test)]
+        if CUT.get() == Cut::RepeatStart {
+            assert!(consume(&self.key).is_err());
+        }
+        let started = consume(&episode.key)?;
+        #[cfg(test)]
+        if CUT.get() == Cut::RepeatStart {
+            assert!(consume(&episode.key).is_err());
+        }
+        Ok(started)
+    }
 }

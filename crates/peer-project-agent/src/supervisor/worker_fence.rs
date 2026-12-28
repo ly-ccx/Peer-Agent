@@ -145,6 +145,10 @@ fn worker_key(plan: &Value, tree: Option<String>) -> Result<WorkerKey, ProjectEr
     let admission = &origin["runtimeAdmission"];
     let attempt = if admission["generation"] == generation && admission["epoch"] == epoch {
         required(&admission["identity"]["attemptId"])?.to_owned()
+    } else if origin["continueWorkerConversation"] == true
+        && origin["workerRuntimeSelection"]["origin"].is_object()
+    {
+        required(&origin["activeAttemptId"])?.to_owned()
     } else if let Some(initial) = origin["initialAttemptId"]
         .as_str()
         .filter(|s| !s.is_empty())

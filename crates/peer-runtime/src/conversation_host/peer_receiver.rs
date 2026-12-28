@@ -3,6 +3,21 @@
 use super::*;
 
 impl NativeConversationRuntime {
+    pub fn with_claimed_turn(mut self, turn: peer_store::matter::v10::StartedTurn) -> Self {
+        self.claimed_turn = Some(turn);
+        self
+    }
+
+    pub(super) fn matches_opening_predecessor(&self, options: &ConversationOptions<'_>) -> bool {
+        match (&self.claimed_turn, options.resume_from) {
+            (None, None) => true,
+            (Some(ticket), Some(run)) => {
+                run.permits_new_run() && ticket.previous() == &json!(run.identity)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn bind_peer_receiver(
         &self,
         host: &Host<'_>,
@@ -16,7 +31,7 @@ impl NativeConversationRuntime {
         let (runtime, workspace, matter) = self.worker_runtime.as_ref().ok_or(lost)?;
         let contract = host.delegated_contract.as_ref().ok_or(lost)?;
         if host.surface != ExecutionSurface::DelegatedWork
-            || options.resume_from.is_some()
+            || !self.matches_opening_predecessor(options)
             || options.conversation_id != Some(host.identity.conversation_id.as_str())
             || contract.matter_id != *matter
             || runtime.model_provider_id.as_deref() != Some(model.provider_id())
@@ -156,7 +171,7 @@ impl OpeningDestination<'_, '_> {
                 hold,
                 prompt,
                 self.host.delegated_contract.as_mut().ok_or(lost)?,
-                &mut self.message["content"],
+                self.message,
                 || self.host.external.is_cancelled() || self.host.owned.is_cancelled(),
             )
             .map_err(|_| lost)?;

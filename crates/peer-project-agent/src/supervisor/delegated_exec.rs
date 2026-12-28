@@ -69,6 +69,44 @@ impl SessionSupervisor {
         cancel: &CancellationToken,
         owns_lease: impl Fn() -> bool + Send + Sync,
     ) -> Result<EpisodeOutcome, ProjectError> {
+        let mut pending = None;
+        loop {
+            let result = Box::pin(self.run_worker_turn(
+                workspace_id,
+                session_id,
+                worker_model,
+                verifier_model,
+                permission,
+                output.as_mut().map(|port| {
+                    &mut **port as &mut dyn peer_runtime::conversation_host::ConversationOutput
+                }),
+                max_turns,
+                cancel,
+                &owns_lease,
+                &mut pending,
+            ))
+            .await?;
+            if pending.is_none() {
+                return Ok(result);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_worker_turn(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        worker_model: Option<&NativeModel>,
+        verifier_model: Option<&NativeModel>,
+        permission: &mut impl PermissionInput,
+        mut output: Option<&mut dyn peer_runtime::conversation_host::ConversationOutput>,
+        max_turns: Option<usize>,
+        cancel: &CancellationToken,
+        owns_lease: &(impl Fn() -> bool + Send + Sync),
+        pending: &mut Option<super::peer_opening::PendingTurn>,
+    ) -> Result<EpisodeOutcome, ProjectError> {
+        let scheduled = pending.take();
         let mut path_lease_guard = self.path_leases.attach_execution_guard(session_id);
         let holds_lease = owns_lease();
         if !holds_lease {
@@ -148,7 +186,15 @@ impl SessionSupervisor {
         if !owns_lease() {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
-        let start = self.begin_worker_start(&plan, &episode.0.key, workspace_id)?;
+        let mut successor = scheduled
+            .map(|pending| pending.preflight(self, &episode.0, &plan, workspace_id))
+            .transpose()?;
+        let prior_report = successor.as_ref().map(|turn| turn.report_version());
+        let start = if successor.is_some() {
+            self.register_peer_turn(&plan, &episode.0.key, workspace_id, successor.as_ref())?
+        } else {
+            self.begin_worker_start(&plan, &episode.0.key, workspace_id)?
+        };
         if cancel.is_cancelled() || !owns_lease() {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
@@ -655,7 +701,7 @@ impl SessionSupervisor {
                 matter_id: origin["matterId"].as_str().map(str::to_owned),
             };
             let opening = if start.is_some() && contract.matter_id.is_some() {
-                if !input_attachments.is_empty() || continuation.is_some() {
+                if !input_attachments.is_empty() || continuation.is_some() != successor.is_some() {
                     return Err(ProjectError::code("worker_delivery_unconfirmed"));
                 }
                 Some(
@@ -678,7 +724,11 @@ impl SessionSupervisor {
             let receiver = start.clone();
             let opening_source = opening.as_ref().map(|_| {
                 (
-                    precreated_worker_cid.clone(),
+                    precreated_worker_cid.clone().or_else(|| {
+                        continuation
+                            .as_ref()
+                            .map(|c| c.identity.conversation_id.clone())
+                    }),
                     frozen_runtime.clone(),
                     episode.0.clone(),
                     self.transitions.clone(),
@@ -915,7 +965,22 @@ impl SessionSupervisor {
                     }
                 }
             }
-            worker_lease = self.start_bound_worker_lease(&plan, cancel)?;
+            worker_lease = if let Some(claim) = successor.take() {
+                let token = claim.lease();
+                runtime = runtime.with_claimed_turn(claim);
+                Some(super::worker_lease::WorkerRunLease::new(
+                    &self.data_home,
+                    workspace_id,
+                    origin["matterId"]
+                        .as_str()
+                        .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?,
+                    session_id,
+                    token,
+                    cancel,
+                ))
+            } else {
+                self.start_bound_worker_lease(&plan, cancel)?
+            };
             if let (Some(start), Some(matter), Some(body)) =
                 (&start, origin["matterId"].as_str(), opening)
             {
@@ -1167,17 +1232,19 @@ impl SessionSupervisor {
                 } else {
                     peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
                 };
-                if !isolated_start && let Some(
-                    peer_store::matter::v11::SettleOrContinueOutcome::ContinueWithClaimed {
-                        claimed,
-                        ..
-                    },
-                ) = super::delivery_resume::settle_or_drain_worker(
-                    &self.data_home,
-                    workspace_id,
-                    target_kind,
-                    &canonical_run,
-                ) {
+                if !isolated_start
+                    && let Some(
+                        peer_store::matter::v11::SettleOrContinueOutcome::ContinueWithClaimed {
+                            claimed,
+                            ..
+                        },
+                    ) = super::delivery_resume::settle_or_drain_worker(
+                        &self.data_home,
+                        workspace_id,
+                        target_kind,
+                        &canonical_run,
+                    )
+                {
                     let fenced = super::delivery_resume::format_followup_data_fence(&claimed);
                     updated["delegationOrigin"]["followUpPrompt"] = json!(fenced);
                     updated["delegationOrigin"]["continueWorkerConversation"] = json!(true);
@@ -1330,6 +1397,9 @@ impl SessionSupervisor {
                 }
             } else {
                 peer_runtime::model::notify_phase(peer_runtime::model::RequestPhase::Settling);
+                if let Some(version) = prior_report {
+                    updated["delegationOrigin"]["reportVersion"] = json!(version);
+                }
                 crate::matter::record_worker_delivery(
                     &self.data_home,
                     &mut updated,
@@ -1514,12 +1584,26 @@ impl SessionSupervisor {
                 let token = worker_lease
                     .as_ref()
                     .and_then(super::worker_lease::WorkerRunLease::token);
-                let failed_opening = (isolated_start
+                let isolated = (isolated_start
                     && !cancel.is_cancelled()
-                    && final_status == "failed"
-                    && outcome.stop["error"] == updated["failure"]["code"])
-                    .then_some(&episode.0.key);
-                self.persist_episode_terminal(&mut updated, token, failed_opening)?;
+                    && (final_status == "completed"
+                        || (final_status == "failed"
+                            && outcome.stop["error"] == updated["failure"]["code"])))
+                    .then_some(&episode.0);
+                if let Some(claim) = self.persist_episode_terminal(&mut updated, token, isolated)? {
+                    let prior = start
+                        .clone()
+                        .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
+                    *pending = Some(super::peer_opening::PendingTurn {
+                        claim,
+                        prior,
+                        key: episode.0.key.clone(),
+                    });
+                    if let Some(lease) = &mut worker_lease {
+                        lease.retain();
+                    }
+                    path_lease_guard.keep_alive();
+                }
             } else {
                 self.persist_terminal_transition(&mut updated, "worker")?;
             }

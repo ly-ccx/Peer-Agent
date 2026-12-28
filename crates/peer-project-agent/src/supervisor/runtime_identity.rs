@@ -140,8 +140,28 @@ impl SessionSupervisor {
         key: &peer_store::matter::worktree_fences::WorkerKey,
         workspace: &str,
     ) -> Result<Option<std::sync::Arc<WorkerStart>>, ProjectError> {
+        self.register_peer_turn(plan, key, workspace, None)
+    }
+
+    pub(super) fn register_peer_turn(
+        &self,
+        plan: &Value,
+        key: &peer_store::matter::worktree_fences::WorkerKey,
+        workspace: &str,
+        next: Option<&peer_store::matter::v10::StartedTurn>,
+    ) -> Result<Option<std::sync::Arc<WorkerStart>>, ProjectError> {
         let source = &plan["delegationOrigin"];
         let selection = &source["workerRuntimeSelection"];
+        if let Some(turn) = next
+            && (!turn.matches(
+                key,
+                source["workerConversationId"].as_str().unwrap_or_default(),
+            ) || source["activeAttemptId"] != key.attempt_id
+                || source["continueWorkerConversation"] != true
+                || !selection["origin"].is_object())
+        {
+            return Err(ProjectError::code("worker_delivery_unconfirmed"));
+        }
         let origin = selection
             .get("origin")
             .cloned()
@@ -151,14 +171,14 @@ impl SessionSupervisor {
         let bot = if origin.is_some() {
             if source["workspaceId"] != workspace
                 || source["sessionId"] != key.session_id
-                || source["initialAttemptId"] != key.attempt_id
+                || (next.is_none() && source["initialAttemptId"] != key.attempt_id)
                 || source["executionGeneration"] != key.generation
                 || !source["followUpPrompt"].is_null()
                 || !source["followUpDirectHandoff"].is_null()
                 || !source["pendingSteerSeq"].is_null()
                 || !source["pendingSteerEpoch"].is_null()
                 || !source["runtimeAdmission"].is_null()
-                || source["continueWorkerConversation"] == true
+                || (next.is_none() && source["continueWorkerConversation"] == true)
                 || key.follow_up_epoch != 0
                 || source["coordinationBinding"].is_object()
             {
@@ -381,6 +401,11 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
         let epoch = origin["followUpEpoch"].as_u64().unwrap_or(0);
         let generation = origin["executionGeneration"].as_str().unwrap_or(plan_id);
+        let attempt = if start.is_some() && origin["continueWorkerConversation"] == true {
+            &origin["activeAttemptId"]
+        } else {
+            &origin["initialAttemptId"]
+        };
         let current = |p: &Value| p["generation"] == generation && p["epoch"] == epoch;
         let read = |entry: &Value| -> Result<RuntimeFrozenIdentity, ProjectError> {
             let frozen: RuntimeFrozenIdentity =
@@ -388,7 +413,7 @@ impl SessionSupervisor {
                     .map_err(|_| ProjectError::code("invalid_runtime_identity"))?;
             if frozen.run_id != plan_id
                 || entry["launchRef"].as_str() != start.map(WorkerStart::execution_ref)
-                || (start.is_some() && origin["initialAttemptId"] != frozen.attempt_id)
+                || (start.is_some() && *attempt != frozen.attempt_id)
             {
                 return Err(ProjectError::code("frozen_runtime_unavailable"));
             }
@@ -431,7 +456,7 @@ impl SessionSupervisor {
             frozen.instance_config_fingerprint = Some(selection.fingerprint);
             frozen.manifest_id = Some(selection.manifest_id);
         }
-        frozen.attempt_id = origin["initialAttemptId"]
+        frozen.attempt_id = attempt
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
