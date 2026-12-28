@@ -209,7 +209,24 @@ pub(super) fn check_exit(output: &Observe<'_>, requests: &[Value], status: &str)
         users.len(),
         requests.len()
     );
+    use peer_store::matter::v11::{DeliveryHeadState, ExecutionSlotPhase, QueueDrainPolicy};
+    assert_eq!(head.current_epoch, 0);
+    assert_eq!(head.active_turn_id, before.slot.active_turn_id);
+    eprintln!(
+        "head version={} pause={:?} images={}",
+        head.version,
+        before.slot.pause_reason,
+        req.attachments.len()
+    );
     if output.stop == Stop::Finish {
+        assert_eq!(head.state, DeliveryHeadState::Running);
+        assert_eq!(before.slot.slot_phase, ExecutionSlotPhase::StreamingOrTools);
+        assert_eq!(before.slot.drain_policy, QueueDrainPolicy::Auto);
+        assert_eq!(
+            before.slot.active_turn_id.as_deref(),
+            first.command["native"]["streamId"].as_str()
+        );
+        assert_eq!((head.version, before.slot.state_revision), (2, 3));
         assert_eq!(status, "completed");
         assert_eq!(execution, "completed");
         assert_eq!(verification, "passed");
@@ -217,12 +234,31 @@ pub(super) fn check_exit(output: &Observe<'_>, requests: &[Value], status: &str)
         assert_eq!(status, "failed");
         assert_eq!(execution, "failed");
         assert_eq!(verification, "skipped");
+        assert_eq!(head.state, DeliveryHeadState::Settled);
+        assert_eq!(before.slot.slot_phase, ExecutionSlotPhase::Idle);
+        assert_eq!(
+            before.slot.drain_policy,
+            QueueDrainPolicy::PausedAfterFailure
+        );
+        assert!(before.slot.active_turn_id.is_none());
+        assert_eq!((head.version, before.slot.state_revision), (3, 4));
+        let code = if output.stop == Stop::Incomplete {
+            "model_stream_incomplete"
+        } else {
+            "worker_delivery_unconfirmed"
+        };
+        assert_eq!(before.slot.pause_reason.as_deref(), Some(code));
     }
     assert_eq!((epoch, registered, results), (0, 1, 0));
     assert_eq!(before.items.len(), 1);
     let row = &before.items[0];
     assert_eq!(row.delivery_id, key.operation_id);
     assert_eq!(row.body_text, req.text);
+    assert_eq!(
+        serde_json::from_str::<Value>(&row.attachments_json).unwrap(),
+        json!(req.attachments)
+    );
+    assert_eq!(row.seq, 1);
     assert_eq!(row.version, 1);
     assert!(row.claim_owner.is_none() && row.acked_turn_id.is_none());
     assert_eq!(

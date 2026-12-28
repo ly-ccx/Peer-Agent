@@ -233,6 +233,11 @@ impl ConversationOutput for Observe<'_> {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
+                let attachments = if self.stop == Stop::RotateReply {
+                    ordered_images().to_vec()
+                } else {
+                    Vec::new()
+                };
                 let req = MatterFollowup {
                     origin: FollowupOrigin {
                         key: FollowupKey {
@@ -268,11 +273,11 @@ impl ConversationOutput for Observe<'_> {
                         draft_revision: "1".into(),
                         content_sha256: peer_protocol::delivery_receipt::followup_digest(
                             "  next question  \n",
-                            &[],
+                            &attachments,
                         ),
                     },
                     text: "  next question  \n".into(),
-                    attachments: vec![],
+                    attachments,
                 };
                 // The local application input is never eligible as a wire command.
                 assert!(peer_protocol::delivery_receipt::followup_request(&json!(req)).is_none());
@@ -835,31 +840,25 @@ fn current_revision(db: &rusqlite::Connection, matter: &str) -> String {
     .to_string()
 }
 
-fn images(
-    supervisor: &SessionSupervisor,
-    db: &rusqlite::Connection,
-    first: &peer_contract::delivery_receipt::MatterFollowup,
-) {
+fn image(id: &str, data: &str) -> peer_contract::delivery_receipt::FollowupImage {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use peer_contract::{
-        delivery_receipt::*,
-        worker_delivery::{QueueListRequest, WorkerDeliveryTargetKind},
-    };
-    use peer_protocol::delivery_receipt::followup_digest;
+    use peer_contract::delivery_receipt::FollowupImage;
     use sha2::{Digest, Sha256};
-    let image = |id: &str, data: &str| {
-        let bytes = STANDARD.decode(data).unwrap();
-        FollowupImage {
-            id: id.into(),
-            name: "same.png".into(),
-            kind: "image".into(),
-            source_kind: "user_upload".into(),
-            mime_type: "image/png".into(),
-            size_bytes: bytes.len() as u32,
-            sha256: format!("{:x}", Sha256::digest(&bytes)),
-            data_url: format!("data:image/png;base64,{data}"),
-        }
-    };
+
+    let bytes = STANDARD.decode(data).unwrap();
+    FollowupImage {
+        id: id.into(),
+        name: "same.png".into(),
+        kind: "image".into(),
+        source_kind: "user_upload".into(),
+        mime_type: "image/png".into(),
+        size_bytes: bytes.len() as u32,
+        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        data_url: format!("data:image/png;base64,{data}"),
+    }
+}
+
+fn ordered_images() -> [peer_contract::delivery_receipt::FollowupImage; 2] {
     let a = image(
         "a",
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgMSgBAAD8ALHFwLIdAAAAAElFTkSuQmCC",
@@ -868,6 +867,17 @@ fn images(
         "b",
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     );
+    [a, b]
+}
+
+fn images(
+    supervisor: &SessionSupervisor,
+    db: &rusqlite::Connection,
+    first: &peer_contract::delivery_receipt::MatterFollowup,
+) {
+    use peer_contract::worker_delivery::{QueueListRequest, WorkerDeliveryTargetKind};
+    use peer_protocol::delivery_receipt::followup_digest;
+    let [a, b] = ordered_images();
     let k = &first.origin.key;
     let list = || {
         supervisor
