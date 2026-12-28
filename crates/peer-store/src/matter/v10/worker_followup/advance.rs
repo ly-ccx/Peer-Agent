@@ -83,7 +83,7 @@ impl MatterActor {
     }
 }
 
-fn record(
+pub(super) fn record(
     db: &Connection,
     scope: &str,
     subject: &str,

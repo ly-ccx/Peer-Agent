@@ -8,8 +8,8 @@ mod heartbeat;
 mod worker_followup;
 mod worker_launch;
 pub use worker_followup::{
-    NextTurn, OpeningBody, OpeningIssue, OpeningRecord, OpeningTransfer, OpeningUse, StartedTurn,
-    WorkerFollowup,
+    NextTurn, OpeningBody, OpeningIssue, OpeningRecord, OpeningTransfer, OpeningUse,
+    StandaloneIntent, StandaloneStart, StandaloneWinner, StartedTurn, WorkerFollowup,
 };
 mod worker_recovery;
 pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};

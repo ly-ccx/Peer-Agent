@@ -17,11 +17,32 @@ impl SessionSupervisor {
         holds_lease: bool,
         handoff: Option<DelegationHandoff>,
     ) -> Result<WorkSessionSummary, ProjectError> {
+        let creation = super::standalone::Creation::new(req);
+        self.create_session(&creation, holds_lease, handoff)
+    }
+
+    pub(super) fn create_session(
+        &self,
+        creation: &super::standalone::Creation,
+        holds_lease: bool,
+        handoff: Option<DelegationHandoff>,
+    ) -> Result<WorkSessionSummary, ProjectError> {
         if !holds_lease {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
         let _transition = self.transition_lock()?;
-        let mut req = req;
+        let mut req = creation.request.clone();
+        if let Some(op) = creation.operation.get() {
+            let id = checkpoint::worker_store(&self.data_home)
+                .require(
+                    &req.workspace_id,
+                    peer_store::matter::MatterQuery::standalone_created(op.clone()),
+                )
+                .map_err(|_| super::standalone::lost())?;
+            let plan = self.read_plan(&id)?;
+            self.authorize_plan(&plan)?;
+            return Ok(self.summarize(&plan));
+        }
         if let Some((_, l)) = self.registered_bot_parent(&req.workspace_id)? {
             let profile = self
                 .profiles
@@ -46,7 +67,7 @@ impl SessionSupervisor {
                 return Err(ProjectError::code("OUT_OF_SCOPE"));
             }
         }
-        self.spawn_session_impl(req, None, None, None, None, handoff)
+        self.create_plan(req, None, None, None, None, handoff, Some(creation))
     }
 
     pub(crate) fn matter_parent(
@@ -104,12 +125,33 @@ impl SessionSupervisor {
 
     pub(super) fn spawn_session_impl(
         &self,
+        req: SpawnSessionRequest,
+        retry: Option<(u64, &Value)>,
+        fresh_followup_attachments: Option<&[Value]>,
+        dispatch: Option<parent_coordination::ParentDispatch>,
+        matter: Option<(crate::matter::RunBinding, bool)>,
+        handoff: Option<DelegationHandoff>,
+    ) -> Result<WorkSessionSummary, ProjectError> {
+        self.create_plan(
+            req,
+            retry,
+            fresh_followup_attachments,
+            dispatch,
+            matter,
+            handoff,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create_plan(
+        &self,
         mut req: SpawnSessionRequest,
         retry: Option<(u64, &Value)>,
         fresh_followup_attachments: Option<&[Value]>,
         dispatch: Option<parent_coordination::ParentDispatch>,
         mut matter: Option<(crate::matter::RunBinding, bool)>,
         handoff: Option<DelegationHandoff>,
+        creation: Option<&super::standalone::Creation>,
     ) -> Result<WorkSessionSummary, ProjectError> {
         if req.anchor_message_ids.is_empty() {
             return Err(ProjectError::new(
@@ -224,6 +266,18 @@ impl SessionSupervisor {
             return Err(ProjectError::code("worker_delivery_unconfirmed"));
         }
         let external = selection.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer;
+        let isolated = selection.origin.is_some() && matter.is_none();
+        let op = if isolated {
+            let owner = creation.ok_or_else(super::standalone::lost)?;
+            let id = uuid::Uuid::new_v4().to_string();
+            owner
+                .operation
+                .set(id.clone())
+                .map_err(|_| super::standalone::lost())?;
+            Some(id)
+        } else {
+            None
+        };
         let brief = if external && matter.is_some() {
             crate::matter::spec_files::specification_assignment(&req.brief)
         } else {
@@ -667,7 +721,38 @@ impl SessionSupervisor {
         if let Some((binding, _)) = &matter {
             self.prepare_worker(&mut plan, binding)?;
         } else {
+            let intent = if let Some(op) = op {
+                if brief.trim() != brief || blocked || needs_plan_approval {
+                    return Err(super::standalone::lost());
+                }
+                let store = checkpoint::worker_store(&self.data_home);
+                Some(
+                    store
+                        .prepare_standalone(&req.workspace_id, &op, &plan, || {
+                            self.pin_standalone_selection(&plan)
+                        })
+                        .map_err(|_| super::standalone::lost())?,
+                )
+            } else {
+                None
+            };
             self.write_plan(&plan)?;
+            if let Some(intent) = intent {
+                let snapshot = self.confirm_standalone(&plan)?;
+                intent
+                    .ready(
+                        &checkpoint::worker_store(&self.data_home),
+                        &req.workspace_id,
+                        &snapshot.plan,
+                        || {
+                            Some((
+                                snapshot.pin()?,
+                                self.pin_standalone_selection(&snapshot.plan)?,
+                            ))
+                        },
+                    )
+                    .map_err(|_| super::standalone::lost())?;
+            }
             if plan["deliveryBinding"]["isolationDiagnostic"]["reasonCode"] == "preparation_pending"
             {
                 self.worktrees
@@ -808,6 +893,7 @@ impl SessionSupervisor {
         });
         let outcome = self.scheduler.select(workspace_id, &all_plans)?;
         let at = now_iso();
+        let mut wins = Vec::new();
         for sid in &outcome.start {
             if let Some(candidate) = all_plans.iter().find(|plan| {
                 plan["delegationOrigin"]["sessionId"] == *sid
@@ -825,6 +911,22 @@ impl SessionSupervisor {
                     return Err(ProjectError::code("coordination_request_stale"));
                 }
                 self.authorize_plan(&plan)?;
+                if super::standalone::isolated(&plan) {
+                    if &plan != candidate {
+                        return Err(super::standalone::lost());
+                    }
+                    let snapshot = self.confirm_standalone(&plan)?;
+                    let winner = checkpoint::worker_store(&self.data_home)
+                        .select_standalone(workspace_id, &snapshot.plan, || {
+                            Some((snapshot.pin()?, self.pin_standalone_selection(&plan)?))
+                        })
+                        .map_err(|_| super::standalone::lost())?;
+                    #[cfg(test)]
+                    if super::peer_opening::CUT.get() == super::peer_opening::Cut::LostSelection {
+                        return Err(super::standalone::lost());
+                    }
+                    wins.push((sid.clone(), winner));
+                }
                 plan["delegationOrigin"]["phase"] = json!("running");
                 plan["status"] = json!("executing");
                 plan["updatedAt"] = json!(at);
@@ -838,6 +940,17 @@ impl SessionSupervisor {
                     );
                 }
             }
+        }
+        if !wins.is_empty() {
+            let mut starts = self
+                .scheduler
+                .standalone_starts
+                .try_lock()
+                .map_err(|_| super::standalone::lost())?;
+            if wins.iter().any(|(id, _)| starts.contains_key(id)) {
+                return Err(super::standalone::lost());
+            }
+            starts.extend(wins);
         }
         Ok(outcome)
     }

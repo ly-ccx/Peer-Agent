@@ -315,6 +315,23 @@ impl RuntimeInstanceStore {
         origins.selection(id, bot.ok_or(LOST)?).map(Some)
     }
 
+    /// Pin a frozen selection for the Actor. This grants neither launch nor delivery.
+    pub fn try_hold_worker_origin(
+        &self,
+        origin: &WorkerOrigin,
+        bot: &str,
+    ) -> Result<impl Drop + use<>, InstanceStoreError> {
+        let lock = DirectoryLock::acquire_recoverable(&self.path, Duration::ZERO, None)
+            .map_err(|_| LOST)?;
+        let (snapshot, origins) = self.load_catalog(true)?;
+        find_enabled(&snapshot, &origin.instance)?;
+        if origins.ok_or(LOST)?.selection(&origin.instance, bot)? != *origin {
+            return Err(LOST);
+        }
+        lock.check_owned().map_err(|_| LOST)?;
+        Ok(lock)
+    }
+
     pub fn register_worker_start(
         &self,
         chosen: Option<&WorkerOrigin>,

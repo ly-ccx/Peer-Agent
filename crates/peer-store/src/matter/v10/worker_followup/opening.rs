@@ -25,7 +25,6 @@ impl OpeningBody {
         if !contract.read_only
             || contract.follow_up_prompt.is_some()
             || contract.follow_up_epoch != 0
-            || contract.matter_id.is_none()
             || peer_protocol::javascript_trim(&prompt).is_empty()
             || prompt.len() > 1024 * 1024
         {
@@ -92,8 +91,49 @@ impl OpeningBody {
 }
 
 /// Deliberately neither cloneable nor deserializable. A read returns facts only.
+enum Source {
+    Matter(WorkerFollowup),
+    Standalone(StandaloneStart),
+}
+impl Source {
+    fn session(&self) -> &str {
+        match self {
+            Self::Matter(m) => &m.session,
+            Self::Standalone(s) => s.0["session"].as_str().expect("verified session"),
+        }
+    }
+    fn matter(&self) -> Option<&str> {
+        match self {
+            Self::Matter(m) => Some(&m.matter),
+            Self::Standalone(_) => None,
+        }
+    }
+    fn operation(&self) -> Stored<&str> {
+        (match self {
+            Self::Matter(m) => &m.plan,
+            Self::Standalone(s) => &s.0,
+        })["operation"]
+            .as_str()
+            .ok_or(E::Invalid)
+    }
+    fn live(&self, tx: &MatterWrite<'_>) -> Stored<Value> {
+        match self {
+            Self::Matter(m) => tx.opening_source(m),
+            Self::Standalone(s) => {
+                tx.standalone_started(&s.0)?;
+                Ok(s.0.clone())
+            }
+        }
+    }
+    fn read(&self, tx: &MatterRead<'_>) -> Stored<Option<OpeningRecord>> {
+        match self {
+            Self::Matter(m) => tx.opening(&m.matter, self.operation()?),
+            Self::Standalone(_) => tx.opening_record(None, self.session(), self.operation()?),
+        }
+    }
+}
 pub struct OpeningIssue {
-    original: WorkerFollowup,
+    original: Source,
     record: Value,
 }
 pub struct OpeningUse(OpeningIssue);
@@ -127,6 +167,14 @@ impl MatterRead<'_> {
              AND m.owner_bot_id=(SELECT bot FROM caller) AND o.method='prepare_worker'
              AND o.state='committed' AND o.subject_id=p.matter_id AND o.receipt_json->>'runId'=p.run_id",
             params![self.scope,matter,prepare.as_deref().unwrap_or(op)],|r|r.get(0))?;
+        self.opening_record(Some(matter), &run, op)
+    }
+    pub(super) fn opening_record(
+        &self,
+        matter: Option<&str>,
+        session: &str,
+        op: &str,
+    ) -> Stored<Option<OpeningRecord>> {
         let phase = |key: &str| -> Stored<Option<Value>> {
             let row:Option<(String,String,String,String,String)>=self.db.query_row(
                 "SELECT subject_id,method,state,fingerprint,receipt_json FROM control_operations
@@ -135,7 +183,7 @@ impl MatterRead<'_> {
             let Some((subject, method, state, fp, raw)) = row else {
                 return Ok(None);
             };
-            if subject != matter
+            if subject != matter.unwrap_or(session)
                 || method != key
                 || state != "committed"
                 || fp != hash(raw.as_bytes())
@@ -153,8 +201,9 @@ impl MatterRead<'_> {
         };
         if command["scope"] != self.scope
             || command["operation"] != op
-            || command["matter"] != matter
-            || command["run"] != run
+            || command["matter"] != json!(matter)
+            || command["run"] != json!(matter.map(|_| session))
+            || command["session"] != session
             || command["dispatch"] != json!([self.scope, ISSUE, op])
             || !self
                 .db
@@ -231,13 +280,13 @@ impl MatterWrite<'_> {
         )
     }
 
-    fn append_opening(&self, original: &WorkerFollowup, key: &str, record: &Value) -> Stored<()> {
+    fn append_opening(&self, original: &Source, key: &str, record: &Value) -> Stored<()> {
         let raw = record.to_string();
-        let op = original.plan["operation"].as_str().ok_or(E::Invalid)?;
+        let op = original.operation()?;
         if self.db.execute("INSERT INTO control_operations
             (scope,principal,operation_id,method,fingerprint,state,subject_id,receipt_json,updated_at_ms)
             VALUES(?1,?2,?3,?2,?4,'committed',?5,?6,?7) ON CONFLICT DO NOTHING",
-            params![self.scope,key,op,hash(raw.as_bytes()),original.matter,raw,chrono::Utc::now().timestamp_millis()])?!=1 {
+            params![self.scope,key,op,hash(raw.as_bytes()),original.matter().unwrap_or(original.session()),raw,chrono::Utc::now().timestamp_millis()])?!=1 {
             return Err(E::OperationConflict)
         }
         Ok(())
@@ -291,7 +340,8 @@ impl MatterStore {
         }
         let digest = hash(body.prompt.as_bytes());
         let binding = body.digest()?;
-        let issue = |tx: &MatterWrite<'_>| -> Stored<Value> {
+        let issue = |tx: &MatterWrite<'_>| -> Stored<OpeningIssue> {
+            let p = &original.plan;
             let source = tx.opening_source(&original)?;
             let op = p["operation"].as_str().ok_or(E::Invalid)?;
             if tx.opening(&original.matter, op)?.is_some() {
@@ -321,11 +371,49 @@ impl MatterStore {
                 "execution":p["execution"],"admission":p["admission"],"origin":p["selection"]["origin"],
                 "native":native,"owner":owner,"source":source,
                 "planDigest":hash(p.to_string().as_bytes())});
+            let original = Source::Matter(original);
             tx.append_opening(&original, ISSUE, &record)?;
-            Ok(record)
+            Ok(OpeningIssue { original, record })
         };
-        let record = self.pinned_command(scope, || self.pin_opening(token, pin), issue, |_| {})?;
-        Ok(OpeningIssue { original, record })
+        self.pinned_command(scope, || self.pin_opening(token, pin), issue, |_| {})
+    }
+
+    pub fn issue_standalone<G>(
+        &self,
+        scope: &str,
+        start: StandaloneStart,
+        token: &ConversationExecutionToken,
+        message: &str,
+        body: &OpeningBody,
+        pin: impl FnOnce() -> Option<G>,
+    ) -> Stored<OpeningIssue> {
+        let (native, owner) = (token.identity(), token.owner());
+        if !native.valid()
+            || !owner.complete()
+            || message.is_empty()
+            || start.1["conversation"] != native.conversation_id
+            || start.1["admission"]["identity"]["runRuntimeKind"] != "peer"
+            || start.0["goalDigest"] != hash(body.goal.as_bytes())
+            || body.member.is_some()
+        {
+            return Err(E::SessionOwned);
+        }
+        let binding = body.digest()?;
+        let digest = hash(body.prompt.as_bytes());
+        self.pinned_command(scope,||self.pin_opening(token,pin),|tx|{
+            let p=&start.0;
+            tx.standalone_started(p)?;
+            let (_,_,until)=tx.standalone_authority(p)?;
+            let record=json!({"scope":scope,"operation":p["operation"],"session":p["session"],"bot":p["bot"],
+                "logical":p["logical"],"plan":p["plan"],"attempt":p["attempt"],"execution":p["execution"],
+                "admission":start.1["admission"],"message":message,"dispatch":[scope,ISSUE,p["operation"]],
+                "bodyDigest":digest,"binding":binding,"bytes":body.prompt.len(),"position":0,
+                "native":native,"owner":owner,"source":p,"until":until});
+            let original=Source::Standalone(start);
+            if original.read(tx)?.is_some(){return Err(E::OperationConflict)}
+            tx.append_opening(&original,ISSUE,&record)?;
+            Ok(OpeningIssue{original,record})
+        },|_|{})
     }
 }
 
@@ -340,8 +428,7 @@ impl OpeningIssue {
     }
 
     fn check(&self, tx: &MatterWrite<'_>, decision: Option<&str>) -> Stored<()> {
-        let op = self.original.plan["operation"].as_str().ok_or(E::Invalid)?;
-        let prior = tx.opening(&self.original.matter, op)?.ok_or(E::Invalid)?;
+        let prior = self.original.read(tx)?.ok_or(E::Invalid)?;
         if prior.command != self.record || prior.local || prior.decision.as_deref() != decision {
             return Err(E::OperationConflict);
         }
@@ -349,7 +436,7 @@ impl OpeningIssue {
     }
 
     fn live(&self, tx: &MatterWrite<'_>, decision: Option<&str>) -> Stored<()> {
-        if tx.opening_source(&self.original)? != self.record["source"] {
+        if self.original.live(tx)? != self.record["source"] {
             return Err(E::SessionOwned);
         }
         self.check(tx, decision)?;
@@ -425,8 +512,8 @@ impl OpeningUse {
             || self.0.record["bodyDigest"] != hash(body.prompt.as_bytes())
             || self.0.record["binding"] != body.digest()?
             || body.binding != hash(&serde_json::to_vec(contract)?)
-            || self.0.original.session != contract.session_id
-            || contract.matter_id.as_deref() != Some(self.0.original.matter.as_str())
+            || self.0.original.session() != contract.session_id
+            || contract.matter_id.as_deref() != self.0.original.matter()
         {
             return Err(E::Invalid);
         }
@@ -474,12 +561,13 @@ impl OpeningTransfer {
                     LOCAL,
                     &evidence(&self.0.record, "local-append"),
                 )?;
-                let c=&self.0.original.plan["turn"];
+                let Source::Matter(m)=&self.0.original else{return Ok(())};
+                let c=&m.plan["turn"];
                 if c.is_object(){
                     let now=chrono::Utc::now().timestamp_millis();
                     let stream=&token.identity().stream_id;
                     if tx.db.execute("UPDATE worker_deliveries SET delivery_status='delivered',acked_turn_id=?,claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE delivery_id=? AND version=2 AND claim_owner=? AND delivery_status='claimed'",params![stream,now,c["delivery"].as_str(),c["operation"].as_str()])?!=1{return Err(E::OperationConflict)}
-                    v11::set_slot_phase(tx.db,scope,v11::DeliveryTargetKind::MatterRun,&self.0.original.session,v11::ExecutionSlotPhase::StreamingOrTools,Some(stream),Some(false),None,None,None,v11::DeliveryEngineKind::Peer,false,now).map_err(|_|E::Unavailable)?;
+                    v11::set_slot_phase(tx.db,scope,v11::DeliveryTargetKind::MatterRun,&m.session,v11::ExecutionSlotPhase::StreamingOrTools,Some(stream),Some(false),None,None,None,v11::DeliveryEngineKind::Peer,false,now).map_err(|_|E::Unavailable)?;
                 }
                 Ok(())
             },

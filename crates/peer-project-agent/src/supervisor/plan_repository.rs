@@ -13,7 +13,10 @@ fn index_entry(plan: &Value) -> Value {
 
 // Disposable observation. Only the plan owner's held locks exclude changes.
 pub(super) struct StandaloneFollowup {
-    plan: Value,
+    pub(super) plan: Value,
+    home: PathBuf,
+    path: PathBuf,
+    index_path: PathBuf,
     body: peer_store::SourceRevision,
     index: peer_store::SourceRevision,
 }
@@ -76,7 +79,14 @@ impl SessionSupervisor {
             return None;
         }
         let body = peer_store::SourceRevision::read(&self.plan_file(id)).ok()?;
-        Some(StandaloneFollowup { plan, body, index })
+        Some(StandaloneFollowup {
+            plan,
+            body,
+            index,
+            home: self.data_home.clone(),
+            path: self.plan_file(id),
+            index_path: self.index_file(),
+        })
     }
 
     /// The transition precedes the shared Goal writer lock. No Actor call,
@@ -86,21 +96,7 @@ impl SessionSupervisor {
         original: &StandaloneFollowup,
     ) -> Option<impl Sized + '_> {
         let transition = self.transitions.try_lock().ok()?;
-        let path = self.index_file();
-        let index = DirectoryLock::acquire(&path, Duration::ZERO, None).ok()?;
-        let id = original.plan["planId"].as_str()?;
-        if original.index.is_missing()
-            || original.body.is_missing()
-            || peer_store::SourceRevision::read(&path).ok()? != original.index
-            || peer_store::SourceRevision::read(&self.plan_file(id)).ok()? != original.body
-            || peer_store::GoalStore::new(&self.data_home)
-                .read_plan_snapshot(id)
-                .ok()??
-                != original.plan
-        {
-            return None;
-        }
-        index.check_owned().ok()?;
+        let index = original.pin()?;
         Some((index, transition))
     }
 
@@ -210,6 +206,10 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("SERIALIZE_ERROR", e.to_string()))?;
         atomic_write(&self.plan_file(plan_id), format!("{body}\n").as_bytes())?;
 
+        #[cfg(test)]
+        if super::peer_opening::CUT.get() == super::peer_opening::Cut::PartialPlan {
+            return Err(super::standalone::lost());
+        }
         let index_row = index_entry(plan);
         peer_store::GoalStore::new(&self.data_home).publish_index_entry(&index_row, &_lock)?;
         if let Ok(mut cache) = self.plan_cache.lock() {
@@ -217,5 +217,26 @@ impl SessionSupervisor {
             cache.entries.remove(plan_id);
         }
         Ok(())
+    }
+}
+
+impl StandaloneFollowup {
+    pub(super) fn pin(&self) -> Option<DirectoryLock> {
+        let path = self.index_path.clone();
+        let index = DirectoryLock::acquire(&path, Duration::ZERO, None).ok()?;
+        let id = self.plan["planId"].as_str()?;
+        if self.index.is_missing()
+            || self.body.is_missing()
+            || peer_store::SourceRevision::read(&path).ok()? != self.index
+            || peer_store::SourceRevision::read(&self.path).ok()? != self.body
+            || peer_store::GoalStore::new(&self.home)
+                .read_plan_snapshot(id)
+                .ok()??
+                != self.plan
+        {
+            return None;
+        }
+        index.check_owned().ok()?;
+        Some(index)
     }
 }

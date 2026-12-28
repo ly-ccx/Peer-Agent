@@ -130,6 +130,28 @@ impl OpeningDestination<'_, '_> {
             .map_err(|_| lost)
     }
 
+    pub fn issue_standalone<G>(
+        &self,
+        store: &peer_store::matter::MatterStore,
+        workspace: &str,
+        start: peer_store::matter::v10::StandaloneStart,
+        prompt: &peer_store::matter::v10::OpeningBody,
+        pin: impl Fn() -> Option<G>,
+    ) -> Result<peer_store::matter::v10::OpeningIssue, HostError> {
+        let lost = HostError("worker_delivery_unconfirmed");
+        self.host.source_current()?;
+        store
+            .issue_standalone(
+                workspace,
+                start,
+                &self.host.run,
+                self.message["id"].as_str().ok_or(lost)?,
+                prompt,
+                || Some((pin()?, self.start.try_hold_peer()?)),
+            )
+            .map_err(|_| lost)
+    }
+
     pub fn consume<G>(
         &self,
         store: &peer_store::matter::MatterStore,

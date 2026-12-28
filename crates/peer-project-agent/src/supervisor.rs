@@ -68,6 +68,7 @@ mod external_verifier;
 pub(crate) mod external_worker;
 pub(crate) mod gate;
 mod peer_opening;
+mod standalone;
 mod peer_followup;
 mod runtime_identity;
 mod terminal;

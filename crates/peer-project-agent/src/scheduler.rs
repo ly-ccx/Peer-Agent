@@ -150,6 +150,9 @@ fn priority_rank(priority: Option<&str>, enqueued_at: &str, now_ms: i64) -> u8 {
 pub struct ExecutionScheduler {
     runtime_root: PathBuf,
     global_turns: Arc<Semaphore>,
+    // Transient handoff only. Never populated by a scan, replay or restart.
+    pub(crate) standalone_starts:
+        std::sync::Mutex<HashMap<String, peer_store::matter::v10::StandaloneWinner>>,
     concurrency: usize,
     bus: std::sync::OnceLock<Arc<crate::bot_bus::BotBus>>,
 }
@@ -159,6 +162,7 @@ impl ExecutionScheduler {
         let limit = normalize_concurrency(concurrency);
         Self {
             runtime_root: data_home.as_ref().join("project-runtime"),
+            standalone_starts: Default::default(),
             global_turns: Arc::new(Semaphore::new(limit)),
             concurrency: limit,
             bus: Default::default(),

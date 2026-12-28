@@ -1307,11 +1307,7 @@ impl NativeConversationRuntime {
         if external.is_cancelled() {
             return Err(HostError("CANCELLED"));
         }
-        let opening = self.peer_start.is_some()
-            && self
-                .worker_runtime
-                .as_ref()
-                .is_some_and(|(_, _, matter)| matter.is_some());
+        let opening = self.peer_start.is_some();
         if opening
             && (!delegated
                 || self.opening.is_none()

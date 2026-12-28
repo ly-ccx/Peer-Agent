@@ -8,6 +8,7 @@ pub(super) use advance::Advance;
 pub use advance::{NextTurn, StartedTurn};
 pub(super) use failure::StoppedOpening;
 mod opening;
+mod standalone;
 use super::{DispatchPreparation, hash};
 use crate::matter::{
     MatterQuery, MatterRead, MatterStoreError as E, MatterStoreResult as Stored, MatterWrite, v11,
@@ -15,6 +16,7 @@ use crate::matter::{
 pub use opening::*;
 use rusqlite::params;
 use serde_json::{Value, json};
+pub use standalone::*;
 
 #[derive(PartialEq, Eq)]
 pub struct WorkerFollowup {

@@ -186,6 +186,11 @@ impl SessionSupervisor {
         if !owns_lease() {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
+        let standalone = if super::standalone::isolated(&plan) {
+            Some(self.take_standalone(&plan, &episode.0)?)
+        } else {
+            None
+        };
         let mut successor = scheduled
             .map(|pending| pending.preflight(self, &episode.0, &plan, workspace_id))
             .transpose()?;
@@ -700,7 +705,7 @@ impl SessionSupervisor {
                     .map_err(|_| ProjectError::code("invalid_runtime_binding"))?,
                 matter_id: origin["matterId"].as_str().map(str::to_owned),
             };
-            let opening = if start.is_some() && contract.matter_id.is_some() {
+            let opening = if start.is_some() {
                 if !input_attachments.is_empty() || continuation.is_some() != successor.is_some() {
                     return Err(ProjectError::code("worker_delivery_unconfirmed"));
                 }
@@ -981,7 +986,29 @@ impl SessionSupervisor {
             } else {
                 self.start_bound_worker_lease(&plan, cancel)?
             };
-            if let (Some(start), Some(matter), Some(body)) =
+            if let Some(claim) = standalone {
+                #[cfg(test)]
+                if super::peer_opening::CUT.get() == super::peer_opening::Cut::DropStandalone {
+                    return Err(super::standalone::lost());
+                }
+                let snapshot = self
+                    .standalone_followup(workspace_id, session_id, 0)
+                    .ok_or_else(super::standalone::lost)?;
+                let claim = claim
+                    .bind(&snapshot.plan)
+                    .map_err(|_| super::standalone::lost())?;
+                runtime = runtime.with_peer_opening(super::standalone::Opening {
+                    home: self.data_home.clone(),
+                    workspace: workspace_id.to_owned(),
+                    episode: episode.0.clone(),
+                    transitions: self.transitions.clone(),
+                    snapshot,
+                    command: Mutex::new(Some((
+                        claim,
+                        opening.ok_or_else(super::standalone::lost)?,
+                    ))),
+                });
+            } else if let (Some(start), Some(matter), Some(body)) =
                 (&start, origin["matterId"].as_str(), opening)
             {
                 let lease = worker_lease
