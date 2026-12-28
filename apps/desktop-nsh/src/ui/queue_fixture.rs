@@ -1,0 +1,146 @@
+//! Isolated queue reader. Only Core answers requests, including initialization.
+use crate::{rpc::PeerRpcClient, state::RuntimeBridge};
+use peer_core_rpc::{CoreEngine, CoreServerConfig, LocalCoreClientConfig};
+use peer_project_agent::profile::{BotProfileStore, CreateBotProfile};
+use std::{sync::Arc, time::Duration};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+
+pub(super) struct QueueCore {
+    pub rt: tokio::runtime::Runtime,
+    pub rpc: PeerRpcClient,
+    pub home: tempfile::TempDir,
+    pub registration: String,
+    pub logical: String,
+    engine: Arc<CoreEngine>,
+    wire: Option<(BufReader<DuplexStream>, DuplexStream)>,
+}
+
+impl QueueCore {
+    pub fn new(workspace: &str, conversation: &str) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let (profile, _) = BotProfileStore::new(home.path())
+            .create(&CreateBotProfile {
+                workspace_id: workspace,
+                display_name: "大皮",
+                managed: false,
+                agent_conversation_id: conversation,
+                avatar_salt: "",
+            })
+            .unwrap();
+        let registration = profile.registration_id.unwrap();
+        let logical = peer_store::matter::v10::actor_for(home.path())
+            .unwrap()
+            .with_kernel(true, |k| k.register_bot(workspace, &registration))
+            .unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (engine, rpc, wire) = rt.block_on(async {
+            let engine = CoreEngine::new(
+                CoreServerConfig::new(env!("CARGO_PKG_VERSION"), home.path().into()),
+                Default::default(),
+                None,
+            )
+            .unwrap();
+            let (out, observe) = duplex(256 * 1024);
+            let (mut pass, input) = duplex(256 * 1024);
+            let (response, incoming) = duplex(256 * 1024);
+            tokio::spawn(peer_core_rpc::serve_connection(
+                engine.clone(),
+                input,
+                response,
+            ));
+            let mut reader = BufReader::new(observe);
+            let config = LocalCoreClientConfig::new(home.path()).with_heartbeat_interval(None);
+            let init = async {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["method"],
+                    "core.initialize"
+                );
+                pass.write_all(line.as_bytes()).await.unwrap();
+            };
+            let (rpc, ()) = tokio::join!(PeerRpcClient::connect_io(incoming, out, config), init);
+            (engine, rpc.unwrap(), (reader, pass))
+        });
+        assert!(!rpc.supports_scoped_input());
+        Self {
+            rt,
+            rpc,
+            home,
+            registration,
+            logical,
+            engine,
+            wire: Some(wire),
+        }
+    }
+
+    pub fn attach(&self, bridge: &RuntimeBridge) {
+        let _entered = self.rt.enter();
+        bridge.attach_reader(&self.rpc);
+        assert!(bridge.has_rpc_client() && bridge.current_reader(&self.rpc));
+        bridge.update_snapshot(|s| {
+            s.edits.source = crate::state_wave4::edits::Source::of(&self.rpc, s)
+        });
+    }
+
+    // The client may already have requested its list. Inspect the full outgoing
+    // frame before forwarding it unchanged to the same Core as initialization.
+    pub fn forward(&mut self, expected: Option<&crate::state::worker_queue::QueueTargetKey>) {
+        let (mut reader, mut pass) = self.wire.take().unwrap();
+        if let Some(key) = expected {
+            self.rt.block_on(async {
+                let mut line = String::new();
+                tokio::time::timeout(Duration::from_secs(1), reader.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(frame["method"], "worker.queue.list");
+                assert_eq!(
+                    frame["params"],
+                    serde_json::json!(peer_contract::worker_delivery::QueueListRequest {
+                        workspace_id: key.workspace_id.clone(),
+                        target_kind: key.target_kind,
+                        target_id: key.target_id.clone(),
+                    })
+                );
+                eprintln!("observed {} {}", frame["method"], frame["params"]);
+                pass.write_all(line.as_bytes()).await.unwrap();
+            });
+        }
+        self.rt.spawn(async move {
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap() != 0 {
+                let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = frame["method"].as_str().unwrap();
+                assert!(
+                    matches!(
+                        method,
+                        "project.access.read" | "worker.queue.list" | "core.ping" | "core.shutdown"
+                    ),
+                    "unexpected request: {method}"
+                );
+                pass.write_all(line.as_bytes()).await.unwrap();
+                line.clear();
+            }
+        });
+    }
+}
+
+impl Drop for QueueCore {
+    fn drop(&mut self) {
+        drop(self.wire.take());
+        self.rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                let _ = self.rpc.inner().shutdown(false).await;
+                self.engine.shutdown_and_drain().await;
+            })
+            .await;
+        });
+        peer_store::matter::v10::actor::evict_actor(self.home.path());
+    }
+}

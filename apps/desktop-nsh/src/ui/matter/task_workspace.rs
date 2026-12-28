@@ -1481,6 +1481,65 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
     use nsh_core::geometry::Size;
 
     let bridge = crate::state::RuntimeBridge::new_isolated();
+    let ws = "ws-wk";
+    let mut core = crate::ui::queue_fixture::QueueCore::new(ws, "main-wk");
+    core.forward(None);
+    let policies = peer_store::PolicyStore::new(core.home.path());
+    let at = "2026-12-28T00:00:00Z";
+    policies
+        .initialize(
+            serde_json::from_value(serde_json::json!("ask_before_local")).unwrap(),
+            at,
+            None,
+        )
+        .unwrap();
+    policies.read_or_register(ws, at).unwrap();
+    let (level, revision) = core.rt.block_on(core.rpc.access_revision(ws)).unwrap();
+    assert_eq!(level, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
+    let detail = MatterDetailSnapshot {
+        workspace_id: "ws-wk".into(),
+        matter_id: "m-wk".into(),
+        number: 92,
+        title: "子线程原地续聊与排队验证".into(),
+        status: "in_progress".into(),
+        revision: 1,
+        runs: vec![MatterRunItem {
+            run_id: "run-92".into(),
+            session_id: "sess-92".into(),
+            follow_up_epoch: 0,
+            worker_conversation_id: Some("wc-92".into()),
+            executor_kind: "codex".into(),
+            model: Some("gpt-6.3-astra".into()),
+            state: "running".into(),
+            host_status: Some("running".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut bot = crate::rpc::BotListItem {
+        workspace_id: ws.into(),
+        bot_id: core.registration.clone(),
+        logical_conversation_id: core.logical.clone(),
+        name: Some("大皮".into()),
+        active_workers: vec![peer_contract::common::ActiveWorkerRow {
+            session_id: "sw-sess-1".into(),
+            worker_conversation_id: Some("sw-conv-1".into()),
+            status: "running".into(),
+            is_standalone: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    bot.profile.registration_id = Some(core.registration.clone());
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+        s.bots.push(bot);
+        s.access_policies.insert(ws.into(), level);
+        s.access_revisions.insert(ws.into(), revision);
+        s.matter_details.insert(detail.matter_id.clone(), detail);
+    });
+    core.attach(&bridge);
     static TEST_SW_BRIDGE: std::sync::Mutex<Option<std::sync::Arc<crate::state::RuntimeBridge>>> =
         std::sync::Mutex::new(None);
     *TEST_SW_BRIDGE.lock().unwrap() = Some(bridge.clone());
@@ -1512,35 +1571,36 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
                 }
             });
         }
-        provide_context(bridge);
+        provide_context(bridge.clone());
         super::matter_composer::provide();
 
         let theme = signal(FrostTheme::Paper);
-        let detail = MatterDetailSnapshot {
-            workspace_id: "ws-wk".into(),
-            matter_id: "m-wk".into(),
-            number: 92,
-            title: "子线程原地续聊与排队验证".into(),
-            status: "in_progress".into(),
-            revision: 1,
-            runs: vec![MatterRunItem {
-                run_id: "run-92".into(),
-                session_id: "sess-92".into(),
-                follow_up_epoch: 0,
-                worker_conversation_id: Some("wc-92".into()),
-                executor_kind: "codex".into(),
-                model: Some("gpt-6.3-astra".into()),
-                state: "running".into(),
-                host_status: Some("running".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
+        let published = bridge.snapshot();
+        let detail = &published.matter_details["m-wk"];
+        let run = &detail.runs[0];
         let session = signal(serde_json::json!({
-            "workspaceId": "ws-wk",
-            "sessionId": "sess-92",
-            "followUpEpoch": 0
+            "workspaceId": detail.workspace_id,
+            "sessionId": run.session_id,
+            "followUpEpoch": run.follow_up_epoch
         }));
+        let worker = &published.bots[0].active_workers[0];
+        for (sid, epoch, task) in [
+            (
+                &run.session_id,
+                run.follow_up_epoch,
+                Some((detail.matter_id.clone(), run.run_id.clone())),
+            ),
+            (&worker.session_id, worker.follow_up_epoch, None),
+        ] {
+            let target = crate::state::matter_input::Target {
+                workspace: detail.workspace_id.clone(),
+                session: sid.clone(),
+                epoch,
+                task,
+            };
+            assert!(target.ready(&published, &bridge));
+            assert!(target.session_matches(&session.get_untracked()));
+        }
 
         view()
             .w_full()
@@ -1549,17 +1609,17 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
             .gap(px(12.0))
             .child(super::matter_composer::composer(
                 theme,
-                &detail,
-                Some((&detail.runs[0], session)),
+                detail,
+                Some((run, session)),
                 None,
             ))
             .child(standalone_worker_workspace_card(
                 theme,
                 crate::ui::i18n::Locale::ZhCn,
-                "ws-wk",
-                "sw-sess-1",
-                0,
-                Some("sw-conv-1"),
+                &detail.workspace_id,
+                &worker.session_id,
+                worker.follow_up_epoch,
+                worker.worker_conversation_id.as_deref(),
                 "独立排查子线程",
                 "peer",
                 Some("claude-sonnet-4-6"),
@@ -1598,8 +1658,12 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
     assert!(has_id(&app, "id:worker-composer-stop"));
     assert!(has_id(&app, "id:worker-composer-send"));
 
-    // Submitting while running clears input Frame-0 and enters `排队消息` tray above dock!
+    // The click alone cannot clear the original or prove queue admission.
     app.press("id:worker-composer-send").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:worker-draft").unwrap(),
+        Some("补充检查边界条件")
+    );
     app.wait_for("排队消息").unwrap();
     assert!(app.shows("智能体完成工作后发送"));
     assert!(app.shows("补充检查边界条件"));
