@@ -174,83 +174,23 @@ fn scenario(mode: &str) {
     let (id, src, text) = parts(&cmd);
     assert_eq!(id, operation);
     eprintln!("case={mode} operation={id}");
-    let actor = actor_for(root).unwrap();
     let now = chrono::Utc::now().timestamp_millis();
-    actor
-        .with_kernel(true, |k| {
-            k.acquire_or_renew_workspace_lease("w", "writer", Some(1), now, 120000)
-        })
-        .unwrap();
     let kind = DeliveryTargetKind::MainChat;
-    actor
-        .set_slot_phase(
-            "w".into(),
-            kind,
-            core.logical.clone(),
-            ExecutionSlotPhase::StreamingOrTools,
-            Some("turn".into()),
-            Some(true),
-            Some(QueueDrainPolicy::Auto),
-            None,
-            Some("epoch".into()),
-            DeliveryEngineKind::Peer,
-            true,
-            now,
-        )
-        .unwrap();
+    let actor = actor_for(root).unwrap();
     let AppCommand::SendBotMessage { attachments, .. } = &cmd else {
         unreachable!()
     };
     assert_eq!(attachments, &draft.files);
-    let mut files = attachments
-        .iter()
-        .map(payload_to_queued_meta)
-        .collect::<Vec<_>>();
-    match mode {
-        "missing" => {
-            files.pop();
-        }
-        "swapped" => files.reverse(),
-        "changed" => files[1].data_url = files[0].data_url.clone(),
-        _ => {}
-    }
-    let receipt = actor
-        .decide_desktop_queue(
-            EnqueueDeliveryCmd {
-                delivery_id: id.into(),
-                scope: "w".into(),
-                target_kind: kind,
-                target_id: core.logical.clone(),
-                matter_id: None,
-                run_id: None,
-                session_id: Some(core.logical.clone()),
-                sender_kind: DeliverySenderKind::User,
-                sender_ref: "owner:desktop".into(),
-                intent: DeliveryIntent::Followup,
-                body_text: if mode == "trimmed" {
-                    text.trim().into()
-                } else {
-                    text.into()
-                },
-                attachments_json: serde_json::to_string(&files).unwrap(),
-                engine_kind: DeliveryEngineKind::Peer,
-                supports_mid_turn_steer: true,
-                ack_unknown_risk: false,
-                interrupt_requested: false,
-                write_mode: false,
-                claim_owner: "submit_input".into(),
-                claim_ttl_ms: 120000,
-                now_ms: now,
-            },
-            core.registration.clone(),
-            "writer".into(),
-            "epoch".into(),
-            true,
-        )
-        .unwrap();
-    let QueueDecision::Committed(answer @ QueueAnswer::Queued { version: 1, .. }) = receipt else {
-        panic!("unexpected admission {receipt:?}")
-    };
+    let answer = commit(
+        root,
+        &core.registration,
+        &core.logical,
+        &cmd,
+        "turn",
+        DeliveryEngineKind::Peer,
+        mode,
+        now,
+    );
     assert_eq!(b.drafts.lock().unwrap().receipt(src, id, true), Some(false));
     if mode == "next_version" {
         actor
@@ -377,5 +317,209 @@ fn queue_does_not_take_partial_or_substitute_material() {
 fn queue_cannot_clear_later_edits_or_new_editor() {
     for mode in ["edited", "edited_after_read", "remount"] {
         scenario(mode);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit(
+    root: &std::path::Path,
+    registration: &str,
+    logical: &str,
+    cmd: &AppCommand,
+    turn: &str,
+    engine: DeliveryEngineKind,
+    mode: &str,
+    now: i64,
+) -> QueueAnswer {
+    let AppCommand::SendBotMessage {
+        workspace_id: ws,
+        source: Some(src),
+        input_id: id,
+        text,
+        attachments,
+        quote: None,
+        runtime_override: None,
+    } = cmd
+    else {
+        panic!("expected ordinary editor command")
+    };
+    assert_eq!(src.logical, logical);
+    assert_eq!(src.origin.registration, registration);
+    assert_eq!(&src.binding.as_ref().unwrap().operation, id);
+    let actor = actor_for(root).unwrap();
+
+    actor
+        .with_kernel(true, |k| {
+            k.acquire_or_renew_workspace_lease(ws, "writer", Some(1), now, 120000)
+        })
+        .unwrap();
+    let kind = DeliveryTargetKind::MainChat;
+    actor
+        .set_slot_phase(
+            ws.clone(),
+            kind,
+            logical.to_owned(),
+            ExecutionSlotPhase::StreamingOrTools,
+            Some(turn.into()),
+            Some(true),
+            Some(QueueDrainPolicy::Auto),
+            None,
+            Some("epoch".into()),
+            engine,
+            engine == DeliveryEngineKind::Peer,
+            now,
+        )
+        .unwrap();
+
+    let mut files = attachments
+        .iter()
+        .map(payload_to_queued_meta)
+        .collect::<Vec<_>>();
+    match mode {
+        "missing" => {
+            files.pop();
+        }
+        "swapped" => files.reverse(),
+        "changed" => files[1].data_url = files[0].data_url.clone(),
+        _ => {}
+    }
+    let receipt = actor
+        .decide_desktop_queue(
+            EnqueueDeliveryCmd {
+                delivery_id: id.clone(),
+                scope: ws.clone(),
+                target_kind: kind,
+                target_id: logical.to_owned(),
+                matter_id: None,
+                run_id: None,
+                session_id: Some(logical.to_owned()),
+                sender_kind: DeliverySenderKind::User,
+                sender_ref: "owner:desktop".into(),
+                intent: DeliveryIntent::Followup,
+                body_text: if mode == "trimmed" {
+                    text.trim().into()
+                } else {
+                    text.into()
+                },
+                attachments_json: serde_json::to_string(&files).unwrap(),
+                engine_kind: engine,
+                supports_mid_turn_steer: engine == DeliveryEngineKind::Peer,
+                ack_unknown_risk: false,
+                interrupt_requested: false,
+                write_mode: false,
+                claim_owner: "submit_input".into(),
+                claim_ttl_ms: 120000,
+                now_ms: now,
+            },
+            registration.to_owned(),
+            "writer".into(),
+            "epoch".into(),
+            true,
+        )
+        .unwrap();
+    let QueueDecision::Committed(answer @ QueueAnswer::Queued { version: 1, .. }) = receipt else {
+        panic!("unexpected admission {receipt:?}")
+    };
+
+    answer
+}
+
+#[cfg(feature = "local-acceptance")]
+impl crate::ui::queue_fixture::owner::QueueOwner {
+    // Drive the internal boundaries with the actual command. Do not install
+    // a client, publish an invented success or clear the mounted editor here.
+    pub(crate) fn project_command(
+        &self,
+        b: &RuntimeBridge,
+        cmd: &AppCommand,
+        engine: DeliveryEngineKind,
+    ) {
+        let AppCommand::SendBotMessage {
+            workspace_id: ws,
+            input_id: id,
+            source: Some(src),
+            text,
+            attachments,
+            ..
+        } = cmd
+        else {
+            panic!("expected editor command")
+        };
+        assert!(send_check::claim(b, cmd));
+        let snapshot = b.snapshot();
+        let live = snapshot.conversations[ws].live_turn.as_ref().unwrap();
+        assert!(!live.finished);
+        let answer = commit(
+            &self.root,
+            &self.registration,
+            &self.logical,
+            cmd,
+            &live.turn_id,
+            engine,
+            "complete",
+            chrono::Utc::now().timestamp_millis(),
+        );
+        assert_eq!(b.drafts.lock().unwrap().receipt(src, id, true), Some(false));
+        let key = QueueTargetKey::main_chat(ws, &self.logical);
+        let read = || {
+            read_queue_answer(
+                &self.root,
+                ws.clone(),
+                self.registration.clone(),
+                self.logical.clone(),
+                id.clone(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        assert_eq!(read(), answer);
+        b.update_snapshot(|s| {
+            assert!(src.matches(s, ws));
+            send_check::project_queued(s.conversations.get_mut(ws).unwrap(), id);
+        });
+        let list = self.list(&QueueListRequest {
+            workspace_id: ws.clone(),
+            target_kind: key.target_kind,
+            target_id: self.logical.clone(),
+        });
+        assert_eq!(read(), answer);
+        assert!(list.ok);
+        let revision = list.state_revision.unwrap();
+        assert_eq!(list.active_turn_id.as_ref(), Some(&live.turn_id));
+        let mut rows = list.items.iter().filter(|r| r.queue_id == *id);
+        let row = rows.next().unwrap();
+        assert!(rows.next().is_none());
+        assert_eq!(&row.full_text, text);
+        assert_eq!(
+            row.attachments,
+            attachments
+                .iter()
+                .map(payload_to_queued_meta)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            answer,
+            QueueAnswer::Queued {
+                seq: row.seq as i64,
+                version: 1,
+                state_revision: revision as i64,
+                queued: list.items.len() as u32
+            }
+        );
+        assert_eq!(row.version, 1);
+        b.worker_queues.apply_list_response(list);
+        let state = b.worker_queues.get(&key);
+        assert!(state.has_authoritative_projection());
+        assert!(!b.has_rpc_client());
+        b.update_snapshot(|s|{
+            assert!(src.matches(s,ws));
+            let mut book=b.drafts.lock().unwrap();
+            let took=book.queued_receipt(src,id,&state,revision);
+            eprintln!("internal operation={id} answer={answer:?} active={} files={} holder={took} rpc=false",live.turn_id,attachments.len());
+            assert!(!book.queued_receipt(src,id,&state,revision));
+            if took { s.draft_epoch=s.draft_epoch.wrapping_add(1); }
+        });
+        assert!(!send_check::claim(b, cmd));
     }
 }

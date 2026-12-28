@@ -5644,6 +5644,10 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     let ws = "ws-r45h-queue-edit".to_owned();
     let conv = "conv-r45h-queue-edit".to_owned();
 
+    #[cfg(feature = "local-acceptance")]
+    let owner = crate::ui::queue_fixture::owner::QueueOwner::new(&ws, &conv);
+    #[cfg(feature = "local-acceptance")]
+    let conv = owner.logical.clone();
     let mut snap = RuntimeSnapshot {
         ready: true,
         connected: true,
@@ -5734,7 +5738,35 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     snap.access_revisions.insert(ws.clone(), 1);
     snap.access_policies
         .insert(ws.clone(), crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
+    #[cfg(feature = "local-acceptance")]
+    owner.mount(&mut snap);
+    #[cfg(not(feature = "local-acceptance"))]
     let _inbox = bridge.test_worker();
+    #[cfg(feature = "local-acceptance")]
+    let mut project = {
+        let mut inbox = bridge.test_worker();
+        let b = bridge.clone();
+        move || {
+            let mut sends = 0;
+            while let Ok(cmd) = inbox.try_recv() {
+                match &cmd {
+                    crate::state::AppCommand::SendBotMessage { .. } => {
+                        sends += 1;
+                        owner.project_command(
+                            &b,
+                            &cmd,
+                            peer_store::matter::v11::DeliveryEngineKind::Acp,
+                        );
+                    }
+                    crate::state::AppCommand::StopBotResponse { .. } => {
+                        panic!("follow-up stopped current reply")
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(sends, 1);
+        }
+    };
     assert!(snap.capture_input_source(&ws).is_some());
     bridge.update_snapshot(|s| *s = snap.clone());
 
@@ -5785,6 +5817,8 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     .unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
     app.press("id:composer-send").unwrap();
+    #[cfg(feature = "local-acceptance")]
+    project();
     app.wait_for("排队消息").unwrap();
 
     // Assert landed in tray with thumbnail intact, local_path stripped (inline data_url kept), and 0 bubbles in display_rows!
@@ -5847,6 +5881,8 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
         } else {
             app.press_key("Enter").unwrap();
         }
+        #[cfg(feature = "local-acceptance")]
+        project();
         app.wait_for("排队消息").unwrap();
         app.wait(std::time::Duration::from_millis(40)).unwrap();
 

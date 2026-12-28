@@ -379,6 +379,14 @@ fn received_text(
     }) && rows.next().is_none()
 }
 
+// Called only after the original command has a queue decision. A tray
+// projection does not itself acknowledge a pending conversation message.
+pub(super) fn project_queued(conv: &mut ConversationThreadState, id: &str) {
+    conv.local_failed_anchors.remove(id);
+    conv.messages
+        .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
+}
+
 pub(super) async fn publish(
     bridge: &RuntimeBridge,
     rpc: &PeerRpcClient,
@@ -427,11 +435,12 @@ pub(super) async fn publish(
         let Some(conv) = s.conversations.get_mut(ws) else {
             return;
         };
-        conv.local_failed_anchors.remove(id);
         if queued {
-            conv.messages
-                .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
-        } else if let Some(msg) = conv
+            project_queued(conv, id);
+            return;
+        }
+        conv.local_failed_anchors.remove(id);
+        if let Some(msg) = conv
             .messages
             .find_mut(|m| m.id == id || m.input_id.as_deref() == Some(id))
         {

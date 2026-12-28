@@ -43,7 +43,7 @@ fn mount_motion(
     b: Arc<RuntimeBridge>,
     reduced: bool,
 ) -> (Headless, Arc<RuntimeBridge>, String) {
-    mount_source(raw, height, b, reduced, None)
+    mount_source(raw, height, b, reduced, None, |_| {})
 }
 
 fn mount_registered(
@@ -57,6 +57,7 @@ fn mount_registered(
         RuntimeBridge::new_isolated(),
         true,
         Some(logical),
+        |_| {},
     )
 }
 
@@ -66,6 +67,7 @@ fn mount_source(
     b: Arc<RuntimeBridge>,
     reduced: bool,
     logical: Option<&str>,
+    prepare: impl FnOnce(&mut crate::state::RuntimeSnapshot),
 ) -> (Headless, Arc<RuntimeBridge>, String) {
     *BRIDGE.lock().unwrap() = Some(b.clone());
     b.set_embedded_capture(true);
@@ -106,6 +108,7 @@ fn mount_source(
                 ..Default::default()
             },
         );
+        prepare(s);
     });
     let ws = default_bot(&b.snapshot().bots)
         .unwrap()
@@ -1529,10 +1532,20 @@ fn bot_name_debounces_and_flushes_on_tab_change() {
 }
 
 fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
-    let (mut app, bridge, ws) = mount_registered(
-        "conversation",
+    busy_composer_for("conversation", |_| {})
+}
+
+fn busy_composer_for(
+    logical: &str,
+    prepare: impl FnOnce(&mut crate::state::RuntimeSnapshot),
+) -> (Headless, Arc<RuntimeBridge>, String) {
+    let (mut app, bridge, ws) = mount_source(
         json!({"messages":[{"id":"first","role":"user","content":"第一条"}]}),
         860.,
+        RuntimeBridge::new_isolated(),
+        true,
+        Some(logical),
+        prepare,
     );
     app.wait_for("id:composer-send").unwrap();
     bridge.update_snapshot(|s| {
@@ -1544,7 +1557,7 @@ fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
                 "status": "active",
                 "activity": {
                     "turnId": "running",
-                    "conversationId": "conversation",
+                    "conversationId": logical,
                     "revision": 1,
                     "phase": "responding",
                     "replyText": "",
@@ -1575,6 +1588,19 @@ fn paste_image(app: &mut Headless) {
 fn busy_composer_queues_enter_then_click_without_stopping() {
     use crate::state::AppCommand;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "local-acceptance")]
+    let owner = crate::ui::queue_fixture::owner::QueueOwner::global();
+    #[cfg(feature = "local-acceptance")]
+    let (mut app, b, ws) = busy_composer_for(&owner.logical, |s| {
+        let ws = default_bot(&s.bots).unwrap().workspace_id.clone();
+        let thread = s.conversations.remove(&ws).unwrap();
+        s.conversations.insert(owner.workspace.clone(), thread);
+        let bot = s.bots.iter_mut().find(|b| b.workspace_id == ws).unwrap();
+        bot.workspace_id = owner.workspace.clone();
+        bot.bot_id = owner.workspace.clone();
+        owner.mount(s);
+    });
+    #[cfg(not(feature = "local-acceptance"))]
     let (mut app, b, ws) = busy_composer();
     let mut worker = b.test_worker();
     let mut ids = Vec::new();
@@ -1597,6 +1623,10 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
             app.press("id:composer-send").unwrap();
         }
         while let Ok(cmd) = worker.try_recv() {
+            #[cfg(feature = "local-acceptance")]
+            if matches!(cmd, AppCommand::SendBotMessage { .. }) {
+                owner.project_command(&b, &cmd, peer_store::matter::v11::DeliveryEngineKind::Peer);
+            }
             match cmd {
                 AppCommand::SendBotMessage {
                     source,

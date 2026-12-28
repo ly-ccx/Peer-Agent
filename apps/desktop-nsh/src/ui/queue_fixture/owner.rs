@@ -9,7 +9,7 @@ pub(crate) struct QueueOwner {
     pub root: std::path::PathBuf,
     pub logical: String,
     pub registration: String,
-    workspace: String,
+    pub workspace: String,
     access: crate::rpc::WorkspaceAccessLevel,
     revision: u64,
     shutdown: Option<Box<dyn FnOnce()>>,
@@ -17,6 +17,13 @@ pub(crate) struct QueueOwner {
 
 impl QueueOwner {
     pub fn new(workspace: &str, conversation: &str) -> Self {
+        Self::start(Some((workspace, conversation)))
+    }
+    pub fn global() -> Self {
+        Self::start(None)
+    }
+
+    fn start(bot: Option<(&str, &str)>) -> Self {
         let parent = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = parent.path().join("q");
@@ -49,15 +56,25 @@ impl QueueOwner {
             stop.cancel();
             rt.block_on(serving).unwrap().unwrap();
         });
-        let (profile, _) = BotProfileStore::new(&root)
-            .create(&CreateBotProfile {
-                workspace_id: workspace,
-                display_name: "大皮",
-                managed: false,
-                agent_conversation_id: conversation,
-                avatar_salt: "",
-            })
-            .unwrap();
+        let profile = if let Some((workspace, conversation)) = bot {
+            BotProfileStore::new(&root)
+                .create(&CreateBotProfile {
+                    workspace_id: workspace,
+                    display_name: "大皮",
+                    managed: false,
+                    agent_conversation_id: conversation,
+                    avatar_salt: "",
+                })
+                .unwrap()
+                .0
+        } else {
+            peer_project_agent::NativeProjectHost::new(&root, "headless", None)
+                .unwrap()
+                .ensure_global_bot()
+                .unwrap()
+                .profile
+        };
+        let workspace = profile.workspace_id.as_str();
         let registration = profile.registration_id.unwrap();
         let logical = peer_store::matter::v10::actor_for(&root)
             .unwrap()
