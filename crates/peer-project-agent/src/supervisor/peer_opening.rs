@@ -54,7 +54,7 @@ impl PeerOpening for Opening {
             Some((
                 (!self.lost.is_cancelled()).then_some(())?,
                 self.transitions.try_lock().ok()?,
-                self.episode.try_hold_start(&self.home, ws)?,
+                self.episode.try_hold_policy(&self.home, ws, true)?,
             ))
         };
         let issue = destination.issue(&store, ws, original, &body, hold)?;

@@ -115,6 +115,20 @@ impl SessionSupervisor {
         let plan = self
             .find_plan_by_session(workspace_id, session_id)
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
+        // Move the actual selection off the scheduler before the first await.
+        // A dropped future or failed admission cannot leave it for another call.
+        let selection = if super::standalone::isolated(&plan) {
+            Some(
+                self.scheduler
+                    .standalone_starts
+                    .try_lock()
+                    .map_err(|_| super::standalone::lost())?
+                    .remove(session_id)
+                    .ok_or_else(super::standalone::lost)?,
+            )
+        } else {
+            None
+        };
         // A stored limit may be user-authorized or from a legacy caller. Keep
         // it unless the caller explicitly supplies a replacement.
         let max_turns = max_turns.or_else(|| {
@@ -189,11 +203,12 @@ impl SessionSupervisor {
         if !owns_lease() {
             return Err(ProjectError::code("LEASE_REQUIRED"));
         }
-        let standalone = if super::standalone::isolated(&plan) {
-            Some(self.take_standalone(&plan, &episode.0)?)
-        } else {
-            None
-        };
+        if selection.is_some() != super::standalone::isolated(&plan) {
+            return Err(super::standalone::lost());
+        }
+        let standalone = selection
+            .map(|winner| self.take_standalone(&plan, &episode.0, winner))
+            .transpose()?;
         let mut successor = scheduled
             .map(|pending| pending.preflight(self, &episode.0, &plan, workspace_id))
             .transpose()?;
