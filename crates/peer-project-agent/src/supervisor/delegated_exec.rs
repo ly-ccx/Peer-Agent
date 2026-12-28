@@ -634,7 +634,7 @@ impl SessionSupervisor {
                     description: criterion["description"].as_str().unwrap_or("").to_owned(),
                 })
                 .collect();
-            let contract = DelegatedTaskContract {
+            let mut contract = DelegatedTaskContract {
                 session_id: session_id.to_owned(),
                 plan_id: Some(plan_id.clone()),
                 title: plan["title"].as_str().unwrap_or("").to_owned(),
@@ -653,6 +653,20 @@ impl SessionSupervisor {
                     .transpose()
                     .map_err(|_| ProjectError::code("invalid_runtime_binding"))?,
                 matter_id: origin["matterId"].as_str().map(str::to_owned),
+            };
+            let opening = if start.is_some() && contract.matter_id.is_some() {
+                if !input_attachments.is_empty() || continuation.is_some() {
+                    return Err(ProjectError::code("worker_delivery_unconfirmed"));
+                }
+                Some(
+                    peer_store::matter::v10::OpeningBody::freeze(
+                        std::mem::take(&mut prompt),
+                        &mut contract,
+                    )
+                    .map_err(|_| ProjectError::code("worker_delivery_unconfirmed"))?,
+                )
+            } else {
+                None
             };
             let image_home = self.data_home.clone();
             let image_workspace = workspace_id.to_owned();
@@ -881,6 +895,30 @@ impl SessionSupervisor {
                 }
             }
             worker_lease = self.start_bound_worker_lease(&plan, cancel)?;
+            if let (Some(start), Some(matter), Some(body)) =
+                (&start, origin["matterId"].as_str(), opening)
+            {
+                let lease = worker_lease
+                    .as_ref()
+                    .ok_or_else(|| ProjectError::code("worker_delivery_unconfirmed"))?;
+                runtime = runtime.with_peer_opening(super::peer_opening::Opening {
+                    run: lease.run.clone(),
+                    token: lease.token,
+                    lost: lease.lost.clone(),
+                    home: self.data_home.clone(),
+                    transitions: self.transitions.clone(),
+                    episode: episode.0.clone(),
+                    workspace: workspace_id.to_owned(),
+                    matter: matter.to_owned(),
+                    admission: super::runtime_identity::admission(
+                        &episode.0.key.generation,
+                        epoch,
+                        &frozen_runtime,
+                        Some(start),
+                    ),
+                    body: Mutex::new(Some(body)),
+                });
+            }
             let mut ir_kernel =
                 super::worker_kernel::WorkerTurnKernel::new(&frozen_runtime, Some(&target_ws));
             ir_kernel.mark_started(&frozen_runtime, continuation.is_some());

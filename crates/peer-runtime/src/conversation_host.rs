@@ -52,6 +52,7 @@ mod goal_inspect;
 mod goal_intake;
 mod hooks;
 mod peer_receiver;
+pub use peer_receiver::{OpeningDestination, PeerOpening};
 mod permission;
 mod readonly_worker;
 mod recovery;
@@ -526,6 +527,7 @@ pub struct NativeConversationRuntime {
     delegated_materials: Option<DelegatedMaterials>,
     delegated_contract: Option<DelegatedTaskContract>,
     peer_start: Option<Arc<crate::manifest::WorkerStart>>,
+    opening: Option<Box<dyn PeerOpening>>,
     worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,
@@ -582,6 +584,7 @@ impl NativeConversationRuntime {
             delegated_contract: None,
             foreground: None,
             peer_start: None,
+            opening: None,
             worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
@@ -1294,7 +1297,27 @@ impl NativeConversationRuntime {
         if external.is_cancelled() {
             return Err(HostError("CANCELLED"));
         }
-        if (peer_protocol::javascript_trim(options.prompt).is_empty()
+        let opening = self.peer_start.is_some()
+            && self
+                .worker_runtime
+                .as_ref()
+                .is_some_and(|(_, _, matter)| matter.is_some());
+        if opening
+            && (!delegated
+                || self.opening.is_none()
+                || options.conversation_id.is_none()
+                || options.resume_from.is_some()
+                || !options.prompt.is_empty()
+                || !options.image_paths.is_empty()
+                || self
+                    .delegated_materials
+                    .as_ref()
+                    .is_some_and(|m| !m.opening_attachments.is_empty()))
+        {
+            return Err(HostError("worker_delivery_unconfirmed"));
+        }
+        if (!opening
+            && peer_protocol::javascript_trim(options.prompt).is_empty()
             && options.image_paths.is_empty())
             || options.prompt.len() > 1024 * 1024
             || options.max_turns == Some(0)
@@ -1732,7 +1755,12 @@ impl NativeConversationRuntime {
             host.reserve_worker_checkout()?;
             host.admit_worker_checkout()?;
             self.bind_peer_receiver(&host, options, model)?;
-            host.append(&user_message)?;
+            if opening {
+                user_message["content"] = Value::Null;
+                self.receive_peer_opening(&mut host, &mut user_message)?;
+            } else {
+                host.append(&user_message)?;
+            }
             drop(user_message);
             host.publish(ConversationEvent::Started {
                 conversation_id: &conversation,

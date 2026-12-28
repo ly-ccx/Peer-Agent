@@ -116,6 +116,11 @@ impl PeerReceiver {
         {
             return None;
         }
+        let _hold = self.try_hold()?;
+        Some(&self.execution)
+    }
+
+    pub(crate) fn try_hold(&self) -> Option<impl Sized + '_> {
         let state = self.inner.state.try_lock().ok()?;
         let entry = state.entries.get(&self.key)?;
         if !entry.admission_open()
@@ -125,7 +130,7 @@ impl PeerReceiver {
         {
             return None;
         }
-        Some(&self.execution)
+        Some(state)
     }
 }
 

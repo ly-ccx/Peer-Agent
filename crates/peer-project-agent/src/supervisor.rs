@@ -67,6 +67,7 @@ pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod external_verifier;
 pub(crate) mod external_worker;
 pub(crate) mod gate;
+mod peer_opening;
 mod runtime_identity;
 mod terminal;
 mod verification;

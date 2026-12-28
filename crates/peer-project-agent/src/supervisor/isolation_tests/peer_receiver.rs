@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::peer_opening::{CUT, Cut};
 use peer_runtime::{
     capability::CapabilityError,
     conversation_host::{ConversationEvent, ConversationOutput},
@@ -97,6 +98,14 @@ impl ConversationOutput for Observe<'_> {
                 );
                 let original = compare(conversation_id).unwrap();
                 assert!(original.matches_episode(&episode.key));
+                let receipt = opening(home, ws, session);
+                assert_eq!(receipt.command["native"], json!(execution.identity));
+                assert_eq!(receipt.command["owner"], json!(execution.owner));
+                assert_eq!(receipt.command["admission"], observed.admission);
+                assert_eq!(receipt.decision.as_deref(), Some("consumed"));
+                assert!(receipt.local);
+                assert_eq!(receipt.command["position"], 0);
+                assert_eq!(receipt.command["checkpoint"], plan["checkpointVersion"]);
                 store
                     .write(ws, |tx| tx.verify_worker_followup(&original))
                     .unwrap();
@@ -141,6 +150,17 @@ impl ConversationOutput for Observe<'_> {
                     .unwrap(),
                 )
             };
+            if matter.is_none() {
+                let owners:(usize,usize)=db.query_row(
+                    "SELECT (SELECT count(*) FROM dispatch_preparations WHERE scope=?1 AND session_id=?2),
+                      (SELECT count(*) FROM matter_run_leases WHERE run_id=?2)",
+                    [ws,session], |r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+                assert_eq!(owners, (0, 0));
+                assert!(origin["inputId"].is_string());
+                eprintln!(
+                    "standalone: parent input present, original Matter claims and leases {owners:?}"
+                );
+            }
             let before = snapshot();
             let request = WorkerSendRequest {
                 workspace_id: ws.into(),
@@ -258,12 +278,18 @@ async fn run_original(matter: bool, stop: Stop) {
             anchors: &[],
             holds_lease: f.host.holds_lease(&f.scope),
         };
+        let mut request = json!({
+            "operationId":"dispatch","title":"Research","goal":"Verify native execution.",
+            "doneMeans":["Observe the running conversation."],"specBody":"Specification.\n",
+            "deliveryContract":"research_report","workspaceMode":"read_only","isolation":"none"
+        });
+        if matches!(CUT.get(), Cut::Repeat | Cut::LostReply) {
+            // Supervised dispatch uses instruction, not the Matter goal, in the brief.
+            request["instruction"] = json!("Verify native execution.");
+        }
         let opened = MatterService::new(&root)
-            .dispatch_supervised(supervisor, &turn, &json!({
-                "operationId":"dispatch","title":"Research","goal":"Verify native execution.",
-                "doneMeans":["Observe the running conversation."],"specBody":"Specification.\n",
-                "deliveryContract":"research_report","workspaceMode":"read_only","isolation":"none"
-            })).unwrap();
+            .dispatch_supervised(supervisor, &turn, &request)
+            .unwrap();
         let session = opened["runId"].as_str().unwrap().to_owned();
         let plan = supervisor.find_plan_by_session(&f.scope, &session).unwrap();
         (session, plan["planId"].as_str().unwrap().to_owned())
@@ -310,6 +336,56 @@ async fn run_original(matter: bool, stop: Stop) {
         assert!(result.is_err());
         return;
     }
+    let cut = CUT.get();
+    if cut != Cut::None {
+        assert!(matter);
+        let first = opening(&root, &f.scope, &session);
+        let expected = match cut {
+            Cut::DropIssued => None,
+            Cut::StopIssued => Some("returned-unused"),
+            _ => Some("consumed"),
+        };
+        assert_eq!(first.decision.as_deref(), expected);
+        assert_eq!(first.local, matches!(cut, Cut::Repeat | Cut::LostReply));
+        let cid = first.command["native"]["conversationId"].as_str().unwrap();
+        let (count, _) = supervisor
+            .conversations
+            .fold_committed(
+                cid,
+                || 0usize,
+                |n, row, _| {
+                    if row["role"] == "user" {
+                        assert_eq!(row["id"], first.command["message"]);
+                        let text = row["content"].as_str().unwrap();
+                        assert_eq!(first.command["bytes"], text.len());
+                        assert!(text.contains("Verify native execution."));
+                        use sha2::{Digest, Sha256};
+                        assert_eq!(
+                            first.command["bodyDigest"],
+                            format!("{:x}", Sha256::digest(text.as_bytes()))
+                        );
+                        *n += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, usize::from(first.local));
+        if cut == Cut::LostReply {
+            assert_eq!(output.seen, 0);
+            assert_eq!(count, 1);
+        } else {
+            assert_eq!(output.seen, count);
+        }
+        peer_store::matter::v10::evict_actor(&root);
+        assert_eq!(opening(&root, &f.scope, &session), first);
+        eprintln!(
+            "cut {cut:?}, original decision {expected:?}, user records {count}, same read after writer eviction"
+        );
+        if cut != Cut::Repeat {
+            return;
+        }
+    }
     assert_eq!(
         output.seen,
         1,
@@ -317,4 +393,78 @@ async fn run_original(matter: bool, stop: Stop) {
         result.err().map(|e| e.code)
     );
     assert!(cancel.is_cancelled());
+}
+
+fn opening(
+    home: &std::path::Path,
+    ws: &str,
+    session: &str,
+) -> peer_store::matter::v10::OpeningRecord {
+    use peer_store::matter::{MATTER_DATABASE, MatterQuery};
+    let db = rusqlite::Connection::open_with_flags(
+        home.join(MATTER_DATABASE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (matter,op):(String,String)=db.query_row("SELECT matter_id,operation_id FROM dispatch_preparations WHERE scope=? AND session_id=? AND epoch=0",
+        [ws,session],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let store = crate::supervisor::checkpoint::worker_store(home);
+    let read = || {
+        store
+            .require(ws, MatterQuery::worker_opening(&matter, &op))
+            .unwrap()
+            .unwrap()
+    };
+    let snapshot = || {
+        db.query_row("SELECT count(*),max(updated_at_ms) FROM control_operations WHERE scope=? AND operation_id=? AND principal LIKE 'worker-opening%'",
+        [ws,&op],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,i64>(1)?))).unwrap()
+    };
+    let before = snapshot();
+    let receipt = read();
+    assert_eq!(read(), receipt);
+    assert_eq!(op, "dispatch");
+    assert_eq!(receipt.command["operation"], op);
+    assert_eq!(receipt.command["session"], session);
+    assert_eq!(
+        before.0,
+        1 + usize::from(receipt.decision.is_some()) + usize::from(receipt.local)
+    );
+    assert_eq!(snapshot(), before);
+    receipt
+}
+
+async fn run_cut(cut: Cut) {
+    CUT.set(cut);
+    run_original(true, Stop::During).await;
+    CUT.set(Cut::None);
+}
+
+#[tokio::test]
+async fn lost_issue_is_read_only() {
+    run_cut(Cut::DropIssued).await;
+}
+
+#[tokio::test]
+async fn stop_returns_unused_issue() {
+    run_cut(Cut::StopIssued).await;
+}
+
+#[tokio::test]
+async fn stop_after_consumption_blocks_body() {
+    run_cut(Cut::StopConsumed).await;
+}
+
+#[tokio::test]
+async fn rotation_after_consumption_blocks_body() {
+    run_cut(Cut::RotateConsumed).await;
+}
+
+#[tokio::test]
+async fn same_live_receiver_cannot_obtain_second_issue() {
+    run_cut(Cut::Repeat).await;
+}
+
+#[tokio::test]
+async fn lost_local_reply_cannot_repeat_original_body() {
+    run_cut(Cut::LostReply).await;
 }

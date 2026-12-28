@@ -74,6 +74,10 @@ impl WorkerStart {
         Some((receiver.observe(store)?, frozen))
     }
 
+    pub(crate) fn try_hold_peer(&self) -> Option<impl Sized + '_> {
+        self.peer.get()?.0.try_hold()
+    }
+
     pub(crate) fn bind_peer_receiver(
         &self,
         catalog: &RuntimeInstanceStore,
