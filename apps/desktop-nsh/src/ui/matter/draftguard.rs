@@ -27,6 +27,11 @@ fn DraftProofDock() -> impl IntoElement {
     });
     provide_context(bridge);
     matter_composer::provide();
+    if let Some(events) = OBSERVE.lock().unwrap().take() {
+        matter_composer::observe_drafts(move |row| {
+            let _ = events.send(row.clone());
+        });
+    }
     let theme = signal(FrostTheme::Paper);
     let run = MatterRunItem {
         run_id: "run".into(),
@@ -426,4 +431,88 @@ fn bind744_task_button_missing_owner_keeps_text() {
 #[test]
 fn bind744_standalone_enter_missing_owner_keeps_text() {
     missing_worker_reader(true);
+}
+
+// Observe only the mounted editor. The same Core as initialization handles all
+// reads. QueueCore blocks unexpected methods before forwarding a frame.
+static OBSERVE: Mutex<Option<std::sync::mpsc::Sender<crate::state::matter_input::Draft>>> =
+    Mutex::new(None);
+
+fn refused_feedback(standalone: bool, enter: bool) {
+    let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut core = crate::ui::queue_fixture::QueueCore::new("ws", "main");
+    let (level, revision) = core.read_policy_before_mount("ws");
+    assert_eq!(level, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
+    core.forward(None);
+    let bridge = RuntimeBridge::new_isolated();
+    let target = worker_source(&bridge, standalone);
+    bridge.update_snapshot(|s| {
+        s.bots[0].bot_id = core.registration.clone();
+        s.bots[0].profile.registration_id = Some(core.registration.clone());
+        s.bots[0].logical_conversation_id = core.logical.clone();
+        s.access_policies.insert("ws".into(), level);
+        s.access_revisions.insert("ws".into(), revision);
+    });
+    core.attach(&bridge);
+    assert!(target.ready(&bridge.snapshot(), &bridge));
+    let (key, editor, send) = parts(standalone);
+    let (tx, rx) = std::sync::mpsc::channel();
+    *OBSERVE.lock().unwrap() = Some(tx);
+    let mut app = mount(&bridge, standalone);
+    let text = "  补充检查边界条件  ";
+    app.type_text(editor, text).unwrap();
+    app.wait_for(send).unwrap();
+    let hint = crate::state::send_check::unsupported(true);
+    assert!(!app.shows(hint));
+    if enter {
+        app.press_key("Enter").unwrap();
+    } else {
+        app.press(send).unwrap();
+    }
+    let result = app.wait_for(hint);
+    // A ping behind the attempt must still traverse the read-only relay.
+    core.rt.block_on(core.rpc.ping(false)).unwrap();
+    let rows: Vec<_> = rx.try_iter().collect();
+    let attempts: Vec<_> = rows.iter().filter(|d| d.pending).collect();
+    assert_eq!(attempts.len(), 1);
+    let submitted = attempts[0];
+    assert!(!submitted.op.is_empty());
+    assert_eq!(submitted.originals.len(), 1);
+    assert_eq!(submitted.text, text);
+    eprintln!("reserved {} on {editor}, relay ping returned", submitted.op);
+    result.unwrap();
+    let settled = rows.last().unwrap();
+    assert_eq!(settled.instance, submitted.instance);
+    assert_eq!(settled.revision, submitted.revision);
+    assert!(!settled.pending && settled.op.is_empty() && settled.originals.is_empty());
+    assert_eq!(settled.status, hint);
+    assert_eq!(settled.text, text);
+    assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
+    assert!(app.shows(send));
+    assert!(!app.shows("正在提交…"));
+    assert!(!app.shows("id:queued-messages-tray"));
+    assert!(bridge.worker_queues.get(&key).items.is_empty());
+    for term in ["UPGRADE_REQUIRED", "worker.delivery", "Protocol", "RPC"] {
+        assert!(!app.screen().texts().iter().any(|t| t.contains(term)));
+    }
+}
+
+#[test]
+fn refused_task_button() {
+    refused_feedback(false, false);
+}
+
+#[test]
+fn refused_task_enter() {
+    refused_feedback(false, true);
+}
+
+#[test]
+fn refused_standalone_button() {
+    refused_feedback(true, false);
+}
+
+#[test]
+fn refused_standalone_enter() {
+    refused_feedback(true, true);
 }

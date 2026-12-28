@@ -26,6 +26,11 @@ struct Drafts(Signal<BTreeMap<String, Draft>>);
 pub(crate) fn provide() {
     provide_context(Drafts(signal(BTreeMap::new())));
 }
+#[cfg(test)]
+pub(super) fn observe_drafts(observe: impl Fn(&Draft) + 'static) {
+    let drafts = use_context::<Drafts>().unwrap().0;
+    effect(move || drafts.with(|rows| rows.values().for_each(&observe)));
+}
 pub(super) fn key(d: &MatterDetailSnapshot, run: Option<&MatterRunItem>) -> String {
     json!([
         d.workspace_id,
