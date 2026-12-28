@@ -533,7 +533,7 @@ pub struct NativeConversationRuntime {
     delegated_contract: Option<DelegatedTaskContract>,
     peer_start: Option<Arc<crate::manifest::WorkerStart>>,
     opening: Option<Box<dyn PeerOpening>>,
-    claimed_turn: Option<peer_store::matter::v10::StartedTurn>,
+    claimed_turn: Option<Value>,
     worker_launch: Option<peer_store::matter::v10::WorkerLaunch>,
     worker_runtime: Option<(
         peer_protocol::runtime_harness::RuntimeFrozenIdentity,

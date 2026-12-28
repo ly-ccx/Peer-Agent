@@ -1,4 +1,8 @@
 use super::*;
+enum Pending {
+    Matter(super::peer_opening::PendingTurn),
+    Standalone(super::standalone::Pending),
+}
 
 impl SessionSupervisor {
     /// Execute one delegated session episode via the existing native `NativeSessionHost`
@@ -104,9 +108,13 @@ impl SessionSupervisor {
         max_turns: Option<usize>,
         cancel: &CancellationToken,
         owns_lease: &(impl Fn() -> bool + Send + Sync),
-        pending: &mut Option<super::peer_opening::PendingTurn>,
+        pending: &mut Option<Pending>,
     ) -> Result<EpisodeOutcome, ProjectError> {
-        let scheduled = pending.take();
+        let (scheduled, solo) = match pending.take() {
+            Some(Pending::Matter(next)) => (Some(next), None),
+            Some(Pending::Standalone(next)) => (None, Some(next)),
+            None => (None, None),
+        };
         let mut path_lease_guard = self.path_leases.attach_execution_guard(session_id);
         let holds_lease = owns_lease();
         if !holds_lease {
@@ -117,17 +125,22 @@ impl SessionSupervisor {
             .ok_or_else(|| ProjectError::code("NOT_FOUND"))?;
         // Move the actual selection off the scheduler before the first await.
         // A dropped future or failed admission cannot leave it for another call.
-        let selection = if super::standalone::isolated(&plan) {
-            Some(
-                self.scheduler
-                    .standalone_starts
-                    .try_lock()
-                    .map_err(|_| super::standalone::lost())?
-                    .remove(session_id)
-                    .ok_or_else(super::standalone::lost)?,
+        let (selection, previous) = if let Some(next) = solo {
+            (Some(next.winner), Some(next.prior))
+        } else if super::standalone::isolated(&plan) {
+            (
+                Some(
+                    self.scheduler
+                        .standalone_starts
+                        .try_lock()
+                        .map_err(|_| super::standalone::lost())?
+                        .remove(session_id)
+                        .ok_or_else(super::standalone::lost)?,
+                ),
+                None,
             )
         } else {
-            None
+            (None, None)
         };
         // A stored limit may be user-authorized or from a legacy caller. Keep
         // it unless the caller explicitly supplies a replacement.
@@ -207,14 +220,23 @@ impl SessionSupervisor {
             return Err(super::standalone::lost());
         }
         let standalone = selection
-            .map(|winner| self.take_standalone(&plan, &episode.0, winner))
+            .map(|winner| self.take_standalone(&plan, &episode.0, winner, previous))
             .transpose()?;
         let mut successor = scheduled
             .map(|pending| pending.preflight(self, &episode.0, &plan, workspace_id))
             .transpose()?;
         let prior_report = successor.as_ref().map(|turn| turn.report_version());
-        let start = if successor.is_some() {
-            self.register_peer_turn(&plan, &episode.0.key, workspace_id, successor.as_ref())?
+        let solo_exit = standalone.as_ref().map(|s| s.exit_key());
+        let next_solo = standalone.as_ref().filter(|s| s.previous().is_some());
+        let continuing_solo = next_solo.is_some();
+        let start = if successor.is_some() || continuing_solo {
+            self.register_peer_turn(
+                &plan,
+                &episode.0.key,
+                workspace_id,
+                successor.as_ref(),
+                next_solo,
+            )?
         } else {
             self.begin_worker_start(&plan, &episode.0.key, workspace_id)?
         };
@@ -724,7 +746,9 @@ impl SessionSupervisor {
                 matter_id: origin["matterId"].as_str().map(str::to_owned),
             };
             let opening = if start.is_some() {
-                if !input_attachments.is_empty() || continuation.is_some() != successor.is_some() {
+                if !input_attachments.is_empty()
+                    || continuation.is_some() != (successor.is_some() || continuing_solo)
+                {
                     return Err(ProjectError::code("worker_delivery_unconfirmed"));
                 }
                 Some(
@@ -1011,17 +1035,19 @@ impl SessionSupervisor {
                 let claim = claim
                     .bind(&snapshot.plan)
                     .map_err(|_| super::standalone::lost())?;
-                runtime = runtime.with_peer_opening(super::standalone::Opening {
-                    home: self.data_home.clone(),
-                    workspace: workspace_id.to_owned(),
-                    episode: episode.0.clone(),
-                    transitions: self.transitions.clone(),
-                    snapshot,
-                    command: Mutex::new(Some((
-                        claim,
-                        opening.ok_or_else(super::standalone::lost)?,
-                    ))),
-                });
+                runtime = runtime.with_standalone_turn(&claim).with_peer_opening(
+                    super::standalone::Opening {
+                        home: self.data_home.clone(),
+                        workspace: workspace_id.to_owned(),
+                        episode: episode.0.clone(),
+                        transitions: self.transitions.clone(),
+                        snapshot,
+                        command: Mutex::new(Some((
+                            claim,
+                            opening.ok_or_else(super::standalone::lost)?,
+                        ))),
+                    },
+                );
             } else if let (Some(start), Some(matter), Some(body)) =
                 (&start, origin["matterId"].as_str(), opening)
             {
@@ -1082,6 +1108,9 @@ impl SessionSupervisor {
                 ),
             )
             .await;
+            if continuing_solo && conv_res.is_err() {
+                return Err(super::standalone::lost());
+            }
             let mut conv_out = match conv_res {
                 Ok(out) => out,
                 Err(err) => {
@@ -1241,6 +1270,10 @@ impl SessionSupervisor {
                 });
             }
 
+            let solo_plan = solo_exit.as_ref().map(|_| updated.clone());
+            if continuing_solo && outcome.status != "completed" {
+                return Err(super::standalone::lost());
+            }
             let derived_status = derive_session_status(&updated);
             if matches!(
                 derived_status.as_str(),
@@ -1273,11 +1306,6 @@ impl SessionSupervisor {
                 } else {
                     peer_store::matter::v11::DeliveryTargetKind::StandaloneWorker
                 };
-                if isolated_start && super::standalone::isolated(&updated) {
-                    // Admission takes this same transition lock and requires the live
-                    // receiver. A completed opening cannot settle a pending question.
-                    self.require_empty_standalone_queue(origin)?;
-                }
                 if !isolated_start
                     && let Some(
                         peer_store::matter::v11::SettleOrContinueOutcome::ContinueWithClaimed {
@@ -1612,6 +1640,30 @@ impl SessionSupervisor {
                 {
                     ev_refs.insert(evidence);
                 }
+                if let (Some(original), Some(exit)) = (solo_plan.as_ref(), solo_exit.as_ref()) {
+                    if !gate_passed
+                        || !verifier_not_required
+                        || updated["delegationOrigin"]["independentVerifier"] != "not_required"
+                        || cancel.is_cancelled()
+                        || !owns_lease()
+                    {
+                        return Err(super::standalone::lost());
+                    }
+                    let used = original["delegationOrigin"]["workerTurnsUsed"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_add((outcome.tool_calls as u64).max(1));
+                    if let Some(next) = self.advance_standalone(
+                        original,
+                        exit,
+                        &episode.0,
+                        (used, max_turns.unwrap_or_default() as u64),
+                    )? {
+                        *pending = Some(Pending::Standalone(next));
+                        path_lease_guard.keep_alive();
+                        return Ok(outcome);
+                    }
+                }
                 Self::complete_worker_plan(&mut updated, ev_refs);
             } else {
                 updated["status"] = json!(final_status);
@@ -1640,11 +1692,11 @@ impl SessionSupervisor {
                     let prior = start
                         .clone()
                         .ok_or_else(|| ProjectError::code("OUTCOME_UNKNOWN"))?;
-                    *pending = Some(super::peer_opening::PendingTurn {
+                    *pending = Some(Pending::Matter(super::peer_opening::PendingTurn {
                         claim,
                         prior,
                         key: episode.0.key.clone(),
-                    });
+                    }));
                     if let Some(lease) = &mut worker_lease {
                         lease.retain();
                     }

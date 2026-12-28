@@ -140,7 +140,7 @@ impl SessionSupervisor {
         key: &peer_store::matter::worktree_fences::WorkerKey,
         workspace: &str,
     ) -> Result<Option<std::sync::Arc<WorkerStart>>, ProjectError> {
-        self.register_peer_turn(plan, key, workspace, None)
+        self.register_peer_turn(plan, key, workspace, None, None)
     }
 
     pub(super) fn register_peer_turn(
@@ -149,14 +149,26 @@ impl SessionSupervisor {
         key: &peer_store::matter::worktree_fences::WorkerKey,
         workspace: &str,
         next: Option<&peer_store::matter::v10::StartedTurn>,
+        solo: Option<&peer_store::matter::v10::StandaloneStart>,
     ) -> Result<Option<std::sync::Arc<WorkerStart>>, ProjectError> {
         let source = &plan["delegationOrigin"];
         let selection = &source["workerRuntimeSelection"];
-        if let Some(turn) = next
-            && (!turn.matches(
+        let continuing = match (next, solo) {
+            (Some(turn), None) => turn.matches(
                 key,
                 source["workerConversationId"].as_str().unwrap_or_default(),
-            ) || source["activeAttemptId"] != key.attempt_id
+            ),
+            (None, Some(turn)) => {
+                turn.previous().is_some()
+                    && source["matterId"].is_null()
+                    && key.run_id == key.session_id
+                    && source["workerConversationId"].is_string()
+            }
+            _ => false,
+        };
+        if (next.is_some() || solo.is_some())
+            && (!continuing
+                || source["activeAttemptId"] != key.attempt_id
                 || source["continueWorkerConversation"] != true
                 || !selection["origin"].is_object())
         {
@@ -171,14 +183,14 @@ impl SessionSupervisor {
         let bot = if origin.is_some() {
             if source["workspaceId"] != workspace
                 || source["sessionId"] != key.session_id
-                || (next.is_none() && source["initialAttemptId"] != key.attempt_id)
+                || (!continuing && source["initialAttemptId"] != key.attempt_id)
                 || source["executionGeneration"] != key.generation
                 || !source["followUpPrompt"].is_null()
                 || !source["followUpDirectHandoff"].is_null()
                 || !source["pendingSteerSeq"].is_null()
                 || !source["pendingSteerEpoch"].is_null()
                 || !source["runtimeAdmission"].is_null()
-                || (next.is_none() && source["continueWorkerConversation"] == true)
+                || (!continuing && source["continueWorkerConversation"] == true)
                 || key.follow_up_epoch != 0
                 || source["coordinationBinding"].is_object()
             {

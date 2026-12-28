@@ -4,16 +4,18 @@ use super::*;
 
 impl NativeConversationRuntime {
     pub fn with_claimed_turn(mut self, turn: peer_store::matter::v10::StartedTurn) -> Self {
-        self.claimed_turn = Some(turn);
+        self.claimed_turn = Some(turn.previous().clone());
+        self
+    }
+    pub fn with_standalone_turn(mut self, turn: &peer_store::matter::v10::StandaloneStart) -> Self {
+        self.claimed_turn = turn.previous().cloned();
         self
     }
 
     pub(super) fn matches_opening_predecessor(&self, options: &ConversationOptions<'_>) -> bool {
         match (&self.claimed_turn, options.resume_from) {
             (None, None) => true,
-            (Some(ticket), Some(run)) => {
-                run.permits_new_run() && ticket.previous() == &json!(run.identity)
-            }
+            (Some(ticket), Some(run)) => run.permits_new_run() && ticket == &json!(run.identity),
             _ => false,
         }
     }
@@ -216,6 +218,12 @@ impl OpeningDestination<'_, '_> {
             return Err(lost);
         }
         self.host.source_current()?;
+        #[cfg(feature = "test-fixtures")]
+        execution_fixture::at(
+            "before_opening_ack",
+            &self.host.identity.conversation_id,
+            "",
+        )?;
         received
             .local_append(store, workspace, &self.host.run, hold)
             .map_err(|_| lost)

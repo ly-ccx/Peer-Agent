@@ -37,7 +37,11 @@ impl StandaloneFollowup {
             && key.run_id == key.session_id
             && origin["sessionId"] == key.session_id
             && origin["executionGeneration"] == key.generation
-            && origin["initialAttemptId"] == key.attempt_id
+            && origin[if origin["continueWorkerConversation"] == true {
+                "activeAttemptId"
+            } else {
+                "initialAttemptId"
+            }] == key.attempt_id
     }
 }
 
@@ -154,6 +158,15 @@ impl SessionSupervisor {
             .map_err(|e| ProjectError::new("IO_ERROR", e.to_string()))?;
         let index_path = self.index_file();
         let _lock = DirectoryLock::acquire(&index_path, LOCK_TIMEOUT, None)?;
+        self.write_locked_plan(plan, plan_id, _lock)
+    }
+    pub(super) fn write_locked_plan(
+        &self,
+        plan: &Value,
+        plan_id: &str,
+        _lock: DirectoryLock,
+    ) -> Result<(), ProjectError> {
+        let index_path = self.index_file();
         // Preserve the plan publisher's I/O error contract and avoid changing
         // the plan body when the index cannot be published at this location.
         match fs::symlink_metadata(&index_path) {
