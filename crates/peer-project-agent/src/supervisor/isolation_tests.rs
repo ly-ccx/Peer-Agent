@@ -793,10 +793,33 @@ fn standalone_followup_holds_original_plan_and_index_but_not_a_receiver() {
     assert!(supervisor.try_hold_standalone(&restored).is_some());
     let mut changed = plan.clone();
     changed["goal"] = json!("changed body");
+    // Stop at the real publisher's body/index boundary. Index bytes and
+    // revision stay unchanged, even though the non-indexed goal changed.
+    let index_before = peer_store::SourceRevision::read(&index).unwrap();
+    {
+        let _transition = supervisor.transitions.try_lock().unwrap();
+        let _index = DirectoryLock::acquire(&index, Duration::ZERO, None).unwrap();
+        atomic_write(
+            &supervisor.plan_file(&session.plan_id),
+            &serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        peer_store::SourceRevision::read(&index).unwrap(),
+        index_before
+    );
+    assert!(supervisor.try_hold_standalone(&restored).is_none());
     supervisor.save_plan_json(&changed).unwrap();
     assert!(supervisor.try_hold_standalone(&restored).is_none());
     let current = observe().unwrap();
     assert!(supervisor.try_hold_standalone(&current).is_some());
+    assert_eq!(send(), "worker_delivery_unconfirmed");
+    supervisor.profiles.archive(&f.scope).unwrap();
+    {
+        let _plan = supervisor.try_hold_standalone(&current).unwrap();
+        assert!(episode.0.try_hold_start(&root, &f.scope).is_none());
+    }
     assert_eq!(send(), "worker_delivery_unconfirmed");
     let instance = plan["delegationOrigin"]["workerRuntimeSelection"]["binding"]["instanceId"]
         .as_str()

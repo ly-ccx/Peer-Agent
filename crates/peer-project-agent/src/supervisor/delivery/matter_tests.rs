@@ -61,11 +61,25 @@ fn original_running_plan_matches_only_its_own_checkpoint_and_lease() {
         assert!(!original.matches_episode(&replaced));
         assert!(supervisor.followup_episode(session, 1).is_none());
         assert!(active.try_hold_start(&root, "another-workspace").is_none());
+        let bot = profile.registration_id.as_deref().unwrap();
+        assert!(
+            catalog
+                .try_hold_worker_start(&start, &episode.0.key, scope, "other")
+                .is_err()
+        );
         let _pin = active.try_hold_start(&root, scope).unwrap();
+        assert!(
+            DirectoryLock::acquire(
+                &supervisor.profiles.profile_file(scope),
+                Duration::ZERO,
+                None
+            )
+            .is_err()
+        );
         assert!(episode.0.try_hold_start(&root, scope).is_none());
         assert!(
             catalog
-                .try_hold_worker_start(&start, &episode.0.key, scope)
+                .try_hold_worker_start(&start, &episode.0.key, scope, bot)
                 .is_err()
         );
     }

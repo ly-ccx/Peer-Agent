@@ -53,10 +53,12 @@ impl Episode {
             return None;
         }
         let start = self.start.get()?.upgrade()?;
+        let (bot, profile) =
+            crate::BotProfileStore::new(home).try_hold_worker_registration(workspace)?;
         let catalog = RuntimeInstanceStore::new(home)
-            .try_hold_worker_start(&start, &self.key, workspace)
+            .try_hold_worker_start(&start, &self.key, workspace, &bot)
             .ok()?;
-        Some((catalog, done))
+        Some((catalog, profile, done))
     }
 
     fn proof(&self, k: &WorkerKey, wait: bool) -> Option<String> {

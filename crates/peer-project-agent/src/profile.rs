@@ -524,6 +524,37 @@ impl BotProfileStore {
         &self,
         workspace_id: &str,
     ) -> Result<Option<(BotProfile, peer_store::SourceRevision)>, ProjectError> {
+        self.read_profile_with_revision(workspace_id, true)
+    }
+
+    // The roster publisher also takes the profile lock before the catalog.
+    // Read the authoritative file without waiting on the projection cache.
+    pub(crate) fn try_hold_worker_registration(
+        &self,
+        workspace: &str,
+    ) -> Option<(String, impl Drop + use<>)> {
+        if !is_valid_workspace_id(workspace) {
+            return None;
+        }
+        let lock = peer_store::DirectoryLock::acquire(
+            &self.profile_file(workspace),
+            std::time::Duration::ZERO,
+            None,
+        )
+        .ok()?;
+        let (profile, _) = self.read_profile_with_revision(workspace, false).ok()??;
+        if !profile.is_active() || profile.deletion_cleanup.is_some() {
+            return None;
+        }
+        lock.check_owned().ok()?;
+        Some((profile.registration_id?, lock))
+    }
+
+    fn read_profile_with_revision(
+        &self,
+        workspace_id: &str,
+        use_cache: bool,
+    ) -> Result<Option<(BotProfile, peer_store::SourceRevision)>, ProjectError> {
         use std::{
             collections::HashMap,
             sync::{OnceLock, RwLock},
@@ -547,7 +578,8 @@ impl BotProfileStore {
             return Err(corrupt());
         }
         let revision = peer_store::SourceRevision::read(&target)?;
-        if let Ok(guard) = cache.read()
+        if use_cache
+            && let Ok(guard) = cache.read()
             && let Some((cached_rev, cached_profile)) = guard.get(&target)
             && *cached_rev == revision
         {
@@ -568,7 +600,7 @@ impl BotProfileStore {
         if parsed.workspace_id != workspace_id || parsed.display_name.is_empty() {
             return Err(corrupt());
         }
-        if let Ok(mut guard) = cache.write() {
+        if use_cache && let Ok(mut guard) = cache.write() {
             if guard.len() > 256 {
                 guard.clear();
             }

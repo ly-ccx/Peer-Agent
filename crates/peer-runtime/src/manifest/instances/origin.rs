@@ -335,6 +335,7 @@ impl RuntimeInstanceStore {
         start: &WorkerStart,
         key: &WorkerKey,
         workspace: &str,
+        bot: &str,
     ) -> Result<impl Drop + use<>, InstanceStoreError> {
         let lock = DirectoryLock::acquire_recoverable(&self.path, Duration::ZERO, None)
             .map_err(|_| LOST)?;
@@ -351,7 +352,7 @@ impl RuntimeInstanceStore {
             || original.key != *key
             || original.workspace != workspace
             || original.origin != start.origin
-            || origins.selection(&start.origin.instance, &start.origin.bot)? != start.origin
+            || origins.selection(&start.origin.instance, bot)? != start.origin
         {
             return Err(LOST);
         }
