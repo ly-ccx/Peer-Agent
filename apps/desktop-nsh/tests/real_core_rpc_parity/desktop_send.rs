@@ -346,6 +346,7 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
     } else {
         ["fixture-hello", "你能看到这个图吗", "fixture-fail"]
     };
+    let mut original_image = None;
     for (index, text) in cases.into_iter().enumerate() {
         let id = format!("fixture-input-{index}");
         let mut event = nsh_core::PasteEvent::new("");
@@ -358,6 +359,7 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
         }
         let (attachments, _) =
             peer_desktop_nsh::ui::composer::attachments::attachments_from_paste(&event, "fixture");
+        let sent_image = (project && index == 1).then(|| attachments.clone());
         bridge.send_worker_command(AppCommand::SendBotMessage {
             source: Some(
                 bridge
@@ -402,20 +404,44 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
                     }
                     if fails
                         && row.delivery_state == DeliveryReceiptState::NeedsRecovery
-                        && c.messages.iter().any(|m| {
-                            m.reply_to.contains(&row.id)
-                                && m.cards.iter().any(|card| {
-                                    matches!(
-                                        card,
-                                        peer_desktop_nsh::rpc::ConversationCard::Failure(f)
-                                            if f.retryable
-                                                && (!project || f.friendly_message.contains("图片"))
-                                                && !f.friendly_message.is_empty()
-                                                && !f.turn_id.is_empty()
-                                    )
+                        && let Some((reply, failure)) = c
+                            .messages
+                            .iter()
+                            .filter(|m| m.reply_to.contains(&row.id))
+                            .find_map(|m| {
+                                m.cards.iter().find_map(|card| match card {
+                                    peer_desktop_nsh::rpc::ConversationCard::Failure(f)
+                                        if !f.turn_id.is_empty()
+                                            && !f.friendly_message.is_empty()
+                                            && (if project {
+                                                m.role == ConversationRole::Assistant
+                                                    && !m.streaming
+                                                    && m.turn_id.as_deref()
+                                                        == Some(f.turn_id.as_str())
+                                                    && !f.friendly_message.trim().is_empty()
+                                            } else {
+                                                f.retryable
+                                            }) =>
+                                    {
+                                        Some((m, f))
+                                    }
+                                    _ => None,
                                 })
-                        })
+                            })
                     {
+                        if let Some(sent) = &sent_image {
+                            // The 400 has free text only. It cannot establish a cause or safe retry.
+                            assert_eq!(failure.cause_code, "UNKNOWN");
+                            assert_eq!(
+                                failure.friendly_message,
+                                "还不能确认是否已发送，请先核对记录。"
+                            );
+                            assert!(reply.content.is_empty());
+                            assert_eq!(row.role, ConversationRole::User);
+                            assert_eq!(row.content, text);
+                            assert_eq!(&row.attachments, sent);
+                            original_image = Some((row.id.clone(), sent.clone()));
+                        }
                         break;
                     }
                     if !fails
@@ -451,6 +477,43 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
         .await
         .expect("desktop send did not reach a terminal receipt");
         let req = rx.try_recv().unwrap();
+        if project {
+            // Older turns may legitimately include the same image in their history.
+            let last = req["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["role"], "user");
+            let content = &last["content"];
+            if let Some(parts) = content.as_array() {
+                let texts = parts
+                    .iter()
+                    .filter(|p| p["type"] == "text")
+                    .map(|p| p["text"].as_str().unwrap())
+                    .filter(|t| !t.starts_with("<state-delta>"))
+                    .collect::<Vec<_>>();
+                assert_eq!(texts, [text]);
+                assert_eq!(
+                    parts.iter().filter(|p| p["type"] == "image_url").count(),
+                    usize::from(index == 1)
+                );
+            } else {
+                assert_eq!(
+                    content.as_str().unwrap().split("\n\n<state-delta>").next(),
+                    Some(text)
+                );
+            }
+            if let Some((original_id, sent)) = &original_image {
+                let snapshot = bridge.snapshot();
+                let mut images = snapshot.conversations[&ws].messages.iter().filter(|m| {
+                    m.role == ConversationRole::User
+                        && m.input_id.as_deref() == Some("fixture-input-1")
+                });
+                let image = images.next().unwrap();
+                assert!(images.next().is_none());
+                assert_eq!(&image.id, original_id);
+                assert_eq!(image.content, cases[1]);
+                assert_eq!(image.delivery_state, DeliveryReceiptState::NeedsRecovery);
+                assert_eq!(&image.attachments, sent);
+            }
+        }
         if !fails {
             assert!(streamed)
         }
@@ -476,6 +539,13 @@ async fn run(bridge: Arc<RuntimeBridge>, project: bool, unlock: bool, working: b
             }));
         }
         eprintln!("case {index} complete, streamed={streamed}");
+    }
+    if project {
+        assert!(original_image.is_some());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 }
 
