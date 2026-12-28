@@ -685,7 +685,11 @@ impl InputDraftStore {
                 return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
             }
             let mut out = Vec::with_capacity(ids.len());
+            let mut seen = HashSet::new();
             for id in ids {
+                if verify_blobs && !seen.insert(id) {
+                    return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
+                }
                 let Some(digest) = saved.uploads.get(id).filter(|d| valid_sha256_hex(d)) else {
                     return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
                 };
@@ -713,8 +717,12 @@ impl InputDraftStore {
                 }
                 let parsed: Value = serde_json::from_str(&body)
                     .map_err(|_| ProjectError::code("DRAFT_UNAVAILABLE"))?;
-                let normalized = normalize_user_upload(&parsed)
-                    .map_err(|_| ProjectError::code("DRAFT_UNAVAILABLE"))?;
+                let normalized = if verify_blobs {
+                    crate::attachments::restored_upload(&parsed)
+                } else {
+                    normalize_user_upload(&parsed)
+                }
+                .map_err(|_| ProjectError::code("DRAFT_UNAVAILABLE"))?;
                 if normalized["id"].as_str() != Some(id.as_str()) {
                     return Err(ProjectError::code("DRAFT_UNAVAILABLE"));
                 }
@@ -738,8 +746,10 @@ impl InputDraftStore {
         };
 
         let mut pending = Vec::with_capacity(saved.pending.len());
+        let mut seen = HashSet::new();
         for item in &saved.pending {
-            if !is_valid_input_id(&item.input_id)
+            if (verify_blobs && !seen.insert(&item.input_id))
+                || !is_valid_input_id(&item.input_id)
                 || parse_iso_ms(&item.created_at).is_none()
                 || item.text.encode_utf16().count() > MAX_TEXT_CHARS
             {

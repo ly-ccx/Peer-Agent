@@ -207,6 +207,21 @@ pub fn normalize_user_upload(item: &Value) -> Result<Value, ProjectError> {
     normalize_user_upload_with_bytes(item).map(|(value, _)| value)
 }
 
+/// A restored image must be the entire occurrence, without silent clipping
+/// of its identity or a size inferred from the damaged body.
+pub(crate) fn restored_upload(item: &Value) -> Result<Value, ProjectError> {
+    let (normalized, bytes) = normalize_user_upload_with_bytes(item)?;
+    if normalized["kind"] == "image"
+        && (normalized["id"] != item["id"]
+            || normalized["name"] != item["name"]
+            || normalized["mimeType"] != item["mimeType"]
+            || bytes.is_none_or(|body| body.is_empty() || normalized["size"] != body.len() as u64))
+    {
+        return Err(ProjectError::code("INVALID_ATTACHMENT"));
+    }
+    Ok(normalized)
+}
+
 fn normalize_user_upload_with_bytes(
     item: &Value,
 ) -> Result<(Value, Option<Vec<u8>>), ProjectError> {
