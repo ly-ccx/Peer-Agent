@@ -486,11 +486,16 @@ fn refused_feedback(standalone: bool, enter: bool) {
     assert_eq!(settled.revision, submitted.revision);
     assert!(!settled.pending && settled.op.is_empty() && settled.originals.is_empty());
     assert_eq!(settled.status, hint);
+    eprintln!("{} settled pending={} {}", submitted.op, settled.pending, hint);
     assert_eq!(settled.text, text);
     assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
-    assert!(app.shows(send));
+    assert!(app.screen().matches(send).unwrap());
+    assert!(app.screen().enabled(send).unwrap());
+    assert!(app.screen().press_target(send).unwrap().is_some());
+    assert!(app.screen().enabled(editor).unwrap());
     assert!(!app.shows("正在提交…"));
-    assert!(!app.shows("id:queued-messages-tray"));
+    assert!(!app.screen().matches("id:queued-messages-tray").unwrap());
+    assert!(!app.screen().matches("id:peer-feedback-toast").unwrap());
     assert!(bridge.worker_queues.get(&key).items.is_empty());
     for term in ["UPGRADE_REQUIRED", "worker.delivery", "Protocol", "RPC"] {
         assert!(!app.screen().texts().iter().any(|t| t.contains(term)));
