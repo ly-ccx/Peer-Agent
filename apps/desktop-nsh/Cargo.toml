@@ -9,6 +9,9 @@ rust-version = "1.97"
 publish = false
 license-file = "../../LICENSE"
 
+[features]
+local-acceptance = ["peer-core-rpc/local-acceptance"]
+
 [dependencies]
 peer-contract = { path = "../../crates/peer-contract" }
 rust_decimal = { version = "1.43", default-features = false }

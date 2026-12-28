@@ -6656,6 +6656,9 @@ pub fn resolve_data_home() -> Option<PathBuf> {
             }
         }
     }
+    if cfg!(feature = "local-acceptance") {
+        return None;
+    }
     // Never default to user ~/.peer-agent when running in automated capture or smoke modes.
     if std::env::var_os("PEER_NSH_CAPTURE_DIR").is_some()
         || std::env::args().any(|a| a == "--smoke")

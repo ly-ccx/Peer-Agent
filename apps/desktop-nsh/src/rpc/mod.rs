@@ -2931,6 +2931,19 @@ pub fn build_client_config(
     cfg
 }
 
+#[cfg(all(test, feature = "local-acceptance"))]
+#[tokio::test]
+async fn acceptance_without_signed_bundle_does_not_start_or_create_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("fresh");
+    let cfg = build_client_config(home.clone(), DefaultReverseHostHandler::new());
+    assert!(matches!(
+        peer_core_rpc::LocalCoreClient::connect(cfg).await,
+        Err(LocalCoreError::BundleBindingInvalid { .. })
+    ));
+    assert!(!home.exists());
+}
+
 /// Only return fixed labels, numeric RPC codes and schema identifiers.
 /// LocalCoreError::Display can include request values and local paths.
 pub(crate) fn diagnostic(method: &str, error: &LocalCoreError) -> String {

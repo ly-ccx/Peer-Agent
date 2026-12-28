@@ -16,6 +16,11 @@ pub(crate) fn start(
     tokio::task::JoinHandle<()>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    if cfg!(feature = "local-acceptance") {
+        // No automatic checks, manual downloads or installs in the isolated shell.
+        drop(rx);
+        return (tx, tokio::spawn(async {}));
+    }
     let worker = tokio::spawn(async move {
         let mut service = match UpdaterService::new(config) {
             Ok(s) => s,

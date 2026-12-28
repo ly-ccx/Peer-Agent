@@ -71,6 +71,15 @@ pub(crate) fn set_macos_dock_icon_bytes(png_bytes: &[u8]) -> bool {
 }
 
 pub fn run() -> ExitCode {
+    #[cfg(feature = "local-acceptance")]
+    if crate::state::resolve_data_home().is_none_or(|home| {
+        peer_core_rpc::daemon::check_acceptance_destination(&home).is_err()
+    }) || env::var_os("PEER_NSH_PERF_PROBE").is_some()
+        || env::var_os("PEER_NSH_CAPTURE_DIR").is_some()
+        || env::args().any(|a| a == "--smoke")
+    {
+        return ExitCode::FAILURE;
+    }
     if env::var_os("PEER_NSH_PERF_PROBE").is_some() {
         return run_silent_perf_probe();
     }

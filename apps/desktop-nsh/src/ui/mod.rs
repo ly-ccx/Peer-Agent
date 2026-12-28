@@ -164,9 +164,10 @@ fn refresh_permissions(bridge: Arc<RuntimeBridge>) {
 /// Constructs the root NSH [`Root`] with strict zero-network WebView capability policy
 /// and registered `peer://` URL scheme for deep links & OAuth callbacks.
 pub fn root() -> Root {
-    Root::of::<PeerApp>()
-        .capabilities_json(CANVAS_CAPABILITIES_JSON)
-        .url_schemes(["peer"])
+    let root = Root::of::<PeerApp>().capabilities_json(CANVAS_CAPABILITIES_JSON);
+    #[cfg(not(feature = "local-acceptance"))]
+    let root = root.url_schemes(["peer"]);
+    root
 }
 
 fn dispatch_tray_action(
@@ -283,7 +284,7 @@ pub fn multi_window_app_view(
     let embedded_capture = bridge.is_embedded_capture();
 
     // Passive startup permission probe (read-only fs::read_dir — zero OS modal prompts!).
-    if subscribe_bridge && !embedded_capture {
+    if subscribe_bridge && !embedded_capture && !cfg!(feature = "local-acceptance") {
         refresh_permissions(bridge.clone());
         let initial_zh = zh_sig.get_untracked();
         let initial_perms = probe_current_os_permissions(PermissionState::Unknown, initial_zh);
@@ -356,7 +357,7 @@ pub fn multi_window_app_view(
     };
 
     // 1. Reactive System Tray synchronization (strictly 0 timers in Idle / NeedsYou / reduce_motion).
-    if subscribe_bridge && !embedded_capture {
+    if subscribe_bridge && !embedded_capture && !cfg!(feature = "local-acceptance") {
         let ctrl = tray_ctrl.clone();
         let anim_slot = Rc::clone(&tray_anim_task);
         let click_cb = Rc::clone(&tray_click_handler);
