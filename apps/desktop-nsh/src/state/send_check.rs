@@ -308,6 +308,19 @@ pub(super) fn claim(bridge: &RuntimeBridge, command: &AppCommand) -> bool {
     valid
 }
 
+/// The mounted draft keeps its local locator. A staged file or inline
+/// body is submitted without that locator, which cannot attest its bytes.
+pub(super) fn submit_attachment(mut file: ComposerAttachmentPayload) -> ComposerAttachmentPayload {
+    if (file.kind == AttachmentKind::File && file.blob_digest.is_some())
+        || file.draft_blob_digest.is_some()
+        || file.data_url.is_some()
+        || file.text.is_some()
+    {
+        file.local_path = None;
+    }
+    file
+}
+
 /// After claim, stop before host activation when the original reader cannot
 /// submit. Publication and the last check before the RPC still recheck it.
 pub(super) fn preflight(

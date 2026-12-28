@@ -2205,19 +2205,7 @@ impl RuntimeBridge {
                                                 .unwrap_or_default();
                                             let attachments = attachments
                                                 .into_iter()
-                                                .map(|mut att| {
-                                                    // Never send untrusted client path once Core has staged the file
-                                                    // or the attachment already carries an inline body.
-                                                    if (att.kind == AttachmentKind::File
-                                                        && att.blob_digest.is_some())
-                                                        || att.draft_blob_digest.is_some()
-                                                        || att.data_url.is_some()
-                                                        || att.text.is_some()
-                                                    {
-                                                        att.local_path = None;
-                                                    }
-                                                    att
-                                                })
+                                                .map(send_check::submit_attachment)
                                                 .collect();
                                             let req = SubmitInputRequest {
                                                 workspace_id: workspace_id.clone(),

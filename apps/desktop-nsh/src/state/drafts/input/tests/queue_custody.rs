@@ -133,6 +133,10 @@ fn desktop_offer_without_bundle_stops_before_host_and_keeps_pasted_image() {
 }
 
 fn scenario(mode: &str) {
+    scenario_with_locator(mode, false);
+}
+
+fn scenario_with_locator(mode: &str, locator: bool) {
     #[cfg(not(feature = "local-acceptance"))]
     let mut core = QueueCore::new("w", "main");
     #[cfg(not(feature = "local-acceptance"))]
@@ -165,6 +169,17 @@ fn scenario(mode: &str) {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
         ),
     ];
+    if locator {
+        for file in &mut draft.files {
+            file.local_path = Some(format!("/not-a-source/{}/same.png", file.id));
+            let submitted = send_check::submit_attachment(file.clone());
+            assert!(submitted.local_path.is_none());
+            assert_eq!(
+                serde_json::to_value(&submitted).unwrap(),
+                serde_json::to_value(payload_to_queued_meta(&submitted)).unwrap()
+            );
+        }
+    }
     edit(&b, &editor, draft.clone());
     let mut rx = b.test_worker();
     let operation = crate::ui::shell::next_op_id("inp");
@@ -284,6 +299,13 @@ fn scenario(mode: &str) {
         matches!(mode, "complete" | "edited_after_read"),
         "{mode}"
     );
+    if locator && took {
+        // Internal custody alone cannot bypass the unbound editor gate.
+        drop(book);
+        assert!(!b.clear_editor(&editor, &draft));
+        book = b.drafts.lock().unwrap();
+        assert_eq!(book.read(&editor.key), Some(draft.clone()));
+    }
     if mode == "edited_after_read" {
         book.save(editor.key.clone(), changed.clone());
     }
@@ -373,7 +395,9 @@ fn commit(
 
     let mut files = attachments
         .iter()
-        .map(payload_to_queued_meta)
+        .cloned()
+        .map(send_check::submit_attachment)
+        .map(|file| payload_to_queued_meta(&file))
         .collect::<Vec<_>>();
     match mode {
         "missing" => {
@@ -521,5 +545,18 @@ impl crate::ui::queue_fixture::owner::QueueOwner {
             if took { s.draft_epoch=s.draft_epoch.wrapping_add(1); }
         });
         assert!(!send_check::claim(b, cmd));
+    }
+}
+
+#[test]
+fn inline_custody_keeps_local_locator_out_of_submit_and_requires_exact_images() {
+    for mode in [
+        "complete",
+        "missing",
+        "changed",
+        "swapped",
+        "edited_after_read",
+    ] {
+        scenario_with_locator(mode, true);
     }
 }

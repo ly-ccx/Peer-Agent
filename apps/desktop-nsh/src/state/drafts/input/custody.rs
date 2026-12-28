@@ -14,7 +14,14 @@ pub(in crate::state::drafts) struct QueueVersion {
 fn complete_image(file: &ComposerAttachmentPayload, part: &QueuedAttachmentMeta) -> bool {
     // Files and staged references have no durable byte source on the list
     // wire. Only a self-contained image can prove the entire original here.
-    if part.kind != "image" || part.path.is_some() || queued_meta_to_payload(part) != *file {
+    // Compare with the exact submitInput material, not a reconstructed
+    // path. Extra blob references or text cannot round-trip on this wire.
+    if file.kind != AttachmentKind::Image
+        || file.data_url.is_none()
+        || part.kind != "image"
+        || part.path.is_some()
+        || queued_meta_to_payload(part) != send_check::submit_attachment(file.clone())
+    {
         return false;
     }
     let Some((prefix, payload)) = part.data_url.as_deref().and_then(|s| s.split_once(',')) else {
@@ -38,6 +45,7 @@ fn original_row<'a>(
     let binding = source.binding.as_ref()?;
     if !state.has_authoritative_projection()
         || state.state_revision != revision
+        || !unique_files(&draft.files)
         || draft.quote.is_some()
         || !draft.images.is_empty()
         || !draft.mentions.is_empty()
@@ -150,4 +158,31 @@ impl RuntimeBridge {
             }
         });
     }
+}
+
+#[test]
+fn locator_or_digest_cannot_substitute_for_inline_bytes() {
+    use crate::state::worker_queue::payload_to_queued_meta;
+    let mut file = ComposerAttachmentPayload {
+        kind: AttachmentKind::Image,
+        local_path: Some("/not-a-source/one.png".into()),
+        id: "one".into(),
+        name: "one.png".into(),
+        mime_type: "image/png".into(),
+        size_bytes: peer_contract::AttachmentByteSize(Some(1)),
+        ..Default::default()
+    };
+    let mut part = payload_to_queued_meta(&file);
+    part.path = None;
+    part.data_url = Some("data:image/png;base64,AA==".into());
+    assert!(!complete_image(&file, &part));
+    file.data_url = part.data_url.clone();
+    file.draft_blob_digest = Some("a".repeat(64));
+    assert!(!complete_image(&file, &part));
+    file.draft_blob_digest = None;
+    part.path = file.local_path.clone();
+    assert!(!complete_image(&file, &part));
+    part.path = None;
+    part.size_bytes = Some(2);
+    assert!(!complete_image(&file, &part));
 }
