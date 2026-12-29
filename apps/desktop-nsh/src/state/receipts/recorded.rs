@@ -1,5 +1,5 @@
 //! Keep the projected action the user saw. A late click must never pick a
-//! successor. Retrying and drafting a follow-up are different operations.
+//! successor or reconstruct an input from a display excerpt.
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,17 +16,10 @@ struct RecordedTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedRetry(RecordedTarget);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RecordedFollowUp {
-    target: RecordedTarget,
-    excerpt: String,
-}
-
 struct RecordedMessage<'a> {
     target: RecordedTarget,
     projection: &'a ProjectionSnapshot,
     attempt: &'a TurnAttemptProjection,
-    message: &'a ConversationMessage,
 }
 
 impl RecordedTarget {
@@ -66,10 +59,7 @@ impl RecordedTarget {
         if message.id != row || rows.next().is_some() {
             return None;
         }
-        let mut attempts = p
-            .attempts
-            .iter()
-            .filter(|a| a.input_id == input && a.superseded_by_attempt_id.is_none());
+        let mut attempts = current_attempts(p).filter(|a| a.input_id == input);
         let a = attempts.next()?;
         if attempts.next().is_some()
             || a.state != AttemptState::Failed
@@ -91,58 +81,6 @@ impl RecordedTarget {
             },
             projection: p,
             attempt: a,
-            message,
-        })
-    }
-}
-
-impl RecordedFollowUp {
-    fn offered(
-        s: &RuntimeSnapshot,
-        ws: &str,
-        input: &str,
-        row: &str,
-        diagnostic: &str,
-    ) -> Option<Self> {
-        let RecordedMessage {
-            target,
-            projection: p,
-            attempt: a,
-            message,
-        } = RecordedTarget::capture(s, ws, input, row, diagnostic)?;
-        if !command_denial(a) || retry(p, a).is_some() {
-            return None;
-        }
-        Some(Self {
-            target,
-            excerpt: message.content.chars().take(120).collect(),
-        })
-    }
-
-    pub(in crate::state) fn quote(
-        &self,
-        s: &RuntimeSnapshot,
-        source: &send_check::ClickSource,
-        sender: &str,
-    ) -> Option<QuoteReference> {
-        let t = &self.target;
-        if source != &t.source
-            || Self::offered(
-                s,
-                &t.source.origin.workspace,
-                &t.input,
-                &t.row,
-                &t.diagnostic,
-            )
-            .as_ref()
-                != Some(self)
-        {
-            return None;
-        }
-        Some(QuoteReference {
-            message_id: t.row.clone(),
-            sender_name: sender.into(),
-            excerpt: self.excerpt.clone(),
         })
     }
 }
@@ -163,10 +101,11 @@ impl RecordedRetry {
             target,
             projection: p,
             attempt: a,
-            ..
         } = RecordedTarget::capture(s, ws, input, row, diagnostic)?;
-        (a.retryable && retry(p, a)?.action_id == format!("retry_attempt-{}", a.attempt_id))
-            .then_some(Self(target))
+        (a.retryable
+            && (a.failure.as_ref()?.fields().retryable || command_denial(a))
+            && retry(p, a)?.action_id == format!("retry_attempt-{}", a.attempt_id))
+        .then_some(Self(target))
     }
     fn current(&self, s: &RuntimeSnapshot) -> bool {
         Self::offered(
@@ -229,14 +168,35 @@ impl RecordedRetry {
 }
 
 impl RuntimeBridge {
-    pub(crate) fn recorded_follow_up(
+    pub(crate) fn retry_unavailable(
         &self,
         ws: &str,
         input: &str,
         row: &str,
         diagnostic: &str,
-    ) -> Option<RecordedFollowUp> {
-        RecordedFollowUp::offered(&*self.snapshot.lock().ok()?, ws, input, row, diagnostic)
+        zh: bool,
+    ) -> Option<&'static str> {
+        let s = self.snapshot.lock().ok()?;
+        let source = RecordedTarget::capture(&s, ws, input, row, diagnostic)?;
+        let a = retry_action(source.projection, source.attempt)?;
+        if a.enabled || a.action_id != format!("retry_attempt-{}", source.attempt.attempt_id) {
+            return None;
+        }
+        match (a.blocked_reason.as_deref()?, zh) {
+            ("retry_original_unavailable", true) => {
+                Some("无法核对原文、引用或附件。请补充缺失的内容后重新发送。")
+            }
+            ("retry_original_unavailable", false) => Some(
+                "The original message, quote or attachment could not be verified. Include the missing content in a new message.",
+            ),
+            ("retry_check_unavailable", true) => {
+                Some("暂时无法核对这条消息的执行记录，请稍后再试。")
+            }
+            ("retry_check_unavailable", false) => Some(
+                "This message’s execution record is temporarily unavailable. Check again later.",
+            ),
+            _ => None,
+        }
     }
 
     pub(crate) fn recorded_retry(

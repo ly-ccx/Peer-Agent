@@ -1,5 +1,6 @@
 mod diagnostics;
 pub use diagnostics::ConfirmedRejection;
+pub(super) use diagnostics::stopped_command;
 mod worker;
 use super::*;
 use std::{

@@ -10,10 +10,7 @@ pub enum ConfirmedRejection {
 }
 
 fn candidate(a: &AttemptRecord) -> Option<ConfirmedRejection> {
-    if a.state != "failed"
-        || a.timeline_message_id.is_some()
-        || a.superseded_by_attempt_id.is_some()
-        || a.input_ref.starts_with("archive:")
+    if a.state != "failed" || a.timeline_message_id.is_some() || a.input_ref.starts_with("archive:")
     {
         return None;
     }
@@ -64,15 +61,56 @@ fn confirmed_command(a: &AttemptRecord, receipt: &Value, end: &Value) -> bool {
         && end["turnKind"] == "user"
 }
 
+/// Use the same signed-off terminal records for the offer, the conditional
+/// write and the new attempt's preflight. A superseded row is relevant only
+/// when rechecking its own already-created child.
+pub(in crate::matter::v10) fn stopped_command(
+    db: &Connection,
+    parent: &str,
+    child: Option<&str>,
+) -> Result<bool> {
+    let (attempt, bot) = db.query_row(
+        "SELECT a.*, l.bot_id FROM turn_attempts a
+         JOIN logical_conversations l USING(logical_conversation_id)
+         WHERE a.attempt_id=? AND a.attempt_kind='foreground'",
+        [parent],
+        |r| Ok((AttemptRecord::read(r)?, r.get::<_, String>("bot_id")?)),
+    )?;
+    Ok(confirmed(
+        db,
+        std::slice::from_ref(&attempt),
+        &attempt.logical_conversation_id,
+        &bot,
+        child,
+    )?
+    .get(parent)
+        == Some(&ConfirmedRejection::AcpCommand))
+}
+
 pub(super) fn confirmed_rejections(
     tx: &Connection,
     attempts: &[AttemptRecord],
     logical: &str,
     bot: &str,
 ) -> Result<BTreeMap<String, ConfirmedRejection>> {
+    confirmed(tx, attempts, logical, bot, None)
+}
+
+fn confirmed(
+    tx: &Connection,
+    attempts: &[AttemptRecord],
+    logical: &str,
+    bot: &str,
+    child: Option<&str>,
+) -> Result<BTreeMap<String, ConfirmedRejection>> {
     let mut confirmed = BTreeMap::new();
     let mut candidates = attempts
         .iter()
+        .filter(|a| {
+            a.superseded_by_attempt_id
+                .as_deref()
+                .is_none_or(|next| Some(next) == child)
+        })
         .filter_map(|a| {
             let turn = a.model_turn_id.as_deref().filter(|s| !s.is_empty())?;
             Some((a, turn, candidate(a)?))

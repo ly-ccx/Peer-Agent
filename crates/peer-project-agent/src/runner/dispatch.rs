@@ -309,12 +309,13 @@ impl ProjectAgentRunner {
                     }
                     return Err(ProjectError::code("runtime_attempt_effect_unknown"));
                 }
+                let model_input = super::direct_quote::for_model(logical.as_ref(), &self.data_home, opts.workspace_id, input)?;
                 let prepared_attachments = crate::attachments::validate_external_input_attachments(
                     kind,
                     &self.data_home,
                     opts.workspace_id,
-                    input.attachments.as_deref(),
-                    &input.attachment_refs,
+                    model_input.attachments.as_deref(),
+                    &model_input.attachment_refs,
                 )?;
                 if previous.as_ref().is_some_and(|identity| !same_instance(identity)) {
                     return Err(ProjectError::code("frozen_runtime_unavailable"));
@@ -323,7 +324,7 @@ impl ProjectAgentRunner {
                     &store,
                     &workspace,
                     opts.conversation_id,
-                    input,
+                    &model_input,
                     &selection.instance.manifest().id,
                     |id| same_instance(id) && crate::runtime_binding::same_control(id, &frozen),
                     if kind == RuntimeKind::ClaudeCode {
@@ -332,7 +333,7 @@ impl ProjectAgentRunner {
                         crate::runtime_binding::ExternalResumeMode::DispatchSession
                     },
                 )?;
-                let has_initial_context = prepared.prompt != input.text;
+                let has_initial_context = prepared.prompt != model_input.text;
                 let mut prompt = crate::attachments::append_external_text_attachments(
                     external_launch::with_context_note(context_note.as_deref(), prepared.prompt),
                     &prepared_attachments.text_blocks,

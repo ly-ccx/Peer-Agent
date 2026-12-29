@@ -11,6 +11,7 @@ mod acp;
 mod claude;
 mod codex;
 mod direct_projection;
+mod direct_quote;
 mod direct_recovery;
 mod dispatch;
 pub(crate) mod driver_kernel;

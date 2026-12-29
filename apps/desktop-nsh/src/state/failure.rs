@@ -276,9 +276,9 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
         }
     } else if key == "acp_command_denied" {
         if zh {
-            "引擎已收到消息。本机权限拦下了一条命令，引擎未返回正文。继续提问只会填写草稿，检查后再发送。"
+            "引擎已收到消息。本机权限拦下了一条命令，引擎未返回正文。请核对执行记录和原消息。"
         } else {
-            "The engine received the message. A local permission blocked a command and the engine returned no answer. Review the follow-up draft before sending it."
+            "The engine received the message. A local permission blocked a command and the engine returned no answer. Check the activity and the original message."
         }
     } else if key == "model_effort_rejected" {
         if zh {

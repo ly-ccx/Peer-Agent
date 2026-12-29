@@ -68,6 +68,8 @@ pub use legacy_migrator::{
 };
 mod memory;
 pub use memory::MemoryDelivery;
+mod direct_quote;
+pub use direct_quote::DirectQuote;
 mod results;
 mod retry_lineage;
 mod reverify;
@@ -1060,6 +1062,15 @@ impl MatterKernelV10 {
     ) -> Result<String> {
         Self::write_on(&mut self.db, op, method, matter, args, apply)
     }
+    fn operation_fingerprint(
+        workspace: &str,
+        method: &str,
+        matter: Option<&str>,
+        args: impl Serialize,
+    ) -> Result<Vec<u8>> {
+        Ok(Sha256::digest(serde_json::to_vec(&(workspace, method, matter, args))?).to_vec())
+    }
+
     fn write_on(
         conn: &mut Connection,
         op: Operation,
@@ -1074,8 +1085,7 @@ impl MatterKernelV10 {
         }
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
-        let digest =
-            Sha256::digest(serde_json::to_vec(&(f.workspace, method, matter, args))?).to_vec();
+        let digest = Self::operation_fingerprint(f.workspace, method, matter, args)?;
         if let Some((old, receipt)) = tx
             .query_row("SELECT fingerprint,receipt_json FROM matter_idempotency WHERE scope=? AND operation_id=?", params![f.workspace, op.key], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?))

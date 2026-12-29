@@ -229,6 +229,9 @@ pub struct ConversationMessage {
     pub time_divider: Option<String>,
     #[serde(default)]
     pub quote: Option<QuoteReference>,
+    /// A lossy display reference is never suitable for retiring a sent draft.
+    #[serde(skip)]
+    pub(crate) incomplete_quote: bool,
     #[serde(default)]
     pub attachments: Vec<ComposerAttachmentPayload>,
     #[serde(default)]
@@ -871,6 +874,11 @@ pub(crate) fn message(
         content,
         timestamp_label,
         time_divider: None,
+        incomplete_quote: item.quote_refs.as_deref().is_some_and(|refs| match refs {
+            [] => false,
+            [Quote::Id(_), Quote::Id(_)] => quote.is_none(),
+            _ => true,
+        }),
         quote,
         attachments,
         delivery_state,

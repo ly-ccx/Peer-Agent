@@ -12,10 +12,7 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
         "enabled":true,"display":{"zh":"","en":""},"target":"","priority":0}],"tombstones":[],"resetRequired":false});
     match variant {
         "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" => {
-            view["actions"] = json!([]);
             let a = &mut view["attempts"][0];
-            a["actionIds"] = json!([]);
-            a["retryable"] = json!(false);
             let f = &mut a["failure"];
             f["failureStage"] = json!("acp_turn");
             f["stopConfirmed"] = json!(variant != "stop_unconfirmed");
@@ -30,6 +27,24 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
                 f["causeCode"] = json!("ADMISSION_DENIED");
                 f["userSafeMessage"] = json!("运行权限不足");
             }
+        }
+        "again" | "again_old_first" | "ambiguous" => {
+            let mut old = view["attempts"][0].clone();
+            old["attemptId"] = json!("old");
+            old["failure"]["subject"]["attemptId"] = json!("old");
+            old["failure"]["diagnosticId"] = json!("diag-old");
+            old["actionIds"] = json!([]);
+            old["retryable"] = json!(false);
+            if variant != "ambiguous" {
+                view["attempts"][0]["parentAttemptId"] = json!("old");
+            }
+            let pos = usize::from(variant != "again_old_first");
+            view["attempts"].as_array_mut().unwrap().insert(pos, old);
+        }
+        "missing_original" => {
+            view["attempts"][0]["retryable"] = json!(false);
+            view["actions"][0]["enabled"] = json!(false);
+            view["actions"][0]["blockedReason"] = json!("retry_original_unavailable");
         }
         "unsupported" => view["actions"] = json!([]),
         "stale" => view["actions"][0]["version"] = json!(1),
@@ -68,12 +83,10 @@ fn retry_is_a_single_scoped_action_without_composer_submit() {
     let (mut app, b, ws) = screen("safe");
     let mut rx = b.test_worker();
     app.wait_for("id:failure-details").unwrap();
-    assert!(!has_node(&app, "retry-recorded-input"));
-    assert_one_row(&app, "review-retry");
+    assert!(!has_node(&app, "review-retry"));
+    assert_one_row(&app, "retry-recorded-input");
     app.type_text("id:message-editor", "下一条草稿").unwrap();
-    app.press("id:review-retry").unwrap();
-    app.wait_for("原请求尚未发出。重试会用原文和附件发起一次新请求，可能产生费用。")
-        .unwrap();
+    assert!(!app.shows("收起详情"));
     while let Ok(command) = rx.try_recv() {
         assert!(!matches!(
             command,
@@ -115,6 +128,7 @@ fn retry_is_a_single_scoped_action_without_composer_submit() {
 fn retry_stays_hidden_when_safety_or_the_displayed_action_is_missing() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for variant in [
+        "ambiguous",
         "unsupported",
         "stale",
         "different",
@@ -127,7 +141,7 @@ fn retry_stays_hidden_when_safety_or_the_displayed_action_is_missing() {
         let mut rx = b.test_worker();
         app.wait_for("id:failure-details").unwrap();
         assert!(
-            !has_node(&app, "review-retry") && !has_node(&app, "continue-failed-question"),
+            !has_node(&app, "retry-recorded-input") && !has_node(&app, "continue-failed-question"),
             "{variant}"
         );
         app.press("id:failure-details").unwrap();
@@ -168,17 +182,18 @@ fn assert_one_row(app: &Headless, action: &str) {
 }
 
 #[test]
-fn command_denial_opens_an_editable_quoted_question_and_never_sends() {
+fn command_denial_retries_just_the_selected_attempt_from_the_original_row() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut app, b, _) = screen("blocked");
     let mut rx = b.test_worker();
     app.wait_for("命令被拦截，回复中断").unwrap();
-    assert_one_row(&app, "continue-failed-question");
+    assert_one_row(&app, "retry-recorded-input");
     assert!(!has_node(&app, "review-retry"));
     app.press("id:failure-details").unwrap();
-    app.wait_for("引擎已收到消息。本机权限拦下了一条命令，引擎未返回正文。继续提问只会填写草稿，检查后再发送。").unwrap();
-    assert!(!has_node(&app, "retry-recorded-input"));
-    assert_one_row(&app, "continue-failed-question");
+    app.wait_for("重试会带上原文、附件和直接引用的消息，可能产生费用。")
+        .unwrap();
+    assert!(!has_node(&app, "continue-failed-question"));
+    assert_one_row(&app, "retry-recorded-input");
     let copy = app
         .screen()
         .layout("id:复制诊断信息")
@@ -193,30 +208,28 @@ fn command_denial_opens_an_editable_quoted_question_and_never_sends() {
         Some("causeCode=acp_command_denied\ndiagnosticId=diag-1")
     );
     app.press("id:failure-details").unwrap();
-    app.press("id:continue-failed-question").unwrap();
-    app.wait_for("移除引用").unwrap();
-    let question =
-        "请根据这条提问和已有结果直接回答，不要再执行命令或调用工具。信息不足的地方请明确指出。";
+    app.press("id:retry-recorded-input").unwrap();
+    app.wait_for_gone("id:retry-recorded-input", Duration::from_secs(1))
+        .unwrap();
     assert_eq!(
-        app.screen().input_text("id:message-editor").unwrap(),
-        Some(question)
-    );
-    app.type_text("id:message-editor", "补充").unwrap();
-    assert!(
         app.screen()
             .input_text("id:message-editor")
             .unwrap()
-            .unwrap()
-            .contains("补充")
+            .unwrap_or_default(),
+        ""
     );
+    assert!(!app.shows("移除引用"));
+    let mut count = 0;
     while let Ok(cmd) = rx.try_recv() {
-        assert!(!matches!(
-            cmd,
-            AppCommand::RetryRecorded(_)
-                | AppCommand::RetryInput(..)
-                | AppCommand::SendBotMessage { .. }
-        ));
+        match cmd {
+            AppCommand::RetryRecorded(_) => count += 1,
+            AppCommand::RetryInput(..) | AppCommand::SendBotMessage { .. } => {
+                panic!("manufactured a new input")
+            }
+            _ => {}
+        }
     }
+    assert_eq!(count, 1);
 }
 
 #[test]
@@ -225,7 +238,7 @@ fn command_denial_preserves_pending_input_and_rejects_stale_revisions() {
     for variant in ["text", "quote", "image", "stale", "ime", "attempt"] {
         let (mut app, b, ws) = screen("blocked");
         let mut rx = b.test_worker();
-        app.wait_for("id:continue-failed-question").unwrap();
+        app.wait_for("id:retry-recorded-input").unwrap();
         match variant {
             "text" => app.type_text("id:message-editor", "已有草稿").unwrap(),
             "quote" => {
@@ -250,10 +263,7 @@ fn command_denial_preserves_pending_input_and_rejects_stale_revisions() {
                 s.access_revisions.insert(ws.clone(), 2);
             }),
         };
-        app.press("id:continue-failed-question").unwrap();
-        if matches!(variant, "text" | "quote" | "image") {
-            app.wait_for("请先保存或清空当前草稿。").unwrap();
-        }
+        app.press("id:retry-recorded-input").unwrap();
         let value = app
             .screen()
             .input_text("id:message-editor")
@@ -272,14 +282,25 @@ fn command_denial_preserves_pending_input_and_rejects_stale_revisions() {
             app.wait_for_gone("移除引用", Duration::from_secs(1))
                 .unwrap();
         }
+        let mut clicks = 0;
         while let Ok(cmd) = rx.try_recv() {
-            assert!(!matches!(
-                cmd,
-                AppCommand::RetryRecorded(_)
-                    | AppCommand::RetryInput(..)
-                    | AppCommand::SendBotMessage { .. }
-            ));
+            match cmd {
+                AppCommand::RetryRecorded(_) => clicks += 1,
+                AppCommand::RetryInput(..) | AppCommand::SendBotMessage { .. } => {
+                    panic!("rewrote the input")
+                }
+                _ => {}
+            }
         }
+        assert_eq!(
+            clicks,
+            if matches!(variant, "stale" | "attempt") {
+                0
+            } else {
+                1
+            },
+            "{variant}"
+        );
     }
 }
 
@@ -287,11 +308,11 @@ fn command_denial_preserves_pending_input_and_rejects_stale_revisions() {
 fn command_denial_keeps_actions_with_the_receipt_when_resized() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut app, _bridge, _) = screen("blocked");
-    app.wait_for("id:continue-failed-question").unwrap();
+    app.wait_for("id:retry-recorded-input").unwrap();
     for width in [1024., 940., 1280.] {
         app.set_viewport(Size::new(px(width), px(780.))).unwrap();
         app.wait(Duration::from_millis(100)).unwrap();
-        assert_one_row(&app, "continue-failed-question");
+        assert_one_row(&app, "retry-recorded-input");
         let bounds = app
             .screen()
             .layout("id:message-receipt")
@@ -304,7 +325,31 @@ fn command_denial_keeps_actions_with_the_receipt_when_resized() {
         );
         app.press("id:failure-details").unwrap();
         app.wait(Duration::from_millis(100)).unwrap();
-        assert_one_row(&app, "continue-failed-question");
+        assert_one_row(&app, "retry-recorded-input");
         app.press("id:failure-details").unwrap();
     }
+}
+
+#[test]
+fn only_latest_linked_failure_can_be_retried_in_either_order() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for case in ["again", "again_old_first"] {
+        let (mut app, b, ws) = screen(case);
+        app.wait_for("id:retry-recorded-input").unwrap();
+        assert!(b.recorded_retry(&ws, "u", "input-u", "diag-old").is_none());
+        assert!(b.recorded_retry(&ws, "u", "input-u", "diag-1").is_some());
+        assert_one_row(&app, "retry-recorded-input");
+    }
+}
+
+#[test]
+fn missing_original_explains_the_problem_without_an_unsafe_action() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = screen("missing_original");
+    app.wait_for("id:failure-details").unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for("无法核对原文、引用或附件。请补充缺失的内容后重新发送。")
+        .unwrap();
+    assert!(!has_node(&app, "retry-recorded-input"));
+    assert!(b.recorded_retry(&ws, "u", "input-u", "diag-1").is_none());
 }

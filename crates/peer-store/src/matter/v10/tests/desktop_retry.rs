@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn only_a_verified_unstarted_desktop_input_can_gain_one_successor() -> Result<()> {
+fn only_an_intact_unstarted_input_or_proven_stopped_denial_can_gain_one_successor() -> Result<()> {
     for case in [
         "accepted",
         "revoked",
@@ -74,7 +74,8 @@ fn only_a_verified_unstarted_desktop_input_can_gain_one_successor() -> Result<()
             "bot"
         };
         let version = if case == "old-version" { v } else { v + 1 };
-        let allow = |a: &InputAdmission, m: &Value| {
+        let allow = |a: &InputAdmission, m: &Value, quote: Option<&DirectQuote>| {
+            assert!(quote.is_none());
             a.bot == "bot"
                 && a.policy_revision == 7
                 && m["text"] == "original"
@@ -82,29 +83,29 @@ fn only_a_verified_unstarted_desktop_input_can_gain_one_successor() -> Result<()
                 && m["attachments"] == message["attachments"]
         };
         let available = || {
-            k.desktop_retry_available("w", bot, &l, &root, version, allow)
-                .unwrap_or(false)
+            k.inspect_desktop_retry("w", bot, &l, &root, version, allow)
+                .is_ok_and(|allowed| allowed == Some(true))
         };
         assert_eq!(
             available(),
             matches!(case, "accepted" | "revoked"),
             "{case}"
         );
-        let attempt = k.retry_desktop(op("click"), bot, &l, &root, version, |a, m| {
-            case != "revoked" && allow(a, m)
+        let attempt = k.retry_desktop(op("click"), bot, &l, &root, version, |a, m, quote| {
+            case != "revoked" && allow(a, m, quote)
         });
         if case == "accepted" {
             let child = attempt?;
             assert_ne!(child, root);
             assert_eq!(
-                k.retry_desktop(op("click"), bot, &l, &root, version, |_, _| panic!(
+                k.retry_desktop(op("click"), bot, &l, &root, version, |_, _, _| panic!(
                     "duplicate must not rerun"
                 ))?,
                 child
             );
             assert!(
-                !k.desktop_retry_available("w", bot, &l, &root, version, allow)
-                    .unwrap_or(false)
+                !k.inspect_desktop_retry("w", bot, &l, &root, version, allow)
+                    .is_ok_and(|allowed| allowed == Some(true))
             );
             assert!(
                 k.retry_desktop(op("second-click"), bot, &l, &root, version, allow)
@@ -141,5 +142,106 @@ fn only_a_verified_unstarted_desktop_input_can_gain_one_successor() -> Result<()
             1
         );
     }
+    Ok(())
+}
+
+#[test]
+fn direct_quote_reads_one_indexed_answer_and_refuses_later_or_unverified_rows() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    k.enqueue_admitted_input(
+        op("first"),
+        &l,
+        "p",
+        "earlier",
+        None,
+        Some(&test_admission()),
+    )?;
+    let mut first = k.claim_next_due_input(op("claim"), &l, 800)?.unwrap();
+    k.transition_attempt(
+        op("running"),
+        &first.attempt_id,
+        first.version,
+        Transition::Running("first-turn"),
+    )?;
+    first.version += 1;
+    let answer = k.commit_turn_answer(op("answer"), "bot", &l, &first, "complete reply")?;
+    while k.commit_next_timeline_item(F, &l)?.is_some() {}
+    let message = json!({
+        "id":"input-i","role":"user","kind":"user_input","inputId":"i","surface":"desktop",
+        "createdAt":"2026-01-01T00:00:00Z","content":"this","quoteRefs":[answer,"excerpt"],
+    });
+    let root = k.admit_foreground_message(
+        ForegroundSubmission {
+            workspace: "w",
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            input: "i",
+            text: "this",
+            question: None,
+            admission: Some(&test_admission()),
+            now: F.now,
+        },
+        Some(&message),
+    )?;
+    let failure = FailureFacts::new(FailureStage::ModelLoad, CauseCode::ModelLoadFailed)
+        .bind(
+            FailureSubjectV1::Attempt {
+                attempt_id: root.clone(),
+            },
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+    k.transition_attempt(op("fail"), &root, 1, Transition::Failed(&failure))?;
+    k.enqueue_admitted_input(op("later"), &l, "j", "later", None, Some(&test_admission()))?;
+    while k.commit_next_timeline_item(F, &l)?.is_some() {}
+    let accepts = |_: &InputAdmission, m: &Value, q: Option<&DirectQuote>| {
+        m["inputId"] == "i"
+            && m["text"] == "this"
+            && q.is_some_and(|q| {
+                q.role == "assistant" && q.text == "complete reply" && q.attachments.is_empty()
+            })
+    };
+    assert_eq!(
+        k.inspect_desktop_retry("w", "bot", &l, &root, 2, accepts)?,
+        Some(true)
+    );
+    let later: String = k.db.query_row(
+        "SELECT input_ref FROM turn_attempts WHERE input_id='j'",
+        [],
+        |r| r.get(0),
+    )?;
+    let this: String = k.db.query_row(
+        "SELECT input_ref FROM turn_attempts WHERE input_id='i'",
+        [],
+        |r| r.get(0),
+    )?;
+    for refs in [
+        json!([answer, "excerpt", "extra"]),
+        json!([later]),
+        json!([this]),
+        json!(["absent"]),
+        json!([{}]),
+    ] {
+        let mut invalid = message.clone();
+        invalid["quoteRefs"] = refs;
+        assert!(direct_quote::resolve(&k.db, &k.root, "w", "bot", &l, &invalid).is_err());
+    }
+    assert!(direct_quote::resolve(&k.db, &k.root, "w", "other", &l, &message).is_err());
+    // Loss between offer and click must not turn the excerpt into a partial answer.
+    k.db.execute("DELETE FROM message_index WHERE message_id=?", [&answer])?;
+    assert!(
+        k.retry_desktop(op("click"), "bot", &l, &root, 2, |_, _, _| true)
+            .is_err()
+    );
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM turn_attempts WHERE parent_attempt_id IS NOT NULL"
+        ),
+        0
+    );
     Ok(())
 }

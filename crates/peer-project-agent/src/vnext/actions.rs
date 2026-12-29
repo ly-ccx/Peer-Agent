@@ -53,7 +53,24 @@ pub fn retry_from_desktop(
     {
         return Err(Error::PermissionDenied);
     }
-    execute_inner(host, k, main, "retry_attempt", q, Some(&current))
+    let result = execute_inner(host, k, main, "retry_attempt", q, Some(&current));
+    // Another click can commit between the scoped read and the action
+    // check. Once the offer disappears, return only that exact receipt.
+    if matches!(
+        &result,
+        Err(Error::PermissionDenied | Error::Conflict | Error::StaleEpoch)
+    ) && current()
+        && let Some(child) = k.desktop_retry_receipt(
+            main.workspace,
+            main.bot,
+            main.logical,
+            parent,
+            q.expected_version,
+        )?
+    {
+        return Ok(json!({"status":"committed","receipt":child}));
+    }
+    result
 }
 
 fn execute_inner(
@@ -128,7 +145,8 @@ fn execute_inner(
     } else if q.retry_input.is_some() || q.confirmed.is_some() || q.attempt_id.is_some() {
         return Err(Error::Incompatible);
     }
-    let view = projection::read(
+    let target = _desktop.and_then(|_| q.action_id.strip_prefix("retry_attempt-"));
+    let view = projection::read_scoped(
         k,
         main,
         &ReadProjectionV1Request {
@@ -141,6 +159,8 @@ fn execute_inner(
             locale: "en".into(),
         },
         vec![],
+        projection::MatterWindow::Paged,
+        target,
     )?;
     let retry_receipt = |k: &db::MatterKernelV10| -> Result<Option<Value>> {
         if kind == "retry_attempt"
@@ -161,6 +181,14 @@ fn execute_inner(
     if let Some(receipt) = retry_receipt(k)? {
         return Ok(receipt);
     }
+    #[cfg(feature = "local-daily")]
+    let view = if let Some(current) = _desktop {
+        let mut scoped = view;
+        super::desktop_retry::limit_offers(host, k, main, &mut scoped, current());
+        scoped
+    } else {
+        view
+    };
     let action = view
         .actions
         .iter()
@@ -265,7 +293,10 @@ fn execute_inner(
                             main.logical,
                             attempt_id,
                             version,
-                            |a, msg| super::desktop_retry::allowed(host, main, a, msg) && current(),
+                            |a, msg, quote| {
+                                super::desktop_retry::allowed(host, main, a, msg, quote)
+                                    && current()
+                            },
                         )
                     })?;
                 return Ok(json!({"status":"committed","receipt":child}));

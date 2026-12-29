@@ -19,6 +19,7 @@ pub struct InputAdmission {
     pub memory_epoch: Option<u64>,
 }
 pub struct ClaimedInput {
+    pub retry: bool,
     pub continuation: bool,
     pub reissue_turn: Option<String>,
     pub admission: InputAdmission,
@@ -207,21 +208,28 @@ impl MatterKernelV10 {
         version: i64,
         authorize: impl FnOnce(&InputAdmission) -> bool,
     ) -> Result<String> {
-        self.retry_with(op, parent, version, |_, _, raw| {
-            Ok(raw
-                .and_then(|data| serde_json::from_str(data).ok())
-                .as_ref()
-                .is_some_and(authorize))
-        })
+        self.retry_with(
+            op,
+            parent,
+            version,
+            retry_lineage::Point::General,
+            |_, _, raw| {
+                Ok(raw
+                    .and_then(|data| serde_json::from_str(data).ok())
+                    .as_ref()
+                    .is_some_and(authorize))
+            },
+        )
     }
     pub(super) fn retry_with(
         &mut self,
         op: Operation,
         parent: &str,
         version: i64,
+        point: retry_lineage::Point,
         authorize: impl FnOnce(&Connection, &Value, Option<&str>) -> Result<bool>,
     ) -> Result<String> {
-        self.write_tx(op, "retry_input", None, (parent, version), |db| {
+        self.write_tx(op, retry_lineage::METHOD, None, (parent, version), |db| {
             let attempt = id();
             let candidate:(String,Option<String>)=db.query_row("SELECT a.logical_conversation_id,i.binding_json FROM turn_attempts a
                 JOIN logical_conversations l USING(logical_conversation_id)
@@ -229,7 +237,7 @@ impl MatterKernelV10 {
                 WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND a.retryable=1 AND a.attempt_kind='foreground'
                 AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
             let (l,binding)=candidate;
-            let original = retry_lineage::check(db, parent, true)?.ok_or(Error::Fenced)?;
+            let original = retry_lineage::check(db, parent, point)?.ok_or(Error::Fenced)?;
             if !authorize(db, &original, binding.as_deref())? {
                 use peer_protocol::projection::{CauseCode,FailureFacts,FailureStage,FailureSubjectV1};
                 let diagnostic=json!(FailureFacts::new(FailureStage::Selection,CauseCode::BindingInvalid)
@@ -404,7 +412,7 @@ impl MatterKernelV10 {
                     .optional()?
                     .ok_or(Error::Conflict)?;
                 if matches!(&next, Transition::Running(_)) && parent.is_some() {
-                    retry_lineage::check(db, attempt, false)?;
+                    retry_lineage::check(db, attempt, retry_lineage::Point::Claim)?;
                 }
                 if let Some(sealed)=db.query_row("SELECT timeline_message_id FROM turn_attempts WHERE attempt_id=?",[attempt],|r|r.get::<_,Option<String>>(0))? {
                     match (&next,&proof) {
@@ -546,7 +554,8 @@ impl MatterKernelV10 {
         a: &ClaimedTurnAttempt,
     ) -> Result<Option<ClaimedInput>> {
         f.check(&self.db)?;
-        retry_lineage::check(&self.db, &a.attempt_id, false)?;
+        let retry =
+            retry_lineage::check(&self.db, &a.attempt_id, retry_lineage::Point::Claim)?.is_some();
         let row=self.db.query_row(
           "SELECT i.binding_json,i.generation,t.payload_json,t.payload_digest,a.fingerprint,
             coalesce((SELECT max(generation) FROM foreground_boundaries b WHERE b.logical_conversation_id=c.logical_conversation_id),0)
@@ -580,6 +589,7 @@ impl MatterKernelV10 {
         }
         let reissue_turn=self.db.query_row("SELECT p.turn_id FROM foreground_approvals p JOIN turn_attempts a USING(attempt_id) WHERE a.attempt_id=? AND p.phase='yielded' AND a.model_turn_id=p.turn_id",[&a.attempt_id],|r|r.get(0)).optional()?;
         Ok(Some(ClaimedInput {
+            retry,
             continuation: self
                 .db
                 .prepare("SELECT 1 FROM foreground_slices WHERE attempt_id=?")?

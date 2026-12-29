@@ -157,6 +157,14 @@ async fn manual_retry_requires_current_authority_and_one_intact_input() {
     fs::write(&path, vec![9; bytes.len()]).unwrap();
     let unavailable = c.request(method, read.clone()).await;
     assert_eq!(unavailable["result"]["attempts"][0]["retryable"], false);
+    let blocked = unavailable["result"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["actionId"] == id)
+        .unwrap();
+    assert_eq!(blocked["enabled"], false);
+    assert_eq!(blocked["blockedReason"], "retry_original_unavailable");
     assert!(c.request(retry, command.clone()).await["error"].is_object());
     assert_eq!(count(), 0);
     fs::write(&path, bytes).unwrap();

@@ -37,6 +37,7 @@ pub(crate) struct LogicalTurn {
     pub(crate) group_access: Option<crate::group_chat::control::GroupAccess>,
     pub(crate) roster_user: bool,
     pub(crate) owner_reply: Option<Arc<crate::vnext::context::OwnerReply>>,
+    pub(crate) desktop_retry: bool,
     pub(super) isolated_wake: bool,
     pub task: Option<(String, u64)>,
     task_account: Option<(u64, String, peer_protocol::runtime_harness::RuntimeBinding)>,
@@ -134,6 +135,7 @@ impl LogicalTurn {
             roster_user: false,
             owner_reply: None,
             commits: Default::default(),
+            desktop_retry: false,
             isolated_wake: false,
             task: None,
             task_account: None,
@@ -165,6 +167,7 @@ impl LogicalTurn {
             roster_user: false,
             owner_reply: None,
             commits: Default::default(),
+            desktop_retry: false,
             isolated_wake: false,
             task: None,
             task_account: None,
@@ -387,6 +390,10 @@ impl LogicalTurn {
             Ok(messages)
         })
     }
+    pub(super) fn direct_quote(&self) -> Result<db::DirectQuote, ProjectError> {
+        self.with_kernel(false, |k| k.foreground_quote(self.token()))?
+            .ok_or_else(|| ProjectError::code("HistoricalSourceUnavailable"))
+    }
     pub(super) fn quoted_fact(&self, id: &str) -> Result<Option<Value>, ProjectError> {
         if self.task.is_some() || id.len() > 512 {
             return Ok(None);
@@ -408,7 +415,7 @@ impl LogicalTurn {
         })
     }
     pub(crate) fn history(&self, row: Option<&ProjectInput>) -> Result<Vec<Value>, ProjectError> {
-        if self.task.is_some() {
+        if self.task.is_some() || (self.desktop_retry && row.is_some()) {
             self.with_kernel(false, |k| k.check_foreground_tool(self.token()))?;
             let row = row.ok_or_else(denied)?;
             let mut current = row.conversation_message(row.attachments.as_deref())?;
@@ -762,6 +769,7 @@ impl crate::NativeProjectHost {
         )?;
         let mut ctx = LogicalTurn::for_input(self.data_home(), &t, a.generation)?;
         ctx.commits = CommitListener(self.matter_changed_listener.clone());
+        ctx.desktop_retry = checked.retry && checked.matter.is_none() && row.surface == "desktop";
         ctx.roster_user = checked.matter.is_none()
             && source_result_id.is_none()
             && matches!(row.surface.as_str(), "desktop" | "quick_chat" | "tui")

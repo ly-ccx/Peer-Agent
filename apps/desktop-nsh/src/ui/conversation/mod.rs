@@ -131,7 +131,6 @@ pub fn bot_conversation_view(
 
     recovery::install(
         bot.workspace_id.clone(),
-        editor,
         messages_sig,
         draft,
         attachments,

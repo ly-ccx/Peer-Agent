@@ -413,7 +413,7 @@ pub(super) async fn publish(
     let current = || bridge.snapshot.lock().is_ok_and(|s| admissible(bridge, rpc, &s, source, ws, id));
     // The queue and the conversation hold different originals. An optimistic
     // echo, an acknowledgement, or a thumbnail cannot transfer a draft.
-    let received = if !queued && source.binding.is_some() && input.quote_refs.is_empty() && current() {
+    let received = if !queued && source.binding.is_some() && current() {
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             original::readback(rpc, ws, &source.logical, input, current),
@@ -432,7 +432,7 @@ pub(super) async fn publish(
             .drafts
             .lock()
             .ok()
-            .and_then(|mut book| book.receipt(source, id, received.then_some(input.attachments.as_slice())))
+            .and_then(|mut book| book.receipt(source, id, received.then_some(input)))
         else {
             return;
         };
@@ -1007,9 +1007,11 @@ fn proof744_readback_requires_one_exact_plain_user_input() {
         }],
         ..Default::default()
     };
-    let received_text = |page: &ReadConversationResponse, src: &ClickSource, id: &str, text: &str| {
-        original::matching_files(page, &src.logical, id, text).is_some_and(|parts| parts.is_empty())
-    };
+    let received_text =
+        |page: &ReadConversationResponse, src: &ClickSource, id: &str, text: &str| {
+            original::matching_files(page, &src.logical, id, text, &[])
+                .is_some_and(|parts| parts.is_empty())
+        };
     let exact = |p: &ReadConversationResponse| received_text(p, &source, "input", " raw ");
     assert!(exact(&page));
     assert!(!received_text(&page, &source, "input", "raw"));

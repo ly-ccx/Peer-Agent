@@ -3444,14 +3444,16 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
     push_local_failed(&b, "fail-1", "第一条失败消息");
     push_local_failed(&b, "fail-2", "第二条失败消息");
     app.wait_for("隐藏未发送项").unwrap();
-    assert!(!app.shows("原地重试"));
+    app.wait_for("id:bubble-fail-1 >> id:retry-failed-input")
+        .unwrap();
     app.press("id:bubble-fail-1 >> id:failure-details").unwrap();
-    app.wait_for("原地重试").unwrap();
+    app.wait_for("收起详情").unwrap();
     assert!(app.shows("填回输入框"));
     assert!(!app.screen().matches("id:bubble-fail-1 >> 隐藏未发送项").unwrap());
 
     // 1. In-place retry on fail-1 reuses the EXACT same input_id & row slot (ZERO duplicate bubble!).
-    b.send_worker_command(AppCommand::RetryInput(ws.clone(), "fail-1".into()));
+    app.press("id:bubble-fail-1 >> id:retry-failed-input")
+        .unwrap();
     let retried = worker
         .try_recv()
         .expect("in-place retry dispatches SendBotMessage");

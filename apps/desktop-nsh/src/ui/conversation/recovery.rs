@@ -90,93 +90,8 @@ pub(super) struct FailedInputActions {
     pub unsent: Memo<std::collections::HashSet<String>>,
 }
 
-#[derive(Clone)]
-pub(super) struct FollowUpEditor {
-    owner: crate::ui::drafts::Resident,
-    editor: ElementRef,
-    draft: Signal<String>,
-    attachments: Signal<Vec<ComposerAttachmentPayload>>,
-    quote: Signal<Option<crate::rpc::QuoteReference>>,
-}
-
-impl FollowUpEditor {
-    pub(super) fn control(
-        theme: Signal<crate::ui::theme::FrostTheme>,
-        strings: crate::ui::i18n::UiStrings,
-        input: Option<&str>,
-        row: Option<&str>,
-        diagnostic: &str,
-        notice: Signal<Option<&'static str>>,
-    ) -> Option<View> {
-        use crate::ui::controls::PeerButton;
-        let view = use_context::<Self>()?;
-        let click = view.owner.bridge.recorded_follow_up(
-            &view.owner.workspace,
-            input?,
-            row?,
-            diagnostic,
-        )?;
-        let zh = strings.locale.is_zh();
-        let label = if zh { "继续提问" } else { "Follow up" };
-        let tip = if zh {
-            "填写追问草稿，检查后再发"
-        } else {
-            "Prepare an editable follow-up"
-        };
-        let prompt = if zh {
-            "请根据这条提问和已有结果直接回答，不要再执行命令或调用工具。信息不足的地方请明确指出。"
-        } else {
-            "Please answer the quoted question using only the results already available. Do not run commands or call tools. Point out any missing information."
-        };
-        Some(
-            PeerButton::secondary(theme, label)
-                .height(24.)
-                .padding_x(8.)
-                .tooltip(tip)
-                .on_press(move || {
-                    if !view.draft.get_untracked().is_empty()
-                        || !view.attachments.with_untracked(Vec::is_empty)
-                        || view.quote.get_untracked().is_some()
-                    {
-                        notice.set(Some(if zh {
-                            "请先保存或清空当前草稿。"
-                        } else {
-                            "Save or clear the current draft first."
-                        }));
-                        return;
-                    }
-                    let quote = view.owner.point().and_then(|point| {
-                        view.owner.bridge.prepare_follow_up(
-                            point,
-                            &click,
-                            strings.you_sender,
-                            prompt,
-                        )
-                    });
-                    let Some(reference) = quote else {
-                        notice.set(Some(if zh {
-                            "消息或输入状态已变化，草稿已保留。"
-                        } else {
-                            "The message or editor changed. Your draft is untouched."
-                        }));
-                        return;
-                    };
-                    batch(|| {
-                        notice.set(None);
-                        view.quote.set(Some(reference));
-                        view.draft.set(prompt.to_owned());
-                    });
-                    view.editor.focus();
-                })
-                .build()
-                .test_id("continue-failed-question"),
-        )
-    }
-}
-
 pub(super) fn install(
     ws: String,
-    editor: ElementRef,
     messages: Signal<crate::state::History<ConversationMessage>>,
     draft: Signal<String>,
     attachments: Signal<Vec<ComposerAttachmentPayload>>,
@@ -228,15 +143,6 @@ pub(super) fn install(
     });
 
     let resident = crate::ui::drafts::Resident::current(&ws);
-    if let Some(owner) = resident.clone() {
-        provide_context(FollowUpEditor {
-            owner,
-            editor,
-            draft,
-            attachments,
-            quote,
-        });
-    }
     provide_context(Restore(
         Rc::new(move |id| {
             if pending.get_untracked() {
@@ -420,14 +326,14 @@ impl Retry {
         theme: Signal<crate::ui::theme::FrostTheme>,
         zh: bool,
     ) -> impl IntoElement {
-        use crate::ui::{controls::secondary_button, icons::PeerIconName, theme::FONT_SIZE_META};
+        use crate::ui::{controls::PeerButton, icons::PeerIconName, theme::FONT_SIZE_META};
         dynamic(move || {
             let submitted = self.submitted;
             if let Some(sent) = submitted.get() {
                 let status = match (sent, zh) {
-                    (true, true) => "已请求重试，请查看消息状态。",
+                    (true, true) => "已请求重试",
                     (false, true) => "状态已变化，未提交重试。请重新查看这条消息。",
-                    (true, false) => "Retry requested. Check the message status.",
+                    (true, false) => "Retry requested",
                     (false, false) => "The state changed. Review this message again.",
                 };
                 return view().child(
@@ -439,21 +345,17 @@ impl Retry {
             let bridge = self.bridge.clone();
             let click = self.click.clone();
             view().child(
-                secondary_button(
-                    theme,
-                    if zh {
-                        "重试这条消息"
-                    } else {
-                        "Retry this message"
-                    },
-                    Some(PeerIconName::Refresh),
-                    move || {
+                PeerButton::secondary(theme, if zh { "重试" } else { "Retry" })
+                    .height(24.)
+                    .padding_x(8.)
+                    .icon_leading(PeerIconName::Refresh, 12.)
+                    .on_press(move || {
                         if submitted.get_untracked().is_none() {
                             submitted.set(Some(bridge.submit_recorded_retry(click.clone())));
                         }
-                    },
-                )
-                .test_id("retry-recorded-input"),
+                    })
+                    .build()
+                    .test_id("retry-recorded-input"),
             )
         })
     }

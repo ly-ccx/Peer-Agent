@@ -224,7 +224,7 @@ impl Book {
         &mut self,
         source: &ClickSource,
         id: &str,
-        received: Option<&[ComposerAttachmentPayload]>,
+        received: Option<&SubmitInputRequest>,
     ) -> Option<bool> {
         if source.binding.is_none() {
             return (!self.has_binding(id)).then_some(false);
@@ -234,11 +234,27 @@ impl Book {
         if item.refused || h.source != *source || h.phase != Phase::Consuming {
             return None;
         }
-        if item.draft.quote.is_some() || !item.draft.mentions.is_empty() || !item.draft.images.is_empty()
-            || !received.is_some_and(|parts| {
-                parts.len() == item.draft.files.len() && item.draft.files.iter().zip(parts)
-                    .all(|(draft, sent)| send_check::submit_attachment(draft.clone()) == *sent)
-            }) {
+        if !item.draft.mentions.is_empty()
+            || !item.draft.images.is_empty()
+            || !received.is_some_and(|request| {
+                request.input_id == id
+                    && request.workspace_id == source.origin.workspace
+                    && request.surface == "desktop"
+                    && request.answer_to.is_none()
+                    && request.text == item.draft.text
+                    && send_check::original::same_quote(
+                        item.draft.quote.as_ref(),
+                        &request.quote_refs,
+                    )
+                    && request.attachments.len() == item.draft.files.len()
+                    && item
+                        .draft
+                        .files
+                        .iter()
+                        .zip(&request.attachments)
+                        .all(|(draft, sent)| send_check::submit_attachment(draft.clone()) == *sent)
+            })
+        {
             // A queue entry, preview or partial read cannot take custody.
             h.phase = Phase::Retained;
             return Some(false);
@@ -507,39 +523,6 @@ impl RuntimeBridge {
             return None;
         }
         self.drafts.lock().ok()?.point(editor, source)
-    }
-
-    /// Claim an empty, unchanged main editor before publishing the editable
-    /// follow-up. No attachment, submission or tool grant is copied.
-    pub(crate) fn prepare_follow_up(
-        &self,
-        point: EditPoint,
-        click: &RecordedFollowUp,
-        sender: &str,
-        text: &str,
-    ) -> Option<QuoteReference> {
-        let snapshot = self.snapshot.lock().ok()?;
-        let quote = click.quote(&snapshot, &point.source, sender)?;
-        let mut book = self.drafts.lock().ok()?;
-        let key = &point.editor.key;
-        if !book.target(&point.editor, &point.source)
-            || book.revisions.get(key) != Some(&point.revision)
-            || book.composing
-            || book.occupied(key)
-            || !book.staging.is_empty()
-        {
-            return None;
-        }
-        book.save(
-            key.clone(),
-            Draft {
-                text: text.to_owned(),
-                quote: Some(quote.clone()),
-                ..Default::default()
-            },
-        );
-        book.quotes.insert(key.clone(), point.source);
-        Some(quote)
     }
 
     pub(crate) fn select_quote(&self, point: EditPoint, quote: &QuoteReference) -> bool {

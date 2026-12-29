@@ -229,36 +229,7 @@ impl InteractionSnapshot<'_> {
     }
 
     pub fn message(&self, id: &str) -> Result<Value> {
-        let mut q=self.tx.prepare_cached("SELECT t.seq,t.entity_kind,t.entity_id,t.purpose,t.payload_json,t.payload_digest,i.payload_digest,s.segment_no,i.end_offset,
-            coalesce((SELECT max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND p.end_offset<i.end_offset),0)
-            FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id
-            JOIN conversation_segments s ON s.segment_id=i.segment_id AND s.logical_conversation_id=t.target_logical_conversation_id
-            WHERE t.deterministic_message_id=? AND t.target_logical_conversation_id=? AND t.state IN ('acked','committed')")?;
-        let mut rows = q.query(params![id, self.logical])?;
-        let r = rows.next()?.ok_or(Error::Fenced)?;
-        let raw: String = r.get(4)?;
-        let digest = hash(raw.as_bytes());
-        if digest != r.get::<_, String>(5)? || digest != r.get::<_, String>(6)? {
-            return Err(Error::DigestConflict);
-        }
-        let path = self
-            .root
-            .join(hash(self.logical.as_bytes()))
-            .join(format!("{}.jsonl", r.get::<_, i64>(7)?));
-        let mut item = timeline_bytes::read(
-            &mut std::fs::File::open(path)?,
-            r.get(9)?,
-            r.get(8)?,
-            id,
-            &self.logical,
-            r.get(0)?,
-            &digest,
-        )?;
-        item["entityKind"] = json!(r.get::<_, String>(1)?);
-        item["entityId"] = json!(r.get::<_, String>(2)?);
-        item["purpose"] = json!(r.get::<_, String>(3)?);
-        super::projection::attach_failure_origin(&self.tx, &self.logical, &mut item)?;
-        Ok(item)
+        indexed_message(&self.tx, &self.root, &self.logical, id)
     }
     /// Read-only references from an imported main conversation. Never use
     /// these as live worker, task-delivery or memory-promotion credentials.
@@ -456,4 +427,42 @@ impl InteractionSnapshot<'_> {
         }
         Ok((p["message"]["kind"] == "agent_turn").then_some(turn))
     }
+}
+
+/// Read a single indexed fact under the caller's existing read or write fence.
+pub(in crate::matter::v10) fn indexed_message(
+    tx: &Connection,
+    root: &std::path::Path,
+    logical: &str,
+    id: &str,
+) -> Result<Value> {
+    let mut q=tx.prepare_cached("SELECT t.seq,t.entity_kind,t.entity_id,t.purpose,t.payload_json,t.payload_digest,i.payload_digest,s.segment_no,i.end_offset,
+            coalesce((SELECT max(end_offset) FROM message_index p WHERE p.segment_id=i.segment_id AND p.end_offset<i.end_offset),0)
+            FROM timeline_outbox t JOIN message_index i ON i.message_id=t.deterministic_message_id
+            JOIN conversation_segments s ON s.segment_id=i.segment_id AND s.logical_conversation_id=t.target_logical_conversation_id
+            WHERE t.deterministic_message_id=? AND t.target_logical_conversation_id=? AND t.state IN ('acked','committed')")?;
+    let mut rows = q.query(params![id, logical])?;
+    let r = rows.next()?.ok_or(Error::Fenced)?;
+    let raw: String = r.get(4)?;
+    let digest = hash(raw.as_bytes());
+    if digest != r.get::<_, String>(5)? || digest != r.get::<_, String>(6)? {
+        return Err(Error::DigestConflict);
+    }
+    let path = root
+        .join(hash(logical.as_bytes()))
+        .join(format!("{}.jsonl", r.get::<_, i64>(7)?));
+    let mut item = timeline_bytes::read(
+        &mut std::fs::File::open(path)?,
+        r.get(9)?,
+        r.get(8)?,
+        id,
+        logical,
+        r.get(0)?,
+        &digest,
+    )?;
+    item["entityKind"] = json!(r.get::<_, String>(1)?);
+    item["entityId"] = json!(r.get::<_, String>(2)?);
+    item["purpose"] = json!(r.get::<_, String>(3)?);
+    super::projection::attach_failure_origin(tx, logical, &mut item)?;
+    Ok(item)
 }

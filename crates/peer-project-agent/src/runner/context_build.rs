@@ -974,7 +974,7 @@ impl ProjectAgentRunner {
             let conversation = opts.conversation_id.to_owned();
             let workspace = opts.workspace_path.to_owned();
             let anchors = current_input_anchors.clone();
-            let scoped = thread.is_some();
+            let scoped = thread.is_some() || logical.as_ref().is_some_and(|t| t.desktop_retry);
             tokio::task::spawn_blocking(move || {
                 if scoped {
                     return LoadedBotHistory {
@@ -1031,14 +1031,27 @@ impl ProjectAgentRunner {
         if opts.kind == "user" && !opts.user_inputs.is_empty() {
             for inp in opts.user_inputs {
                 let anchor_id = format!("input-{}", inp.input_id);
+                let model_input = direct_quote::for_model(
+                    logical.as_ref(),
+                    &self.data_home,
+                    opts.workspace_id,
+                    inp,
+                )?;
+                let quoted = matches!(model_input, std::borrow::Cow::Owned(_));
                 if reposition_committed_user_input_if_present(
                     &mut live_messages,
                     &mut committed_message_ids,
                     &anchor_id,
                 ) {
-                    continue;
+                    if !quoted {
+                        continue;
+                    }
+                    // Replace only the current row's display projection. The
+                    // quoted original is supplied as part of this user input.
+                    live_messages.pop();
+                    committed_message_ids.pop();
                 }
-                let mut content = inp.text.clone();
+                let mut content = model_input.text.clone();
                 if !inp.task_refs.is_empty() {
                     let mut ref_lines = Vec::new();
                     for sid in &inp.task_refs {
@@ -1065,7 +1078,7 @@ impl ProjectAgentRunner {
                     "role": "user",
                     "kind": "user_input",
                     "content": content,
-                    "attachments": inp.attachments,
+                    "attachments": model_input.attachments,
                 });
                 if let Some(projected) =
                     crate::attachments::project_user_message_for_model_in_workspace(

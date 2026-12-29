@@ -911,7 +911,23 @@ enum AcpFixture {
     ManagedEdit,
     SearchOutput,
     ProtectedCommand,
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    Retry {
+        quoted: bool,
+        repeat: bool,
+    },
 }
+
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+mod retry_message;
 
 #[cfg(unix)]
 async fn exercise_acp_approval(case: AcpFixture) {
@@ -935,7 +951,7 @@ async fn exercise_acp_approval(case: AcpFixture) {
     if case == AcpFixture::SearchOutput {
         fs::create_dir_all(output.parent().unwrap()).unwrap();
         fs::write(&output, "alpha\nbeta").unwrap();
-    } else if case == AcpFixture::ProtectedCommand {
+    } else if case != AcpFixture::ManagedEdit {
         fs::write(home.path().join("deny-command"), "").unwrap();
     }
     let script = r#"#!/usr/bin/env python3
@@ -968,13 +984,17 @@ for raw in sys.stdin:
     frame = json.loads(raw)
     method, id_ = frame.get("method"), frame.get("id")
     if method == "initialize":
-        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}},
+        reply(id_, protocolVersion=1, agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}, "promptCapabilities":{"image":True}},
               agentInfo={"name": "fixture", "version": "2.4.5"})
-    elif method == "session/load":
+    elif method in ("session/load", "session/new"):
         discover_control(frame["params"]["mcpServers"])
-        sys.exit(64)
-    elif method == "session/new":
-        discover_control(frame["params"]["mcpServers"])
+        if (home / "record-input").exists():
+            with (home / "sessions.log").open("a") as connection:
+                connection.write(method + "\n")
+        elif method == "session/load":
+            sys.exit(64)
+        if method == "session/load":
+            session = frame["params"]["sessionId"]
         reply(id_, sessionId=session, models={"currentModelId": "fixture-model",
               "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
     elif method == "session/prompt":
@@ -982,9 +1002,16 @@ for raw in sys.stdin:
         wake = text.rfind("[Host background wake notification") > text.rfind("smoke-test-request")
         assert not wake or "smoke-test-request" not in text
         previous = log.read_text() if log.exists() else ""
+        if (home / "record-input").exists():
+            n = len(previous.splitlines())
+            (home / ("input-%d.json" % n)).write_text(json.dumps(frame["params"]["prompt"]))
+            if (home / "parent-only").exists():
+                update("agent_message_chunk",content={"type":"text","text":"parent response"})
+                reply(id_,stopReason="end_turn")
+                continue
         with log.open("a") as journal:
             journal.write("wake\n" if wake else "user\n")
-        if wake or "user\n" in previous:
+        if wake or ("user\n" in previous and not (home / "deny-next").exists()):
             text = "Background result delivered." if wake else "Explicit retry completed."
             update("agent_message_chunk", content={"type": "text", "text": text})
             reply(id_, stopReason="end_turn")
@@ -1092,6 +1119,16 @@ for raw in sys.stdin:
         )
         .unwrap();
 
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    if let AcpFixture::Retry { .. } = case {
+        retry_message::exercise(&engine, home.path(), workspace, &bot, &conversation, case).await;
+        engine.shutdown_and_drain().await;
+        return;
+    }
     let at = now_iso();
     let sid = "worker-item-357";
     let plan = "plan-357";

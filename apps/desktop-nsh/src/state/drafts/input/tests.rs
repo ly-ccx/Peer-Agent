@@ -102,6 +102,20 @@ fn parts(cmd: &AppCommand) -> (&str, &ClickSource, &str) {
     (input_id, src, text)
 }
 
+fn text_only(cmd: &AppCommand) -> SubmitInputRequest {
+    let (id, src, text) = parts(cmd);
+    SubmitInputRequest {
+        input_id: id.into(),
+        workspace_id: src.origin.workspace.clone(),
+        text: text.into(),
+        surface: "desktop".into(),
+        quote_refs: vec![],
+        attachments: vec![],
+        runtime_override: None,
+        answer_to: None,
+    }
+}
+
 fn body(text: &str) -> Draft {
     Draft {
         text: text.into(),
@@ -222,7 +236,10 @@ fn bind744_shell_focus_only_then_remount_cannot_clear() {
     let mut next = shell(&b);
     let mut book = b.drafts.lock().unwrap();
     assert!(!book.owns(&binding.editor));
-    assert_eq!(book.receipt(source, id, Some(&[])), Some(false));
+    assert_eq!(
+        book.receipt(source, id, Some(&text_only(&cmd))),
+        Some(false)
+    );
     assert!(!book.clear(&binding.editor, &body("unchanged"), source));
     assert_eq!(next.screen().input_text(EDIT).unwrap(), Some("unchanged"));
     let active = book.active.clone().unwrap();
@@ -272,7 +289,7 @@ fn bind744_no_edit_preflight_then_fresh_success_is_single_use() {
     assert!(send_check::claim(&b, &fresh));
     let (id, src, _) = parts(&fresh);
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(src, id, Some(&[])), Some(true));
+    assert_eq!(book.receipt(src, id, Some(&text_only(&fresh))), Some(true));
     assert_eq!(book.read(&e.key), Some(body(" raw ")));
     assert!(!book.clear(&e, &body("raw"), src));
     assert!(book.clear(&e, &body(" raw "), src));
@@ -298,7 +315,10 @@ fn bind744_edit_back_ime_and_stale_point_are_not_current() {
         }
         let (id, src, _) = parts(&cmd);
         assert_eq!(
-            b.drafts.lock().unwrap().receipt(src, id, Some(&[])),
+            b.drafts
+                .lock()
+                .unwrap()
+                .receipt(src, id, Some(&text_only(&cmd))),
             Some(false)
         );
         assert!(!b.submit_editor(stale, "stale".into(), body("same")));
@@ -365,7 +385,7 @@ fn bind744_unknown_and_queued_do_not_supply_clearance() {
     assert_eq!(send_check::accepted(&reply, id), Some(true));
     let mut book = b.drafts.lock().unwrap();
     assert_eq!(book.receipt(src, id, None), Some(false));
-    assert_eq!(book.receipt(src, id, Some(&[])), None);
+    assert_eq!(book.receipt(src, id, Some(&text_only(&next))), None);
     assert!(book.blocked(&e.key, &body("third")));
     assert!(!book.clear(&e, &body("next"), src));
     assert_eq!(book.submissions["unknown"].draft, body("first"));
@@ -426,7 +446,7 @@ fn bind744_consumer_checks_order_bytes_quote_and_command_identity() {
     edit(&b, &e, d.clone());
     let mut book = b.drafts.lock().unwrap();
     assert_eq!(
-        book.receipt(parts(&actual).1, "quoted", Some(&[])),
+        book.receipt(parts(&actual).1, "quoted", Some(&text_only(&actual))),
         Some(false)
     );
     assert_eq!(book.read(&e.key), Some(d));
@@ -514,7 +534,7 @@ fn bind744_missing_sender_replay_cannot_withdraw_submitted_command() {
     assert!(book.awaiting_bot("w", "original"));
     assert_eq!(book.read(&e.key), Some(body("kept")));
     assert_eq!(
-        book.receipt(parts(&cmd).1, "original", Some(&[])),
+        book.receipt(parts(&cmd).1, "original", Some(&text_only(&cmd))),
         Some(true)
     );
 }
@@ -584,7 +604,7 @@ fn proof744_receipt_before_remount_does_not_rearm_unchanged_row() {
     assert!(send_check::claim(&b, &cmd));
     let (id, src, _) = parts(&cmd);
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(src, id, Some(&[])), Some(true));
+    assert_eq!(book.receipt(src, id, Some(&text_only(&cmd))), Some(true));
     assert!(book.blocked(&e.key, &body(" same ")));
     book.unmount(&e);
     let next = book.mount(&e.key);
@@ -711,7 +731,10 @@ fn proof744_edited_after_receipt_can_start_new_intent() {
     assert!(send_check::claim(&b, &command));
     let (id, source, _) = parts(&command);
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(source, id, Some(&[])), Some(true));
+    assert_eq!(
+        book.receipt(source, id, Some(&text_only(&command))),
+        Some(true)
+    );
     book.composition(&e, true);
     assert!(!book.clear(&e, &body(" raw "), source));
     book.composition(&e, false);
@@ -757,12 +780,12 @@ fn proof744_partial_positive_retains_each_original() {
         let (id, source, _) = parts(&cmd);
         let mut book = b.drafts.lock().unwrap();
         assert_eq!(
-            book.receipt(source, id, (kind != "unread").then_some(&[][..])),
+            book.receipt(source, id, (kind != "unread").then_some(&text_only(&cmd))),
             Some(false)
         );
         assert!(book.submissions[id].handoff.as_ref().unwrap().phase == Phase::Retained);
         assert!(!book.clear(&e, &d, source));
-        assert_eq!(book.receipt(source, id, Some(&[])), None);
+        assert_eq!(book.receipt(source, id, Some(&text_only(&cmd))), None);
         assert!(book.blocked(&e.key, &d));
         assert_eq!(book.read(&e.key), Some(d));
     }
@@ -925,9 +948,7 @@ async fn direct_image_receipt_clears_only_the_complete_submitted_version() {
         if mode == "ime" {
             book.composition(&e, true)
         }
-        let accepted = book
-            .receipt(src, id, ok.then_some(&input.attachments))
-            .unwrap();
+        let accepted = book.receipt(src, id, ok.then_some(&input)).unwrap();
         let clear = accepted && book.clear(&e, &live, src);
         assert_eq!(clear, matches!(mode, "inline" | "blob"), "{mode}");
         assert_eq!(
@@ -941,3 +962,109 @@ async fn direct_image_receipt_clears_only_the_complete_submitted_version() {
 }
 
 mod accepted_image;
+
+#[tokio::test]
+async fn direct_quote_acknowledges_only_the_full_original() {
+    let mut request = SubmitInputRequest {
+        input_id: "submitted".into(),
+        text: " original ".into(),
+        quote_refs: vec!["parent".into(), "quoted text".into()],
+        workspace_id: "w".into(),
+        surface: "desktop".into(),
+        attachments: vec![],
+        runtime_override: None,
+        answer_to: None,
+    };
+    let mut page = ReadConversationResponse {
+        ok: true,
+        logical_conversation_id: Some("L".into()),
+        messages: vec![ConversationMessage {
+            id: "evt".into(),
+            input_id: Some(request.input_id.clone()),
+            role: ConversationRole::User,
+            content: request.text.clone(),
+            quote: Some(QuoteReference {
+                message_id: "parent".into(),
+                excerpt: "quoted text".into(),
+                sender_name: String::new(),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (refs, expected) in [
+        (vec!["parent", "quoted text"], true),
+        (vec!["other", "quoted text"], false),
+        (vec!["parent", "different"], false),
+        (vec!["parent", "quoted text", "another"], false),
+        (vec![], false),
+    ] {
+        request.quote_refs = refs.into_iter().map(str::to_owned).collect();
+        assert_eq!(
+            send_check::original::verified(&page, "L", &request, |_, _| async { None }).await,
+            expected
+        );
+    }
+    page.messages[0].quote = None;
+    request.quote_refs = vec!["parent".into(), "quoted text".into()];
+    assert!(!send_check::original::verified(&page, "L", &request, |_, _| async { None }).await);
+}
+
+#[test]
+fn direct_quote_only_retires_unchanged_revision_and_same_reference() {
+    for mode in [
+        "same",
+        "new-text",
+        "new-quote",
+        "ime",
+        "wrong-id",
+        "wrong-text",
+        "wrong-quote",
+    ] {
+        let b = bridge();
+        let e = mounted(&b);
+        let mut d = body(" original ");
+        edit(&b, &e, d.clone());
+        let q = QuoteReference {
+            message_id: "parent".into(),
+            excerpt: "quoted text".into(),
+            sender_name: "Me".into(),
+        };
+        assert!(b.select_quote(point(&b, &e), &q));
+        d.quote = Some(q);
+        let mut rx = b.test_worker();
+        assert!(b.submit_editor(point(&b, &e), "submission".into(), d.clone()));
+        let cmd = one(&mut rx);
+        assert!(send_check::claim(&b, &cmd));
+        let (id, src, _) = parts(&cmd);
+        let mut request = text_only(&cmd);
+        request.quote_refs = vec!["parent".into(), "quoted text".into()];
+        match mode {
+            "new-text" => {
+                d.text.push('!');
+                edit(&b, &e, d.clone());
+            }
+            "new-quote" => {
+                let new = QuoteReference {
+                    message_id: "other".into(),
+                    ..d.quote.clone().unwrap()
+                };
+                assert!(b.select_quote(point(&b, &e), &new));
+                d.quote = Some(new);
+            }
+            "ime" => b.drafts.lock().unwrap().composition(&e, true),
+            "wrong-id" => request.input_id = "unrelated".into(),
+            "wrong-text" => request.text = "other".into(),
+            "wrong-quote" => request.quote_refs[0] = "other".into(),
+            _ => {}
+        }
+        let mut book = b.drafts.lock().unwrap();
+        let clear = book.receipt(src, id, Some(&request)).unwrap() && book.clear(&e, &d, src);
+        assert_eq!(clear, mode == "same", "{mode}");
+        assert_eq!(
+            book.read(&e.key).unwrap_or_default(),
+            if clear { Draft::default() } else { d },
+            "{mode}"
+        );
+    }
+}

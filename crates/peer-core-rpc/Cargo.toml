@@ -54,6 +54,7 @@ libproc = "=0.14.11"
 security-framework = "3"
 
 [dev-dependencies]
+png = "0.18"
 peer-store = { path = "../peer-store", features = ["test-fixtures"] }
 peer-runtime = { path = "../peer-runtime", features = ["test-fixtures"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

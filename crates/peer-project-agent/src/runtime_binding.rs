@@ -788,7 +788,9 @@ pub(crate) fn prepare_external_direct_turn(
     if let Some(t) = crate::runner::logical::current(conversation) {
         // A background wake has no admitted user anchor. Its event envelope
         // is the entire prompt, with neither a history bridge nor native resume.
-        if t.input_ref.is_empty() {
+        // A retry starts a fresh model request at the selected input. An
+        // engine session may already include messages sent after that input.
+        if t.input_ref.is_empty() || t.desktop_retry {
             return Ok(ExternalDirectTurnContext {
                 resume_session_id: None,
                 prompt: input.text.clone(),

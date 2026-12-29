@@ -1,9 +1,47 @@
-//! A retry cannot infer "never dispatched" from a failed status, a later
-//! transport refusal or silence. V10 can prove a preparation-only predecessor
-//! when the original input is intact and no ancestor ever acquired a turn.
+//! Only the registered desktop may explicitly request a fresh answer after
+//! a proven, stopped command denial. Generic retry still requires no dispatch.
+//! Claims must prove their parentage again, including after a restart.
 use super::*;
 
-pub(super) fn check(db: &Connection, attempt: &str, include_self: bool) -> Result<Option<Value>> {
+pub(super) const METHOD: &str = "retry_input";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Point {
+    General,
+    Desktop,
+    Claim,
+}
+
+/// Read a committed click without rerunning admission or creating another
+/// child. The same record identifies an authorized successor after restart.
+fn click_receipt(
+    db: &Connection,
+    workspace: &str,
+    bot: &str,
+    logical: &str,
+    parent: &str,
+    expected: i64,
+) -> Result<Option<String>> {
+    let key = format!("retry-{parent}-{expected}");
+    let digest =
+        MatterKernelV10::operation_fingerprint(workspace, METHOD, None, (parent, expected))?;
+    Ok(db
+        .query_row(
+            "SELECT c.attempt_id FROM matter_idempotency m
+           JOIN logical_conversations l ON l.workspace_id=m.scope
+           JOIN turn_attempts c USING(logical_conversation_id)
+           JOIN turn_attempts p ON p.attempt_id=c.parent_attempt_id AND p.input_ref=c.input_ref
+             AND p.logical_conversation_id=c.logical_conversation_id AND p.input_id=c.input_id
+          WHERE m.scope=? AND l.bot_id=? AND l.logical_conversation_id=? AND p.attempt_id=?
+            AND m.operation_id=? AND m.fingerprint=? AND m.receipt_json=json_quote(c.attempt_id)",
+            params![workspace, bot, logical, parent, key, digest],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(super) fn check(db: &Connection, attempt: &str, point: Point) -> Result<Option<Value>> {
+    let include_self = point != Point::Claim;
     let (logical, input, reference, fingerprint, parent): (
         String,
         String,
@@ -51,15 +89,39 @@ pub(super) fn check(db: &Connection, attempt: &str, include_self: bool) -> Resul
         if !visited.insert(id.clone()) || foreground_effects::may_have_pending_write(db, &id)? {
             return Err(Error::Fenced);
         }
-        next = db.query_row("SELECT parent_attempt_id FROM turn_attempts a
-            WHERE attempt_id=? AND logical_conversation_id=? AND input_id=? AND input_ref=?
-            AND fingerprint=? AND state='failed' AND model_turn_id IS NULL AND timeline_message_id IS NULL
-            AND (superseded_by_attempt_id IS NULL OR superseded_by_attempt_id=?)
-            AND NOT EXISTS(SELECT 1 FROM foreground_execution_records WHERE attempt_id=a.attempt_id)
-            AND NOT EXISTS(SELECT 1 FROM foreground_execution_state WHERE attempt_id=a.attempt_id)
-            AND NOT EXISTS(SELECT 1 FROM foreground_slices WHERE attempt_id=a.attempt_id)",
-            params![id,logical,input,reference,fingerprint,child], |r| r.get::<_,Option<String>>(0))
-            .optional()?.ok_or(Error::Fenced)?;
+        let (ancestor, started, version, replaced, workspace, bot) = db.query_row(
+            "SELECT a.parent_attempt_id, a.model_turn_id IS NOT NULL, a.version,
+                    a.superseded_by_attempt_id IS NOT NULL, l.workspace_id, l.bot_id
+             FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
+             WHERE attempt_id=? AND logical_conversation_id=? AND input_id=? AND input_ref=?
+               AND fingerprint=? AND state='failed' AND timeline_message_id IS NULL
+               AND (superseded_by_attempt_id IS NULL OR superseded_by_attempt_id=?)
+               AND NOT EXISTS(SELECT 1 FROM foreground_slices WHERE attempt_id=a.attempt_id)
+               AND (model_turn_id IS NOT NULL OR (
+                    NOT EXISTS(SELECT 1 FROM foreground_execution_records WHERE attempt_id=a.attempt_id)
+                AND NOT EXISTS(SELECT 1 FROM foreground_execution_state WHERE attempt_id=a.attempt_id)))",
+            params![id,logical,input,reference,fingerprint,child],
+            |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,bool>(1)?, r.get::<_,i64>(2)?,
+                r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))
+        ).optional()?.ok_or(Error::Fenced)?;
+        if started {
+            if point == Point::General || !projection::stopped_command(db, &id, child.as_deref())? {
+                return Err(Error::Fenced);
+            }
+            if let Some(child) = child.as_deref() {
+                // Running the child supersedes the failed parent and advances
+                // its version exactly once. Require the original click receipt.
+                let at_click = version
+                    .checked_sub(i64::from(replaced))
+                    .ok_or(Error::Fenced)?;
+                if click_receipt(db, &workspace, &bot, &logical, &id, at_click)?.as_deref()
+                    != Some(child)
+                {
+                    return Err(Error::Fenced);
+                }
+            }
+        }
+        next = ancestor;
         if next.is_none() && id != root {
             return Err(Error::Fenced);
         }
@@ -91,7 +153,7 @@ pub(super) fn desktop(
            AND lower(trim(a.failure_cause_code)) NOT IN ('','unknown','effect_unknown',
               'execution_outcome_unknown','outcome_unknown','awaiting_outcome','submit_timeout',
               'submit_protocol_error','submit_disconnected','model_timeout','runtime_protocol_timeout','upstream_timeout')
-           AND a.superseded_by_attempt_id IS NULL AND a.model_turn_id IS NULL
+           AND a.superseded_by_attempt_id IS NULL
            AND a.timeline_message_id IS NULL AND i.binding_json IS NOT NULL
            AND NOT EXISTS(SELECT 1 FROM turn_attempts c WHERE c.parent_attempt_id=a.attempt_id)
            AND i.generation=coalesce((SELECT max(b.generation) FROM foreground_boundaries b
@@ -117,33 +179,54 @@ pub(super) fn desktop(
 }
 
 impl MatterKernelV10 {
+    pub fn desktop_retry_receipt(
+        &self,
+        workspace: &str,
+        bot: &str,
+        logical: &str,
+        parent: &str,
+        expected: i64,
+    ) -> Result<Option<String>> {
+        let tx = self.db.unchecked_transaction()?;
+        version(&tx)?;
+        super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+        click_receipt(&tx, workspace, bot, logical, parent, expected)
+    }
+
     /// Publication is a read-only hint. retry_desktop rechecks under the write fence.
-    pub fn desktop_retry_available(
+    pub fn inspect_desktop_retry<T>(
         &self,
         workspace: &str,
         bot: &str,
         logical: &str,
         attempt: &str,
         expected: i64,
-        authorize: impl FnOnce(&InputAdmission, &Value) -> bool,
-    ) -> Result<bool> {
+        inspect: impl FnOnce(&InputAdmission, &Value, Option<&DirectQuote>) -> T,
+    ) -> Result<Option<T>> {
         let tx = self.db.unchecked_transaction()?;
         version(&tx)?;
         super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
-        // Avoid parsing every historical outbox and probing attachments on
-        // each projection when a turn was already handed to an executor.
+        // Discard unrelated historical turns before loading the original.
         if !tx
             .prepare_cached(
-                "SELECT 1 FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NULL
+                "SELECT 1 FROM turn_attempts WHERE attempt_id=?
+              AND (model_turn_id IS NULL OR (failure_stage='acp_turn' AND failure_cause_code='ENGINE_ERROR'))
               AND timeline_message_id IS NULL AND state='failed' AND retryable=1",
             )?
             .exists([attempt])?
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let body = check(&tx, attempt, true)?.ok_or(Error::Fenced)?;
+        let body = check(&tx, attempt, Point::Desktop)?.ok_or(Error::Fenced)?;
         let (admission, message) = desktop(&tx, workspace, bot, logical, attempt, expected, &body)?;
-        Ok(authorize(&admission, &message))
+        let quote = direct_quote::resolve(&tx, &self.root, workspace, bot, logical, &message)
+            .map_err(|e| match e {
+                // The parent has already passed its authority and generation checks.
+                // A fenced quote is not a replacement for a verified original.
+                Error::Fenced => Error::Invalid,
+                other => other,
+            })?;
+        Ok(Some(inspect(&admission, &message, quote.as_ref())))
     }
 
     /// Rejection cannot synthesize a failed child or displace the original.
@@ -154,12 +237,20 @@ impl MatterKernelV10 {
         logical: &str,
         parent: &str,
         expected: i64,
-        authorize: impl FnOnce(&InputAdmission, &Value) -> bool,
+        authorize: impl FnOnce(&InputAdmission, &Value, Option<&DirectQuote>) -> bool,
     ) -> Result<String> {
-        self.retry_with(op, parent, expected, |db, body, _| {
+        let root = self.root.clone();
+        self.retry_with(op, parent, expected, Point::Desktop, |db, body, _| {
+            if op.key != format!("retry-{parent}-{expected}") && db.prepare_cached(
+                "SELECT 1 FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NOT NULL"
+            )?.exists([parent])? {
+                return Err(Error::Fenced);
+            }
             let (admission, message) =
                 desktop(db, op.fence.workspace, bot, logical, parent, expected, body)?;
-            authorize(&admission, &message)
+            let quote =
+                direct_quote::resolve(db, &root, op.fence.workspace, bot, logical, &message)?;
+            authorize(&admission, &message, quote.as_ref())
                 .then_some(true)
                 .ok_or(Error::Fenced)
         })

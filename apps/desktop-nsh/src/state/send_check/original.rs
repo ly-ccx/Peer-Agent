@@ -4,11 +4,27 @@ use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 
+// The sender label is presentation only. The two submitted wire fields must
+// agree at both edges: immutable Core row and exact editor revision.
+pub(in crate::state) fn same_quote(quote: Option<&QuoteReference>, refs: &[String]) -> bool {
+    match (quote, refs) {
+        (None, []) => true,
+        (Some(q), [id, excerpt]) => {
+            !id.trim().is_empty()
+                && !excerpt.is_empty()
+                && &q.message_id == id
+                && &q.excerpt == excerpt
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn matching_files<'a>(
     page: &'a ReadConversationResponse,
     logical: &str,
     input: &str,
     text: &str,
+    refs: &[String],
 ) -> Option<&'a [ComposerAttachmentPayload]> {
     if !page.ok
         || logical.is_empty()
@@ -23,7 +39,8 @@ pub(super) fn matching_files<'a>(
     let row = rows.next()?;
     (row.input_id.as_deref() == Some(input)
         && row.content == text
-        && row.quote.is_none()
+        && !row.incomplete_quote
+        && same_quote(row.quote.as_ref(), refs)
         && rows.next().is_none())
     .then_some(&row.attachments)
 }
@@ -44,16 +61,32 @@ pub(in crate::state) async fn verified<F: std::future::Future<Output = Option<St
     input: &SubmitInputRequest,
     read_image: impl Fn(String, String) -> F + Send,
 ) -> bool {
-    let Some(parts) = matching_files(page, logical, &input.input_id, &input.text) else {
+    let Some(parts) = matching_files(
+        page,
+        logical,
+        &input.input_id,
+        &input.text,
+        &input.quote_refs,
+    ) else {
         return false;
     };
-    if !input.quote_refs.is_empty()
-        || parts.len() != input.attachments.len()
-        || !drafts::unique_files(&input.attachments)
-    {
+    if parts.len() != input.attachments.len() || !drafts::unique_files(&input.attachments) {
         return false;
     }
     for (sent, saved) in input.attachments.iter().zip(parts) {
+        if sent.kind == AttachmentKind::Text
+            && sent == saved
+            && sent.local_path.is_none()
+            && sent.data_url.is_none()
+            && sent.blob_digest.is_none()
+            && sent.draft_blob_digest.is_none()
+            && sent
+                .text
+                .as_ref()
+                .is_some_and(|text| sent.size_bytes.0 == Some(text.len() as u64))
+        {
+            continue;
+        }
         if sent.kind != AttachmentKind::Image
             || saved.kind != AttachmentKind::Image
             || !sent.mime_type.starts_with("image/")

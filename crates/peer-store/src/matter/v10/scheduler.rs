@@ -239,7 +239,7 @@ impl MatterKernelV10 {
                 )
                 .optional()?;
             if let Some(claim) = &item {
-                retry_lineage::check(db, &claim.attempt_id, false)?;
+                retry_lineage::check(db, &claim.attempt_id, retry_lineage::Point::Claim)?;
             }
             Ok(serde_json::to_string(&item)?)
         })?;

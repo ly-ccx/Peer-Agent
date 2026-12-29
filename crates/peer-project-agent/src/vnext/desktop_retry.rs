@@ -1,16 +1,14 @@
 //! One explicit, registered desktop retry. The action points to the original
 //! store record, never to text supplied by the client.
 use super::{db, projection::Main};
-use crate::{
-    NativeProjectHost,
-    attachments::{read_verified_attachment_bytes, restored_upload},
-    input_queue::ProjectInput,
+use crate::{NativeProjectHost, attachments::original::intact, input_queue::ProjectInput};
+use peer_protocol::projection::{
+    ActionSubject, AttemptState, ReadProjectionV1Response, TurnAttemptProjection,
 };
-use peer_protocol::projection::{ActionSubject, AttemptState, ReadProjectionV1Response};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
-fn complete(home: &Path, ws: &str, message: &Value) -> bool {
+fn complete(home: &Path, ws: &str, message: &Value, quote: Option<&db::DirectQuote>) -> bool {
     let Ok(row) = serde_json::from_value::<ProjectInput>(message.clone()) else {
         return false;
     };
@@ -22,7 +20,7 @@ fn complete(home: &Path, ws: &str, message: &Value) -> bool {
         || row.history_ref.is_some()
         || row.history_snapshot_id.is_some()
         || row.history_confirmed.is_some()
-        || !row.quote_refs.is_empty()
+        || row.quote_refs.is_empty() != quote.is_none()
         || !row.anchor_refs.is_empty()
         || !row.attachment_refs.is_empty()
         || !row.task_refs.is_empty()
@@ -31,39 +29,25 @@ fn complete(home: &Path, ws: &str, message: &Value) -> bool {
         return false;
     }
     let parts = row.attachments.as_deref().unwrap_or_default();
-    if parts.is_empty() {
-        return !row.text.trim().is_empty();
+    (!row.text.trim().is_empty() || !parts.is_empty())
+        && intact(home, ws, parts)
+        && quote.is_none_or(|q| intact(home, ws, &q.attachments))
+}
+
+fn check(
+    host: &NativeProjectHost,
+    main: Main<'_>,
+    a: &db::InputAdmission,
+    msg: &Value,
+    quote: Option<&db::DirectQuote>,
+) -> Offer {
+    if a.bot != main.bot || host.revalidate_input(main.workspace, a).is_err() {
+        Offer::Absent
+    } else if complete(host.data_home(), main.workspace, msg, quote) {
+        Offer::Enabled
+    } else {
+        Offer::Blocked("retry_original_unavailable")
     }
-    let mut ids = HashSet::new();
-    parts.iter().all(|p| {
-        if p["sourceKind"] != "user_upload"
-            || p["id"]
-                .as_str()
-                .is_none_or(|id| id.trim().is_empty() || !ids.insert(id))
-            || p["name"].as_str().is_none_or(|name| name.trim().is_empty())
-        {
-            return false;
-        }
-        // The outbox verifies the ordered metadata. Locations and thumbnails
-        // are never evidence of bytes. Only the immutable workspace blob is read.
-        match p["kind"].as_str() {
-            Some("image") if p.get("blobDigest").is_some() => {
-                p.get("dataUrl").is_none()
-                    && p.get("url").is_none()
-                    && read_verified_attachment_bytes(home, ws, p).is_ok_and(|(_, bytes)| {
-                        !bytes.is_empty() && p["size"] == bytes.len() as u64
-                    })
-            }
-            Some("image") => restored_upload(p).is_ok_and(|normalized| normalized == *p),
-            Some("text") => {
-                p["text"]
-                    .as_str()
-                    .is_some_and(|v| p["size"] == v.len() as u64)
-                    && restored_upload(p).is_ok_and(|normalized| normalized == *p)
-            }
-            _ => false,
-        }
-    })
 }
 
 pub(super) fn allowed(
@@ -71,14 +55,54 @@ pub(super) fn allowed(
     main: Main<'_>,
     a: &db::InputAdmission,
     msg: &Value,
+    quote: Option<&db::DirectQuote>,
 ) -> bool {
-    a.bot == main.bot
-        && complete(host.data_home(), main.workspace, msg)
-        && host.revalidate_input(main.workspace, a).is_ok()
+    matches!(check(host, main, a, msg, quote), Offer::Enabled)
 }
 
-/// A legacy retry flag does not prove non-dispatch. Omit the affordance when
-/// the immutable admission, its contents or the current owner cannot be proved.
+// An unavailable original deserves a concrete explanation. Keep the
+// historical failure intact and use the existing disabled-action field.
+enum Offer {
+    Enabled,
+    Blocked(&'static str),
+    Absent,
+}
+
+fn offer(
+    host: &NativeProjectHost,
+    k: &db::MatterKernelV10,
+    main: Main<'_>,
+    a: &TurnAttemptProjection,
+) -> Offer {
+    let Ok(version) = i64::try_from(a.version) else {
+        return Offer::Absent;
+    };
+    let result = k.inspect_desktop_retry(
+        main.workspace,
+        main.bot,
+        main.logical,
+        &a.attempt_id,
+        version,
+        |binding, msg, quote| {
+            if msg["inputId"] == a.input_id {
+                check(host, main, binding, msg, quote)
+            } else {
+                Offer::Absent
+            }
+        },
+    );
+    match result {
+        Ok(Some(verdict)) => verdict,
+        Ok(None) | Err(db::Error::Conflict | db::Error::Fenced) => Offer::Absent,
+        Err(db::Error::Corrupt | db::Error::DigestConflict | db::Error::Invalid) => {
+            Offer::Blocked("retry_original_unavailable")
+        }
+        Err(_) => Offer::Blocked("retry_check_unavailable"),
+    }
+}
+
+/// The failure is historical. Only this scoped view may add an explicit
+/// action for a stopped command. The failure itself remains non-retryable.
 pub fn limit_offers(
     host: &NativeProjectHost,
     k: &db::MatterKernelV10,
@@ -89,21 +113,59 @@ pub fn limit_offers(
     let mut allowed_ids = HashSet::new();
     for a in &mut view.attempts {
         let id = format!("retry_attempt-{}", a.attempt_id);
-        let offered=connected && a.retryable && a.state==AttemptState::Failed
-            && a.message_id.is_none() && a.failure.as_ref().is_some_and(|f| f.fields().retryable)
-            && a.superseded_by_attempt_id.is_none() && a.action_ids.contains(&id)
-            && view.actions.iter().any(|act|act.action_id==id && act.enabled && act.kind=="retry_attempt" && act.version==a.version
-                && matches!(&act.subject,ActionSubject::Attempt{attempt_id} if attempt_id==&a.attempt_id))
-            && i64::try_from(a.version).is_ok_and(|version|
-                k.desktop_retry_available(main.workspace,main.bot,main.logical,&a.attempt_id,version,|binding,msg|
-                    msg["inputId"]==a.input_id && allowed(host,main,binding,msg)).unwrap_or(false));
-        a.retryable = offered;
-        if offered {
-            allowed_ids.insert(id);
+        use peer_protocol::projection::{CauseCode, FailureStage, FailureSubjectV1};
+        let denied = a.failure.as_ref().is_some_and(|failure| {
+            let f = failure.fields();
+            f.cause_code == CauseCode::AdmissionDenied
+                && f.failure_stage == FailureStage::AcpTurn
+                && !f.retryable && f.stop_confirmed == Some(true)
+                && matches!(&f.subject, FailureSubjectV1::Attempt{attempt_id} if attempt_id == &a.attempt_id)
+        }) && a.action_ids.is_empty();
+        let existing = a.retryable && a.failure.as_ref().is_some_and(|f| f.fields().retryable)
+            && a.action_ids.contains(&id)
+            && view.actions.iter().any(|act| act.action_id==id && act.enabled && act.kind=="retry_attempt"
+                && act.version==a.version
+                && matches!(&act.subject,ActionSubject::Attempt{attempt_id} if attempt_id==&a.attempt_id));
+        let state = if connected
+            && (existing || denied)
+            && a.state == AttemptState::Failed
+            && a.message_id.is_none()
+            && a.superseded_by_attempt_id.is_none()
+        {
+            offer(host, k, main, a)
         } else {
+            Offer::Absent
+        };
+        a.retryable = matches!(state, Offer::Enabled);
+        if matches!(state, Offer::Absent) {
             a.action_ids.retain(|key| key != &id);
+            continue;
         }
+        if denied {
+            let action = super::projection::action(
+                ActionSubject::Attempt {
+                    attempt_id: a.attempt_id.clone(),
+                },
+                &a.attempt_id,
+                a.version as i64,
+                "retry_attempt",
+                2,
+                "重试",
+                "Retry",
+            );
+            a.action_ids.push(action.action_id.clone());
+            view.actions.push(action);
+        }
+        if let Offer::Blocked(reason) = state
+            && let Some(act) = view.actions.iter_mut().find(|x| x.action_id == id)
+        {
+            act.enabled = false;
+            act.blocked_reason = Some(reason.into());
+        }
+        allowed_ids.insert(id);
     }
     view.actions
         .retain(|act| act.kind != "retry_attempt" || allowed_ids.contains(&act.action_id));
+    view.actions
+        .sort_by(|a, b| (a.priority, &a.action_id).cmp(&(b.priority, &b.action_id)));
 }

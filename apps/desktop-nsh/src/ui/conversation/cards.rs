@@ -1124,19 +1124,19 @@ pub(super) fn failure_parts(
     } else {
         None
     };
-    let notice = signal(None);
-    let follow_up = (recorded && fail.cause_code == "acp_command_denied")
-        .then(|| {
-            super::recovery::FollowUpEditor::control(
-                theme,
-                strings,
-                input.as_deref(),
-                anchor.as_deref(),
+    let blocked = if recorded && !fail.retryable && !explanation.unknown {
+        use_context::<super::recovery::InlineCheck>().and_then(|check| {
+            use_context::<std::sync::Arc<crate::state::RuntimeBridge>>()?.retry_unavailable(
+                &check.ws,
+                input.as_deref()?,
+                anchor.as_deref()?,
                 &fail.diagnostic_id,
-                notice,
+                zh,
             )
         })
-        .flatten();
+    } else {
+        None
+    };
     let recover = anchor
         .filter(|id| !id.is_empty() && (local || frozen))
         .zip(use_context::<super::recovery::Restore>());
@@ -1157,7 +1157,7 @@ pub(super) fn failure_parts(
         .items_center()
         .flex_wrap()
         .gap(px(4.))
-        .when_some(follow_up, |row, button| row.child(button))
+        .when_some(offer, |row, action| row.child(action.control(theme, zh)))
         .child(dynamic(move || {
             let open = diag_open.get();
             let label = match (open, zh) {
@@ -1171,15 +1171,17 @@ pub(super) fn failure_parts(
                     unsent.is_some_and(|ids| ids.with(|rows| rows.contains(id)))
                 });
             let mut row = view().flex_row().items_center().flex_wrap().gap(px(4.));
-            if !open && (can_retry || local_unsent) {
+            if local_unsent {
+                let retry = on_retry.clone();
+                let tid = fail.turn_id.clone();
                 row = row.child(
                     PeerButton::secondary(theme, if zh { "重试" } else { "Retry" })
                         .height(24.)
                         .padding_x(8.)
                         .icon_leading(PeerIconName::Refresh, 12.)
-                        .on_press(move || diag_open.set(true))
+                        .on_press(move || retry(tid.clone()))
                         .build()
-                        .test_id("review-retry"),
+                        .test_id("retry-failed-input"),
                 );
             }
             if (local_unsent || (frozen && open))
@@ -1231,10 +1233,12 @@ pub(super) fn failure_parts(
     let mut expl = explanation;
     if can_retry {
         expl.detail = if zh {
-            "原请求尚未发出。重试会用原文和附件发起一次新请求，可能产生费用。"
+            "重试会带上原文、附件和直接引用的消息，可能产生费用。"
         } else {
-            "The request was not sent. Retrying sends the original message and attachments once and may incur charges."
+            "Retry sends the original message, attachments and directly quoted message. Charges may apply."
         };
+    } else if let Some(detail) = blocked {
+        expl.detail = detail;
     } else if recorded
         && !expl.unknown
         && !matches!(
@@ -1255,45 +1259,13 @@ pub(super) fn failure_parts(
         .flex_col()
         .items_end()
         .child(dynamic(move || {
-            notice.get().map(|s| {
-                text(s)
-                    .text_color(theme.get().palette().graphite_soft)
-                    .text_size(px(FONT_SIZE_META))
-            })
-        }))
-        .child(dynamic(move || {
             feedback
                 .and_then(|f| f.get())
                 .map(|s| text(s).text_color(theme.get().palette().graphite_soft))
         }))
         .child(peer_collapse(
             move || diag_open.get(),
-            move || {
-                let mut details = failure_details(theme, strings, &expl);
-                if let Some(offer) = offer {
-                    details = details.child(offer.control(theme, zh));
-                }
-                if local && let Some((id, _)) = recover {
-                    let tid = fail.turn_id;
-                    details = details.child(dynamic(move || {
-                        let retry = on_retry.clone();
-                        let tid = tid.clone();
-                        (diag_open.get()
-                            && unsent.is_some_and(|ids| ids.with(|rows| rows.contains(&id))))
-                        .then(|| {
-                            secondary_button(
-                                theme,
-                                if zh { "原地重试" } else { "Retry in place" },
-                                Some(PeerIconName::Refresh),
-                                move || retry(tid.clone()),
-                            )
-                            .self_end()
-                            .test_id("retry-failed-input")
-                        })
-                    }));
-                }
-                details
-            },
+            move || failure_details(theme, strings, &expl),
         ));
     FailureParts {
         title,

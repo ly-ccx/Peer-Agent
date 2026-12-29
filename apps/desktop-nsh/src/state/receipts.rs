@@ -6,6 +6,22 @@ use peer_contract::projection::{
     ActionSubject, AttemptState, NeedsYouActionProjection, TurnAttemptProjection,
 };
 
+// A retry is linked when queued. The old failure is only marked
+// superseded when its successor starts running. In between, including a
+// second preflight failure, display the leaf for this input in any order.
+fn current_attempts(p: &ProjectionSnapshot) -> impl Iterator<Item = &TurnAttemptProjection> {
+    let parents: std::collections::HashSet<_> = p
+        .attempts
+        .iter()
+        .filter_map(|a| Some((a.input_id.as_str(), a.parent_attempt_id.as_deref()?)))
+        .collect();
+    p.attempts.iter().filter(move |a| {
+        a.superseded_by_attempt_id.is_none()
+            && !(a.state == AttemptState::Failed
+                && parents.contains(&(a.input_id.as_str(), a.attempt_id.as_str())))
+    })
+}
+
 fn command_denial(a: &TurnAttemptProjection) -> bool {
     use peer_contract::projection::{CauseCode, FailureStage, FailureSubjectV1};
     let Some(failure) = &a.failure else {
@@ -13,10 +29,8 @@ fn command_denial(a: &TurnAttemptProjection) -> bool {
     };
     let f = failure.fields();
     a.state == AttemptState::Failed
-        && !a.retryable
         && a.message_id.is_none()
         && a.superseded_by_attempt_id.is_none()
-        && a.action_ids.is_empty()
         && f.failure_stage == FailureStage::AcpTurn
         && f.cause_code == CauseCode::AdmissionDenied
         && f.stop_confirmed == Some(true)
@@ -28,10 +42,16 @@ fn retry<'a>(
     p: &'a ProjectionSnapshot,
     attempt: &TurnAttemptProjection,
 ) -> Option<&'a NeedsYouActionProjection> {
+    retry_action(p, attempt).filter(|a| a.offered())
+}
+
+fn retry_action<'a>(
+    p: &'a ProjectionSnapshot,
+    attempt: &TurnAttemptProjection,
+) -> Option<&'a NeedsYouActionProjection> {
     p.actions.iter().find(|a| {
         a.kind == "retry_attempt"
             && !a.action_id.is_empty()
-            && a.offered()
             && matches!(&a.subject, ActionSubject::Attempt { attempt_id } if attempt_id == &attempt.attempt_id)
             && a.version == attempt.version
             && attempt.action_ids.contains(&a.action_id)
@@ -65,16 +85,14 @@ pub(super) fn reconcile_terminal(c: &mut ConversationThreadState, p: Option<&Pro
         }
     }
     let terminal = p.is_some_and(|p| {
-        p.attempts.iter().any(|a| {
-            a.superseded_by_attempt_id.is_none()
-                && matches!(
-                    a.state,
-                    AttemptState::Answered
-                        | AttemptState::Cancelled
-                        | AttemptState::Failed
-                        | AttemptState::EffectUnknown
-                )
-                && (a.attempt_id == *turn || refs.iter().any(|r| r == &a.input_id))
+        current_attempts(p).any(|a| {
+            matches!(
+                a.state,
+                AttemptState::Answered
+                    | AttemptState::Cancelled
+                    | AttemptState::Failed
+                    | AttemptState::EffectUnknown
+            ) && (a.attempt_id == *turn || refs.iter().any(|r| r == &a.input_id))
         })
     });
     let final_row = c.messages.iter_mut().find(|m| {
@@ -198,11 +216,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             })
             .flat_map(|m| m.reply_to.iter().cloned())
             .collect();
-        for a in p
-            .attempts
-            .iter()
-            .filter(|a| a.superseded_by_attempt_id.is_none())
-        {
+        for a in current_attempts(p) {
             let id = a.input_id.as_str();
             let Some(row) = c.messages.iter_mut().find(|m| {
                 m.role == ConversationRole::User
@@ -410,7 +424,6 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
 }
 
 mod recorded;
-pub(crate) use recorded::RecordedFollowUp;
 pub use recorded::RecordedRetry;
 
 #[cfg(test)]

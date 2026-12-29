@@ -88,7 +88,6 @@ pub use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;
-pub(crate) use receipts::RecordedFollowUp;
 pub use receipts::RecordedRetry;
 pub(crate) mod send_check;
 pub(crate) mod subscription;
@@ -3520,6 +3519,7 @@ pub(crate) fn optimistic_input(
         ..Default::default()
     };
     conv.messages.push(ConversationMessage {
+        incomplete_quote: false,
         id: input_id.to_owned(),
         turn_id: None,
         input_id: Some(input_id.to_owned()),
@@ -3924,6 +3924,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
         let (runtime_kind, runtime_manifest_id) =
             receipts::brand(&snapshot.runtime_catalog, binding);
         conv.messages.push(ConversationMessage {
+            incomplete_quote: false,
             id: live_msg_id,
             turn_id: Some(act.turn_id),
             input_id: None,
@@ -5366,6 +5367,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         dismissed_failed_inputs: Default::default(),
         messages: vec![
             ConversationMessage {
+                incomplete_quote: false,
                 id: "msg-user-1".to_owned(),
                 turn_id: Some("turn-01".to_owned()),
                 input_id: Some("inp-01".to_owned()),
@@ -5386,6 +5388,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 reply_to: Vec::new(),
             },
             ConversationMessage {
+                incomplete_quote: false,
                 id: "msg-bot-short".to_owned(),
                 turn_id: Some("turn-01".to_owned()),
                 input_id: None,
@@ -5406,6 +5409,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 reply_to: vec!["msg-user-1".to_owned()],
             },
             ConversationMessage {
+                incomplete_quote: false,
                 id: "msg-user-2".to_owned(),
                 turn_id: Some("turn-02".to_owned()),
                 input_id: Some("inp-02".to_owned()),
@@ -5432,6 +5436,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
                 reply_to: Vec::new(),
             },
             ConversationMessage {
+                incomplete_quote: false,
                 id: "msg-bot-rich".to_owned(),
                 turn_id: Some("turn-02".to_owned()),
                 input_id: None,

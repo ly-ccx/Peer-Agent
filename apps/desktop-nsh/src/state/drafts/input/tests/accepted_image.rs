@@ -9,6 +9,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 #[test]
 fn direct_photo_leaves_the_editor_after_full_readback_before_the_assistant_replies() {
+    photo_readback(false);
+}
+
+#[test]
+fn direct_quote_and_photo_leave_the_editor_together_before_the_assistant_replies() {
+    photo_readback(true);
+}
+
+fn photo_readback(quoted: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -20,11 +29,28 @@ fn direct_photo_leaves_the_editor_after_full_readback_before_the_assistant_repli
     let _context = rt.enter();
     b.attach_reader(&rpc);
     b.update_snapshot(|s| {
+        if quoted {
+            s.conversations
+                .get_mut("w")
+                .unwrap()
+                .messages
+                .push(ConversationMessage {
+                    id: "parent".into(),
+                    role: ConversationRole::User,
+                    input_id: Some("old".into()),
+                    content: "之前的问题".into(),
+                    ..Default::default()
+                });
+        }
         s.edits.source.attachment = 1;
         s.edits.source = crate::state_wave4::edits::Source::of(&rpc, s);
     });
     let mut app = shell(&b);
     let mut inbox = b.test_worker();
+    if quoted {
+        app.press("引用回复").unwrap();
+        app.wait_for("移除引用").unwrap();
+    }
     let key = b.drafts.lock().unwrap().active.clone().unwrap().key;
     let mut x = 77u32;
     let pixels: Vec<u8> = (0..320 * 240 * 4)
@@ -46,11 +72,22 @@ fn direct_photo_leaves_the_editor_after_full_readback_before_the_assistant_repli
     app.press_key("Enter").unwrap();
     let cmd = one(&mut inbox);
     let (id, source, text) = parts(&cmd);
-    let AppCommand::SendBotMessage { attachments, .. } = &cmd else {
+    let AppCommand::SendBotMessage {
+        attachments, quote, ..
+    } = &cmd
+    else {
         unreachable!()
     };
     assert_eq!(text, "图片收到了吗");
     assert_eq!(attachments.len(), 1);
+    assert_eq!(quote.is_some(), quoted);
+    let refs = quote
+        .as_ref()
+        .map(|q| {
+            assert_eq!(q.message_id, "parent");
+            vec![q.message_id.clone(), q.excerpt.clone()]
+        })
+        .unwrap_or_default();
     assert!(send_check::claim(&b, &cmd));
     let input = SubmitInputRequest {
         input_id: id.into(),
@@ -58,7 +95,7 @@ fn direct_photo_leaves_the_editor_after_full_readback_before_the_assistant_repli
         text: text.into(),
         surface: "desktop".into(),
         attachments: attachments.clone(),
-        quote_refs: vec![],
+        quote_refs: refs.clone(),
         runtime_override: None,
         answer_to: None,
     };
@@ -85,7 +122,7 @@ fn direct_photo_leaves_the_editor_after_full_readback_before_the_assistant_repli
                 ("project.bot.readConversation",json!({"ok":true,"logicalConversationId":"L","messages":[]})),
                 ("project.bot.readConversation",json!({"ok":true,"logicalConversationId":"L",
                   "messages":[{"id":format!("input-{id}"),"role":"user","kind":"user_input","inputId":id,
-                    "content":text,"attachments":[{"id":file.id,"name":"scene.png","kind":"image",
+                    "content":text,"quoteRefs":refs,"attachments":[{"id":file.id,"name":"scene.png","kind":"image",
                     "mimeType":"image/png","size":file.size_bytes,"sourceKind":"user_upload",
                     "blobDigest":digest,"filePath":"/not-read-by-the-desktop"}]}]})),
                 ("project.bot.read_input_image",json!({"ok":true,"dataUrl":file.data_url})),
@@ -148,6 +185,7 @@ fn direct_photo_leaves_the_editor_after_full_readback_before_the_assistant_repli
     // Both views deliberately share the image identity. Only the larger
     // history thumbnail should remain, with no editable copy. The idle send button must do nothing.
     assert_eq!(sizes(&app), [112.]);
+    assert!(!app.shows("移除引用"));
     assert_eq!(
         b.drafts.lock().unwrap().read(&key).unwrap_or_default(),
         Draft::default()

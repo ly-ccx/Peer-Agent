@@ -1833,7 +1833,7 @@ pub fn semantic(
         timeline: t,
     })
 }
-fn action(
+pub(super) fn action(
     subject: ActionSubject,
     id: &str,
     version: i64,
@@ -2329,6 +2329,19 @@ pub fn read_with_window(
     feeds: Vec<Feed<'_>>,
     window: MatterWindow,
 ) -> Result<ReadProjectionV1Response> {
+    read_scoped(k, main, q, feeds, window, None)
+}
+
+/// A desktop retry must recheck the selected failure, even if newer turns
+/// have moved it off the first page. Never widen the public page limit.
+pub(super) fn read_scoped(
+    k: &db::MatterKernelV10,
+    main: Main<'_>,
+    q: &ReadProjectionV1Request,
+    feeds: Vec<Feed<'_>>,
+    window: MatterWindow,
+    target: Option<&str>,
+) -> Result<ReadProjectionV1Response> {
     let scope = (main.workspace, main.bot, main.logical);
     if scope
         != (
@@ -2433,6 +2446,9 @@ pub fn read_with_window(
     let mut attempts = vec![];
     for a in &s.attempts {
         let id = &a.attempt_id;
+        if target.is_some_and(|selected| selected != id) {
+            continue;
+        }
         // Private execution-slot phases are still one unfinished user turn in V1.
         let st = match a.state.as_str() {
             "waiting_children" | "suspended" | "parked" => AttemptState::Running,
@@ -2574,7 +2590,26 @@ pub fn read_with_window(
             MatterWindow::Paged => page(items, offset, end),
             MatterWindow::WorkPanel => items,
         },
-        attempts: page(attempts, offset, end),
+        // A desktop subscription must not lose the receipt on an older
+        // failed input just because a different message was answered.
+        // Carry the store's pending retry candidates alongside the page.
+        // This adds no authority. Core still verifies each action.
+        attempts: match window {
+            MatterWindow::Paged => page(attempts, offset, end),
+            MatterWindow::WorkPanel => attempts
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, a)| {
+                    let unresolved = a.state == AttemptState::Failed
+                        && a.superseded_by_attempt_id.is_none()
+                        && a.message_id.is_none()
+                        && (a.retryable
+                            || s.confirmed_rejections.get(&a.attempt_id)
+                                == Some(&db::ConfirmedRejection::AcpCommand));
+                    ((offset..end).contains(&i) || unresolved).then_some(a)
+                })
+                .collect(),
+        },
         rail: page(rail, offset, end),
         actions,
         tombstones: vec![],
