@@ -1,7 +1,7 @@
 //! Main work area for the selected Matter run.
 #![forbid(unsafe_code)]
 
-mod live_status;
+pub(super) mod live_status;
 
 use std::rc::Rc;
 
@@ -123,7 +123,7 @@ pub fn task_workspace_card(
             || super::fixture::suite("task-workspace-main-stage")
             || super::fixture::suite("task-workspace-with-matter-drawer"),
     );
-    let label = |s: String| {
+    let label = move |s: String| {
         text(s)
             .truncate()
             .text_size(px(12.5))
@@ -175,9 +175,6 @@ pub fn task_workspace_card(
     );
     let live = live_status::observe(detail, run, session, live_detail_sig);
     let live_capsule = computed(move || live.get().capsule);
-    provide_context(super::matter_composer::CanStop(computed(move || {
-        live.get().can_stop
-    })));
     let matter_scope: std::sync::Arc<str> = format!("matter-run-{}", detail.matter_id).into();
     let run_shared_key: std::sync::Arc<str> = format!("run-capsule-{}", run.run_id).into();
     let capsule_transition =
@@ -284,7 +281,9 @@ pub fn task_workspace_card(
                 .text_color(p.graphite_mute),
             );
         for w in &sibling_runs {
-            let is_cur = w.run_id == run.run_id;
+            let is_cur = w.run_id == run.run_id
+                && w.session_id == run.session_id
+                && w.follow_up_epoch == run.follow_up_epoch;
             let select = detail_callbacks.on_select_run.clone();
             let route = crate::rpc::matter::worker_route_key(
                 &detail.workspace_id,
@@ -292,21 +291,32 @@ pub fn task_workspace_card(
                 w.follow_up_epoch,
                 &w.run_id,
             );
-            let icon_view = match w.status.as_str() {
-                "running" | "starting" | "working" | "verifying" | "stopping" => {
-                    status_dot(StatusTone::Running, 6., None, p)
+            let initial_status = w.status.clone();
+            let icon_view = dynamic(move || {
+                let phase = if is_cur {
+                    live.get().stop_outcome.unwrap_or(initial_status.as_str())
+                } else {
+                    initial_status.as_str()
+                };
+                match phase {
+                    "running" | "starting" | "working" | "verifying" | "stopping" => {
+                        status_dot(StatusTone::Running, 6., None, p)
+                    }
+                    "awaiting_approval" => peer_icon(Icon::ShieldCheck, 11.5, p.state_warn),
+                    "waiting_agent" => status_dot(StatusTone::Running, 6., None, p),
+                    "completed" | "result_ready" | "accepted" | "done" | "succeeded" => {
+                        peer_icon(Icon::Check, 11.5, p.state_success)
+                    }
+                    "failed" | "verification_failed" => {
+                        peer_icon(Icon::Warning, 11.5, p.state_danger)
+                    }
+                    "cancelled" | "canceled" | "superseded" | "stopped" => {
+                        peer_icon(Icon::Stop, 10.5, p.graphite_mute)
+                    }
+                    "interrupted" => peer_icon(Icon::Warning, 11.5, p.state_warn),
+                    _ => peer_icon(Icon::Clock, 11.5, p.graphite_mute),
                 }
-                "awaiting_approval" => peer_icon(Icon::ShieldCheck, 11.5, p.state_warn),
-                "waiting_agent" => status_dot(StatusTone::Running, 6., None, p),
-                "completed" | "result_ready" | "accepted" | "done" | "succeeded" => {
-                    peer_icon(Icon::Check, 11.5, p.state_success)
-                }
-                "failed" | "verification_failed" => peer_icon(Icon::Warning, 11.5, p.state_danger),
-                "cancelled" | "canceled" | "superseded" | "stopped" => {
-                    peer_icon(Icon::Stop, 10.5, p.graphite_mute)
-                }
-                _ => peer_icon(Icon::Clock, 11.5, p.graphite_mute),
-            };
+            });
             let chip = crate::ui::controls::peer_pressable(theme, w.title.clone(), move || {
                 select(route.clone())
             })
@@ -435,7 +445,7 @@ pub fn task_workspace_card(
         .child(dynamic(move || {
             let s = session.get();
             let plan = &s["workingPlan"];
-            if plan["epoch"] != epoch || !active {
+            if plan["epoch"] != epoch || !live.get().is_active() {
                 return view();
             }
             let mut v = crate::ui::controls::peer_pressable(theme, "工作计划", move || {
@@ -482,9 +492,11 @@ pub fn task_workspace_card(
         .items_center()
         .gap(px(8.));
     if active {
-        if run.state == "stopping" {
-            bar = bar.child(label("正在停止子 Agent".into()));
-        }
+        bar = bar.child(dynamic(move || {
+            live.get()
+                .stopping
+                .then(|| label("正在停止子 Agent".into()))
+        }));
     } else if detail.finalization_retryable {
         let retry_act = crate::ui::controls::PeerAsyncAction::new();
         bar = bar.child(crate::ui::controls::async_button(
@@ -598,7 +610,7 @@ pub fn task_workspace_card(
     stage = stage.child(super::matter_composer::composer(
         theme,
         detail,
-        Some((run, session)),
+        Some((run, session, live)),
         None,
     ));
     let mut extras = view().flex_col().gap(px(6.)).px(px(12.));
@@ -931,16 +943,20 @@ pub fn standalone_worker_workspace_card(
 }
 
 pub(crate) fn run_status_capsule(run: &MatterRunItem, active: bool) -> (StatusTone, &'static str) {
-    if run.state == "stopping" {
+    if active && run.is_stopping() {
         return (StatusTone::Running, "停止中");
     }
-    if active || matches!(run.state.as_str(), "active" | "running") {
+    if active {
         return (StatusTone::Running, "执行中");
     }
     if run.state == "unknown" || run.host_status.as_deref() == Some("awaiting_outcome") {
         return (StatusTone::Warning, "待核对");
     }
-    let normalized_outcome = match run.host_status.as_deref().or(Some(run.state.as_str())) {
+    let outcome_hint = run
+        .stop_outcome()
+        .or(run.host_status.as_deref())
+        .or(Some(run.state.as_str()));
+    let normalized_outcome = match outcome_hint {
         Some("completed" | "accepted" | "result_ready") => Some("completed"),
         other => other,
     };
@@ -1060,6 +1076,26 @@ fn r41_status_capsule_and_subbar_matrix() {
             false
         ),
         (StatusTone::Idle, "已取消")
+    );
+    for mixed in [
+        make_run("cancelled", Some("running"), None),
+        make_run("running", Some("cancelled"), None),
+        make_run("stopping", Some("cancelled"), None),
+    ] {
+        assert!(!mixed.is_active());
+        assert_eq!(
+            run_status_capsule(&mixed, mixed.is_active()),
+            (StatusTone::Idle, "已取消")
+        );
+    }
+    let interrupted = make_run(
+        "settled",
+        Some("interrupted"),
+        Some("worker_exit_unconfirmed"),
+    );
+    assert_eq!(
+        run_status_capsule(&interrupted, interrupted.is_active()),
+        (StatusTone::Warning, "执行中断")
     );
     for non_user in ["runtime_authority_changed", "lease_lost", "host_shutdown"] {
         assert_eq!(
@@ -1614,7 +1650,9 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
         let published = bridge.snapshot();
         let detail = &published.matter_details["m-wk"];
         let run = &detail.runs[0];
+        let detail_sig = signal(Some(detail.clone()));
         let session = signal(serde_json::json!({
+            "conversationId": run.worker_conversation_id,
             "workspaceId": detail.workspace_id,
             "sessionId": run.session_id,
             "followUpEpoch": run.follow_up_epoch
@@ -1646,9 +1684,31 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
             .child(super::matter_composer::composer(
                 theme,
                 detail,
-                Some((run, session)),
+                Some((
+                    run,
+                    session,
+                    live_status::observe(detail, run, session, Some(detail_sig)),
+                )),
                 None,
             ))
+            .child(
+                view()
+                    .test_id("worker-stop-update")
+                    .h(px(18.))
+                    .on_press(move || {
+                        detail_sig.update(|value| {
+                            let d = value.as_mut().unwrap();
+                            d.revision += 1;
+                            let run = &mut d.runs[0];
+                            if run.is_stopping() {
+                                run.state = "settled".into();
+                                run.host_status = Some("cancelled".into());
+                            } else {
+                                run.host_status = Some("stopping".into());
+                            }
+                        });
+                    }),
+            )
             .child(standalone_worker_workspace_card(
                 theme,
                 crate::ui::i18n::Locale::ZhCn,
@@ -1729,6 +1789,36 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
         app.screen().input_text("id:worker-draft").unwrap(),
         Some("补充检查边界条件。")
     );
+    // The mounted dock must track this worker, including a host-only stop
+    // update. Keep both editors and the original queue admission checks.
+    use crate::state::AppCommand::StopMatterSession;
+    let mut commands = bridge.test_worker();
+    app.press("id:worker-composer-stop").unwrap();
+    let StopMatterSession(workspace, matter, route) = commands.try_recv().unwrap() else {
+        panic!("expected stop for the displayed worker");
+    };
+    assert_eq!((workspace.as_str(), matter.as_str()), (ws, "m-wk"));
+    assert_eq!(
+        route,
+        crate::rpc::matter::worker_route_key(ws, "sess-92", 0, "run-92")
+    );
+    app.press("id:worker-stop-update").unwrap();
+    app.wait_for("id:worker-composer-stop").unwrap();
+    app.press("id:worker-stop-update").unwrap();
+    app.wait_for_gone("id:worker-composer-stop", std::time::Duration::from_secs(5))
+        .unwrap();
+    app.wait_for("id:worker-composer-send").unwrap();
+    assert_eq!(
+        app.screen().input_text("id:worker-draft").unwrap(),
+        Some("补充检查边界条件。")
+    );
+    assert_eq!(
+        app.screen()
+            .input_text("id:standalone-worker-draft")
+            .unwrap(),
+        Some("独立线程追问一")
+    );
+    assert!(commands.try_recv().is_err());
     use crate::state::worker_queue::QueueTargetKey;
     for key in [
         QueueTargetKey::matter_run(ws, "run-92"),

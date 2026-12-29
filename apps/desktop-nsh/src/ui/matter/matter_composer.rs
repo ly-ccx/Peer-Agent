@@ -25,8 +25,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 use submission::WorkerEditor;
 
-#[derive(Clone, Copy)]
-pub(super) struct CanStop(pub Memo<bool>);
+use super::task_workspace::live_status;
 
 #[derive(Clone, Copy)]
 struct Drafts(Signal<BTreeMap<String, Draft>>);
@@ -111,7 +110,7 @@ pub(crate) fn draft_rerun(
 pub(super) fn composer(
     theme: Signal<FrostTheme>,
     d: &MatterDetailSnapshot,
-    task: Option<(&MatterRunItem, Signal<Value>)>,
+    task: Option<(&MatterRunItem, Signal<Value>, Memo<live_status::Status>)>,
     detail_controls: Option<(String, View)>,
 ) -> View {
     let p = theme.get().palette();
@@ -142,7 +141,7 @@ pub(super) fn composer(
     let zh = bridge.snapshot().locale.starts_with("zh");
     let worker_editor = WorkerEditor::mount(drafts, k.clone(), initial.clone(), zh);
     let instance = worker_editor.instance;
-    let worker_target = task.map(|(r, _)| Target {
+    let worker_target = task.map(|(r, _, _)| Target {
         workspace: ws.clone(),
         session: r.session_id.clone(),
         epoch: r.follow_up_epoch,
@@ -152,7 +151,7 @@ pub(super) fn composer(
     if let Some(target) = &worker_target {
         worker_editor.observe(target, &bridge);
     }
-    let worker_queue_key = task.map(|(r, _)| {
+    let worker_queue_key = task.map(|(r, _, _)| {
         crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), r.run_id.clone())
     });
     let ime = signal(ImeCompositionGuard::new());
@@ -410,20 +409,44 @@ pub(super) fn composer(
             }))
             .child(row);
     }
-    let mounted = task.and_then(|_| use_context::<CanStop>());
-    let run = task.map(|(run, session)| {
+    let run = task.map(|(run, session, _)| {
         (
             run.review_key(&ws),
-            run.is_active() && run.state != "stopping" && !d.is_terminal(),
+            run.route_key(&ws),
             run.is_read_only,
             session,
         )
     });
+    // The press lock is only feedback while waiting for the host. A lost or
+    // rejected command must not manufacture a terminal state or lock out retry.
+    let stop_action = crate::ui::controls::PeerAsyncAction::new()
+        .with_lock_timeout(std::time::Duration::from_secs(10));
+    let action_state = stop_action.state;
+    let status = task.map(|(_, _, status)| status);
+    let stopping = computed(move || {
+        status.is_some_and(|s| s.get().stopping) || action_state.with(|state| state.is_locked())
+    });
+    if let (Some(status), Some(queue_key)) = (status, worker_queue_key.clone()) {
+        let reset = stop_action.clone();
+        let queue_bridge = bridge.clone();
+        let was_active = std::cell::Cell::new(false);
+        effect(move || {
+            let current = status.get();
+            if !current.can_stop {
+                reset.reset();
+            }
+            // The tray stays mounted with the editor. Re-read its committed
+            // pause policy once when this run ends, even without a queue delta.
+            let active = current.is_active();
+            if was_active.replace(active) && !active {
+                queue_bridge.hydrate_worker_queue(queue_key.clone());
+            }
+        });
+    }
     let identity = task.and_then(|_| use_context::<super::worker_stream::WorkerLabel>());
     let controls = dynamic(move || {
-        let is_active = mounted
-            .map(|live| live.0.get())
-            .unwrap_or_else(|| run.as_ref().is_some_and(|(_, active, _, _)| *active));
+        let is_active = status.is_some_and(|s| s.get().is_active());
+        let stop_action = stop_action.clone();
         let stop = draft.with(|v| v.files.is_empty() && show_stop(is_active, &v.text));
         let send = send.clone();
         let b = bridge.clone();
@@ -468,7 +491,6 @@ pub(super) fn composer(
                     }),
             )
             .child({
-                let stopping = signal(false);
                 let has_text = draft.with(|v| !v.empty());
                 let stop_only = stop;
                 let mut actions = view().flex_row().items_center().gap(px(6.)).flex_shrink_0();
@@ -481,19 +503,19 @@ pub(super) fn composer(
                         crate::ui::controls::peer_pressable(theme, "停止子 Agent", move || {
                             if !stopping.get_untracked()
                                 && readable.get_untracked()
-                                && mounted.is_none_or(|live| live.0.get_untracked())
-                                && let Some((target, _, _, session)) = &key_stop
+                                && status.is_some_and(|s| s.get_untracked().can_stop)
+                                && let Some((target, route, _, session)) = &key_stop
                                 && let Ok(current) =
                                     serde_json::from_value::<
                                         peer_contract::responses::WorkerSessionView,
                                     >(session.get_untracked())
                                 && target.verified_session(&current).is_some()
+                                && stop_action.begin(None).is_some()
                             {
-                                stopping.set(true);
                                 b_stop.send_worker_command(AppCommand::StopMatterSession(
                                     w_stop.clone(),
                                     m_stop.clone(),
-                                    target.session.clone(),
+                                    route.clone(),
                                 ))
                             }
                         })
@@ -740,7 +762,7 @@ pub(super) fn composer(
                 }))
                 .child(view().flex_1().min_w_0().child(controls)),
         );
-    let queue_tray_view = task.zip(worker_queue_key).map(|((run, session), qkey)| {
+    let queue_tray_view = task.zip(worker_queue_key).map(|((run, session, _), qkey)| {
         let sid = run.session_id.clone();
         let epoch = run.follow_up_epoch;
         let workspace = d.workspace_id.clone();
@@ -1205,7 +1227,7 @@ fn live_identity_keeps_worker_draft_and_failure_copy_private() {
         view().w_full().flex_col()
             .child(view().on_press(move || session.set(json!({"workspaceId":"w","sessionId":"s","conversationId":"c","followUpEpoch":0,"runtimeIdentity":{"model":"tested","effort":"high"}}))).child(text("载入身份")))
             .child(super::worker_transcript::failure_view(theme,strings,"git_path_not_found","diag-fake"))
-            .child(composer(theme,&d,Some((&r,session)),None))
+            .child(composer(theme,&d,Some((&r,session,live_status::observe(&d,&r,session,None))),None))
     }
     let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<WorkerDraftRoot>());
     cfg.environment.os = nsh_core::platform::Os::MacOs;

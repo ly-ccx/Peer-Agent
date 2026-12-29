@@ -324,6 +324,9 @@ impl Run<'_> {
         let result = id();
         db.execute("INSERT INTO matter_results(result_id,workspace_id,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,evidence_digest,ended_at,execution_outcome,verification_status,verification_json,finalization_status,timeline_delivery_status)
  SELECT ?,scope,matter_id,brief_revision,run_id,session_id,epoch,attempt_no,?,ended_at,?,?,'{}','pending','none' FROM matter_runs WHERE run_id=?", params![result, digest, outcome, verification, r.run])?;
+        if matches!(outcome, "cancelled" | "interrupted") {
+            super::super::v11::reconcile_stopped_worker(db, f.workspace, r.run, f.now)?;
+        }
         r.mail(db, op, "settled", None, &json!({"result":result}))?;
         Ok(result)
     }

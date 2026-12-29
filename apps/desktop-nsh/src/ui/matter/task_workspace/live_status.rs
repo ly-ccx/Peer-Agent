@@ -5,27 +5,34 @@ use crate::rpc::worker_conversation::RunKey;
 use serde_json::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Status {
+pub(in crate::ui::matter) struct Status {
     pub capsule: (StatusTone, &'static str),
     pub can_stop: bool,
+    pub stopping: bool,
     pub interrupted: bool,
+    pub stop_outcome: Option<&'static str>,
+}
+
+impl Status {
+    pub fn is_active(self) -> bool {
+        self.can_stop || self.stopping
+    }
 }
 
 fn project(run: &MatterRunItem, terminal: bool) -> Status {
-    let interrupted =
-        run.host_status.as_deref() == Some("interrupted") || run.state == "interrupted";
-    let active = run.is_active() && !terminal && !interrupted;
-    let capsule = if interrupted {
-        (StatusTone::Warning, "执行中断")
-    } else if terminal && run.is_active() {
+    let active = run.is_active() && !terminal;
+    let stopping = active && run.is_stopping();
+    let capsule = if terminal && run.is_active() {
         (StatusTone::Idle, "执行记录")
     } else {
         run_status_capsule(run, active)
     };
     Status {
         capsule,
-        can_stop: active && run.state != "stopping",
-        interrupted,
+        can_stop: active && !stopping,
+        stopping,
+        interrupted: run.stop_outcome() == Some("interrupted"),
+        stop_outcome: run.stop_outcome(),
     }
 }
 
@@ -38,20 +45,39 @@ fn from_detail(
     if let Some(d) = detail
         && d.workspace_id == key.ws
         && d.matter_id == mid
-        && let Some(r) = d.runs.iter().find(|r| {
-            r.run_id == rid && r.session_id == key.session && r.follow_up_epoch == key.epoch
-        })
     {
-        return project(r, d.is_terminal());
+        if let Some(r) = d.runs.iter().find(|r| {
+            r.run_id == rid && r.session_id == key.session && r.follow_up_epoch == key.epoch
+        }) {
+            return project(r, d.is_terminal());
+        }
+        // A compact snapshot can retain a terminal summary only. Never use
+        // that fallback to enable a stop or to override a newer run epoch.
+        if !d.runs.iter().any(|r| r.run_id == rid)
+            && let Some(summary) = d.worker_runs.iter().find(|w| {
+                w.run_id == rid && w.session_id == key.session && w.follow_up_epoch == key.epoch
+            })
+        {
+            let ended = MatterRunItem {
+                state: summary.status.clone(),
+                host_status: summary.host_status.clone(),
+                ..Default::default()
+            };
+            if ended.stop_outcome().is_some() {
+                return project(&ended, true);
+            }
+        }
     }
     Status {
         capsule: (StatusTone::Idle, "执行记录"),
         can_stop: false,
+        stopping: false,
         interrupted: false,
+        stop_outcome: None,
     }
 }
 
-pub(super) fn observe(
+pub(in crate::ui::matter) fn observe(
     detail: &MatterDetailSnapshot,
     run: &MatterRunItem,
     session: Signal<Value>,
@@ -70,11 +96,10 @@ pub(super) fn observe(
         // must never reactivate an ended run or apply a different epoch.
         if original.is_active()
             && !terminal
-            && !initial.interrupted
             && let Ok(s) =
                 serde_json::from_value::<peer_contract::responses::WorkerSessionView>(session.get())
             && key.verified_session(&s).is_some()
-            && let Some(state) = session.with(|s| s["status"].as_str().map(str::to_owned))
+            && let Some(state) = s.status
         {
             let mut current = original.clone();
             current.state = state.clone();

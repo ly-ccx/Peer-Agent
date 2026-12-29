@@ -58,7 +58,8 @@ fn DraftProofDock() -> impl IntoElement {
             theme, Locale::ZhCn, "ws".into(), "direct".into(), 0, "peer", true,
         )
     } else {
-        matter_composer::composer(theme, &detail, Some((&run, session)), None)
+        let live = live_status::observe(&detail, &run, session, None);
+        matter_composer::composer(theme, &detail, Some((&run, session, live)), None)
     }
 }
 

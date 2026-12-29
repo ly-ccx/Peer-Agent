@@ -9,7 +9,9 @@
 //!   and `user_version = 11`, while future schema versions (`>= 12`) are rejected.
 
 mod aborted;
+mod stopped;
 pub use aborted::AbortedPreparation;
+pub(crate) use stopped::reconcile_stopped_worker;
 pub mod delivery;
 pub mod scheduler;
 pub use delivery::*;

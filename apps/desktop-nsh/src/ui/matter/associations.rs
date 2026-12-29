@@ -257,6 +257,11 @@ fn worker_status_visual(
             "执行异常",
             false,
         ),
+        "interrupted" => (
+            peer_icon(Icon::Warning, 11.5, p.state_warn),
+            "执行中断",
+            false,
+        ),
         "unknown" | "awaiting_outcome" => {
             (peer_icon(Icon::Clock, 12.0, p.state_warn), "待核对", false)
         }
@@ -518,9 +523,10 @@ pub(super) fn strip(
                     } else {
                         inspector_pill_surface(theme, capsule)
                     };
+                    let select_route = route.clone();
                     let press =
                         crate::ui::controls::peer_pressable(theme, w.title.clone(), move || {
-                            select(route.clone())
+                            select(select_route.clone())
                         })
                         .test_id(&btn_test_id)
                         .tooltip(tooltip(theme, tip_text))
@@ -551,7 +557,6 @@ pub(super) fn strip(
                     capsule = capsule.child(press);
                     if w.is_active && w.status != "stopping" && !w.session_id.is_empty() {
                         let stop = on_stop_run.clone();
-                        let sid = w.session_id.clone();
                         capsule = capsule.child(
                             crate::ui::controls::icon_button(
                                 theme,
@@ -560,7 +565,7 @@ pub(super) fn strip(
                                 18.,
                                 "停止本轮执行",
                                 || false,
-                                move || stop(sid.clone()),
+                                move || stop(route.clone()),
                             )
                             .test_id("active-run-stop-btn")
                             .rounded(px(crate::ui::theme::RADIUS_DETAIL)),

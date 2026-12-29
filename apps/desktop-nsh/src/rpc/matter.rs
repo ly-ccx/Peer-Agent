@@ -135,7 +135,23 @@ pub struct MatterRunItem {
     pub elapsed_label: Option<String>,
 }
 
+// A settled row stores the specific outcome in host_status. Compact
+// summaries may already expose it in status instead.
+fn stop_outcome(state: &str, host: Option<&str>) -> Option<&'static str> {
+    match (state, host) {
+        ("cancelled" | "canceled", _) => Some("cancelled"),
+        ("interrupted", _) => Some("interrupted"),
+        (_, Some("cancelled" | "canceled")) => Some("cancelled"),
+        (_, Some("interrupted")) => Some("interrupted"),
+        _ => None,
+    }
+}
+
 impl MatterRunItem {
+    pub(crate) fn stop_outcome(&self) -> Option<&'static str> {
+        stop_outcome(&self.state, self.host_status.as_deref())
+    }
+
     pub(crate) fn review_key(&self, ws: &str) -> super::worker_conversation::RunKey {
         super::worker_conversation::RunKey {
             ws: ws.into(),
@@ -149,10 +165,19 @@ impl MatterRunItem {
         worker_route_key(ws, &self.session_id, self.follow_up_epoch, &self.run_id)
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.state == "stopping" || self.host_status.as_deref() == Some("stopping")
+    }
+
     pub fn is_active(&self) -> bool {
+        // Share the terminal veto with the sidebar and Core, while still
+        // requiring positive activity before exposing a destructive action.
+        if !peer_state_kernel::is_live_run_state(Some(&self.state), self.host_status.as_deref()) {
+            return false;
+        }
         matches!(
             self.state.trim().to_ascii_lowercase().as_str(),
-            "queued" | "running" | "waiting" | "stopping" | "reserved"
+            "queued" | "running" | "waiting" | "stopping" | "reserved" | "active"
         ) || matches!(
             self.host_status
                 .as_deref()
@@ -160,7 +185,7 @@ impl MatterRunItem {
                 .trim()
                 .to_ascii_lowercase()
                 .as_str(),
-            "running" | "verifying" | "awaiting_approval"
+            "running" | "verifying" | "awaiting_approval" | "stopping"
         )
     }
 
@@ -484,6 +509,20 @@ impl MatterDetailSnapshot {
         ) || matches!(self.lifecycle_state.as_str(), "done" | "cancelled")
     }
 
+    /// Resolve the exact Worker the user saw. A follow-up can reuse both the
+    /// session and the run id, so a queued stop must also match its epoch.
+    pub(crate) fn stoppable_session(&self, route: &str) -> Option<String> {
+        if self.is_terminal() {
+            return None;
+        }
+        let run = self
+            .runs
+            .iter()
+            .find(|r| r.route_key(&self.workspace_id) == route)?;
+        (run.is_active() && !run.is_stopping() && !run.session_id.is_empty())
+            .then(|| run.session_id.clone())
+    }
+
     pub fn active_runs(&self) -> Vec<&MatterRunItem> {
         if self.is_terminal() {
             return Vec::new();
@@ -495,7 +534,14 @@ impl MatterDetailSnapshot {
     /// from `runs` for sparse legacy/test fixtures (Item #735).
     pub fn effective_worker_runs(&self) -> Vec<peer_contract::responses::WorkerThreadSummary> {
         if !self.worker_runs.is_empty() {
-            return self.worker_runs.clone();
+            let mut summaries = self.worker_runs.clone();
+            for worker in &mut summaries {
+                if let Some(outcome) = stop_outcome(&worker.status, worker.host_status.as_deref()) {
+                    worker.status = outcome.to_owned();
+                    worker.is_active = false;
+                }
+            }
+            return summaries;
         }
         let terminal = self.is_terminal();
         let sibling_count = self.runs.len().max(1);
@@ -503,9 +549,11 @@ impl MatterDetailSnapshot {
             .runs
             .iter()
             .map(|r| {
-                let status = match r.host_status.as_deref() {
+                let status = match r.stop_outcome().or(r.host_status.as_deref()) {
                     Some(
-                        hs @ ("awaiting_approval"
+                        hs @ ("cancelled"
+                        | "interrupted"
+                        | "awaiting_approval"
                         | "waiting_agent"
                         | "verifying"
                         | "result_ready"
@@ -1125,6 +1173,41 @@ pub(crate) use timeline::merge as merge_matter_events;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stop_is_bound_to_the_displayed_run_and_epoch() {
+        let mut d = MatterDetailSnapshot {
+            workspace_id: "ws".into(),
+            runs: vec![MatterRunItem {
+                state: "running".into(),
+                session_id: "s".into(),
+                run_id: "r".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let route = d.runs[0].route_key("ws");
+        assert_eq!(d.stoppable_session(&route).as_deref(), Some("s"));
+        assert_eq!(d.stoppable_session(&d.runs[0].route_key("other")), None);
+        d.runs[0].follow_up_epoch = 1;
+        assert_eq!(d.stoppable_session(&route), None);
+        let next = d.runs[0].route_key("ws");
+        d.runs[0].host_status = Some("stopping".into());
+        assert_eq!(d.stoppable_session(&next), None);
+        d.runs[0].host_status = Some("cancelled".into());
+        assert_eq!(d.stoppable_session(&next), None);
+        let mut compact = d.effective_worker_runs();
+        assert_eq!(compact[0].status, "cancelled");
+        compact[0].status = "stopping".into();
+        compact[0].is_active = true;
+        d.worker_runs = compact;
+        let summary = d.effective_worker_runs();
+        assert_eq!(summary[0].status, "cancelled");
+        assert!(!summary[0].is_active);
+        d.runs[0].host_status = None;
+        d.status = "cancelled".into();
+        assert_eq!(d.stoppable_session(&next), None);
+    }
 
     #[test]
     fn wait_link_url_allowlist_accepts_github_pr_and_runs_only() {

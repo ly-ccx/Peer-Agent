@@ -32,6 +32,18 @@ pub(crate) fn head_state_from_plan(plan: &Value) -> DeliveryHeadState {
     ) {
         return DeliveryHeadState::EffectUnknown;
     }
+    // The session list groups interruptions under awaiting_outcome. A
+    // checkpoint with an ended, interrupted run has no live turn to stop.
+    let origin = &plan["delegationOrigin"];
+    if origin["runtimeOutcome"] == "unknown" {
+        return DeliveryHeadState::EffectUnknown;
+    }
+    if plan["status"] == "interrupted"
+        && origin["phase"] == "interrupted"
+        && plan["sessionExecution"]["endedAt"].is_string()
+    {
+        return DeliveryHeadState::Settled;
+    }
     let status = derive_session_status(plan);
     match status.as_str() {
         "running" | "starting" | "queued" => DeliveryHeadState::Running,
@@ -325,6 +337,31 @@ pub fn record_followup_epoch_settlement(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_checkpoint_is_not_a_pending_stop() {
+        // The last progress event may still report running. The durable
+        // outcome and ended_at in the run row take precedence.
+        let mut plan = crate::supervisor::checkpoint::project(json!({
+            "state": "committed", "resume": {}, "progress": {
+                "phase": "running", "runner": {"status": "running"}
+            },
+            "run": {"state": "settled", "hostStatus": "interrupted",
+                "executionMode": "read_only_research", "executionOutcome": "interrupted",
+                "failureCode": "worker_exit_unconfirmed", "endedAt": 1798513755749_i64}
+        }));
+        assert_eq!(derive_session_status(&plan), "awaiting_outcome");
+        assert_eq!(head_state_from_plan(&plan), DeliveryHeadState::Settled);
+        plan["delegationOrigin"]["runtimeOutcome"] = json!("unknown");
+        assert_eq!(
+            head_state_from_plan(&plan),
+            DeliveryHeadState::EffectUnknown
+        );
+        plan["delegationOrigin"]["supersededBy"] = json!("next");
+        assert_eq!(head_state_from_plan(&plan), DeliveryHeadState::Superseded);
+        let active = json!({"status":"executing","delegationOrigin":{"phase":"running","cancellation":{"phase":"stopping"}}});
+        assert_eq!(head_state_from_plan(&active), DeliveryHeadState::Stopping);
+    }
 
     #[test]
     fn redacted_handoff_summary_enforces_8kb_budget_and_redacts_secrets() {

@@ -1316,6 +1316,7 @@ pub fn reconcile_startup_slots(
     if !super::has_scheduler_slots_table(db)? {
         return Err(Error::Corrupt);
     }
+    super::stopped::recover_stopped_workers(db, scope_filter, now_ms)?;
     let expected_claim_prefix = format!("main_chat:{current_owner_epoch}");
     // Lease loss does not prove non-delivery. Preserve the original row
     // until independently reconciled. A legacy claim has no negative proof.

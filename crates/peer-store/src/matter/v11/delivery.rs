@@ -1064,9 +1064,22 @@ pub(super) fn insert_fresh_delivery_in_tx(
         }
     };
 
+    // A delivery racing a stop stays queued. Only an explicit follow-up
+    // after settlement can start a new epoch, never ahead of paused input.
+    let pause = super::stopped::stopped_worker(db, head)?.map(|(policy, _)| policy);
+    let explicit_followup = head.state == DeliveryHeadState::Settled
+        && cmd.intent == DeliveryIntent::Followup
+        && matches!(
+            cmd.sender_kind,
+            DeliverySenderKind::User | DeliverySenderKind::ParentBot
+        );
+    let keep_queued = pause.is_some()
+        && (!explicit_followup
+            || super::count_queued_for_target(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
+                > 0);
     // 5. State-driven atomic routing.
-    match head.state {
-        DeliveryHeadState::Running => {
+    match (head.state, keep_queued) {
+        (DeliveryHeadState::Running, false) => {
             let can_steer_now = attachments.is_empty()
                 && cmd.intent == DeliveryIntent::Steer
                 && head.supports_mid_turn_steer
@@ -1226,7 +1239,7 @@ pub(super) fn insert_fresh_delivery_in_tx(
                 })
             }
         }
-        DeliveryHeadState::Stopping => {
+        (DeliveryHeadState::Stopping, _) | (_, true) => {
             db.execute(
                 "UPDATE worker_delivery_heads SET next_seq=next_seq+1, version=version+1, updated_at=?4
                  WHERE scope=?1 AND target_kind=?2 AND target_id=?3",
@@ -1261,19 +1274,25 @@ pub(super) fn insert_fresh_delivery_in_tx(
                     cmd.now_ms,
                 ],
             )?;
+            if keep_queued {
+                super::reconcile_stopped_worker(db, &cmd.scope, &cmd.target_id, cmd.now_ms)?;
+            }
             let updated_head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
                 .ok_or(Error::Conflict)?;
             let row = get_delivery_by_id(db, &cmd.delivery_id)?.ok_or(Error::Conflict)?;
             Ok(EnqueueDeliveryOutcome::QueuedForNextTurn {
                 row,
                 head: updated_head,
-                reason: "target_stopping".to_owned(),
+                reason: pause.map_or("target_stopping", |p| p.as_str()).to_owned(),
             })
         }
-        DeliveryHeadState::Idle
-        | DeliveryHeadState::Settled
-        | DeliveryHeadState::WaitingQuestion
-        | DeliveryHeadState::EffectUnknown => {
+        (
+            DeliveryHeadState::Idle
+            | DeliveryHeadState::Settled
+            | DeliveryHeadState::WaitingQuestion
+            | DeliveryHeadState::EffectUnknown,
+            false,
+        ) => {
             let bump_epoch = matches!(
                 head.state,
                 DeliveryHeadState::Settled | DeliveryHeadState::EffectUnknown
@@ -1331,6 +1350,9 @@ pub(super) fn insert_fresh_delivery_in_tx(
                     cmd.now_ms,
                 ],
             )?;
+            if pause.is_some() {
+                super::stopped::prepare_resumed_worker(db, head, cmd.now_ms)?;
+            }
             let updated_head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
                 .ok_or(Error::Conflict)?;
             let row = get_delivery_by_id(db, &cmd.delivery_id)?.ok_or(Error::Conflict)?;
@@ -1341,7 +1363,7 @@ pub(super) fn insert_fresh_delivery_in_tx(
                 owner_reset_event_id: linked_event_id,
             })
         }
-        DeliveryHeadState::Superseded => unreachable!(),
+        (DeliveryHeadState::Superseded, false) => unreachable!(),
     }
 }
 
@@ -1400,6 +1422,12 @@ pub fn try_settle_or_continue(
     {
         return Err(Error::Conflict);
     }
+    if cmd.target_kind == DeliveryTargetKind::MatterRun
+        && super::read_scheduler_slot(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?.drain_policy
+            != super::QueueDrainPolicy::Auto
+    {
+        return Err(Error::Conflict);
+    }
     let limit = if cmd.target_kind == DeliveryTargetKind::MainChat {
         1
     } else {
@@ -1419,6 +1447,13 @@ pub fn try_settle_or_continue(
         )?
         .collect::<rusqlite::Result<_>>()?;
     if !queued.is_empty() {
+        let resumed = head.state == DeliveryHeadState::Settled
+            && super::stopped::stopped_worker(db, &head)?.is_some();
+        let epoch = if resumed {
+            head.current_epoch.checked_add(1).ok_or(Error::Conflict)?
+        } else {
+            head.current_epoch
+        };
         let lease_until = cmd.now_ms.saturating_add(cmd.claim_ttl_ms.max(5_000));
         let mut claimed = Vec::with_capacity(queued.len());
         for item in queued {
@@ -1431,7 +1466,7 @@ pub fn try_settle_or_continue(
                     item.delivery_id,
                     cmd.claim_owner,
                     lease_until,
-                    head.current_epoch,
+                    epoch,
                     cmd.now_ms,
                     item.version,
                 ],
@@ -1444,15 +1479,19 @@ pub fn try_settle_or_continue(
         if !claimed.is_empty() {
             db.execute(
                 "UPDATE worker_delivery_heads
-                 SET state='running', active_turn_id=NULL, version=version+1, updated_at=?4
+                 SET state='running', current_epoch=?5, active_turn_id=NULL, version=version+1, updated_at=?4
                  WHERE scope=?1 AND target_kind=?2 AND target_id=?3",
                 params![
                     cmd.scope,
                     cmd.target_kind.as_str(),
                     cmd.target_id,
-                    cmd.now_ms
+                    cmd.now_ms,
+                    epoch
                 ],
             )?;
+            if resumed {
+                super::stopped::prepare_resumed_worker(db, &head, cmd.now_ms)?;
+            }
             let updated_head = get_delivery_head(db, &cmd.scope, cmd.target_kind, &cmd.target_id)?
                 .ok_or(Error::Conflict)?;
             return Ok(SettleOrContinueOutcome::ContinueWithClaimed {
@@ -2229,6 +2268,9 @@ pub fn insert_worker_epoch_result(
             row.ended_at,
         ],
     )?;
+    if matches!(row.execution_outcome.as_str(), "cancelled" | "interrupted") {
+        super::reconcile_stopped_worker(db, &row.scope, &row.run_id, row.ended_at)?;
+    }
     Ok(row.clone())
 }
 
@@ -2335,6 +2377,8 @@ mod tests {
         .unwrap();
         (k, logical)
     }
+
+    mod stopped;
 
     #[test]
     fn r46_peer_boundary_requires_matching_append_receipt() {

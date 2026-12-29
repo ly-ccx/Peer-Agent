@@ -687,6 +687,7 @@ pub enum AppCommand {
     SetRightPanelRoute(RightPanelRoute),
     MarkBotRead(String),
     MoreMatterEvents(String, String),
+    // Workspace, Matter id, exact Worker route (includes follow-up epoch).
     StopMatterSession(String, String, String),
     ReverifyMatterSession {
         workspace_id: String,
@@ -2596,9 +2597,11 @@ impl RuntimeBridge {
                                         if !ok {failed("未能重新核验，请刷新任务书核对结果及核验状态。","Review not confirmed. Refresh the task to check its result.");}
                                         hydrate_matter_detail(&rpc,&bridge,&workspace_id,&matter_id,HydrationOrigin::BackgroundSync).await;
                                     }
-                                    Some(AppCommand::StopMatterSession(ws,id,session))=>{
-                                        let valid=bridge.snapshot().matter_details.get(&id).is_some_and(|d|d.workspace_id==ws && !session.is_empty() && d.runs.iter().any(|r|r.session_id==session && r.is_active()));
-                                        if valid {
+                                    Some(AppCommand::StopMatterSession(ws,id,route))=>{
+                                        let session=bridge.snapshot().matter_details.get(&id)
+                                            .filter(|d| d.workspace_id==ws)
+                                            .and_then(|d| d.stoppable_session(&route));
+                                        if let Some(session) = session {
                                             delivery::check(&bridge, rpc.call::<peer_contract::registry::ProjectBotCancelSession>(&peer_contract::params::ProjectBotCancelSessionParams { workspace_id: Some(ws.clone()), session_id: Some(session), reason: None }).await);
                                         }else{failed("执行状态已变化，已请求刷新","Run state changed. Refresh requested.");}
                                         hydrate_matter_detail(&rpc,&bridge,&ws,&id,HydrationOrigin::BackgroundSync).await;

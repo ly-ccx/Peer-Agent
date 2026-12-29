@@ -3701,8 +3701,12 @@ fn build_matter_detail_callbacks(
                 let b = bridge.clone();
                 let ws = ws_id.clone();
                 let m = mid.clone();
-                Rc::new(move |sid| {
-                    b.send_worker_command(AppCommand::StopMatterSession(ws.clone(), m.clone(), sid))
+                Rc::new(move |route| {
+                    b.send_worker_command(AppCommand::StopMatterSession(
+                        ws.clone(),
+                        m.clone(),
+                        route,
+                    ))
                 })
             },
             on_retry_finalization: Rc::new(move || {
