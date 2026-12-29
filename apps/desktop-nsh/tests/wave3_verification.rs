@@ -1316,6 +1316,7 @@ fn active_run_shortcut_selects_the_exact_run() {
             matter_id: "m".into(),
             title: "运行中任务".into(),
             status: "active".into(),
+            evidence_refs: vec!["notes/summary.md".into()],
             runs: vec![
                 MatterRunItem {
                     run_id: "finished".into(),
@@ -1334,6 +1335,8 @@ fn active_run_shortcut_selects_the_exact_run() {
         };
         let mut cb = noop_matter_callbacks(noop_focus_callbacks());
         let picked = signal(String::new());
+        cb.on_open_evidence_file = Rc::new(move |path| picked.set(path));
+        cb.on_close_panel = Rc::new(move || picked.set("返回所属对话".into()));
         cb.on_select_run = Rc::new(move |id| picked.set(id));
         view()
             .flex_col()
@@ -1349,8 +1352,16 @@ fn active_run_shortcut_selects_the_exact_run() {
     let root = nsh_testing::windowed_root::<ActiveRunRoot>();
     let mut app = nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).unwrap();
     app.first_render().unwrap();
+    assert!(app.shows("关联链接 1"));
+    app.press("id:matter-links-menu").unwrap();
+    app.wait(std::time::Duration::from_millis(80)).unwrap();
+    app.choose_menu_item("summary.md").unwrap();
+    app.wait_for("notes/summary.md").unwrap();
+    app.press("id:matter-threads-toggle").unwrap();
     app.press("id:active-run-workspace-chip").unwrap();
     app.wait_for(r#"["ws","session",0,"running-run"]"#).unwrap();
+    app.press("id:matter-owner").unwrap();
+    app.wait_for("返回所属对话").unwrap();
 }
 
 #[test]

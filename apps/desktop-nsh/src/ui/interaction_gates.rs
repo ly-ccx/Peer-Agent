@@ -1144,23 +1144,23 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
     });
     app.wait(Duration::from_millis(80)).unwrap();
 
-    // 1. Open #71 from `工作现场` -> 3-pane intact, zero duplicate "所属对话"!
+    // 1. Open #71 with a single owner shortcut and collapsed thread details.
     assert_three_pane(&app, "initial overview");
     app.press("id:work-panel >> label:#71 排查 #68 查看变更对比无法定位未提交改动")
         .unwrap();
     app.wait_for("id:matter-detail-panel").unwrap();
     app.wait(Duration::from_millis(60)).unwrap();
     assert_three_pane(&app, "matter #71 detail");
-    let dup_labels = app
-        .screen()
-        .layout_nodes()
-        .into_iter()
-        .filter(|n| n.text.as_ref().is_some_and(|t| t.text.text == "所属对话"))
-        .count();
-    assert_eq!(
-        dup_labels, 1,
-        "detail metadata must display '所属对话' strictly once, got {dup_labels}"
+    assert!(node_bounds(&app, "matter-owner").is_some());
+    assert!(
+        !app.screen()
+            .layout_nodes()
+            .iter()
+            .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "所属对话"))
     );
+    assert!(node_bounds(&app, "worker-capsule-grid").is_none());
+    app.press("id:matter-threads-toggle").unwrap();
+    app.wait_for("id:active-run-stop-btn").unwrap();
 
     // 2. Click `□` stop button inside active chip -> MUST NOT jump into TaskWorkspace!
     app.press("id:active-run-stop-btn").unwrap();
@@ -1535,7 +1535,9 @@ fn item735_worker_threads_and_sidebar_ia_gates() {
     app.wait_for("id:sidebar-active-worker-r-6").unwrap();
     app.wait_for("id:sidebar-active-worker-r-5").unwrap();
 
-    // Scenario C: 6 capsules -> default 4 visible + `+2` expand button -> toggle 6 -> collapse 4; ZERO "执行现场"!
+    // Scenario C: one summary row -> four recent threads -> all six.
+    assert!(node_bounds(&app, "worker-capsule-grid").is_none());
+    app.press("id:matter-threads-toggle").unwrap();
     app.wait_for("id:worker-capsule-grid").unwrap();
     assert!(node_bounds(&app, "worker-capsule-r-6").is_some());
     assert!(node_bounds(&app, "worker-capsule-r-3").is_some());
@@ -1555,6 +1557,16 @@ fn item735_worker_threads_and_sidebar_ia_gates() {
     app.press("id:worker-capsules-expand").unwrap();
     app.wait_for("id:worker-capsule-r-1").unwrap();
     assert!(node_bounds(&app, "worker-capsule-r-2").is_some());
+
+    app.press("id:worker-capsules-expand").unwrap();
+    app.wait_for_gone("id:worker-capsule-r-1", Duration::from_secs(1))
+        .unwrap();
+    app.press("id:matter-threads-toggle").unwrap();
+    app.wait_for_gone("id:worker-capsule-grid", Duration::from_secs(1))
+        .unwrap();
+    app.press("id:matter-threads-toggle").unwrap();
+    app.press("id:worker-capsules-expand").unwrap();
+    app.wait_for("id:worker-capsule-r-1").unwrap();
 
     // Scenario D: click oldest capsule #1 -> TaskWorkspace opens exact Run #1 at full width!
     app.press("id:worker-capsule-btn-r-1").unwrap();
@@ -1662,7 +1674,8 @@ fn item735_worker_threads_and_sidebar_ia_gates() {
     });
     app.wait(Duration::from_millis(120)).unwrap();
     assert!(
-        node_bounds(&app, "worker-capsule-grid").is_none(),
+        node_bounds(&app, "worker-capsule-grid").is_none()
+            && node_bounds(&app, "matter-threads-toggle").is_none(),
         "zero-run Matter must render NO capsule grid or dead button"
     );
 }

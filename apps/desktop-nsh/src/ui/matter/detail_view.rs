@@ -39,7 +39,7 @@ struct Positions(Rc<RefCell<HashMap<String, Reading>>>);
 #[derive(Default, Clone)]
 struct Reading {
     anchor: Option<(String, f32)>,
-    drawer: bool,
+    disclosure: Disclosure,
     raw: bool,
 }
 pub(crate) fn provide_positions() {
@@ -50,79 +50,6 @@ fn dual(expanded: bool, space: f32) -> bool {
 }
 fn gate_required(d: &Detail) -> bool {
     !d.is_terminal() && !d.closing_blockers.is_empty()
-}
-fn metadata(
-    theme: Signal<FrostTheme>,
-    d: &Detail,
-    host: &timeline::Host,
-    c: &MatterDetailCallbacks,
-) -> View {
-    let p = theme.get().palette();
-    let row = |name: &'static str, content: View| {
-        view()
-            .flex_row()
-            .gap(px(10.))
-            .child(
-                view()
-                    .w(px(62.))
-                    .child(text(name).text_size(px(12.)).text_color(p.graphite_soft)),
-            )
-            .child(view().flex_1().min_w_0().child(content))
-    };
-    let owner = || {
-        text(host.name.clone())
-            .text_size(px(12.))
-            .text_color(p.graphite_base)
-    };
-    let close = c.on_close_panel.clone();
-    let mut meta = inspector_pill_surface(
-        theme,
-        view()
-            .flex_shrink_0()
-            .flex_col()
-            .gap(px(7.))
-            .px(px(10.))
-            .py(px(9.))
-            .rounded(px(crate::ui::theme::RADIUS_INSET)),
-    )
-    .child(row(
-        "负责人",
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(5.))
-            .child(super::worker_transcript::avatar(theme, host, 17.))
-            .child(owner()),
-    ))
-    .child(row(
-        "所属对话",
-        crate::ui::controls::peer_pressable(
-            theme,
-            format!("所属对话 {}", host.name),
-            move || close(),
-        )
-        .self_start()
-        .h(px(22.))
-        .px(px(4.))
-        .rounded(px(crate::ui::theme::RADIUS_CHIP))
-        .flex_row()
-        .items_center()
-        .gap(px(4.))
-        .child(owner())
-        .child(peer_icon(Icon::ChevronRight, 12., p.graphite_soft)),
-    ));
-    if !d.done_means.is_empty() {
-        meta = meta.child(row(
-            "完成标准",
-            view().child(
-                text(d.done_means.join(" · "))
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .text_color(p.graphite_base),
-            ),
-        ));
-    }
-    meta
 }
 pub fn matter_detail_card(
     theme: Signal<FrostTheme>,
@@ -143,7 +70,8 @@ pub fn matter_detail_card(
     let positions = use_context::<Positions>().unwrap_or_default();
     let key = matter_composer::key(detail, None);
     let prev = positions.0.borrow().get(&key).cloned().unwrap_or_default();
-    let drawer = signal(prev.drawer);
+    let disclosure = signal(prev.disclosure);
+    let drawer = computed(move || disclosure.get() == Disclosure::Spec);
     let raw = signal(prev.raw);
     let gate = signal(super::fixture::suite("matter-gate-and-polish") && gate_required(detail));
     let record = positions.clone();
@@ -151,7 +79,7 @@ pub fn matter_detail_card(
     effect(move || {
         let mut map = record.0.borrow_mut();
         let entry = map.entry(id.clone()).or_default();
-        entry.drawer = drawer.get();
+        entry.disclosure = disclosure.get();
         entry.raw = raw.get();
     });
     let host = timeline::Host::new(detail);
@@ -170,7 +98,7 @@ pub fn matter_detail_card(
     let cb = Rc::new(callbacks.clone());
     let spec_scroll = element_ref();
     let open_spec = move || {
-        drawer.set(true);
+        disclosure.set(Disclosure::Spec);
         raw.set(true);
         if split.get_untracked() {
             crate::ui::frost_scrollbar::mark_programmatic(spec_scroll);
@@ -357,7 +285,7 @@ pub fn matter_detail_card(
         );
     meta = meta.child(
         crate::ui::controls::peer_pressable(theme, "任务说明", move || {
-            drawer.update(|v| *v = !*v)
+            disclosure.update(|v| v.toggle(Disclosure::Spec))
         })
         .style_with(move |s| if split.get() { s.hidden() } else { s })
         .rounded(px(crate::ui::theme::RADIUS_INSET))
@@ -409,8 +337,9 @@ pub fn matter_detail_card(
                 .text_color(p.graphite_base),
         )
         .child(meta)
-        .child(strip(theme, detail, airspace, &callbacks))
-        .child(metadata(theme, detail, &host, &callbacks));
+        .child(strip(
+            theme, detail, airspace, &callbacks, &host, disclosure,
+        ));
     right = right.child(header);
     let data_split = d.clone();
     let cb_split = cb.clone();
@@ -642,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn r45_topbar_is_48pt_in_narrow_and_wide_and_spec_sanitizes() {
+    fn matter_header_keeps_48pt_topbar_and_one_row_with_long_criteria() {
         let mut detail = Detail {
             workspace_id: "ws-1".into(),
             matter_id: "m-76".into(),
@@ -670,14 +599,19 @@ mod tests {
         assert!(!cleaned.contains("deliveryContract"));
         assert!(!cleaned.contains("Write report.md"));
 
-        let run_case = |expanded: bool| {
+        detail.done_means = vec!["检查长完成标准并核对两种主题下的布局。".repeat(12)];
+        detail.criterion_status = vec!["met".into()];
+        detail.evidence_refs = (1..=5).map(|i| format!("report-{i}.md")).collect();
+        let run_case = |expanded: bool, width: u16| {
             #[derive(Clone)]
             struct Ctx {
+                width: u16,
                 expanded: bool,
                 det: Detail,
             }
             static CASE: std::sync::Mutex<Option<Ctx>> = std::sync::Mutex::new(None);
             *CASE.lock().unwrap() = Some(Ctx {
+                width,
                 expanded,
                 det: detail.clone(),
             });
@@ -685,7 +619,7 @@ mod tests {
             fn Harness() -> impl IntoElement {
                 let ctx = CASE.lock().unwrap().clone().unwrap();
                 let theme = signal(FrostTheme::Paper);
-                let cols = crate::ui::columns::Columns::new(signal(Some([248, 420])));
+                let cols = crate::ui::columns::Columns::new(signal(Some([248, ctx.width])));
                 provide_context(cols);
                 provide_positions();
                 let air = OverlayAirspaceCoordinator::new();
@@ -740,8 +674,69 @@ mod tests {
                 "expected 48pt topbar (expanded={expanded}), got {}",
                 bar.bounds.size.height.0
             );
+            let bounds = |app: &nsh_testing::Headless, id: &str| {
+                app.screen()
+                    .layout_nodes()
+                    .into_iter()
+                    .find(|n| n.test_id.as_deref() == Some(id))
+                    .unwrap_or_else(|| panic!("missing {id}"))
+                    .bounds
+            };
+            let strip = bounds(&app, "matter-association-strip");
+            assert!(
+                strip.size.height.0 <= 29. && strip.size.height.0 >= 26.,
+                "{strip:?}"
+            );
+            let mut end = strip.origin.x.0;
+            for id in ["matter-threads-toggle", "matter-links-menu", "matter-owner"] {
+                let button = bounds(&app, id);
+                assert!(
+                    button.origin.x.0 >= end - 1.
+                        && button.size.width.0 >= 44.
+                        && (button.origin.y.0 - strip.origin.y.0).abs() <= 3.,
+                    "{id} {button:?} outside {strip:?}"
+                );
+                end = button.origin.x.0 + button.size.width.0;
+            }
+            assert!(end <= strip.origin.x.0 + strip.size.width.0 + 1.);
+            assert!(app.shows("执行线程 1") && app.shows("关联链接 5"));
+            if !expanded {
+                assert!(app.shows("任务说明与验收 1/1"));
+                assert!(
+                    !app.shows("完成标准")
+                        && !app.screen().matches("id:worker-capsule-grid").unwrap()
+                        && !app.shows(&detail.done_means[0])
+                );
+                app.press("label:任务说明").unwrap();
+                app.wait_for("完成标准").unwrap();
+                let count = app
+                    .screen()
+                    .layout_nodes()
+                    .iter()
+                    .filter(|n| {
+                        n.text
+                            .as_ref()
+                            .is_some_and(|t| t.text.text == detail.done_means[0])
+                    })
+                    .count();
+                assert_eq!(count, 1);
+                app.press("id:matter-threads-toggle").unwrap();
+                app.wait_for("id:worker-capsule-grid").unwrap();
+                app.wait_for_gone("完成标准", std::time::Duration::from_secs(1))
+                    .unwrap();
+                app.press("id:matter-threads-toggle").unwrap();
+                app.wait_for_gone("id:worker-capsule-grid", std::time::Duration::from_secs(1))
+                    .unwrap();
+                assert_eq!(bounds(&app, "matter-association-strip").size, strip.size);
+            } else {
+                assert!(
+                    app.screen().matches("id:matter-detail-spec-sheet").unwrap()
+                        && app.shows("完成标准")
+                );
+            }
         };
-        run_case(false);
-        run_case(true);
+        run_case(false, 300);
+        run_case(false, 420);
+        run_case(true, 420);
     }
 }

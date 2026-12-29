@@ -279,7 +279,7 @@ fn format_worker_duration(duration_ms: Option<u64>) -> Option<String> {
     Some(crate::ui::runtime_fields::format_elapsed_sec(secs))
 }
 
-/// Elevated borderless surface fill for capsules & metadata cards resting on
+/// Elevated borderless surface fill for capsules & the summary row resting on
 /// `inspector` (`chrome_canvas`), preventing Paper `control_fill (#EFEFF2)` from
 /// disappearing against `chrome_canvas (#EFEFF1)` (r45 Chains H & J).
 pub(super) fn inspector_pill_surface(theme: Signal<FrostTheme>, base: View) -> View {
@@ -292,74 +292,163 @@ pub(super) fn inspector_pill_surface(theme: Signal<FrostTheme>, base: View) -> V
         .shadow(crate::ui::theme::rim(t))
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Disclosure {
+    #[default]
+    Closed,
+    Threads,
+    Spec,
+}
+
+impl Disclosure {
+    pub(super) fn toggle(&mut self, target: Self) {
+        *self = if *self == target {
+            Self::Closed
+        } else {
+            target
+        };
+    }
+}
+
+fn summary_row(
+    theme: Signal<FrostTheme>,
+    d: &Detail,
+    air: OverlayAirspaceCoordinator,
+    c: &MatterDetailCallbacks,
+    host: &super::timeline::Host,
+    disclosure: Signal<Disclosure>,
+    worker_runs: &[peer_contract::responses::WorkerThreadSummary],
+) -> View {
+    let p = theme.get().palette();
+    let total = worker_runs.len();
+    let links: Vec<_> = linked(d, c)
+        .into_iter()
+        .filter_map(|(_, item, _)| (!item.disabled).then_some(item))
+        .collect();
+    let mut row = inspector_pill_surface(
+        theme,
+        view()
+            .test_id("matter-associations")
+            .flex_row()
+            .items_center()
+            .h(px(28.))
+            .px(px(2.))
+            .rounded(px(crate::ui::theme::RADIUS_INSET)),
+    );
+    let control = |v: View| {
+        v.flex_row()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .gap(px(3.))
+            .h(px(24.))
+            .px(px(5.))
+            .rounded(px(crate::ui::theme::RADIUS_CHIP))
+    };
+    let caption = |label: String| {
+        text(label)
+            .truncate()
+            .text_size(px(11.))
+            .text_color(p.graphite_soft)
+    };
+    if total > 0 {
+        let active = worker_runs.iter().filter(|w| w.is_active).count();
+        let hint = if active > 0 {
+            format!("执行线程 {total}，其中 {active} 条活跃")
+        } else {
+            format!("执行线程 {total}")
+        };
+        let mut threads = control(crate::ui::controls::peer_pressable(
+            theme,
+            hint.clone(),
+            move || disclosure.update(|v| v.toggle(Disclosure::Threads)),
+        ))
+        .test_id("matter-threads-toggle")
+        .tooltip(tooltip(theme, hint));
+        if let Some(run) = worker_runs.iter().find(|w| w.is_active) {
+            threads = threads.child(worker_status_visual(&run.status, p).0);
+        }
+        row = row.child(
+            threads
+                .child(caption(format!("执行线程 {total}")))
+                .child(dynamic(move || {
+                    let icon = if disclosure.get() == Disclosure::Threads {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    };
+                    peer_icon(icon, 10., p.graphite_soft)
+                })),
+        );
+    }
+    if !links.is_empty() {
+        let label = format!("关联链接 {}", links.len());
+        row = row.child(
+            control(menu_button(air, "关联链接", links))
+                .test_id("matter-links-menu")
+                .child(caption(label))
+                .child(peer_icon(Icon::ChevronDown, 10., p.graphite_soft)),
+        );
+    }
+    let close = c.on_close_panel.clone();
+    let hint = format!("负责人 {}，返回所属对话", host.name);
+    row.child(
+        control(crate::ui::controls::peer_pressable(
+            theme,
+            hint.clone(),
+            move || close(),
+        ))
+        .test_id("matter-owner")
+        .tooltip(tooltip(theme, hint))
+        .overflow_hidden()
+        .child(super::worker_transcript::avatar(theme, host, 16.))
+        .child(caption(format!("负责人 {}", host.name)))
+        .child(peer_icon(Icon::ChevronRight, 10., p.graphite_soft)),
+    )
+}
+
 pub(super) fn strip(
     theme: Signal<FrostTheme>,
     d: &Detail,
     air: OverlayAirspaceCoordinator,
     c: &MatterDetailCallbacks,
+    host: &super::timeline::Host,
+    disclosure: Signal<Disclosure>,
 ) -> View {
+    let worker_runs = d.effective_worker_runs();
+    let row = summary_row(theme, d, air, c, host, disclosure, &worker_runs);
+    let total = worker_runs.len();
+    if total == 0 {
+        return row;
+    }
     let t = theme.get();
     let p = t.palette();
     let dark = t.is_dark();
-    let worker_runs = d.effective_worker_runs();
-    let links = linked(d, c);
-    let visible_links: Vec<_> = links
-        .into_iter()
-        .filter(|(_, item, _)| !item.disabled)
-        .collect();
-    if worker_runs.is_empty() && visible_links.is_empty() {
-        return view();
-    }
+    let expanded = signal(false);
+    let ws_id = d.workspace_id.clone();
+    let matter_scope: std::sync::Arc<str> = format!("matter-run-{}", d.matter_id).into();
+    let capsule_transition =
+        nsh_core::LayoutTransition::new(nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0), 240.0);
+    let primary_active_id = worker_runs
+        .iter()
+        .find(|w| w.is_active && w.status != "stopping")
+        .or_else(|| worker_runs.iter().find(|w| w.is_active))
+        .map(|w| w.run_id.clone());
+    let first_hist_id = worker_runs
+        .iter()
+        .find(|w| !w.is_active)
+        .map(|w| w.run_id.clone());
+    let selected_run = c.selected_run.clone();
+    let on_select_run = c.on_select_run.clone();
+    let on_stop_run = c.focus.on_stop_run.clone();
 
-    let mut container = view().flex_col().gap(px(5.)).pt(px(4.));
-
-    if !worker_runs.is_empty() {
-        let total = worker_runs.len();
-        let active_count = worker_runs.iter().filter(|w| w.is_active).count();
-        let label_text = if active_count > 0 {
-            format!("执行线程 · 共 {total} 条（{active_count} 条运行中）")
-        } else {
-            format!("执行线程 · 共 {total} 条")
-        };
-        let expanded = signal(false);
-        let ws_id = d.workspace_id.clone();
-        let matter_scope: std::sync::Arc<str> = format!("matter-run-{}", d.matter_id).into();
-        let capsule_transition = nsh_core::LayoutTransition::new(
-            nsh_core::LayoutCurve::bezier(0.22, 1.0, 0.36, 1.0),
-            240.0,
-        );
-        let primary_active_id = worker_runs
-            .iter()
-            .find(|w| w.is_active && w.status != "stopping")
-            .or_else(|| worker_runs.iter().find(|w| w.is_active))
-            .map(|w| w.run_id.clone());
-        let first_hist_id = worker_runs
-            .iter()
-            .find(|w| !w.is_active)
-            .map(|w| w.run_id.clone());
-        let selected_run = c.selected_run.clone();
-        let on_select_run = c.on_select_run.clone();
-        let on_stop_run = c.focus.on_stop_run.clone();
-
-        container = container
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(label_text)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.graphite_mute),
-                    )
-                    .child(
-                        text("点击直达现场")
-                            .text_size(px(10.5))
-                            .text_color(p.graphite_mute),
-                    ),
-            )
-            .child(dynamic(move || {
+    view()
+        .test_id("matter-association-strip")
+        .flex_col()
+        .child(row)
+        .child(dynamic(move || {
+            (disclosure.get() == Disclosure::Threads).then(|| {
                 let show_all = expanded.get();
                 let limit = if show_all { total } else { 4.min(total) };
                 let hidden = total.saturating_sub(4);
@@ -507,53 +596,12 @@ pub(super) fn strip(
                         ),
                     ));
                 }
-                cluster
-            }));
-    }
 
-    if !visible_links.is_empty() {
-        let mut link_row = view().flex_row().flex_wrap().items_center().gap(px(6.));
-        if visible_links.len() == 1 {
-            let (icon, item, hint) = &visible_links[0];
-            let open = item.action.clone();
-            link_row = link_row.child(inspector_pill_surface(
-                theme,
-                crate::ui::controls::peer_pressable(theme, hint.clone(), move || open())
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.))
-                    .tooltip(tooltip(theme, hint.clone()))
-                    .child(peer_icon(*icon, 12.5, p.graphite_soft))
-                    .child(
-                        text(item.label.clone())
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(p.graphite_soft),
-                    ),
-            ));
-        } else {
-            let items: Vec<Item> = visible_links.into_iter().map(|(_, i, _)| i).collect();
-            let count = items.len();
-            link_row = link_row.child(inspector_pill_surface(
-                theme,
-                menu_button(air, "全部关联", items)
-                    .px(px(8.))
-                    .h(px(24.))
-                    .rounded(px(crate::ui::theme::RADIUS_CHIP))
-                    .child(
-                        text(format!("关联链接 · {count}"))
-                            .text_size(px(11.))
-                            .text_color(p.graphite_soft),
-                    ),
-            ));
-        }
-        container = container.child(link_row);
-    }
-
-    container
+                nsh_core::element::scroll()
+                    .max_h(px(128.))
+                    .child(cluster.mt(px(4.)))
+            })
+        }))
 }
 pub(super) fn spec(
     theme: Signal<FrostTheme>,
@@ -582,6 +630,9 @@ pub(super) fn spec(
             .line_height(px(18.))
             .text_color(p.graphite_base),
     );
+    if !d.done_means.is_empty() {
+        col = col.child(heading("完成标准"));
+    }
     for (i, line) in d.done_means.iter().enumerate() {
         let status = d.criterion_status.get(i).map(String::as_str);
         let (icon, color) = match status {
