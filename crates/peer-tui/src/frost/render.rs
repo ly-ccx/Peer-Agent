@@ -349,28 +349,29 @@ pub(crate) fn status_bar(
     );
 }
 
+fn work_caption(kind: MatterGroup, zh: bool) -> &'static str {
+    match (kind, zh) {
+        (MatterGroup::NeedsYou, true) => "待处理",
+        (MatterGroup::NeedsYou, false) => "Needs attention",
+        (MatterGroup::Active, true) => "进行中",
+        (MatterGroup::Active, false) => "In progress",
+        (MatterGroup::Queued, true) => "待启动",
+        (MatterGroup::Queued, false) => "Not started",
+        (MatterGroup::Closed, true) => "历史与归档",
+        (MatterGroup::Closed, false) => "History & archive",
+    }
+}
+
 fn work_counts(work: &WorkView, zh: bool) -> String {
-    [
-        (
-            MatterGroup::NeedsYou,
-            if zh {
-                "待确认"
-            } else {
-                "Pending Confirmation"
-            },
-        ),
-        (
-            MatterGroup::Active,
-            if zh { "进行中" } else { "In Progress" },
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(kind, title)| {
-        let count = work.count(kind);
-        (count > 0).then(|| format!("{count} {title}"))
-    })
-    .collect::<Vec<_>>()
-    .join(" · ")
+    MatterGroup::OPEN
+        .into_iter()
+        .map(|kind| (kind, work_caption(kind, zh)))
+        .filter_map(|(kind, title)| {
+            let count = work.count(kind);
+            (count > 0).then(|| format!("{count} {title}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub(crate) fn render_work(
@@ -459,14 +460,7 @@ pub(crate) fn render_work(
         ));
     }
     for group in work.groups.iter().filter(|group| !group.rows.is_empty()) {
-        let caption = match (group.kind, zh) {
-            (MatterGroup::NeedsYou, true) => "需要你",
-            (MatterGroup::NeedsYou, false) => "Needs You",
-            (MatterGroup::Active, true) => "进行中",
-            (MatterGroup::Active, false) => "In Progress",
-            (MatterGroup::Closed, true) => "已关闭",
-            (MatterGroup::Closed, false) => "Closed",
-        };
+        let caption = work_caption(group.kind, zh);
         let selected = work.selected == Some(WorkTarget::Group(group.kind));
         let needs = group.kind == MatterGroup::NeedsYou;
         if selected {
@@ -551,7 +545,7 @@ pub(crate) fn render_work(
             if selected {
                 selected_line = Some(lines.len());
             }
-            let remaining = group.rows.len() - group.kind.preview();
+            let remaining = group.rows.len() - preview(group.kind);
             let caption = if work.expanded.contains(&group.kind) {
                 if zh { "收起多余项" } else { "Show Fewer" }.to_owned()
             } else if zh {

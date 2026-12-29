@@ -616,7 +616,31 @@ pub enum MatterPresentationPhase {
     Cancelled,
     EffectUnknown,
 }
+/// ADR 141 / 164: a settled execution can still require attention. Derived
+/// from the current presentation on every read, never stored as a second status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MatterWorkGroup {
+    NeedsYou,
+    Active,
+    Queued,
+    Closed,
+}
+
+impl MatterWorkGroup {
+    pub const OPEN: [Self; 3] = [Self::NeedsYou, Self::Active, Self::Queued];
+    pub const ALL: [Self; 4] = [Self::NeedsYou, Self::Active, Self::Queued, Self::Closed];
+}
+
 impl MatterPresentationPhase {
+    pub const fn work_group(self) -> MatterWorkGroup {
+        match self {
+            Self::NeedsUser | Self::EffectUnknown | Self::Failed => MatterWorkGroup::NeedsYou,
+            Self::Running | Self::Settling => MatterWorkGroup::Active,
+            Self::Queued => MatterWorkGroup::Queued,
+            Self::Done | Self::Cancelled => MatterWorkGroup::Closed,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",

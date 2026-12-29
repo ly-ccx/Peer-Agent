@@ -174,20 +174,34 @@ fn parse_presentation(value: &Value) -> Option<MatterPresentationV1> {
     serde_json::from_value(value.clone()).ok()
 }
 
-fn presentation_group(phase: MatterPresentationPhase, needs_you: bool) -> MatterGroup {
-    if needs_you {
+fn matter_group(
+    row: &Value,
+    presentation: Option<&MatterPresentationV1>,
+    decision: bool,
+) -> MatterGroup {
+    let status = text(&row["status"]);
+    if status == "cancelled"
+        || presentation.is_some_and(|p| p.phase == MatterPresentationPhase::Cancelled)
+    {
+        return MatterGroup::Closed;
+    }
+    if decision {
         return MatterGroup::NeedsYou;
     }
-    match phase {
-        MatterPresentationPhase::NeedsUser | MatterPresentationPhase::EffectUnknown => {
-            MatterGroup::NeedsYou
-        }
-        MatterPresentationPhase::Queued
-        | MatterPresentationPhase::Running
-        | MatterPresentationPhase::Settling => MatterGroup::Active,
-        MatterPresentationPhase::Done
-        | MatterPresentationPhase::Failed
-        | MatterPresentationPhase::Cancelled => MatterGroup::Closed,
+    if let Some(p) = presentation {
+        return p.phase.work_group();
+    }
+    // Older list responses can lack presentation. Only use structured lifecycle fields.
+    match row["lifecycleState"].as_str().unwrap_or(status) {
+        "failed"
+        | "interrupted"
+        | "verification_failed"
+        | "blocked"
+        | "effect_unknown"
+        | "waiting" => MatterGroup::NeedsYou,
+        "pending" | "queued" | "reserved" => MatterGroup::Queued,
+        "completed" | "closed" | "archived" | "superseded" => MatterGroup::Closed,
+        _ => work_kind(status, false),
     }
 }
 
@@ -286,10 +300,7 @@ fn project_work(
         let when = text(&row["lastEffectiveChangeAt"]);
         let presentation = parse_presentation(&row["presentation"]);
         let needs_user_flag = own_decision || decisions.contains_key(id);
-        let group = presentation
-            .as_ref()
-            .map(|p| presentation_group(p.phase, needs_user_flag))
-            .unwrap_or_else(|| work_kind(status, needs_user_flag));
+        let group = matter_group(row, presentation.as_ref(), needs_user_flag);
         let badge = presentation
             .as_ref()
             .map(|p| presentation_status_label(p, zh))
@@ -1595,16 +1606,49 @@ mod tests {
             groups[1].rows[0].target,
             WorkTarget::Session("ordinary".into())
         );
-        let work = WorkView {
+        let mut work = WorkView {
             groups,
             ..WorkView::default()
         };
+        assert!(work.visible_rows(&work.groups[2]).is_empty());
+        work.collapsed.clear();
         assert_eq!(work.visible_rows(&work.groups[2]).len(), 3);
         assert!(
             work.targets()
                 .any(|target| target == WorkTarget::More(MatterGroup::Closed))
         );
         assert!(project_work(&json!({}), &[], &[], &[], false).0.is_empty());
+    }
+
+    #[test]
+    fn work_groups_use_the_current_presentation_even_for_old_archive_rows() {
+        let row = |id: &str, phase: &str, status: &str| {
+            json!({
+                "matterId": id, "title": id, "revision": 1, "status": status,
+                "presentation": {"phase":phase, "tone":"warn", "badgeLabel":{"zh":"状态","en":"Status"}, "attentionFlags":[], "actions":[]}
+            })
+        };
+        let data = json!({
+            "active": [row("running","settling","in_progress"),row("queued","queued","pending")],
+            "delivered": [row("old", "failed","delivered"),row("done","done","delivered")],
+            "cancelled": [row("cancelled","cancelled","cancelled")],
+        });
+        let (groups, _) = project_work(&data, &[], &[], &[], true);
+        assert_eq!(
+            groups.iter().map(|g| g.kind).collect::<Vec<_>>(),
+            MatterGroup::ALL
+        );
+        assert_eq!(
+            groups.iter().map(|g| g.count).collect::<Vec<_>>(),
+            [1, 1, 1, 2]
+        );
+        assert_eq!(groups[0].rows[0].target, WorkTarget::Matter("old".into()));
+        let work = WorkView {
+            groups,
+            ..Default::default()
+        };
+        assert!(work.visible_rows(&work.groups[3]).is_empty());
+        assert_eq!(work.visible_rows(&work.groups[2]).len(), 1);
     }
 
     #[test]

@@ -659,7 +659,7 @@ runtime_anchor,
                     )
                     .child(settings_row(
                         theme,
-                        if zh { "活跃任务书" } else { "Active matters" },
+                        if zh { "未结任务书" } else { "Open matters" },
                         None,
                         neutral_badge(theme, active_cnt.to_string()),
                     ))

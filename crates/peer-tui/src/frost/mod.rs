@@ -10,19 +10,10 @@ mod theme;
 pub(crate) use render::*;
 pub use theme::{frost_ansi, frost_palette, terminal_supports_truecolor};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MatterGroup {
-    NeedsYou,
-    Active,
-    Closed,
-}
+pub use peer_protocol::projection::MatterWorkGroup as MatterGroup;
 
-impl MatterGroup {
-    pub const ALL: [Self; 3] = [Self::NeedsYou, Self::Active, Self::Closed];
-
-    pub const fn preview(self) -> usize {
-        if matches!(self, Self::Closed) { 3 } else { 5 }
-    }
+fn preview(kind: MatterGroup) -> usize {
+    if kind == MatterGroup::Closed { 3 } else { 5 }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +41,6 @@ pub struct WorkGroup {
     pub count: usize,
 }
 
-#[derive(Default)]
 pub struct WorkView {
     pub full_width: bool,
     pub groups: Vec<WorkGroup>,
@@ -63,6 +53,22 @@ pub struct WorkView {
     pub error: Option<String>,
 }
 
+impl Default for WorkView {
+    fn default() -> Self {
+        Self {
+            full_width: false,
+            groups: Vec::new(),
+            collapsed: vec![MatterGroup::Closed],
+            expanded: Vec::new(),
+            selected: None,
+            focused: false,
+            visible: false,
+            outputs: Vec::new(),
+            error: None,
+        }
+    }
+}
+
 impl WorkView {
     pub fn visible_rows<'a>(&self, group: &'a WorkGroup) -> &'a [WorkRow] {
         let limit = if self.collapsed.contains(&group.kind) {
@@ -70,13 +76,13 @@ impl WorkView {
         } else if self.expanded.contains(&group.kind) {
             group.rows.len()
         } else {
-            group.kind.preview().min(group.rows.len())
+            preview(group.kind).min(group.rows.len())
         };
         &group.rows[..limit]
     }
 
     pub fn has_more(&self, group: &WorkGroup) -> bool {
-        !self.collapsed.contains(&group.kind) && group.rows.len() > group.kind.preview()
+        !self.collapsed.contains(&group.kind) && group.rows.len() > preview(group.kind)
     }
 
     pub fn targets(&self) -> impl Iterator<Item = WorkTarget> + '_ {

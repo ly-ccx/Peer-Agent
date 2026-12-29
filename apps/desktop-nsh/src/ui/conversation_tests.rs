@@ -1051,6 +1051,117 @@ fn quoted_user_reply_stays_right_aligned_with_stripped_preview_and_visible_body(
     );
 }
 #[test]
+fn work_panel_recovers_unresolved_matters_and_keeps_disclosures() {
+    use crate::rpc::{
+        LocalizedText, MatterPresentationPhase as Phase, MatterPresentationV1, MatterProjectionItem,
+    };
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = mount(
+        json!({"messages":[{"id":"draft-anchor","role":"user","content":"查看执行进度"}]}),
+        1020.,
+    );
+    let row = |n: u64, phase, status: &str| MatterProjectionItem {
+        matter_id: format!("fixture-{n}"),
+        number: Some(n),
+        title: format!("分组测试 {n}"),
+        archived: matches!(n, 91 | 95),
+        presentation: Some(MatterPresentationV1 {
+            phase,
+            badge_label: LocalizedText::new(status, status),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    b.update_snapshot(|s| {
+        let p = s.projections.entry(ws.clone()).or_default();
+        p.wire.archived_total = Some(91);
+        p.items = vec![
+            row(91, Phase::Cancelled, "已取消"),
+            row(92, Phase::NeedsUser, "有未提交改动"),
+            row(93, Phase::Settling, "整理汇报中"),
+            row(94, Phase::Queued, "未启动"),
+            row(95, Phase::Failed, "执行中断"),
+        ];
+    });
+    app.wait_for("4 项未结").unwrap();
+    let order = [
+        "group-attention",
+        "matter-95",
+        "matter-92",
+        "group-active",
+        "matter-93",
+        "group-queued",
+        "matter-94",
+        "group-history",
+    ];
+    let positions = order.map(|id| {
+        app.screen()
+            .layout(&format!("id:work-{id}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .origin
+            .y
+            .0
+    });
+    assert!(positions.windows(2).all(|y| y[0] < y[1]), "{positions:?}");
+    assert!(app.shows("执行中断") && app.shows("91") && app.shows("已折叠"));
+    app.press("id:work-group-history").unwrap();
+    app.wait_for("已取消").unwrap();
+    app.press("id:work-group-attention").unwrap();
+    app.wait_for_gone("执行中断", Duration::from_secs(1))
+        .unwrap();
+    assert!(app.shows("4 项未结") && app.shows("整理汇报中") && app.shows("已取消"));
+
+    app.press("id:work-matter-93").unwrap();
+    b.update_snapshot(|s| {
+        use crate::state::reads::matter_detail_key;
+        s.matter_detail_errors.insert(
+            matter_detail_key("other-workspace", "fixture-93"),
+            "其他工作区读取失败".into(),
+        );
+        s.matter_detail_errors.insert(
+            matter_detail_key(&ws, "fixture-93"),
+            "原任务书 93 读取失败".into(),
+        );
+    });
+    app.wait_for("原任务书 93 读取失败").unwrap();
+    assert!(!app.shows("其他工作区读取失败"));
+    app.press("id:matter-detail-error-back").unwrap();
+    app.wait_for("4 项未结").unwrap();
+    assert!(!app.shows("执行中断") && app.shows("已取消"));
+
+    // Same Matter resumes. A background refresh must not undo the user's disclosure.
+    b.update_snapshot(|s| {
+        let p = s.projections.get_mut(&ws).unwrap();
+        p.items[4] = row(95, Phase::Running, "恢复执行中");
+        p.wire.archived_total = Some(92);
+    });
+    app.wait_for("恢复执行中").unwrap();
+    assert!(!app.shows("有未提交改动") && app.shows("已取消") && app.shows("92"));
+    b.update_snapshot(|s| s.projections.get_mut(&ws).unwrap().wire.archived_total = Some(93));
+    app.wait_for("93").unwrap();
+    app.press("id:work-group-attention").unwrap();
+    app.wait_for("有未提交改动").unwrap();
+
+    b.update_snapshot(|s| {
+        let p = s.projections.get_mut(&ws).unwrap();
+        p.items = vec![row(95, Phase::Done, "已完成")];
+        p.wire.archived_total = Some(1);
+    });
+    app.wait_for("当前没有未结任务书").unwrap();
+    assert!(app.shows("0 项未结") && app.shows("已完成"));
+    for id in ["attention", "active", "queued"] {
+        assert!(
+            app.screen()
+                .layout(&format!("id:work-group-{id}"))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn process_panel_and_working_matter_keep_history_mounted() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let command =
@@ -1099,7 +1210,7 @@ fn process_panel_and_working_matter_keep_history_mounted() {
  });
     app.wait_for("新派发的核对任务").unwrap();
     assert!(
-        app.shows("执行中") && app.shows("65") && app.shows("1 项活跃"),
+        app.shows("执行中") && app.shows("65") && app.shows("1 项未结"),
         "{:?}",
         app.screen().texts()
     );

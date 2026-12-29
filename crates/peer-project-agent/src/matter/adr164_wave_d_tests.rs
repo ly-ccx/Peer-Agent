@@ -400,6 +400,13 @@ fn r08_v2_1_two_partition_bounded_projection_no_invisibility_and_cursor_paginati
     };
     let proj = read_projection_v1(&kernel, main, &req, vec![]).unwrap();
     assert_eq!(proj.items.len(), 7 + DEFAULT_CLOSED_MATTER_WINDOW);
+    let dirty = proj
+        .items
+        .iter()
+        .find(|m| m.matter_id == "m-act-8")
+        .unwrap();
+    assert_eq!(dirty.presentation.phase, Phase::NeedsUser);
+    assert_eq!(dirty.presentation.badge_label.zh, "有未提交改动");
     assert_eq!(proj.archived_total, Some(166));
     assert_eq!(proj.has_more_archived, Some(true));
     assert!(proj.next_archived_cursor.is_some());

@@ -243,10 +243,23 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
         history.display.en,
         "#58 review · Verification failed, receipt delivered"
     );
-    // ADR 164 Wave D1: closed matters are bounded to DEFAULT_CLOSED_MATTER_WINDOW (30);
-    // #58..=#29 are in the initial window and #28..=#1 are reachable via archived cursor pagination.
-    assert_eq!(direct.items.len(), 30);
-    assert_eq!(direct.archived_total, Some(58));
+    // The acknowledged report for #58 has a rejected check. It stays open
+    // without consuming one of the 30 history slots or reappearing in the rail.
+    use peer_contract::projection::MatterWorkGroup;
+    assert_eq!(
+        history.presentation.phase.work_group(),
+        MatterWorkGroup::NeedsYou
+    );
+    assert_eq!(
+        direct
+            .items
+            .iter()
+            .filter(|m| m.presentation.phase.work_group() == MatterWorkGroup::Closed)
+            .count(),
+        peer_store::matter::v10::DEFAULT_CLOSED_MATTER_WINDOW
+    );
+    assert_eq!(direct.items.len(), 31);
+    assert_eq!(direct.archived_total, Some(57));
     assert_eq!(direct.has_more_archived, Some(true));
     let legacy_delivered = direct.items.iter().find(|m| m.number == 57).unwrap();
     assert_eq!(legacy_delivered.semantic_code, "delivered");
@@ -259,7 +272,15 @@ fn vnext_projection_reads_wave3a_history_and_queue() {
     let older = kernel
         .read_archived_matters_page("w", "reviewer", &logical, Some(&archived_cursor), 50)
         .unwrap();
-    assert_eq!(older.matters.len(), 28);
+    assert_eq!(older.matters.len(), 27);
+    let mut all_numbers: Vec<_> = direct
+        .items
+        .iter()
+        .map(|m| m.number)
+        .chain(older.matters.iter().map(|m| m.number as u64))
+        .collect();
+    all_numbers.sort_unstable();
+    assert_eq!(all_numbers, (1..=58).collect::<Vec<_>>());
     assert!(!older.has_more);
     assert!(older.matters.iter().any(|m| m.number == 1));
     assert_eq!(history.verification.l1, GateState::Passed);
@@ -1550,4 +1571,205 @@ async fn matter_target_is_generated_revalidated_and_replayed_once() {
     assert!(apply(conflict).is_err());
     assert_eq!(results(), 1);
     engine.shutdown_and_drain().await;
+}
+
+/// The ordered work panel is a subscription, not a chat page. An old
+/// unresolved result must survive both initial load and a journal reset.
+#[tokio::test]
+async fn work_panel_groups_survive_history_window_replay_and_reconnect() {
+    use peer_contract::projection::MatterWorkGroup as Group;
+    use rusqlite::{Connection, params};
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let engine = crate::CoreEngine::new(
+        crate::CoreServerConfig::new("0.1.0-test", home.path().to_owned()),
+        peer_runtime::CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+    let ctx = engine.context_for_client(1);
+    let (w, p) = ctx
+        .project_host
+        .host()
+        .bind_workspace(repo.path(), Some("Test"))
+        .unwrap();
+    let b = p.registration_id.unwrap();
+    let l = MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .logical_for_bot(&w.workspace_id, &b)
+        .unwrap()
+        .unwrap();
+    let db = Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let tx = db.unchecked_transaction().unwrap();
+    tx.execute(
+        "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<90)
+         INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,
+            brief_revision,brief_json,status,delivery_contract,changed_at,created_at,delivery_json)
+         SELECT 'm'||n,?1,?2,?3,n,1,'{}',
+            CASE WHEN n=1 THEN 'in_progress' WHEN n IN (2,3,5) THEN 'delivered'
+                 WHEN n BETWEEN 6 AND 26 THEN 'pending' ELSE 'cancelled' END,
+            'research_report',1000+n,1000+n,CASE WHEN n IN (2,3,5) THEN '{}' END FROM numbers",
+        params![w.workspace_id, b, l],
+    )
+    .unwrap();
+    tx.execute_batch(
+        "INSERT INTO matter_session_owners SELECT scope, 's'||number, matter_id FROM matters WHERE number<=5;
+         INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,
+           execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,started_at,ended_at)
+           SELECT 'r'||number,scope,matter_id,1,'s'||number,0,1,'read_only','none',delivery_contract,
+                  '{}','d','settled',900,changed_at FROM matters WHERE number<=5;
+         INSERT INTO matter_session_owners SELECT scope, 'older', matter_id FROM matters WHERE number=1;
+         INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,
+           execution_mode,isolation,delivery_contract,contract_json,contract_digest,state,started_at)
+           SELECT 'stale',scope,matter_id,1,'older',0,1,'read_only','none',delivery_contract,
+                  '{}','d','effect_unknown',200 FROM matters WHERE number=1;
+         INSERT INTO matter_results(result_id,workspace_id,matter_id,brief_revision,run_id,session_id,
+           epoch,attempt_no,evidence_digest,ended_at,execution_outcome,verification_status,
+           verification_json,finalization_status,timeline_delivery_status)
+           SELECT 'result'||number,scope,matter_id,1,'r'||number,'s'||number,0,1,'ev',changed_at,
+             CASE WHEN number=3 THEN 'completed' WHEN number=2 THEN 'failed' ELSE 'interrupted' END,
+             CASE WHEN number=3 THEN 'rejected' ELSE 'skipped' END,'{}',
+             CASE WHEN number=5 THEN 'superseded' ELSE 'no_reply' END,'none'
+           FROM matters WHERE number<=5;",
+    ).unwrap();
+    tx.commit().unwrap();
+    let mut request = json!({"workspaceId":w.workspace_id,"botId":b,"logicalConversationId":l,"limit":1,"locale":"zh"});
+    let (_, handler) =
+        crate::project_io::operation("project.bot.readProjectionV1", &request).unwrap();
+    let plain = handler(&ctx, request.clone()).unwrap();
+    assert_eq!(plain["items"].as_array().unwrap().len(), 1);
+    assert!(plain["nextCursor"].is_string());
+
+    request["cursor"] = json!("ordered:v1");
+    let page: ReadProjectionV1Response =
+        serde_json::from_value(handler(&ctx, request.clone()).unwrap()).unwrap();
+    let group = |p: &ReadProjectionV1Response, g| {
+        let mut numbers: Vec<_> = p
+            .items
+            .iter()
+            .filter(|m| m.presentation.phase.work_group() == g)
+            .map(|m| m.number)
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    };
+    assert_eq!(group(&page, Group::NeedsYou), [1, 2, 3]);
+    assert_eq!(group(&page, Group::Queued), (6..=26).collect::<Vec<_>>());
+    assert_eq!(page.archived_total, Some(66));
+    assert_eq!(
+        group(&page, Group::Closed).len(),
+        peer_store::matter::v10::DEFAULT_CLOSED_MATTER_WINDOW
+    );
+    assert!(page.rail.len() <= 1);
+
+    // Follow-up results are independent of the immutable, interrupted first turn.
+    let finish = |epoch: i64, outcome: &str| {
+        db.execute(
+            "INSERT INTO worker_epoch_results(result_id,scope,matter_id,run_id,session_id,target_epoch,
+              triggered_by,source_delivery_ids_json,evidence_digest,execution_outcome,delivery_mode,ended_at)
+             VALUES('epoch-'||?1,?2,'m1','r1','s1',?1,'user_direct_followup','[]','ev',?3,'resumed_in_place',2000+?1)",
+            params![epoch,w.workspace_id,outcome],
+        ).unwrap();
+    };
+    finish(1, "completed");
+    let mut replay = request.clone();
+    replay["cursor"] = json!(format!("ordered:v1:{}", page.generation));
+    replay["afterSeq"] = json!(page.snapshot_seq);
+    let delta = handler(&ctx, replay.clone()).unwrap();
+    let frame: peer_contract::ProjectionDeltaNotification = serde_json::from_value(delta).unwrap();
+    assert_eq!(frame.workspace_id, w.workspace_id);
+    let patch = frame.projection;
+    assert!(!patch.reset_required);
+    assert_eq!(patch.archived_total, Some(67));
+    assert_eq!(group(&patch, Group::Closed), [1]);
+    assert_eq!(patch.items[0].result_id.as_deref(), Some("epoch-1"));
+    assert_eq!(patch.items[0].epoch, Some(1));
+    let check_detail = |p: &ReadProjectionV1Response| {
+        let item = p.items.iter().find(|m| m.number == 1).unwrap();
+        use peer_store::matter::{MatterGroup, MatterQuery, MatterStore};
+        let store = MatterStore::new(home.path());
+        // Read detail and the list window from one committed snapshot.
+        let (detail, (_, pages)) = store
+            .require(
+                &w.workspace_id,
+                MatterQuery::presentation_records(&item.matter_id).and(MatterQuery::list_window(
+                    vec![(MatterGroup::Active, None, 100)],
+                )),
+            )
+            .unwrap();
+        let batch = pages
+            .iter()
+            .flat_map(|(rows, _)| rows)
+            .find(|(doc, _, _)| doc["matterId"] == item.matter_id)
+            .and_then(|(_, signals, _)| signals.presentation_records.as_ref())
+            .expect("follow-up is present in the batch read");
+        for records in [detail.as_ref().unwrap(), batch] {
+            // Stale approval and permission hints from the first session
+            // cannot shadow the current follow-up's own facts.
+            let view = projection::build_matter_presentation_from_records(
+                records,
+                true,
+                Some("restricted_local"),
+            )
+            .unwrap();
+            assert_eq!(records.matter.matter_id, item.matter_id);
+            assert_eq!(records.run.as_ref().map(|r| r.epoch as u64), item.epoch);
+            assert_eq!(
+                records.result.as_ref().map(|r| &r.result_id),
+                item.result_id.as_ref()
+            );
+            assert_eq!(view.presentation, item.presentation);
+        }
+    };
+    check_detail(&patch);
+    db.execute(
+        "INSERT INTO worker_delivery_heads(scope,target_kind,target_id,matter_id,run_id,session_id,
+          current_epoch,state,engine_kind,updated_at)
+         VALUES(?1,'matter_run','r1','m1','r1','s1',2,'running','peer',2002)",
+        [&w.workspace_id],
+    )
+    .unwrap();
+    let current = || -> ReadProjectionV1Response {
+        serde_json::from_value(handler(&ctx, request.clone()).unwrap()).unwrap()
+    };
+    let resuming = current();
+    assert_eq!(group(&resuming, Group::Active), [1]);
+    assert_eq!(group(&resuming, Group::NeedsYou), [2, 3]);
+    check_detail(&resuming);
+    db.execute(
+        "UPDATE worker_delivery_heads SET pending_approval=1 WHERE target_id='r1'",
+        [],
+    )
+    .unwrap();
+    let approval = current();
+    assert_eq!(group(&approval, Group::NeedsYou), [1, 2, 3]);
+    check_detail(&approval);
+    finish(2, "interrupted");
+    let fresh = engine.context_for_client(2);
+    let reset: ReadProjectionV1Response =
+        serde_json::from_value(handler(&fresh, replay).unwrap()).unwrap();
+    assert!(reset.reset_required);
+    assert_eq!(group(&reset, Group::NeedsYou), [1, 2, 3]);
+    assert_eq!(reset.archived_total, Some(66));
+    check_detail(&reset);
+    db.execute(
+        "UPDATE matters SET status='cancelled', cancel_json='{}' WHERE matter_id='m1'",
+        [],
+    )
+    .unwrap();
+    let cancelled: ReadProjectionV1Response =
+        serde_json::from_value(handler(&fresh, request.clone()).unwrap()).unwrap();
+    assert_eq!(group(&cancelled, Group::NeedsYou), [2, 3]);
+    assert_eq!(cancelled.archived_total, Some(67));
+    assert_eq!(handler(&fresh, request).unwrap(), json!(cancelled));
+    assert_eq!(
+        db.query_row(
+            "SELECT execution_outcome FROM matter_results WHERE run_id='r1'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "interrupted"
+    );
 }

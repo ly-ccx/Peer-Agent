@@ -77,6 +77,7 @@ fn owned_signal<T: PartialEq + 'static>(owner: Owner, value: T) -> Signal<T> {
 
 fn projection_structure_eq(a: &ProjectionSnapshot, b: &ProjectionSnapshot) -> bool {
     a.generation == b.generation
+        && a.archived_total == b.archived_total
         && a.actions == b.actions
         && a.attempts == b.attempts
         && a.items.len() == b.items.len()
@@ -144,7 +145,7 @@ pub(super) fn active_worker_route_key(
 pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
     let mut bots = s.bots.clone();
     for bot in &mut bots {
-        use super::theme::StatusTone;
+        use crate::rpc::types::MatterWorkGroup;
         let foreground = s.conversations.get(&bot.workspace_id).is_some_and(|c| {
             c.has_preparing_attempt
                 || c.live_turn.as_ref().is_some_and(|t| !t.finished)
@@ -158,8 +159,7 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
             // The left sidebar renders ONLY live sub-workers from `bot_active_workers`.
             let mut running = 0u32;
             let mut needs_you = 0u32;
-            for item in projection.active_items() {
-                let mut tone = item.tone();
+            for item in &projection.items {
                 let thread = s.conversations.get(&bot.workspace_id);
                 if item.presentation.as_ref().is_some_and(|p| {
                     p.phase == crate::rpc::MatterPresentationPhase::NeedsUser
@@ -179,11 +179,11 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
                                     && d.decision_source.version == Some(a.version)
                             }))
                 {
-                    tone = StatusTone::Idle;
+                    continue;
                 }
-                match tone {
-                    StatusTone::Running => running = running.saturating_add(1),
-                    StatusTone::Warning => needs_you = needs_you.saturating_add(1),
+                match item.work_group() {
+                    MatterWorkGroup::Active => running = running.saturating_add(1),
+                    MatterWorkGroup::NeedsYou => needs_you = needs_you.saturating_add(1),
                     _ => {}
                 }
             }

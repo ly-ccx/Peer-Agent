@@ -85,7 +85,7 @@ use crate::{
             RADIUS_ROW, StatusTone,
         },
         tray::{TrayAction, project_tray_snapshot, resolve_tray_icon_mode, tray_popover_card},
-        work_panel::work_panel_card,
+        work_panel::{WorkPanelExpansion, work_panel_card},
         workbench::{
             ActiveSelectionDraft, DiffDisplayMode, DocumentViewMode, WorkbenchCallbacks,
             WorkbenchTabId, workbench_surface_view,
@@ -705,7 +705,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         computed(move || snapshot.with(|s| DiffDisplayMode::from(s.settings_state.diff_style)));
     let workbench_diff_mode = signal(default_diff.get_untracked());
     effect(move || workbench_diff_mode.set(default_diff.get()));
-    let archive_expanded = signal(
+    let work_expansion = WorkPanelExpansion::new(
         crate::ui::surface_effects::capture()
             && matches!(
                 std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
@@ -2088,7 +2088,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     workbench_doc_mode,
                                     workbench_diff_mode,
                                     highlighted_matter_id,
-                                    archive_expanded,
+                                    work_expansion,
                                     work_panel_open,
                                     automations_open,
                                     capabilities_open,
@@ -2338,7 +2338,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                     snapshot,
                                     view_mode,
                                     work_panel_open,
-                                    archive_expanded,
+                                    work_expansion.history,
                                     settings_bridge_layer.clone(),
                                 );
                                 // Only a locale or profile switch may replace the editor owner.
@@ -3814,7 +3814,7 @@ pub(super) fn right_panel_host(
     workbench_doc_mode: Signal<DocumentViewMode>,
     workbench_diff_mode: Signal<DiffDisplayMode>,
     highlighted_matter_id: Signal<Option<String>>,
-    archive_expanded: Signal<bool>,
+    work_expansion: WorkPanelExpansion,
     work_panel_open: Signal<bool>,
     automations_open: Signal<bool>,
     capabilities_open: Signal<bool>,
@@ -4248,7 +4248,7 @@ pub(super) fn right_panel_host(
                             locale,
                             proj_fallback.clone(),
                             highlighted_matter_id,
-                            archive_expanded,
+                            work_expansion,
                             move || {
                                 task_workspace.set(None);
                                 wide.set(false);
@@ -4462,7 +4462,7 @@ pub(super) fn right_panel_host(
         locale,
         active_projection,
         highlighted_matter_id,
-        archive_expanded,
+        work_expansion,
         move || {
             task_workspace.set(None);
             wide.set(false);

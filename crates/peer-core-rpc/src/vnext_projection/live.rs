@@ -38,6 +38,7 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
 pub(super) fn snapshot(
     ctx: &ServerContext,
     q: &ReadProjectionV1Request,
+    window: projection::MatterWindow,
 ) -> Result<ReadProjectionV1Response, RpcError> {
     authorized_readonly(
         ctx,
@@ -60,7 +61,7 @@ pub(super) fn snapshot(
                         q.limit as usize
                     },
                 )
-                .and_then(|feeds| projection::read(k, main, q, feeds))
+                .and_then(|feeds| projection::read_with_window(k, main, q, feeds, window))
                 .map_err(|e| match e {
                     VNextError::PermissionDenied => denied(),
                     VNextError::Incompatible => RpcError {

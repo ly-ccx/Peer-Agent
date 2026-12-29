@@ -765,6 +765,7 @@ pub fn multi_window_app_view(
                                     )
                                 }
                             });
+                            let work_expansion = work_panel::WorkPanelExpansion::new(false);
                             provide_context(work_panel::PanelWidth(signal(true)));
                             provide_context(airspace);
                             let b = b_content.clone();
@@ -788,7 +789,7 @@ pub fn multi_window_app_view(
                                             snap.settings_state.diff_style,
                                         )),
                                         signal(None),
-                                        signal(false),
+                                        work_expansion,
                                         open,
                                         signal(false),
                                         signal(false),

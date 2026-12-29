@@ -200,6 +200,7 @@ pub enum VisibilityBucket {
     Active,
     NeedsYou,
     Archived,
+    Queued,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1057,7 +1058,7 @@ pub fn project_matter_v2(state: &MatterAggregate, locale: Locale) -> MatterPrese
     actions.insert(MatterAction::OpenDetail);
     match &state.last_outcome {
         None => MatterPresentationV2 {
-            visibility: VisibilityBucket::Active,
+            visibility: VisibilityBucket::Queued,
             primary_state: MatterPrimaryState::Pending,
             tone: SemanticTone::Neutral,
             badge: match locale {
@@ -1122,7 +1123,7 @@ pub fn project_matter_v2(state: &MatterAggregate, locale: Locale) -> MatterPrese
                 actions.insert(MatterAction::OpenPermissions);
             }
             MatterPresentationV2 {
-                visibility: VisibilityBucket::Archived,
+                visibility: VisibilityBucket::NeedsYou,
                 primary_state: MatterPrimaryState::Interrupted,
                 tone: SemanticTone::Warn,
                 badge: match locale {
@@ -1141,8 +1142,8 @@ pub fn project_matter_v2(state: &MatterAggregate, locale: Locale) -> MatterPrese
         Some(
             outcome @ RunOutcome::Failed {
                 code,
-                effect_uncertainty,
                 elapsed_ms: ms,
+                ..
             },
         ) => {
             actions.insert(MatterAction::Rerun);
@@ -1152,11 +1153,7 @@ pub fn project_matter_v2(state: &MatterAggregate, locale: Locale) -> MatterPrese
                 actions.insert(MatterAction::ReconcileUnknown);
             }
             MatterPresentationV2 {
-                visibility: if matches!(effect_uncertainty, EffectUncertainty::PossibleSideEffect) {
-                    VisibilityBucket::NeedsYou
-                } else {
-                    VisibilityBucket::Archived
-                },
+                visibility: VisibilityBucket::NeedsYou,
                 primary_state: MatterPrimaryState::Failed,
                 tone: SemanticTone::Danger,
                 badge: match locale {
@@ -1377,6 +1374,21 @@ mod tests {
             err.unwrap_err(),
             TransitionRejected::UserCancelRequiredForCancelledByUser
         );
+    }
+
+    #[test]
+    fn current_work_remains_visible_until_resolved_or_explicitly_cancelled() {
+        let mut state = MatterAggregate::new("work", 1, "Work");
+        let group = |s: &MatterAggregate| project_matter_v2(s, Locale::Zh).visibility;
+        assert_eq!(group(&state), VisibilityBucket::Queued);
+        for outcome in ["failed", "interrupted", "unknown"] {
+            state.last_outcome = Some(from_legacy_row("in_progress", Some(outcome), None, 17));
+            assert_eq!(group(&state), VisibilityBucket::NeedsYou);
+            state.last_outcome = Some(from_legacy_row("cancelled", Some(outcome), None, 17));
+            assert_eq!(group(&state), VisibilityBucket::Archived);
+        }
+        state.last_outcome = Some(from_legacy_row("delivered", Some("completed"), None, 18));
+        assert_eq!(group(&state), VisibilityBucket::Archived);
     }
 
     #[test]

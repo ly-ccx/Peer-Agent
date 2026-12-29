@@ -16,7 +16,7 @@ use nsh_core::{
 };
 
 use crate::{
-    rpc::{MatterProjectionItem, ProjectionSnapshot},
+    rpc::{MatterProjectionItem, ProjectionSnapshot, types::MatterWorkGroup},
     ui::{
         controls::{icon_button, neutral_badge, status_dot},
         i18n::{Locale, UiStrings},
@@ -29,6 +29,30 @@ use crate::{
     },
 };
 
+/// Owned by the shell so going to a detail and back preserves each disclosure.
+#[derive(Clone, Copy)]
+pub struct WorkPanelExpansion {
+    open: [Signal<bool>; MatterWorkGroup::OPEN.len()],
+    pub(super) history: Signal<bool>,
+}
+
+impl WorkPanelExpansion {
+    pub(super) fn new(show_history: bool) -> Self {
+        Self {
+            open: MatterWorkGroup::OPEN.map(|_| signal(true)),
+            history: signal(show_history),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MatterList {
+    theme: Signal<FrostTheme>,
+    locale: Locale,
+    highlighted: Signal<Option<String>>,
+    open: Rc<dyn Fn(String)>,
+}
+
 /// Right floating `工作现场` card (`352pt` wide, same elevation & radius as center paper card).
 #[allow(clippy::too_many_arguments)]
 pub fn work_panel_card(
@@ -36,7 +60,7 @@ pub fn work_panel_card(
     locale: Locale,
     projection: Option<ProjectionSnapshot>,
     highlighted_matter_id: Signal<Option<String>>,
-    archive_expanded: Signal<bool>,
+    expansion: WorkPanelExpansion,
     on_close: impl Fn() + 'static,
     on_open_matter: Rc<dyn Fn(String)>,
     on_open_workbench: Rc<dyn Fn(WorkbenchTabId)>,
@@ -114,6 +138,12 @@ pub fn work_panel_card(
         })
     });
 
+    let matters = MatterList {
+        theme,
+        locale,
+        highlighted: highlighted_matter_id,
+        open: on_open_matter,
+    };
     let wide = width();
     let panel = crate::ui::columns::current();
     super::surface_effects::inspector(theme)
@@ -183,9 +213,8 @@ pub fn work_panel_card(
                         known,
                         failed,
                         checkout_ws.clone(),
-                        highlighted_matter_id,
-                        on_open_matter.clone(),
-                        dark,
+                        &matters,
+                        expansion,
                         p,
                     ))
                     .children(super::checkout::section(theme, locale, &checkout_ws, None))
@@ -200,18 +229,17 @@ pub fn work_panel_card(
                         p,
                     ))
                     // Section 3: 历史与归档 collapsible strip
-                    .child(archive_section(
-                        theme,
-                        strings,
-                        archived_count,
-                        known,
-                        archive_expanded,
-                        archived_items,
-                        locale,
-                        highlighted_matter_id,
-                        on_open_matter.clone(),
-                        p,
-                    )),
+                    .child(
+                        super::surface_effects::sheet(theme)
+                            .p(px(10.0))
+                            .child(matters.group(
+                                MatterWorkGroup::Closed,
+                                expansion.history,
+                                archived_items,
+                                archived_count,
+                                known,
+                            )),
+                    ),
             ),
         )
 }
@@ -225,12 +253,10 @@ fn matters_section(
     known: Memo<bool>,
     failed: Memo<bool>,
     ws: String,
-    highlighted_matter_id: Signal<Option<String>>,
-    on_open_matter: Rc<dyn Fn(String)>,
-    dark: bool,
+    matters: &MatterList,
+    expansion: WorkPanelExpansion,
     p: FrostPalette,
 ) -> View {
-    let open_cb = Rc::clone(&on_open_matter);
     super::surface_effects::sheet(theme)
         .test_id("work-first-card")
         .p(px(12.0))
@@ -250,7 +276,7 @@ fn matters_section(
                 .child(
                     text(move || {
                         if known.get() {
-                            strings.active_matters_count(active_items.with(Vec::len))
+                            strings.open_matters_count(active_items.with(Vec::len))
                         } else {
                             String::new()
                         }
@@ -291,7 +317,7 @@ fn matters_section(
                     .flex_col()
                     .gap(px(3.0))
                     .child(
-                        text(strings.no_active_matters)
+                        text(strings.no_open_matters)
                             .text_size(px(FONT_SIZE_META))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.graphite_base),
@@ -304,28 +330,30 @@ fn matters_section(
                     .into_element()
             },
         ))
-        .child(view().flex_col().gap(px(4.0)).child(each(
-            move || active_items.get(),
-            |item| item.matter_id.clone(),
-            move |item_sig, _idx| {
-                let open = Rc::clone(&open_cb);
-                view().w_full().child(dynamic(move || {
-                    let item = item_sig.get();
-                    let is_selected = highlighted_matter_id
-                        .with(|h| h.as_deref() == Some(item.matter_id.as_str()));
-                    matter_row(
-                        theme,
-                        &item,
-                        locale,
-                        is_selected,
-                        highlighted_matter_id,
-                        Rc::clone(&open),
-                        dark,
-                        p,
+        .children(
+            MatterWorkGroup::OPEN
+                .into_iter()
+                .zip(expansion.open)
+                .map(|(kind, expanded)| {
+                    let items = computed(move || {
+                        active_items.with(|all| {
+                            all.iter()
+                                .filter(|m| m.work_group() == kind)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                        })
+                    });
+                    let count = computed(move || items.with(Vec::len));
+                    let list = matters.clone();
+                    when(
+                        move || count.get() > 0,
+                        move || {
+                            list.group(kind, expanded, items, count, known)
+                                .into_element()
+                        },
                     )
-                }))
-            },
-        )))
+                }),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -377,6 +405,7 @@ fn matter_row(
         on_open_matter(matter_id.clone());
     })
     .build()
+    .test_id(&format!("work-matter-{}", item.number.unwrap_or_default()))
     .w_full()
     .min_w_0()
     .overflow_hidden()
@@ -546,82 +575,87 @@ fn workbench_section(
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn archive_section(
-    theme: Signal<FrostTheme>,
-    strings: UiStrings,
-    archived_count: Memo<usize>,
-    known: Memo<bool>,
-    archive_expanded: Signal<bool>,
-    archived_items: Memo<Vec<MatterProjectionItem>>,
-    locale: Locale,
-    highlighted: Signal<Option<String>>,
-    open: Rc<dyn Fn(String)>,
-    p: FrostPalette,
-) -> View {
-    let _hover_bg = p.paper_hover;
-    let _active_bg = p.paper_active;
-    let _ring = p.focus_ring;
-    let dark = theme.get().is_dark();
-    let header = crate::ui::controls::peer_pressable(theme, strings.archive_heading, move || {
-        archive_expanded.update(|v| *v = !*v)
-    })
-    .w_full()
-    .h(px(28.0))
-    .px(px(6.0))
-    .rounded(px(RADIUS_CHIP))
-    .flex_row()
-    .items_center()
-    .justify_between()
-    .child(
-        view()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .child(dynamic(move || {
-                peer_icon(
-                    if archive_expanded.get() {
-                        PeerIconName::ChevronDown
-                    } else {
-                        PeerIconName::ChevronRight
-                    },
-                    13.0,
-                    p.graphite_soft,
-                )
-            }))
-            .child(
-                text(strings.archive_heading)
-                    .text_size(px(FONT_SIZE_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.graphite_base),
-            )
-            .child(
-                text(move || {
-                    if archive_expanded.get() {
-                        strings.archive_expanded
-                    } else {
-                        strings.archive_collapsed
-                    }
-                })
-                .text_size(px(FONT_SIZE_MICRO))
-                .text_color(p.graphite_fade),
-            ),
-    )
-    .child(dynamic(move || {
-        if known.get() {
-            neutral_badge(theme, archived_count.get().to_string())
-        } else {
+impl MatterList {
+    fn group(
+        &self,
+        kind: MatterWorkGroup,
+        expanded: Signal<bool>,
+        items: Memo<Vec<MatterProjectionItem>>,
+        count: Memo<usize>,
+        known: Memo<bool>,
+    ) -> View {
+        let Self {
+            theme,
+            locale,
+            highlighted,
+            open,
+        } = self.clone();
+        let strings = UiStrings::for_locale(locale);
+        let heading = strings.work_group_heading(kind);
+        let p = theme.get().palette();
+        let dark = theme.get().is_dark();
+        let history = kind == MatterWorkGroup::Closed;
+        let header_id = match kind {
+            MatterWorkGroup::NeedsYou => "work-group-attention",
+            MatterWorkGroup::Active => "work-group-active",
+            MatterWorkGroup::Queued => "work-group-queued",
+            MatterWorkGroup::Closed => "work-group-history",
+        };
+        let header = crate::ui::controls::peer_pressable(theme, heading, move || {
+            expanded.update(|v| *v = !*v)
+        })
+        .test_id(header_id)
+        .w_full()
+        .h(px(28.0))
+        .px(px(6.0))
+        .rounded(px(RADIUS_CHIP))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
             view()
-        }
-    }));
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(dynamic(move || {
+                    peer_icon(
+                        if expanded.get() {
+                            PeerIconName::ChevronDown
+                        } else {
+                            PeerIconName::ChevronRight
+                        },
+                        13.0,
+                        p.graphite_soft,
+                    )
+                }))
+                .child(
+                    text(heading)
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.graphite_base),
+                )
+                .children(history.then(|| {
+                    text(move || {
+                        if expanded.get() {
+                            strings.archive_expanded
+                        } else {
+                            strings.archive_collapsed
+                        }
+                    })
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .text_color(p.graphite_fade)
+                })),
+        )
+        .child(dynamic(move || {
+            if known.get() {
+                neutral_badge(theme, count.get().to_string())
+            } else {
+                view()
+            }
+        }));
 
-    let open_cb = open.clone();
-    super::surface_effects::sheet(theme)
-        .p(px(10.0))
-        .flex_col()
-        .gap(px(6.0))
-        .child(crate::ui::controls::peer_collapse_with_header(
-            move || archive_expanded.get(),
+        crate::ui::controls::peer_collapse_with_header(
+            move || expanded.get(),
             header,
             move || {
                 view()
@@ -630,9 +664,9 @@ fn archive_section(
                     .flex_col()
                     .gap(px(4.0))
                     .child(when(
-                        move || known.get() && archived_items.with(Vec::is_empty),
+                        move || history && known.get() && items.with(Vec::is_empty),
                         move || {
-                            let msg = if archived_count.get() == 0 {
+                            let msg = if count.get() == 0 {
                                 strings.no_history
                             } else if locale.is_zh() {
                                 "暂时无法读取归档内容"
@@ -653,10 +687,10 @@ fn archive_section(
                         },
                     ))
                     .child(each(
-                        move || archived_items.get(),
+                        move || items.get(),
                         |item| item.matter_id.clone(),
                         move |item_sig, _idx| {
-                            let open_row = Rc::clone(&open_cb);
+                            let open_row = Rc::clone(&open);
                             view().w_full().child(dynamic(move || {
                                 let item = item_sig.get();
                                 let is_sel = highlighted
@@ -675,7 +709,8 @@ fn archive_section(
                         },
                     ))
             },
-        ))
+        )
+    }
 }
 
 #[derive(Clone, Copy)]

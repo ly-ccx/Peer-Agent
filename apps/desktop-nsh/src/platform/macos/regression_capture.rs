@@ -92,6 +92,10 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
             "r44-native-task-workspace-siblings-paper-2x.png",
             "r44-native-task-workspace-siblings-obsidian-2x.png",
         ),
+        "work-panel-matter-groups" => (
+            "work-panel-matter-groups-paper-2x.png",
+            "work-panel-matter-groups-obsidian-2x.png",
+        ),
         "r44-native-work-panel-interrupted" => (
             "r44-native-work-panel-interrupted-paper-2x.png",
             "r44-native-work-panel-interrupted-obsidian-2x.png",
@@ -629,6 +633,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                         | "r44-native-scrubber-and-chat-scroll"
                         | "r44-native-matter-threads-and-sidebar"
                         | "r44-native-work-panel-interrupted"
+                        | "work-panel-matter-groups"
                         | "r45-native-back-to-bottom"
                         | "r45-native-matter-wide-expanded"
                         | "r45-native-settled-decision-chronological"
@@ -800,6 +805,26 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
     }
     if suite == "r44-native-task-workspace-siblings" {
         prepare_r44_task_workspace_siblings(s, dir);
+        return;
+    }
+    if suite == "work-panel-matter-groups" {
+        use crate::rpc::{
+            LocalizedText, MatterPresentationPhase, MatterPresentationV1, MatterProjectionItem,
+        };
+        prepare_r43_work_panel_single_status(s);
+        if let Some(proj) = s.projections.get_mut(&s.bots[0].workspace_id) {
+            proj.items.push(MatterProjectionItem {
+                matter_id: "m-76".into(),
+                number: Some(76),
+                title: "检查消息顺序与恢复流程".into(),
+                presentation: Some(MatterPresentationV1 {
+                    phase: MatterPresentationPhase::Queued,
+                    badge_label: LocalizedText::new("未启动", "Not started"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
         return;
     }
     if suite == "r43-work-panel-single-status-and-interrupted" {
@@ -2325,7 +2350,8 @@ fn prepare_r43_work_panel_single_status(s: &mut crate::state::RuntimeSnapshot) {
             archived: true,
             ..Default::default()
         });
-        proj.wire.archived_total = Some(3);
+        // The two interrupted legacy rows still need attention. Only #60 is closed.
+        proj.wire.archived_total = Some(1);
     }
     if let Some(conv) = s.conversations.get_mut(&ws) {
         conv.needs_you_banner = None;

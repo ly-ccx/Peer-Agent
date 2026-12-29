@@ -96,7 +96,9 @@ impl LocalizedText {
     }
 }
 
-pub use peer_contract::projection::{MatterPresentationPhase, MatterPresentationTone};
+pub use peer_contract::projection::{
+    MatterPresentationPhase, MatterPresentationTone, MatterWorkGroup,
+};
 impl From<MatterPresentationTone> for StatusTone {
     fn from(value: MatterPresentationTone) -> Self {
         match value {
@@ -246,18 +248,12 @@ impl MatterProjectionItem {
         }
     }
 
-    pub fn is_active(&self) -> bool {
-        if self.archived || self.presentation.is_none() {
-            return false;
-        }
-        !matches!(
-            self.presentation.as_ref().map(|p| p.phase),
-            Some(
-                MatterPresentationPhase::Done
-                    | MatterPresentationPhase::Failed
-                    | MatterPresentationPhase::Cancelled
-            )
-        )
+    /// A legacy archive hint cannot override a current unresolved presentation.
+    /// This grouping grants no actions, including for rows without a presentation.
+    pub fn work_group(&self) -> MatterWorkGroup {
+        self.presentation
+            .as_ref()
+            .map_or(MatterWorkGroup::Closed, |p| p.phase.work_group())
     }
 }
 
@@ -316,28 +312,21 @@ impl From<&peer_contract::projection::MatterProjectionV2> for MatterProjectionIt
 }
 impl ProjectionSnapshot {
     pub fn active_items(&self) -> Vec<&MatterProjectionItem> {
-        let mut rows: Vec<&MatterProjectionItem> =
-            self.items.iter().filter(|m| m.is_active()).collect();
-        rows.sort_by(|a, b| {
-            let tier =
-                |item: &MatterProjectionItem| match item.presentation.as_ref().map(|p| p.phase) {
-                    Some(MatterPresentationPhase::NeedsUser) => 0u8,
-                    Some(MatterPresentationPhase::Running | MatterPresentationPhase::Settling) => {
-                        1u8
-                    }
-                    Some(MatterPresentationPhase::Queued) => 2u8,
-                    _ => 3u8,
-                };
-            tier(a)
-                .cmp(&tier(b))
-                .then_with(|| b.number.unwrap_or(0).cmp(&a.number.unwrap_or(0)))
-        });
+        let mut rows: Vec<_> = self
+            .items
+            .iter()
+            .filter(|m| m.work_group() != MatterWorkGroup::Closed)
+            .collect();
+        rows.sort_by_key(|m| (m.work_group(), std::cmp::Reverse(m.number)));
         rows
     }
 
     pub fn archived_items(&self) -> Vec<&MatterProjectionItem> {
-        let mut rows: Vec<&MatterProjectionItem> =
-            self.items.iter().filter(|m| !m.is_active()).collect();
+        let mut rows: Vec<&MatterProjectionItem> = self
+            .items
+            .iter()
+            .filter(|m| m.work_group() == MatterWorkGroup::Closed)
+            .collect();
         // Always sort archived/history Matters strictly newest-ended / newest-number
         // first (`updated_at DESC, number DESC, matter_id DESC`) so settled Matters
         // from either projection partition appear newest-first (#88 top, #60 bottom)
@@ -364,7 +353,11 @@ impl ProjectionSnapshot {
     }
 
     pub fn archived_count(&self) -> usize {
-        let local_archived = self.items.iter().filter(|m| !m.is_active()).count();
+        let local_archived = self
+            .items
+            .iter()
+            .filter(|m| m.work_group() == MatterWorkGroup::Closed)
+            .count();
         local_archived
             .max(usize::try_from(self.archived_total.unwrap_or_default()).unwrap_or(usize::MAX))
     }
@@ -558,6 +551,13 @@ mod tone_tests {
                 mk("m88", 88, MatterPresentationPhase::Running),
                 mk("m80", 80, MatterPresentationPhase::NeedsUser),
                 mk("m89", 89, MatterPresentationPhase::Done),
+                MatterProjectionItem {
+                    archived: true,
+                    ..mk("m95", 95, MatterPresentationPhase::Failed)
+                },
+                mk("m90", 90, MatterPresentationPhase::EffectUnknown),
+                mk("m93", 93, MatterPresentationPhase::Settling),
+                mk("m91", 91, MatterPresentationPhase::Cancelled),
             ],
             ..Default::default()
         };
@@ -566,6 +566,14 @@ mod tone_tests {
             .into_iter()
             .map(|m| m.matter_id.as_str())
             .collect();
-        assert_eq!(ordered, vec!["m80", "m88", "m87", "m86"]);
+        assert_eq!(ordered, ["m95", "m90", "m80", "m93", "m88", "m87", "m86"]);
+        assert_eq!(snap.archived_count(), 2);
+        assert_eq!(
+            snap.archived_items()
+                .iter()
+                .map(|r| r.matter_id.as_str())
+                .collect::<Vec<_>>(),
+            ["m91", "m89"]
+        );
     }
 }

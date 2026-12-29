@@ -1,10 +1,12 @@
 mod diagnostics;
+mod worker;
 use super::*;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     fs::File,
 };
+pub use worker::WorkerPresentation;
 
 pub const DEFAULT_CLOSED_MATTER_WINDOW: usize = 30;
 pub const DEFAULT_ATTEMPT_WINDOW: usize = 64;
@@ -139,6 +141,43 @@ state:String,
 version:i64,
 started_at:Option<i64>,
 ended_at:Option<i64>});
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RunPriority {
+    Current,
+    Live,
+    BoundResult,
+    History,
+}
+
+impl MatterRecord {
+    // An older effect_unknown is evidence, not a live successor to a newer
+    // result. An explicitly bound uncertain run must still be reconciled.
+    fn run_priority(&self, run: &RunRecord) -> RunPriority {
+        let bound = self.active_run_id.as_ref() == Some(&run.run_id);
+        if bound && run.state != "settled" {
+            RunPriority::Current
+        } else if matches!(
+            run.state.as_str(),
+            "running" | "reserved" | "queued" | "waiting" | "stopping"
+        ) {
+            RunPriority::Live
+        } else if bound {
+            RunPriority::BoundResult
+        } else {
+            RunPriority::History
+        }
+    }
+
+    /// Snapshot and detail queries both supply newest runs first. On equal
+    /// priority the first row wins, independently of receipt arrival order.
+    pub fn presentation_run<'a>(&self, runs: &'a [RunRecord]) -> Option<&'a RunRecord> {
+        runs.iter()
+            .filter(|r| r.matter_id == self.matter_id)
+            .min_by_key(|r| self.run_priority(r))
+    }
+}
+
 record!(ResultRecord {
 result_id:String,
 workspace_id:String,
@@ -292,6 +331,7 @@ pub struct BotProjectionDbSnapshot {
     pub matters: Vec<MatterRecord>,
     pub runs: Vec<RunRecord>,
     pub results: Vec<ResultRecord>,
+    pub worker_turns: BTreeMap<String, WorkerPresentation>,
     pub resources: Vec<ResourceRecord>,
     pub views: Vec<ViewRecord>,
     pub attempts: Vec<AttemptRecord>,
@@ -313,6 +353,7 @@ pub struct ArchivedMattersPage {
     pub matters: Vec<MatterRecord>,
     pub runs: Vec<RunRecord>,
     pub results: Vec<ResultRecord>,
+    pub worker_turns: BTreeMap<String, WorkerPresentation>,
     pub resources: Vec<ResourceRecord>,
     pub views: Vec<ViewRecord>,
     pub gates: Vec<GateRecord>,
@@ -328,6 +369,8 @@ pub struct MatterPresentationRecords {
     pub result: Option<ResultRecord>,
     pub open_gates: Vec<GateRecord>,
     pub mailbox_unknown: bool,
+    pub awaiting_approval: bool,
+    pub current_follow_up: bool,
     pub waiting_question: bool,
     pub gate_continuation_state: Option<String>,
     pub resuming_after_decision: bool,
@@ -379,7 +422,7 @@ pub(crate) fn read_matter_presentation_records_batch(
         let m_params: Vec<&dyn rusqlite::ToSql> =
             ids_vec.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
-        // 2. Runs (active match preferred, else latest by started_at DESC, run_id ASC)
+        // 2. Same priority and tie break as MatterRecord::presentation_run.
         let mut run_by_matter: HashMap<String, RunRecord> = HashMap::with_capacity(ids_vec.len());
         {
             let sql = format!(
@@ -392,126 +435,32 @@ pub(crate) fn read_matter_presentation_records_batch(
                 let Some(matter) = matters.get(&rec.matter_id) else {
                     continue;
                 };
-                if let Some(active_id) = matter.active_run_id.as_deref() {
-                    if rec.run_id == active_id {
-                        run_by_matter.insert(rec.matter_id.clone(), rec);
-                    }
-                } else {
-                    run_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
+                if run_by_matter.get(&rec.matter_id).is_none_or(|selected| {
+                    matter.run_priority(&rec) < matter.run_priority(selected)
+                }) {
+                    run_by_matter.insert(rec.matter_id.clone(), rec);
                 }
             }
         }
 
-        // 3. Results (active match preferred, else latest by (epoch, ended_at) across
-        // matter_results ∪ worker_epoch_results per ADR 175 §5)
-        let mut result_by_matter: HashMap<String, ResultRecord> =
-            HashMap::with_capacity(ids_vec.len());
+        // 3. Read only the selected run's result. A previous run may have
+        // finished late, even after its replacement began.
+        let mut result_by_matter = HashMap::with_capacity(ids_vec.len());
         {
-            let sql = format!(
-                "SELECT * FROM matter_results WHERE matter_id IN ({m_ph}) ORDER BY ended_at DESC, result_id ASC"
-            );
+            let sql = format!("SELECT * FROM matter_results WHERE matter_id IN ({m_ph})");
             let mut stmt = db.prepare(&sql)?;
             let mut qrows = stmt.query(m_params.as_slice())?;
             while let Some(r) = qrows.next()? {
                 let rec = ResultRecord::read(r)?;
-                let Some(matter) = matters.get(&rec.matter_id) else {
-                    continue;
-                };
-                if let Some(active_id) = matter.active_run_id.as_deref() {
-                    if rec.run_id == active_id {
-                        result_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
-                    }
-                } else {
-                    result_by_matter.entry(rec.matter_id.clone()).or_insert(rec);
-                }
-            }
-            if super::super::v11::has_v11_schema(db)? {
-                let esql = format!(
-                    "SELECT result_id, scope, matter_id, run_id, session_id, target_epoch,
-                            evidence_digest, execution_outcome, ended_at
-                     FROM worker_epoch_results
-                     WHERE matter_id IN ({m_ph})
-                     ORDER BY target_epoch DESC, ended_at DESC, result_id ASC"
-                );
-                let mut estmt = db.prepare(&esql)?;
-                let mut erows = estmt.query(m_params.as_slice())?;
-                while let Some(r) = erows.next()? {
-                    let result_id: String = r.get(0)?;
-                    let workspace_id: String = r.get(1)?;
-                    let matter_id: String = r.get(2)?;
-                    let run_id: String = r.get(3)?;
-                    let session_id: String = r.get(4)?;
-                    let target_epoch: i64 = r.get(5)?;
-                    let evidence_digest: String = r.get(6)?;
-                    let execution_outcome: String = r.get(7)?;
-                    let ended_at: i64 = r.get(8)?;
-                    let Some(matter) = matters.get(&matter_id) else {
-                        continue;
-                    };
-                    if let Some(active_id) = matter.active_run_id.as_deref()
-                        && run_id != active_id
-                    {
-                        continue;
-                    }
-                    let should_replace = match result_by_matter.get(&matter_id) {
-                        Some(existing) => {
-                            (target_epoch, ended_at) > (existing.epoch, existing.ended_at)
-                        }
-                        None => true,
-                    };
-                    if should_replace {
-                        let base = result_by_matter.remove(&matter_id);
-                        result_by_matter.insert(
-                            matter_id.clone(),
-                            ResultRecord {
-                                result_id,
-                                workspace_id,
-                                matter_id,
-                                brief_revision: base
-                                    .as_ref()
-                                    .map_or(matter.brief_revision, |b| b.brief_revision),
-                                run_id,
-                                session_id,
-                                epoch: target_epoch,
-                                attempt_no: base.as_ref().map_or(1, |b| b.attempt_no),
-                                evidence_digest,
-                                ended_at,
-                                execution_outcome,
-                                verification_status: base.as_ref().map_or_else(
-                                    || "skipped".into(),
-                                    |b| b.verification_status.clone(),
-                                ),
-                                verification_json: base
-                                    .as_ref()
-                                    .map_or_else(|| "{}".into(), |b| b.verification_json.clone()),
-                                review_revision: base.as_ref().map_or(1, |b| b.review_revision),
-                                finalization_status: base.as_ref().map_or_else(
-                                    || "completed".into(),
-                                    |b| b.finalization_status.clone(),
-                                ),
-                                finalization_reply_message_id: base
-                                    .as_ref()
-                                    .and_then(|b| b.finalization_reply_message_id.clone()),
-                                finalization_summary: base
-                                    .as_ref()
-                                    .and_then(|b| b.finalization_summary.clone()),
-                                finalization_error_json: None,
-                                timeline_delivery_status: base.as_ref().map_or_else(
-                                    || "none".into(),
-                                    |b| b.timeline_delivery_status.clone(),
-                                ),
-                                timeline_message_id: base
-                                    .as_ref()
-                                    .and_then(|b| b.timeline_message_id.clone()),
-                                needs_user_action_kind: None,
-                                needs_user_action_json: None,
-                                version: base.as_ref().map_or(1, |b| b.version),
-                            },
-                        );
-                    }
+                if run_by_matter
+                    .get(&rec.matter_id)
+                    .is_some_and(|run| run.run_id == rec.run_id)
+                {
+                    result_by_matter.insert(rec.matter_id.clone(), rec);
                 }
             }
         }
+        let mut turns = worker::read(db, scope, &ids_vec)?;
 
         // 4. Open decision gates
         let mut open_gates_by_matter: HashMap<String, Vec<GateRecord>> = HashMap::new();
@@ -553,7 +502,7 @@ pub(crate) fn read_matter_presentation_records_batch(
             let r_params: Vec<&dyn rusqlite::ToSql> =
                 rchunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
             let sql = format!(
-                "SELECT DISTINCT run_id, kind, state FROM worker_mailbox
+                "SELECT DISTINCT run_id, kind, state, epoch FROM worker_mailbox
                  WHERE run_id IN ({r_ph})
                    AND (state='unknown' OR (kind='question' AND state IN ('pending','leased')) OR (kind='answer' AND state='pending'))"
             );
@@ -563,6 +512,11 @@ pub(crate) fn read_matter_presentation_records_batch(
                 let run_id: String = r.get(0)?;
                 let kind: String = r.get(1)?;
                 let state: String = r.get(2)?;
+                if let Some(turn) = turns.get(&run_id)
+                    && turn.run.epoch != r.get::<_, i64>(3)?
+                {
+                    continue;
+                }
                 if state == "unknown" {
                     unknown_runs.insert(run_id.clone());
                 }
@@ -619,15 +573,24 @@ pub(crate) fn read_matter_presentation_records_batch(
             let Some(matter) = matters.remove(id) else {
                 continue;
             };
-            let run = run_by_matter.remove(id);
-            let result = result_by_matter.remove(id);
+            let mut run = run_by_matter.remove(id);
+            let mut result = result_by_matter.remove(id);
+            let turn = run.as_ref().and_then(|r| turns.remove(&r.run_id));
+            let current_follow_up = turn.is_some();
+            let awaiting_approval = turn.as_ref().is_some_and(|t| t.awaiting_approval);
+            let waiting = turn.as_ref().is_some_and(|t| t.waiting_question);
+            if let Some(turn) = turn {
+                run = Some(turn.run);
+                result = turn.result;
+            }
             let open_gates = open_gates_by_matter.remove(id).unwrap_or_default();
             let mailbox_unknown = result
                 .as_ref()
                 .is_some_and(|res| unknown_runs.contains(&res.run_id));
-            let waiting_question = run
-                .as_ref()
-                .is_some_and(|r| question_runs.contains(&r.run_id));
+            let waiting_question = waiting
+                || run
+                    .as_ref()
+                    .is_some_and(|r| question_runs.contains(&r.run_id));
             let gate_continuation_state = cont_by_matter.remove(id);
             let waiting_has_answer = matter
                 .waiting_json
@@ -652,6 +615,8 @@ pub(crate) fn read_matter_presentation_records_batch(
                     result,
                     open_gates,
                     mailbox_unknown,
+                    awaiting_approval,
+                    current_follow_up,
                     waiting_question,
                     gate_continuation_state,
                     resuming_after_decision,
@@ -667,166 +632,9 @@ pub(crate) fn read_matter_presentation_records(
     scope: &str,
     matter_id: &str,
 ) -> Result<Option<MatterPresentationRecords>> {
-    let Some(matter) = db
-        .query_row(
-            "SELECT * FROM matters WHERE scope=?1 AND matter_id=?2",
-            params![scope, matter_id],
-            MatterRecord::read,
-        )
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let run = if let Some(active_id) = matter.active_run_id.as_deref() {
-        db.query_row(
-            "SELECT * FROM matter_runs WHERE matter_id=?1 AND run_id=?2",
-            params![matter_id, active_id],
-            RunRecord::read,
-        )
-        .optional()?
-    } else {
-        db.query_row(
-            "SELECT * FROM matter_runs WHERE matter_id=?1 ORDER BY started_at DESC, run_id LIMIT 1",
-            params![matter_id],
-            RunRecord::read,
-        )
-        .optional()?
-    };
-    let mut result = if let Some(active_id) = matter.active_run_id.as_deref() {
-        db.query_row(
-            "SELECT * FROM matter_results WHERE matter_id=?1 AND run_id=?2 ORDER BY ended_at DESC, result_id LIMIT 1",
-            params![matter_id, active_id],
-            ResultRecord::read,
-        )
-        .optional()?
-    } else {
-        db.query_row(
-            "SELECT * FROM matter_results WHERE matter_id=?1 ORDER BY ended_at DESC, result_id LIMIT 1",
-            params![matter_id],
-            ResultRecord::read,
-        )
-        .optional()?
-    };
-    if super::super::v11::has_v11_schema(db)? {
-        let epoch_res = if let Some(active_id) = matter.active_run_id.as_deref() {
-            super::super::v11::latest_epoch_result_for_run(db, active_id)?
-        } else {
-            super::super::v11::latest_epoch_result_for_matter(db, scope, matter_id)?
-        };
-        if let Some(er) = epoch_res {
-            let newer = match result.as_ref() {
-                Some(existing) => {
-                    (er.target_epoch, er.ended_at) > (existing.epoch, existing.ended_at)
-                }
-                None => true,
-            };
-            if newer {
-                let base = result.take();
-                result = Some(ResultRecord {
-                    result_id: er.result_id,
-                    workspace_id: er.scope,
-                    matter_id: er.matter_id,
-                    brief_revision: base
-                        .as_ref()
-                        .map_or(matter.brief_revision, |b| b.brief_revision),
-                    run_id: er.run_id,
-                    session_id: er.session_id,
-                    epoch: er.target_epoch,
-                    attempt_no: base.as_ref().map_or(1, |b| b.attempt_no),
-                    evidence_digest: er.evidence_digest,
-                    ended_at: er.ended_at,
-                    execution_outcome: er.execution_outcome,
-                    verification_status: base
-                        .as_ref()
-                        .map_or_else(|| "skipped".into(), |b| b.verification_status.clone()),
-                    verification_json: base
-                        .as_ref()
-                        .map_or_else(|| "{}".into(), |b| b.verification_json.clone()),
-                    review_revision: base.as_ref().map_or(1, |b| b.review_revision),
-                    finalization_status: base
-                        .as_ref()
-                        .map_or_else(|| "completed".into(), |b| b.finalization_status.clone()),
-                    finalization_reply_message_id: base
-                        .as_ref()
-                        .and_then(|b| b.finalization_reply_message_id.clone()),
-                    finalization_summary: base
-                        .as_ref()
-                        .and_then(|b| b.finalization_summary.clone()),
-                    finalization_error_json: None,
-                    timeline_delivery_status: base
-                        .as_ref()
-                        .map_or_else(|| "none".into(), |b| b.timeline_delivery_status.clone()),
-                    timeline_message_id: base.as_ref().and_then(|b| b.timeline_message_id.clone()),
-                    needs_user_action_kind: None,
-                    needs_user_action_json: None,
-                    version: base.as_ref().map_or(1, |b| b.version),
-                });
-            }
-        }
-    }
-    let open_gates = rows(
-        db,
-        "SELECT * FROM decision_gates WHERE matter_id=?1 AND status='open' ORDER BY updated_at DESC, gate_id",
-        params![matter_id],
-    )?;
-    let mailbox_unknown = match result.as_ref() {
-        Some(res) => db
-            .prepare("SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND state='unknown' LIMIT 1")?
-            .exists(params![&res.run_id])?,
-        None => false,
-    };
-    let waiting_question = match run.as_ref() {
-        Some(r) => db
-            .prepare("SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND kind='question' AND state IN ('pending','leased') LIMIT 1")?
-            .exists(params![&r.run_id])?,
-        None => false,
-    };
-    let gate_continuation_state: Option<String> = db
-        .query_row(
-            "SELECT state FROM gate_continuation WHERE matter_id=?1 ORDER BY gate_version DESC, rowid DESC LIMIT 1",
-            params![matter_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let waiting_has_answer = matter
-        .waiting_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|w| !w["answerSeq"].is_null());
-    let pending_worker_answer = match run.as_ref() {
-        Some(r) => db
-            .prepare("SELECT 1 FROM worker_mailbox WHERE run_id=?1 AND kind='answer' AND state='pending' LIMIT 1")?
-            .exists(params![&r.run_id])?,
-        None => false,
-    };
-    let active_gate_wake = db
-        .prepare(
-            "SELECT 1 FROM turn_attempts ta
-             JOIN decision_gates g ON g.scope=?1 AND g.matter_id=?2 AND g.status='answered'
-             WHERE ta.logical_conversation_id=?3
-               AND ta.attempt_kind='foreground'
-               AND ta.state IN ('queued','preparing','running')
-               AND ta.input_id=('gate-resume:' || g.gate_id || ':v' || g.version)
-             LIMIT 1",
-        )?
-        .exists(params![scope, matter_id, &matter.logical_conversation_id])?;
-    let resuming_after_decision = matches!(
-        gate_continuation_state.as_deref(),
-        Some("pending" | "leased")
-    ) || waiting_has_answer
-        || pending_worker_answer
-        || active_gate_wake;
-    Ok(Some(MatterPresentationRecords {
-        matter,
-        run,
-        result,
-        open_gates,
-        mailbox_unknown,
-        waiting_question,
-        gate_continuation_state,
-        resuming_after_decision,
-    }))
+    Ok(read_matter_presentation_records_batch(db, scope, &[matter_id])?.remove(matter_id))
 }
+
 fn authority(db: &Connection, run: RunRecord) -> Result<RunAuthorityRecord> {
     let matter = db.query_row(
         "SELECT m.* FROM matters m JOIN logical_conversations l ON
@@ -1075,6 +883,7 @@ impl MatterKernelV10 {
         let timeline = load_bounded_timeline(&tx, l, opts.acked_timeline_limit.min(512))?;
 
         Ok(BotProjectionDbSnapshot {
+            worker_turns: worker::read(&tx, w, &selected_ids)?,
             generation: s.generation,
             snapshot_seq: s.projection_seq,
             writer_mode: s.mode,
@@ -1139,6 +948,7 @@ impl MatterKernelV10 {
                 .unwrap_or(usize::MAX)
         });
         Ok(ArchivedMattersPage {
+            worker_turns: worker::read(&tx, w, &closed_ids)?,
             generation: s.generation,
             snapshot_seq: s.projection_seq,
             matters: hydrated.matters,
@@ -1325,20 +1135,44 @@ fn collect_active_matter_ids(
         )?;
     }
 
-    // 10. Results with non-terminal finalization, non-acked timeline delivery, or unclosed unknown outcome.
+    // 10. Unresolved results, finalization or timeline delivery. Check the
+    // result first: reading m.status past a large legacy brief can fetch
+    // overflow pages even for successful, fully acknowledged results.
     push_query(
         "SELECT DISTINCT t.matter_id
            FROM matter_results t
            JOIN matters m ON m.matter_id=t.matter_id
           WHERE t.workspace_id=?1 AND m.scope=?1 AND m.owner_bot_id=?2
             AND (
-                (t.execution_outcome='unknown' AND m.status!='cancelled' AND t.finalization_status!='superseded')
+                (t.finalization_status!='superseded' AND (
+                    t.execution_outcome IN ('failed','interrupted','unknown')
+                    OR t.verification_status IN ('rejected','blocked','unknown')
+                    OR (t.execution_outcome='cancelled' AND json_extract(t.verification_json,'$.failureReasonCode') IS NOT NULL)
+                ) AND m.status='delivered')
                 OR t.finalization_status IN ('pending','running','failed','unknown')
                 OR t.timeline_delivery_status IN ('pending','dead_letter','unknown')
                 OR (t.finalization_status='completed' AND t.timeline_delivery_status!='acked')
             )",
         params![w, b],
     )?;
+
+    // A delivered epoch zero may be followed by a live or failed turn.
+    // Select only the latest receipt per run. The projection resolves the
+    // current run and excludes cancellations and already-settled successors.
+    if super::super::v11::has_v11_schema(tx)? {
+        push_query(
+            "SELECT h.matter_id FROM worker_delivery_heads h JOIN matters m ON m.matter_id=h.matter_id
+              WHERE h.scope=?1 AND h.target_kind='matter_run' AND m.scope=?1 AND m.owner_bot_id=?2
+                AND m.status='delivered' AND h.current_epoch>0
+                AND h.state NOT IN ('settled','superseded')
+             UNION
+             SELECT e.matter_id FROM worker_epoch_results e JOIN matters m ON m.matter_id=e.matter_id
+              WHERE e.scope=?1 AND m.scope=?1 AND m.owner_bot_id=?2 AND m.status='delivered'
+                AND e.execution_outcome IN ('failed','interrupted','unknown')
+                AND e.target_epoch=(SELECT max(target_epoch) FROM worker_epoch_results WHERE run_id=e.run_id)",
+            params![w,b],
+        )?;
+    }
 
     // 11. Active managed worktree runs with uncommitted changes or pending ahead commits.
     let mut wt_stmt = tx.prepare(

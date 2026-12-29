@@ -227,16 +227,10 @@ pub fn project_tray_snapshot(snap: &RuntimeSnapshot) -> TraySnapshot {
             .get(&bot.workspace_id)
             .map(|proj| {
                 let count = proj
-                    .active_items()
+                    .items
                     .iter()
                     .filter(|item| {
-                        item.presentation.as_ref().is_some_and(|p| {
-                            matches!(
-                                p.phase,
-                                crate::rpc::MatterPresentationPhase::NeedsUser
-                                    | crate::rpc::MatterPresentationPhase::EffectUnknown
-                            )
-                        })
+                        item.work_group() == crate::rpc::types::MatterWorkGroup::NeedsYou
                     })
                     .count() as u32;
                 if proj.attempts.iter().any(|a| {

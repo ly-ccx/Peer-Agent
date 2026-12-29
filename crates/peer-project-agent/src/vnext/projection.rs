@@ -284,6 +284,7 @@ pub struct MatterPresentationInput {
     pub matter_status: String,
     pub run_state: Option<String>,
     pub run_host_status: Option<String>,
+    pub current_follow_up: bool,
     pub run_id: Option<String>,
     pub result_id: Option<String>,
     pub is_git_worktree: bool,
@@ -324,6 +325,7 @@ impl Default for MatterPresentationInput {
             matter_status: "in_progress".into(),
             run_state: None,
             run_host_status: None,
+            current_follow_up: false,
             run_id: None,
             result_id: None,
             is_git_worktree: false,
@@ -376,6 +378,26 @@ fn push_unique_flag(flags: &mut Vec<AttentionFlag>, flag: AttentionFlag) {
 
 /// Single authoritative presentation derivation across all 12 product surfaces (ADR 164 §5.2).
 pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPresentationV1 {
+    let mut view = present_matter_stage(input);
+    // A completed report may still request a decision. Preserve the stage's
+    // actions, duration and evidence instead of turning every warning into work.
+    if view.phase == MatterPresentationPhase::Done
+        && input.finalization_status != FinalizationState::Superseded
+        && input.run_state.as_deref() != Some("superseded")
+        && let Some(kind) = input.needs_user_action_kind.as_deref()
+    {
+        view.phase = MatterPresentationPhase::NeedsUser;
+        view.tone = MatterPresentationTone::Warn;
+        view.badge_label = if kind == "candidate_review" {
+            loc("待审阅候选", "Review needed")
+        } else {
+            loc("等待处理", "Action needed")
+        };
+    }
+    view
+}
+
+fn present_matter_stage(input: &MatterPresentationInput) -> MatterPresentationV1 {
     use AttentionFlag as AF;
     use FinalizationState as F;
     use MatterPresentationPhase as Phase;
@@ -391,7 +413,7 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
     }
     if input.worktree_facts.as_ref().is_some_and(|wf| {
         wf.dirty_count > 0 || wf.untracked_count > 0 || wf.unfinished_git_op.is_some()
-    }) || (input.verification_status == V::Blocked
+    }) || ((input.verification_status == V::Blocked || input.l1_gate == GateState::Blocked)
         && input.reason_codes.iter().any(|c| c == "dirty_worktree"))
     {
         push_unique_flag(&mut flags, AF::UncommittedWorktreeChanges);
@@ -538,6 +560,29 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             .iter()
             .any(|c| is_restricted_local_code(c));
 
+    // A successor retires this result, including its failure or interruption.
+    // A current decision / continuation and an explicit cancellation take precedence.
+    if (input.finalization_status == F::Superseded
+        || input.run_state.as_deref() == Some("superseded"))
+        && input.matter_status != "cancelled"
+        && !input.has_open_gate
+        && !input.resuming_after_decision
+        && !matches!(
+            input.gate_continuation_state.as_deref(),
+            Some("pending" | "leased" | "unknown")
+        )
+    {
+        return MatterPresentationV1 {
+            phase: Phase::Done,
+            tone: Tone::Neutral,
+            badge_label: loc("已由后续任务接替", "Superseded"),
+            detail_line: None,
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail()],
+        };
+    }
+
     // 1. EffectUnknown (crash / stop unconfirmed / mailbox unknown)
     // Terminal Matters (`cancelled`, `delivered`, `completed`, `archived`, `closed`) must never
     // stay stuck in active `待对账` or emit phantom `⚠ 1` badges solely because a detached
@@ -546,14 +591,21 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
         input.matter_status.as_str(),
         "cancelled" | "delivered" | "completed" | "archived" | "closed"
     );
-    let has_historical_unknown = matches!(
-        input.run_state.as_deref(),
-        Some("effect_unknown" | "unknown")
-    ) || input.execution_outcome == Some(O::Unknown)
+    // A delivery receipt does not resolve an explicitly uncertain current
+    // result. A detached run without a result remains audit history.
+    let current_uncertainty = input.execution_outcome == Some(O::Unknown)
         || input.finalization_status == F::Unknown
-        || input.timeline_status == T::Unknown
+        || input.timeline_status == T::Unknown;
+    let has_historical_unknown = current_uncertainty
+        || matches!(
+            input.run_state.as_deref(),
+            Some("effect_unknown" | "unknown")
+        )
         || input.mailbox_unknown;
-    let active_unknown = !matter_terminal && has_historical_unknown;
+    let active_unknown = has_historical_unknown
+        && (!matter_terminal
+            || (input.matter_status == "delivered"
+                && (input.current_follow_up || current_uncertainty)));
     if active_unknown
         && !matches!(
             input.run_state.as_deref(),
@@ -666,7 +718,7 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             let v2_en = to_matter_presentation_v2(input, "", peer_state_kernel::Locale::En);
             return MatterPresentationV1 {
                 phase: Phase::Failed,
-                tone: Tone::Danger,
+                tone: Tone::Warn,
                 badge_label: loc(v2_zh.badge, v2_en.badge),
                 detail_line: sanitized_failure_detail(input).or_else(|| {
                     v2_zh
@@ -789,7 +841,7 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
 
     // 4. Active / not yet settled (execution_outcome is None)
     if input.execution_outcome.is_none() {
-        if input.matter_status == "delivered" {
+        if input.matter_status == "delivered" && !input.current_follow_up {
             return MatterPresentationV1 {
                 phase: Phase::Done,
                 tone: Tone::Good,
@@ -932,19 +984,6 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             attention_flags: flags,
             duration_ms,
             actions: vec![rerun_matter(), open_detail(), close_matter()],
-        };
-    }
-
-    // 6. Superseded
-    if input.finalization_status == F::Superseded {
-        return MatterPresentationV1 {
-            phase: Phase::Done,
-            tone: Tone::Neutral,
-            badge_label: loc("已由后续任务接替", "Superseded"),
-            detail_line: None,
-            attention_flags: flags,
-            duration_ms,
-            actions: vec![open_detail()],
         };
     }
 
@@ -1107,6 +1146,18 @@ pub fn build_matter_presentation(input: &MatterPresentationInput) -> MatterPrese
             attention_flags: flags,
             duration_ms,
             actions: vec![mark_handled_matter(), rerun_matter(), open_detail()],
+        };
+    }
+
+    if input.verification_status == V::Unknown {
+        return MatterPresentationV1 {
+            phase: Phase::NeedsUser,
+            tone: Tone::Warn,
+            badge_label: loc("核验结果待确认", "Verification unconfirmed"),
+            detail_line: None,
+            attention_flags: flags,
+            duration_ms,
+            actions: vec![open_detail()],
         };
     }
 
@@ -1382,6 +1433,9 @@ pub fn build_matter_presentation_from_records_with_home(
     failure_code: Option<&str>,
 ) -> Result<MatterPresentationBundle> {
     let m = &records.matter;
+    // Legacy session hints belong to the original execution. Later turns
+    // supply their own approval and error facts through the worker head.
+    let failure_code = failure_code.filter(|_| !records.current_follow_up);
     let run = records.run.as_ref();
     let r = records.result.as_ref();
     let verification = verification(r)?;
@@ -1411,7 +1465,9 @@ pub fn build_matter_presentation_from_records_with_home(
         legacy_compat,
         has_open_gate: !records.open_gates.is_empty(),
         open_gate_id: records.open_gates.first().map(|g| g.gate_id.clone()),
-        awaiting_approval,
+        current_follow_up: records.current_follow_up,
+        awaiting_approval: records.awaiting_approval
+            || (!records.current_follow_up && awaiting_approval),
         waiting_question: records.waiting_question,
         gate_continuation_state: records.gate_continuation_state.clone(),
         resuming_after_decision: records.resuming_after_decision,
@@ -1680,10 +1736,11 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
         timeline: t,
     } = input;
     let (code, zh, en) = match (o, v, f, t) {
+        _ if matter_status == "cancelled" => ("cancelled", "已取消", "Cancelled"),
+        _ if has_open_gate => ("needs_you", "需要拍板", "Decision required"),
+        (_, _, F::Superseded, _) => ("superseded", "已由后续任务接替", "Replaced by a successor"),
         (None, ..) => match matter_status {
             "delivered" => ("delivered", "已交付", "Delivered"),
-            "cancelled" => ("cancelled", "已取消", "Cancelled"),
-            _ if has_open_gate => ("needs_you", "需要拍板", "Decision required"),
             "waiting" => ("waiting", "等待中", "Waiting"),
             "pending" => ("pending", "待处理", "Pending"),
             _ => ("in_progress", "任务进行中", "Task in progress"),
@@ -1695,15 +1752,12 @@ fn semantic_for_matter(input: MatterSemanticInput<'_>) -> (String, ProjectionDis
             ("reconcile", "执行结果待对账", "Reconciliation required")
         }
         (_, _, _, T::DeadLetter) => ("delivery_failed", "回执入轴失败", "Receipt delivery failed"),
-        _ if matter_status == "cancelled" => ("cancelled", "已取消", "Cancelled"),
-        _ if has_open_gate => ("needs_you", "需要拍板", "Decision required"),
         (Some(O::Failed), ..) => ("run_failed", "执行失败", "Run failed"),
         (Some(O::Cancelled), ..) if is_non_user_interruption_code(failure_code) => {
             ("interrupted", "执行中断", "Run interrupted")
         }
         (Some(O::Cancelled), ..) => ("cancelled", "已取消", "Cancelled"),
         (Some(O::Interrupted), ..) => ("interrupted", "执行中断", "Run interrupted"),
-        (_, _, F::Superseded, _) => ("superseded", "已由后续任务接替", "Replaced by a successor"),
         (_, _, F::Failed, _) => (
             "finalization_failed",
             "已执行完成，主机器人收尾暂不可用",
@@ -1990,33 +2044,19 @@ fn item(
     data_home: Option<&std::path::Path>,
     actions: &mut Vec<NeedsYouActionProjection>,
 ) -> Result<MatterProjectionV2> {
-    let active_non_settled = |r: &db::RunRecord| {
-        r.matter_id == m.matter_id
-            && matches!(
-                r.state.as_str(),
-                "running" | "reserved" | "queued" | "waiting" | "stopping" | "effect_unknown"
-            )
-    };
-    let run = s
-        .runs
-        .iter()
-        .find(|r| {
-            r.matter_id == m.matter_id && m.active_run_id.as_ref().is_some_and(|id| id == &r.run_id)
+    let run = m.presentation_run(&s.runs);
+    let turn = run.and_then(|r| s.worker_turns.get(&r.run_id));
+    let run = turn.map(|t| &t.run).or(run);
+    let r = if let Some(turn) = turn {
+        turn.result.as_ref()
+    } else {
+        s.results.iter().find(|r| {
+            r.matter_id == m.matter_id
+                && run
+                    .map(|ar| ar.run_id == r.run_id)
+                    .unwrap_or_else(|| m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id))
         })
-        .filter(|r| r.state != "settled" || !s.runs.iter().any(active_non_settled))
-        .or_else(|| s.runs.iter().find(|r| active_non_settled(r)))
-        .or_else(|| {
-            s.runs.iter().find(|r| {
-                r.matter_id == m.matter_id
-                    && m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id)
-            })
-        });
-    let r = s.results.iter().find(|r| {
-        r.matter_id == m.matter_id
-            && run
-                .map(|ar| ar.run_id == r.run_id)
-                .unwrap_or_else(|| m.active_run_id.as_ref().is_none_or(|id| id == &r.run_id))
-    });
+    };
     let verification = verification(r)?;
     let status = state(r.map_or("pending", |r| &r.finalization_status))?;
     let finalization = ProjectionFinalization {
@@ -2064,15 +2104,17 @@ fn item(
     let mailbox_unknown = r.is_some_and(|x| {
         s.mailbox
             .iter()
-            .any(|b| b.run_id == x.run_id && b.state == "unknown")
+            .any(|b| b.run_id == x.run_id && b.epoch == x.epoch && b.state == "unknown")
     });
-    let waiting_question = run.is_some_and(|x| {
-        s.mailbox.iter().any(|b| {
-            b.run_id == x.run_id
-                && b.kind == "question"
-                && matches!(b.state.as_str(), "pending" | "leased")
-        })
-    });
+    let waiting_question = turn.is_some_and(|t| t.waiting_question)
+        || run.is_some_and(|x| {
+            s.mailbox.iter().any(|b| {
+                b.run_id == x.run_id
+                    && b.epoch == x.epoch
+                    && b.kind == "question"
+                    && matches!(b.state.as_str(), "pending" | "leased")
+            })
+        });
     let gate_continuation_state = s
         .gate_continuations
         .iter()
@@ -2084,9 +2126,9 @@ fn item(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .is_some_and(|w| !w["answerSeq"].is_null());
     let pending_worker_answer = run.is_some_and(|x| {
-        s.mailbox
-            .iter()
-            .any(|b| b.run_id == x.run_id && b.kind == "answer" && b.state == "pending")
+        s.mailbox.iter().any(|b| {
+            b.run_id == x.run_id && b.epoch == x.epoch && b.kind == "answer" && b.state == "pending"
+        })
     });
     let active_gate_wake = s.gates.iter().any(|g| {
         g.matter_id == m.matter_id
@@ -2125,7 +2167,8 @@ fn item(
         legacy_compat,
         has_open_gate,
         open_gate_id: open_gates.first().map(|g| g.gate_id.clone()),
-        awaiting_approval: false,
+        current_follow_up: turn.is_some(),
+        awaiting_approval: turn.is_some_and(|t| t.awaiting_approval),
         waiting_question,
         gate_continuation_state,
         resuming_after_decision,
@@ -2256,6 +2299,24 @@ pub fn read(
     q: &ReadProjectionV1Request,
     feeds: Vec<Feed<'_>>,
 ) -> Result<ReadProjectionV1Response> {
+    read_with_window(k, main, q, feeds, MatterWindow::Paged)
+}
+
+/// Ordered journals need all current Matters plus the store's bounded history
+/// preview, independently of the chat limit. Plain reads retain cursor paging.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MatterWindow {
+    Paged,
+    WorkPanel,
+}
+
+pub fn read_with_window(
+    k: &db::MatterKernelV10,
+    main: Main<'_>,
+    q: &ReadProjectionV1Request,
+    feeds: Vec<Feed<'_>>,
+    window: MatterWindow,
+) -> Result<ReadProjectionV1Response> {
     let scope = (main.workspace, main.bot, main.logical);
     if scope
         != (
@@ -2324,6 +2385,10 @@ pub fn read(
         // ADR 164 §3.6 / §5.4: Once a Matter is acked into the natural main-chat timeline,
         // never push it into snapshot.rail (eliminates permanent bottom `> 已汇报的事件 (N)`).
         if x.timeline.status != TimelineState::Acked
+            && !x
+                .run_id
+                .as_ref()
+                .is_some_and(|run| s.worker_turns.contains_key(run))
             && x.execution_outcome != Some(ProjectionOutcome::Cancelled)
             && let Some(id) = &x.result_id
         {
@@ -2474,10 +2539,18 @@ pub fn read(
         }
     };
     let end = offset.saturating_add(q.limit as usize);
-    let next_cursor = ([items.len(), attempts.len(), rail.len()]
-        .into_iter()
-        .any(|n| n > end))
-    .then(|| format!("{tag}:{end}"));
+    // The store includes extra candidates for reconciliation, e.g. a
+    // cancelled Matter with an old mailbox entry. Count by current
+    // presentation, before paging, so groups are disjoint and add up.
+    let open_count = items
+        .iter()
+        .filter(|m| m.presentation.phase.work_group() != MatterWorkGroup::Closed)
+        .count();
+    let archived_total = (s.active_matter_count + s.archived_total).saturating_sub(open_count);
+    let next_cursor = ((window == MatterWindow::Paged && items.len() > end)
+        || attempts.len() > end
+        || rail.len() > end)
+        .then(|| format!("{tag}:{end}"));
     Ok(ReadProjectionV1Response {
         schema_version: VersionOne,
         generation: s.generation as u64,
@@ -2485,14 +2558,17 @@ pub fn read(
         logical_conversation_id: main.logical.into(),
         segment_no: s.segment_no.unwrap_or_default() as u64,
         source_watermarks,
-        items: page(items, offset, end),
+        items: match window {
+            MatterWindow::Paged => page(items, offset, end),
+            MatterWindow::WorkPanel => items,
+        },
         attempts: page(attempts, offset, end),
         rail: page(rail, offset, end),
         actions,
         tombstones: vec![],
         next_cursor,
         reset_required: reset,
-        archived_total: Some(s.archived_total as u64),
+        archived_total: Some(archived_total as u64),
         has_more_archived: Some(s.has_more_archived),
         next_archived_cursor: s.next_archived_cursor.map(|c| c.encode()),
     })
@@ -2546,6 +2622,7 @@ pub fn read_archived_matters_page(
         matters: page.matters,
         runs: page.runs,
         results: page.results,
+        worker_turns: page.worker_turns,
         resources: page.resources,
         views: page.views,
         attempts: Vec::new(),
@@ -2944,6 +3021,78 @@ mod tests {
         });
         let wt_detail = wt.detail_line.as_ref().expect("worktree detail line");
         assert!(wt_detail.zh.contains("隔离工作区保留了未合入改动"));
+    }
+
+    #[test]
+    fn work_groups_distinguish_current_obligations_from_auditable_history() {
+        use MatterWorkGroup::{Closed, NeedsYou};
+        let delivered = || MatterPresentationInput {
+            matter_status: "delivered".into(),
+            run_state: Some("settled".into()),
+            execution_outcome: Some(ProjectionOutcome::Completed),
+            verification_status: ProjectionStatus::Passed,
+            finalization_status: FinalizationState::Completed,
+            timeline_status: TimelineState::Acked,
+            ..Default::default()
+        };
+        let group = |input| build_matter_presentation(&input).phase.work_group();
+        assert_eq!(group(delivered()), Closed);
+        for input in [
+            MatterPresentationInput {
+                execution_outcome: Some(ProjectionOutcome::Unknown),
+                ..delivered()
+            },
+            MatterPresentationInput {
+                finalization_status: FinalizationState::Unknown,
+                ..delivered()
+            },
+            MatterPresentationInput {
+                timeline_status: TimelineState::DeadLetter,
+                ..delivered()
+            },
+            MatterPresentationInput {
+                timeline_status: TimelineState::Unknown,
+                ..delivered()
+            },
+            MatterPresentationInput {
+                verification_status: ProjectionStatus::Unknown,
+                ..delivered()
+            },
+            MatterPresentationInput {
+                needs_user_action_kind: Some("candidate_review".into()),
+                ..delivered()
+            },
+        ] {
+            assert_eq!(group(input), NeedsYou);
+        }
+        for input in [
+            MatterPresentationInput {
+                verification_status: ProjectionStatus::InfraUnavailable,
+                ..delivered()
+            },
+            MatterPresentationInput {
+                attention_flags: vec![AttentionFlag::PartialExecutionWithDenials],
+                ..delivered()
+            },
+            MatterPresentationInput {
+                execution_outcome: None,
+                run_state: Some("effect_unknown".into()),
+                ..delivered()
+            },
+            MatterPresentationInput {
+                finalization_status: FinalizationState::Superseded,
+                execution_outcome: Some(ProjectionOutcome::Failed),
+                needs_user_action_kind: Some("candidate_review".into()),
+                ..delivered()
+            },
+            MatterPresentationInput {
+                matter_status: "cancelled".into(),
+                execution_outcome: Some(ProjectionOutcome::Interrupted),
+                ..delivered()
+            },
+        ] {
+            assert_eq!(group(input), Closed);
+        }
     }
 
     #[test]

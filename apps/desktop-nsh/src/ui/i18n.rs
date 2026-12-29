@@ -113,7 +113,7 @@ pub struct UiStrings {
 
     // ── Work panel (`工作现场`) ──
     pub matters_heading: &'static str,
-    pub no_active_matters: &'static str,
+    pub no_open_matters: &'static str,
     pub matter_hint: &'static str,
     pub workbench_heading: &'static str,
     pub documents_entry: &'static str,
@@ -368,18 +368,18 @@ impl UiStrings {
                 bot_profile_settings: "机器人设置",
                 active_engine_label: "当前执行引擎",
                 project_folder_label: "工作目录",
-                active_matters_label: "活跃任务书",
+                active_matters_label: "未结任务书",
                 ready_to_converse: "已就绪",
                 global_welcome_body: "跨项目统筹与总控对话入口。可直接委派任务书，或在右侧工作现场跟踪各项目实时进展。",
                 project_welcome_body: "已连接本地项目工作区。所有任务书、执行证据与工作树隔离均由本地 Peer Core 统一治理。",
                 group_welcome_body: "多机器人协作群聊。成员按职责分工接力推进并在工作现场沉淀结论。",
                 select_bot_title: "选择一位机器人开始协作",
-                select_bot_body: "从左侧选择全局 Peer 总管或任意项目机器人，查看工作现场与活跃任务书。",
+                select_bot_body: "从左侧选择全局 Peer 总管或任意项目机器人，查看工作现场与未结任务书。",
                 open_work_panel_action: "展开工作现场",
                 refresh_action: "刷新状态",
 
                 matters_heading: "任务书",
-                no_active_matters: "当前没有活跃任务书",
+                no_open_matters: "当前没有未结任务书",
                 matter_hint: "需要分步推进、协作或核验的工作会在这里留下任务书。",
                 workbench_heading: "项目工作台",
                 documents_entry: "产出与文档",
@@ -623,18 +623,18 @@ impl UiStrings {
                 bot_profile_settings: "Bot settings",
                 active_engine_label: "Execution engine",
                 project_folder_label: "Workspace",
-                active_matters_label: "Active matters",
+                active_matters_label: "Open matters",
                 ready_to_converse: "Ready",
                 global_welcome_body: "Global coordinator across all local projects. Delegate matters directly or track live work in the right panel.",
                 project_welcome_body: "Connected to local workspace. Matters, evidence, and worktree isolation are governed locally by Peer Core.",
                 group_welcome_body: "Multi-bot collaboration thread. Members hand off tasks and record shared outcomes in the work panel.",
                 select_bot_title: "Choose a bot to get started",
-                select_bot_body: "Pick Peer or any project bot from the sidebar to inspect live matters and work.",
+                select_bot_body: "Pick Peer or any project bot from the sidebar to inspect open matters and work.",
                 open_work_panel_action: "Open work panel",
                 refresh_action: "Refresh",
 
                 matters_heading: "Matters",
-                no_active_matters: "No active matters",
+                no_open_matters: "No open matters",
                 matter_hint: "Multi-step, collaborative, or verified tasks appear here as matters.",
                 workbench_heading: "Project workbench",
                 documents_entry: "Outputs & documents",
@@ -822,11 +822,27 @@ impl UiStrings {
         }
     }
 
-    pub fn active_matters_count(&self, count: usize) -> String {
+    pub fn work_group_heading(
+        &self,
+        group: peer_contract::projection::MatterWorkGroup,
+    ) -> &'static str {
+        use peer_contract::projection::MatterWorkGroup::*;
+        match (group, self.locale.is_zh()) {
+            (NeedsYou, true) => "待处理",
+            (NeedsYou, false) => "Needs attention",
+            (Active, true) => "进行中",
+            (Active, false) => "In progress",
+            (Queued, true) => "待启动",
+            (Queued, false) => "Not started",
+            (Closed, _) => self.archive_heading,
+        }
+    }
+
+    pub fn open_matters_count(&self, count: usize) -> String {
         if self.locale.is_zh() {
-            format!("{count} 项活跃")
+            format!("{count} 项未结")
         } else {
-            format!("{count} active")
+            format!("{count} open")
         }
     }
 
@@ -964,8 +980,8 @@ mod tests {
         assert_eq!(zh.workbench_heading, "项目工作台");
         assert_eq!(zh.archive_heading, "历史与归档");
         assert_eq!(en.work_panel_title, "Work panel");
-        assert_eq!(zh.active_matters_count(3), "3 项活跃");
-        assert_eq!(en.active_matters_count(3), "3 active");
+        assert_eq!(zh.open_matters_count(3), "3 项未结");
+        assert_eq!(en.open_matters_count(3), "3 open");
     }
 }
 

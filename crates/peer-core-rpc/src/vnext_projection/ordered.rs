@@ -1,6 +1,6 @@
 //! Per-connection, authorized projection journals. Nothing here is an execution log.
 //! A lost journal forces a fresh snapshot, never a replay of a user operation.
-use super::live;
+use super::{live, projection::MatterWindow};
 use crate::{protocol::RpcError, server::ServerContext, transport::FrameWriter};
 use peer_contract::{
     NotificationSpec, ProjectionDeltaNotification as Delta,
@@ -37,9 +37,6 @@ struct Stream {
 }
 fn unavailable() -> RpcError {
     RpcError::internal_error("Projection journal unavailable")
-}
-fn baseline(ctx: &ServerContext, q: &Query) -> Result<Page, RpcError> {
-    live::snapshot(ctx, q)
 }
 fn tail(
     ctx: &ServerContext,
@@ -208,14 +205,19 @@ pub(super) fn read(ctx: &ServerContext, mut q: Query) -> Result<Value, RpcError>
         .transpose()?;
     let ordered = generation.is_some() || q.cursor.as_deref() == Some("ordered:v1");
     if !ordered && q.cursor.is_some() {
-        return live::snapshot(ctx, &q).map(|p| json!(p));
+        return live::snapshot(ctx, &q, MatterWindow::Paged).map(|p| json!(p));
     }
     q.cursor = None;
     let after = q.after_seq.take();
     // Layer 2 & 4 concurrency invariant (r45f): NEVER hold `ctx.journals.streams`
     // across SQLite WAL or conversation I/O. Fetch baseline + tail lock-free first,
     // then hold the in-memory journal lock only for microseconds of diff/advance.
-    let next = baseline(ctx, &q)?;
+    let window = if ordered {
+        MatterWindow::WorkPanel
+    } else {
+        MatterWindow::Paged
+    };
+    let next = live::snapshot(ctx, &q, window)?;
     let tail_result = if ordered {
         Some(tail(ctx, &q, 8)?)
     } else {
@@ -292,9 +294,9 @@ pub(super) fn recovery_snapshot(ctx: &ServerContext, query: &Query) -> Result<Pa
             .map(|s| s.query.clone())
     };
     let Some(stream_query) = subscribed_query else {
-        return baseline(ctx, query);
+        return live::snapshot(ctx, query, MatterWindow::Paged);
     };
-    let page = baseline(ctx, &stream_query)?;
+    let page = live::snapshot(ctx, &stream_query, MatterWindow::WorkPanel)?;
     let (rows, more) = tail(ctx, &stream_query, 8)?;
     let mut streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
     let Some(stream) = streams
@@ -316,7 +318,7 @@ fn refresh(ctx: &ServerContext, workspace: &str) -> Result<Option<Delta>, RpcErr
         stream.query.clone()
     };
     // Perform SQLite WAL read-only snapshot + tail read completely outside the lock.
-    let page = baseline(ctx, &query)?;
+    let page = live::snapshot(ctx, &query, MatterWindow::WorkPanel)?;
     let (rows, more) = tail(ctx, &query, 8)?;
     let mut streams = ctx.journals.streams.lock().map_err(|_| unavailable())?;
     let Some(stream) = streams
