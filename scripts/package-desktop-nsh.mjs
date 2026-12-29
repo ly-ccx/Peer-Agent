@@ -402,7 +402,9 @@ function copyLicenseNotices(repoRoot, destDir) {
   for (const file of ['LICENSE', 'NOTICE']) {
     copyFileSync(path.join(repoRoot, file), path.join(destDir, file));
   }
-  copyFileSync(path.join(repoRoot, 'apps/desktop-nsh/assets/LUCIDE-LICENSE'), path.join(destDir, 'LUCIDE-LICENSE'));
+  for (const file of ['LUCIDE-LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+    copyFileSync(path.join(repoRoot, 'apps/desktop-nsh/assets', file), path.join(destDir, file));
+  }
 }
 
 export function copyCapabilitiesResources(repoRoot, destDir) {

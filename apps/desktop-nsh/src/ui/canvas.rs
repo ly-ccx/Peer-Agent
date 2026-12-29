@@ -33,7 +33,7 @@ use std::fmt;
 pub const MAX_CANVAS_MESSAGE_BYTES: usize = 128;
 /// Maximum offline HTML/SVG document size matching `page-canvas-host.mjs:130`.
 pub const MAX_CANVAS_HTML_BYTES: usize = 512 * 1024;
-/// Least-privilege NSH v0.10.1 capability policy:
+/// Least-privilege NSH capability policy:
 /// - grants desktop application lifecycle (`QuitMode::Platform`) and native clipboard, main and helper windows only;
 /// - grants offline WebView with an empty remote host allowlist (`hosts: []`);
 /// - denies network, filesystem, subprocess, WebView input/media/runtimeOrigin, overlays, and host JS bridge.
@@ -193,10 +193,15 @@ pub fn build_dashboard_html(dark: bool) -> Result<String, CanvasSandboxError> {
 pub fn build_inline_canvas_html(content: &str, dark: bool) -> Result<String, CanvasSandboxError> {
     validate_offline_html_budget(content)?;
     let nonce = generate_csp_nonce()?;
+    // Pass the source to the static viewer as data. Escape '<' so that
+    // HTML end tags in source text cannot terminate its containing script.
+    let source = serde_json::to_string(content)
+        .expect("serializing a string into a JSON string is infallible")
+        .replace('<', "\\u003c");
     let html = INLINE_CANVAS_TEMPLATE
         .replace("THEME", if dark { "dark" } else { "light" })
         .replace("CSP_NONCE", &nonce)
-        .replace("CANVAS_BODY", content);
+        .replace("CANVAS_BODY", &source);
     validate_offline_html_budget(&html)?;
     Ok(html)
 }
@@ -619,6 +624,29 @@ mod tests {
         assert_eq!(parsed.title.as_deref(), Some("架构图"));
         assert_eq!(parsed.height_px, Some(320));
         assert!(parse_peer_canvas_directive("plain paragraph").is_none());
+    }
+
+    #[test]
+    fn offline_preview_treats_the_full_source_as_data_and_keeps_style_and_script_separate() {
+        let source = r#"<html data-width="352"><style>.icon{width:12px}</style>
+<body><div style="display:flex">中文 CSP_NONCE THEME</div><script>demo()</script></body></html>"#;
+        let html = build_inline_canvas_html(source, false).unwrap();
+        assert_eq!(html.matches("</script>").count(), 1);
+        assert!(!html.contains("'unsafe-inline'"));
+        assert!(html.contains("connect-src 'none'"));
+        let json = html
+            .split_once("const source = ")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap()
+            .trim_end_matches(';');
+        assert_eq!(serde_json::from_str::<String>(json).unwrap(), source);
+        assert!(matches!(
+            build_inline_canvas_html(&" ".repeat(MAX_CANVAS_HTML_BYTES), false),
+            Err(CanvasSandboxError::DocumentTooLarge { .. })
+        ));
     }
 
     #[test]

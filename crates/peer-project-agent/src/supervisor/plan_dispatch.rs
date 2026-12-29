@@ -229,6 +229,15 @@ impl SessionSupervisor {
                         requested,
                     )?;
                 }
+            } else if retry.is_none()
+                && worker_slot_is_unspecified(&req.worker_model_selection)
+                && previous["delegationOrigin"]["matterId"].as_str()
+                    == matter
+                        .as_ref()
+                        .map(|(binding, _)| binding.matter_id.as_str())
+                && let Some(inherited) = self.inherited_worker_effort(previous)?
+            {
+                req.runtime_spec = Some(inherited);
             } else if let Some(binding) =
                 previous["delegationOrigin"]["workerRuntimeSelection"].get("binding")
                 && let Some(id) = binding["instanceId"].as_str()

@@ -2707,6 +2707,12 @@ pub fn get_session_projected(
         return None;
     }
 
+    match supervisor.worker_effort_view(&plan) {
+        Ok(Some(view)) => session["workerEffort"] = json!(view),
+        Ok(None) => {}
+        Err(e) => eprintln!("worker effort projection unavailable ({})", e.code),
+    }
+
     // The re-review lease compares matter_results.review_revision, never
     // the Matter revision. Expose it only on an existing result for this run.
     if detail == Some("report")

@@ -224,6 +224,9 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         peer_contract::registry::WORKER_DELIVERY_SEND => {
             (Write, crate::worker_delivery_rpc::handle_send)
         }
+        peer_contract::registry::SET_WORKER_EFFORT => {
+            (Write, crate::worker_delivery_rpc::handle_effort)
+        }
         peer_contract::registry::WORKER_QUEUE_LIST => {
             (Interactive, crate::worker_delivery_rpc::handle_list)
         }

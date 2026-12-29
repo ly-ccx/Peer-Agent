@@ -24,10 +24,18 @@ pub(crate) fn inspect(
     p: &BotProfile,
     i: &BotSubagentProfile,
 ) -> Result<(&'static str, u64), ProjectError> {
+    inspect_worker_spec(home, p, &spec(i))
+}
+
+/// Validate an exact Worker binding without changing any roster entry.
+pub(crate) fn inspect_worker_spec(
+    home: &Path,
+    p: &BotProfile,
+    req: &WorkerRuntimeSpec,
+) -> Result<(&'static str, u64), ProjectError> {
     let invalid = || ProjectError::code("ROSTER_MODEL_INVALID");
-    let req = spec(i);
     let (b, f) = RuntimeInstanceStore::new(home)
-        .freeze_worker(Some(&req), None)
+        .freeze_worker(Some(req), None)
         .map_err(|e| ProjectError::code(e.code))?;
     let revision = f.revision;
     if b.kind == RuntimeKind::Peer {
@@ -79,11 +87,18 @@ pub(crate) fn inspect(
         peer_runtime::harness::RuntimeCatalog::probe_configured(&f).await
     })?;
     let caps = probe.observed.capabilities.as_ref();
-    let descriptor = probe.routing_models.iter().find(|m| m.id == i.model_id);
+    let descriptor = probe
+        .routing_models
+        .iter()
+        .find(|m| Some(&m.id) == req.model.as_ref());
     if (b.model.is_none() && b.kind != RuntimeKind::Acp)
         || (b.model.is_some()
             && descriptor.is_none()
-            && !caps.is_some_and(|c| c.models.contains(&i.model_id)))
+            && !caps.is_some_and(|c| {
+                req.model
+                    .as_ref()
+                    .is_some_and(|model| c.models.contains(model))
+            }))
         || b.effort.as_ref().is_some_and(|e| {
             !descriptor
                 .map(|m| &m.reasoning_effort_levels)

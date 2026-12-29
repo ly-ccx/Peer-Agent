@@ -143,3 +143,56 @@ impl MatterKernelV10 {
         )
     }
 }
+
+/// A display-only quote on a retry answer. Read it under the same conversation
+/// snapshot even when the original lies outside this page. Never change the
+/// admitted request, expose an attachment path, or follow the original's quote.
+pub(super) fn attach_retry_preview(
+    db: &Connection,
+    logical: &str,
+    answer: &mut Value,
+) -> Result<()> {
+    let attempt = answer["entityId"].as_str().ok_or(Error::Corrupt)?;
+    let id = answer["id"].as_str().ok_or(Error::Corrupt)?;
+    let mut query = db.prepare_cached(
+        "SELECT a.input_ref,a.input_id,t.payload_json,t.payload_digest FROM turn_attempts a
+         JOIN turn_attempts p ON p.attempt_id=a.parent_attempt_id AND p.input_ref=a.input_ref
+            AND p.logical_conversation_id=a.logical_conversation_id AND p.input_id=a.input_id
+         JOIN timeline_outbox t ON t.target_logical_conversation_id=a.logical_conversation_id
+            AND t.deterministic_message_id=a.input_ref AND t.entity_kind='input' AND t.purpose='input'
+         WHERE a.logical_conversation_id=? AND a.attempt_id=? AND a.timeline_message_id=?
+            AND a.attempt_kind='foreground' AND a.state='answered' AND t.state IN ('committed','acked')"
+    )?;
+    let mut rows = query.query(params![logical, attempt, id])?;
+    let Some(row) = rows.next()? else {
+        return Ok(());
+    };
+    let anchor: String = row.get(0)?;
+    let input: String = row.get(1)?;
+    let raw: String = row.get(2)?;
+    if hash(raw.as_bytes()) != row.get::<_, String>(3)? {
+        return Err(Error::DigestConflict);
+    }
+    let body: Value = serde_json::from_str(&raw)?;
+    let msg = &body["message"];
+    if !body["matterId"].is_null()
+        || [&body["surface"], &msg["surface"]]
+            .iter()
+            .any(|s| matches!(s.as_str(), Some("decision_gate" | "autonomous_wake")))
+        || body["input"] != input
+        || msg["inputId"] != input
+        || msg["content"] != body["text"]
+    {
+        return Ok(());
+    }
+    let text = body["text"].as_str().unwrap_or_default().trim();
+    let excerpt = if text.is_empty() {
+        msg["attachments"][0]["name"].as_str().unwrap_or_default()
+    } else {
+        text
+    };
+    if !excerpt.is_empty() {
+        answer["retryQuote"] = json!([anchor, excerpt.chars().take(160).collect::<String>()]);
+    }
+    Ok(())
+}

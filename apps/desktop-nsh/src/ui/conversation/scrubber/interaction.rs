@@ -118,6 +118,7 @@ fn ScrubberHarness() -> impl IntoElement {
             list_ref,
             crate::ui::airspace::OverlayAirspaceCoordinator::new(),
             Rc::new(|| {}),
+            Rc::new(|| {}),
             callbacks,
         ))
         .child(scrubber_overlay(

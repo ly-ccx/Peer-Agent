@@ -335,3 +335,18 @@ fn followup_image(
 
 #[cfg(test)]
 mod tests;
+
+impl RuntimeBridge {
+    pub(crate) async fn set_worker_effort(
+        &self,
+        req: peer_contract::worker_delivery::SetWorkerEffortRequest,
+    ) -> Result<peer_contract::worker_delivery::WorkerEffortView, String> {
+        let (rpc, worker) = self.read_client.get().ok_or("worker_disconnected")?;
+        let rpc = rpc.clone();
+        worker
+            .spawn(async move { rpc.set_worker_effort(&req).await })
+            .await
+            .map_err(|_| "worker_request_interrupted".to_owned())?
+            .map_err(|err| err.to_string())
+    }
+}

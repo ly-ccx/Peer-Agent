@@ -1,6 +1,6 @@
 //! Workbench `Documents` tab (`DocumentView.tsx` 1:1):
 //! - Borderless 3-way segmented switch: **`预览 / 源码 / 对比`** (`Preview` / `Source` / `Diff`);
-//! - `Preview`: Markdown + KaTeX + offline Canvas/Mermaid via Wave 2 `rich_markdown_view`;
+//! - Preview renders Markdown as rich text and other files in the read-only NSH editor.
 //! - `Source`: Line-numbered `nsh_base::editor` (`two-face` syntax highlighting) supporting
 //!   read-only inspection AND live ResourceEdit draft editing mode with baseline conflict guard;
 //! - `Diff`: Native virtualized 5,000+ line `DiffView` (`Unified` / `Split`) with line selection feedback;
@@ -25,7 +25,7 @@ use crate::{
         conversation::markdown::rich_markdown_view,
         i18n::{Locale, UiStrings},
         icons::{PeerIconName, peer_icon},
-        theme::{FONT_SIZE_META, FONT_SIZE_MICRO, FONT_STACK_MONO, FrostTheme, RADIUS_ROW},
+        theme::{FONT_SIZE_META, FrostTheme, RADIUS_ROW},
         workbench::{
             diff_view::{DiffDisplayMode, virtualized_diff_view},
             editing::{ResourceEditCallbacks, resource_edit_toolbar},
@@ -72,6 +72,7 @@ pub fn workbench_document_view(
     callbacks: DocumentViewCallbacks,
 ) -> View {
     let p = theme.get().palette();
+    let draft = draft.filter(|d| d.path == doc.path && !doc.is_external_readonly);
     let is_editing = draft.is_some_and(|d| d.active);
     let patch_sig = signal(doc.diff_patch.clone());
 
@@ -180,8 +181,7 @@ pub fn workbench_document_view(
     }
 
     root.child(dynamic(move || match doc_mode.get() {
-        DocumentViewMode::Preview => {
-            let pal = theme.get().palette();
+        DocumentViewMode::Preview if doc_cloned.is_markdown => {
             let select_cb = Rc::clone(&cbs.on_select_feedback);
             let fp = doc_cloned.path.clone();
             let preview_excerpt: String = doc_cloned
@@ -190,28 +190,15 @@ pub fn workbench_document_view(
                 .find(|l| !l.trim().is_empty())
                 .unwrap_or("")
                 .to_owned();
-            let body_content = if doc_cloned.is_markdown {
-                rich_markdown_view(
-                    theme,
-                    strings,
-                    &doc_cloned.content,
-                    false,
-                    airspace,
-                    Rc::clone(&cbs.on_open_link),
-                    cbs.on_expand_canvas.clone(),
-                )
-            } else {
-                view()
-                    .p(px(10.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(pal.paper_sunken)
-                    .child(
-                        text(doc_cloned.content.clone())
-                            .font_family(FONT_STACK_MONO)
-                            .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(pal.graphite_base),
-                    )
-            };
+            let body_content = rich_markdown_view(
+                theme,
+                strings,
+                &doc_cloned.content,
+                false,
+                airspace,
+                Rc::clone(&cbs.on_open_link),
+                cbs.on_expand_canvas.clone(),
+            );
             view().flex_1().min_h_0().w_full().child(
                 scroll().flex_1().child(
                     view()
@@ -236,19 +223,29 @@ pub fn workbench_document_view(
                 ),
             )
         }
-        DocumentViewMode::Source => {
-            let active_text = draft_cloned
-                .as_ref()
-                .filter(|d| d.active)
-                .map(|d| d.draft_text.clone())
-                .unwrap_or_else(|| doc_cloned.content.clone());
-            let read_only = !draft_cloned.as_ref().is_some_and(|d| d.active);
-            let lang = doc_cloned.language.clone();
+        mode @ (DocumentViewMode::Source | DocumentViewMode::Preview) => {
+            let preview = mode == DocumentViewMode::Preview;
+            let active_draft = draft_cloned.as_ref().filter(|d| !preview && d.active);
+            let read_only = active_draft.is_none();
+            let active_text = active_draft
+                .map_or(&doc_cloned.content, |d| &d.draft_text)
+                .clone();
+            // NSH also understands filenames such as Dockerfile, main.go and
+            // index.d.ts. Its own registry falls back to plain text.
+            let lang = match doc_cloned.language.as_str() {
+                "" | "text" => doc_cloned.path.clone(),
+                _ => doc_cloned.language.clone(),
+            };
             let fp = doc_cloned.path.clone();
             let text_for_sel = active_text.clone();
             let edit_change_cb = Rc::clone(&cbs.on_edit_change);
             let sel_cb = Rc::clone(&cbs.on_select_feedback);
-            let src_label = strings.wb_doc_source.to_owned();
+            let src_label = if preview {
+                strings.wb_doc_preview
+            } else {
+                strings.wb_doc_source
+            }
+            .to_owned();
 
             let mut ed = editor()
                 .value(Some(active_text.into()))
@@ -256,7 +253,9 @@ pub fn workbench_document_view(
                 .read_only(read_only)
                 .line_numbers(true)
                 .on_change(move |val: &SharedString| {
-                    edit_change_cb(val.to_string());
+                    if !read_only {
+                        edit_change_cb(val.to_string());
+                    }
                 })
                 .on_selection_change(move |sels: &Vec<EditorSelection>| {
                     if let Some(primary) = sels.last() {
@@ -279,7 +278,18 @@ pub fn workbench_document_view(
                     }
                 });
             ed = ed.flex_1();
-            view().flex_1().min_h_0().w_full().flex_col().child(ed)
+            view()
+                .test_id(if preview {
+                    "wb-readonly-preview"
+                } else {
+                    "wb-source-editor"
+                })
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .flex_col()
+                .child(ed)
         }
         DocumentViewMode::Diff => virtualized_diff_view(
             theme,

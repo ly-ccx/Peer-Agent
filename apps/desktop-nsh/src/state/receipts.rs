@@ -189,6 +189,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
             continue;
         }
         reconcile_terminal(c, Some(p));
+        reply_order::quote_live_retry(c, p);
         // Only presentation gets a placeholder. No invented turn ID, stream
         // revision or stop authority is persisted in the runtime snapshot.
         let mut pending = None;

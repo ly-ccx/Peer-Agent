@@ -1,7 +1,7 @@
 # Peer Desktop NSH (`apps/desktop-nsh`)
 
 Pure-Rust native desktop shell for Peer Agent (`ADR 166` / `v0.2.0-rc.1`), built on
-`longbridge/nsh = "=0.10.1"` with `js` disabled (zero QuickJS, zero Chromium, zero Electron)
+`longbridge/nsh 0.11.x` with `js` disabled (zero QuickJS, zero Chromium, zero Electron)
 and connected directly in-process to `peer_core_rpc::LocalCoreClient`.
 
 ## Architecture
@@ -13,6 +13,19 @@ and connected directly in-process to `peer_core_rpc::LocalCoreClient`.
   `controls = System`) and `QuitMode::Platform`.
 - **Offline HTML/SVG Canvas Sandbox**: Ephemeral `incognito(true)`, empty navigation allowlist,
   128-bit CSPRNG CSP nonce per render, and `#[serde(deny_unknown_fields)]` message schema.
+
+## Updating NSH
+
+The desktop manifest accepts compatible updates from `0.11.1`. Refresh the NSH
+family together and review `apps/desktop-nsh/Cargo.lock` before the locked build.
+
+```bash
+cargo update --manifest-path apps/desktop-nsh/Cargo.toml -p nsh-base -p nsh-core -p nsh-engine -p nsh-updater -p nsh-testing -p nsh-platform-macos -p nsh-platform-linux -p nsh-platform-windows
+```
+
+The `highlight` feature supplies the shared native Editor and TextView syntax
+support. Review the embedded grammar and theme notices in
+`assets/THIRD_PARTY_NOTICES.md` against the SBOM when the assets change.
 
 ## Verification Commands
 

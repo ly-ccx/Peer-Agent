@@ -55,7 +55,13 @@ fn DraftProofDock() -> impl IntoElement {
     }));
     if standalone {
         matter_composer::standalone_worker_composer(
-            theme, Locale::ZhCn, "ws".into(), "direct".into(), 0, "peer", true,
+            theme,
+            Locale::ZhCn,
+            "ws".into(),
+            "direct".into(),
+            0,
+            "peer",
+            session,
         )
     } else {
         let live = live_status::observe(&detail, &run, session, None);

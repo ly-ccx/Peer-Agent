@@ -237,6 +237,37 @@ impl NativeModel {
                 None => self.provider == channel,
             }
     }
+    /// Start a fresh turn on this exact, already loaded route. Keep the channel,
+    /// wire mapping, account, transport and fast mode. Never mutate an in-flight
+    /// request or carry its live message binding over to another generation.
+    pub fn with_catalog_effort(
+        &self,
+        resolved: &crate::model_catalog::ExecSelection,
+    ) -> Result<Self, ModelError> {
+        let entry = &resolved.entry;
+        let effort = resolved.selection["reasoningEffort"]
+            .as_str()
+            .ok_or_else(|| ModelError::new("model_effort_unsupported"))?;
+        if !entry.available
+            || !self.matches_catalog_route(
+                &entry.provider_id,
+                entry.entry_id.as_deref(),
+                &entry.model_id,
+            )
+            || !self.generation.supports_reasoning
+            || !entry
+                .supported_reasoning_efforts
+                .iter()
+                .any(|v| v == effort)
+        {
+            return Err(ModelError::new("model_effort_unsupported"));
+        }
+        let mut next = self.clone();
+        next.generation.effort = effort.to_owned();
+        next.binding = uuid::Uuid::new_v4().to_string();
+        Ok(next)
+    }
+
     /// Stable routing identity for local checkpoints, not an authentication token.
     pub fn checkpoint_route(&self) -> String {
         format!(

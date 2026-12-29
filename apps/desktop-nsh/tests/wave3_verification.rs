@@ -144,6 +144,7 @@ fn noop_matter_callbacks(focus: FocusCardCallbacks) -> MatterDetailCallbacks {
 
 fn noop_workbench_callbacks() -> WorkbenchCallbacks {
     WorkbenchCallbacks {
+        open_matters: Rc::new(|| None),
         on_open_file: Rc::new(|_| {}),
         on_approve_external_preview: Rc::new(|_| {}),
         on_cancel_external_preview: Rc::new(|| {}),

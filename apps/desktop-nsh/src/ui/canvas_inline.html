@@ -4,32 +4,61 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'nonce-CSP_NONCE'; style-src 'nonce-CSP_NONCE' 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'nonce-CSP_NONCE'; style-src 'nonce-CSP_NONCE'; img-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <style nonce="CSP_NONCE">
-      :root {
+      :where(html) {
         color-scheme: THEME;
-        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
         background: light-dark(#fafafb, #19191c);
         color: light-dark(#1a1b1e, #f2f3f5);
       }
-      html, body {
-        margin: 0;
-        padding: 12px;
-        overflow-x: auto;
-        background: light-dark(#fafafb, #19191c);
-        color: light-dark(#1a1b1e, #f2f3f5);
-      }
-      svg {
+      :where(body > svg:only-child) {
+        display: block;
         max-width: 100%;
         height: auto;
-        display: block;
       }
     </style>
   </head>
   <body>
-    <div id="peer-canvas-root">CANVAS_BODY</div>
     <script nonce="CSP_NONCE">
+      const source = CANVAS_BODY;
+      const nonce = document.currentScript.nonce;
+      const page = new DOMParser().parseFromString(source, "text/html");
+      // This is a static document viewer. Only the viewer script may run.
+      for (const node of page.querySelectorAll(
+        "script, noscript, template, base, meta, link, iframe, frame, object, embed"
+      )) node.remove();
+
+      const inline = [];
+      for (const node of page.querySelectorAll("*")) {
+        for (const name of node.getAttributeNames()) {
+          if (/^on|^(nonce|autofocus|srcdoc|ping)$/i.test(name)) node.removeAttribute(name);
+        }
+        if (node.hasAttribute("style")) {
+          inline.push([node, node.getAttribute("style")]);
+          node.removeAttribute("style");
+        }
+      }
+      for (const node of page.querySelectorAll("style")) {
+        const style = document.createElement("style");
+        style.nonce = nonce;
+        style.textContent = node.textContent;
+        if (node.hasAttribute("media")) style.media = node.getAttribute("media");
+        document.head.append(style);
+        node.remove();
+      }
+      const root = document.documentElement;
+      for (const attr of page.documentElement.attributes) {
+        if (/^(lang|dir|class|id|data-.+)$/i.test(attr.name)) root.setAttribute(attr.name, attr.value);
+      }
+      // Adopt the source body so body selectors and direct-child layouts
+      // keep their meaning. Do not impose standalone SVG sizing on icons.
+      const body = page.body;
+      document.body.replaceWith(document.adoptNode(body));
+      for (const [node, css] of inline) {
+        const target = node === page.documentElement ? root : node;
+        if (target.style) target.style.cssText = css;
+      }
       const report = (kind) => {
         if (window.nsh && typeof window.nsh.postMessage === "function") {
           window.nsh.postMessage(JSON.stringify({ kind }));

@@ -8,6 +8,8 @@ mod heartbeat;
 mod worker_followup;
 mod queue_control;
 mod worker_launch;
+mod worker_effort;
+pub use worker_effort::WorkerEffortPreference;
 pub use worker_followup::{
     NextTurn, OpeningBody, OpeningIssue, OpeningRecord, OpeningTransfer, OpeningUse,
     StandaloneExit, StandaloneIntent, StandaloneQuestion, StandaloneStart, StandaloneWinner,

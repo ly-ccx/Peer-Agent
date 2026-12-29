@@ -71,6 +71,7 @@ mod peer_opening;
 mod standalone;
 mod peer_followup;
 mod runtime_identity;
+mod worker_effort;
 mod terminal;
 mod verification;
 mod worker_fence;

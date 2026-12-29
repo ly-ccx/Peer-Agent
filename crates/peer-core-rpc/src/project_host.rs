@@ -3133,6 +3133,30 @@ impl ProjectHostRuntime {
         if identity.run_runtime_kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
             return Err(RoleLoadFailure::at(Stage::Frozen, Cause::BindingInvalid));
         }
+        // For an admitted continuation, the per-attempt identity is the
+        // effective effort. The dispatch selection remains the queue snapshot.
+        // Never consult the mutable next-turn preference during recovery.
+        let route = &origin["workerRuntimeSelection"];
+        let continued = origin["continueWorkerConversation"] == true
+            && route["binding"]["kind"] == "peer"
+            && route["binding"]["instanceId"] == identity.runtime_instance_id
+            && identity
+                .instance_config_fingerprint
+                .as_ref()
+                .is_some_and(|fp| !fp.is_empty() && route["fingerprint"] == *fp)
+            && !identity.attempt_id.is_empty()
+            && origin["activeAttemptId"] == identity.attempt_id
+            && origin["executionGeneration"]
+                .as_str()
+                .is_some_and(|g| !g.is_empty() && admission["generation"] == g)
+            && origin["followUpEpoch"]
+                .as_u64()
+                .is_some_and(|epoch| admission["epoch"] == epoch)
+            && identity
+                .model_provider_id
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+            && identity.model.as_deref().is_some_and(|s| !s.is_empty());
         let raw = &origin["modelSelection"]["worker"];
         let mut selection = saved
             .or_else(|| raw["modelProviderId"].is_string().then_some(raw))
@@ -3144,7 +3168,10 @@ impl ProjectHostRuntime {
             ("reasoningEffort", identity.effort),
         ] {
             if let Some(value) = value {
-                if !selection[key].is_null() && selection[key] != value {
+                if !selection[key].is_null()
+                    && selection[key] != value
+                    && !(continued && key == "reasoningEffort")
+                {
                     return Err(RoleLoadFailure::at(Stage::Frozen, Cause::ModelMismatch));
                 }
                 selection[key] = value.into();

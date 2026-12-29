@@ -36,7 +36,6 @@ pub(crate) mod actions;
 pub(crate) mod approvals;
 pub mod cards;
 mod details;
-mod lexical;
 pub mod markdown;
 pub mod message_list;
 pub mod quiet_rail;
@@ -114,7 +113,8 @@ pub fn bot_conversation_view(
     let search = scrubber::ChatSearch::new(editor, airspace);
     let list_ref = element_ref();
     let scrubber_visible = computed(move || messages_sig.with(scrubber::has_scrubber_turns));
-    provide_context(scrubber::ScrubberVisible(scrubber_visible));
+    let rail = scrubber::ScrubberVisible(scrubber_visible);
+    provide_context(rail);
     let floating_header = use_context::<FloatingHeaderOverlay>().is_some_and(|f| f.0);
 
     let key = super::drafts::bot_key(bot, &thread.logical_conversation_id);
@@ -167,6 +167,7 @@ pub fn bot_conversation_view(
             .map(|lt| lt.turn_id.clone()),
     );
 
+    provide_context(message_list::StreamingTurn(conv_active_turn));
     let initial_q = queue_state.get_untracked();
     let generating = if initial_q.has_authoritative_projection() {
         initial_q.show_stop_button()
@@ -320,25 +321,20 @@ pub fn bot_conversation_view(
         Rc::new(move || cb(next_before.get_untracked()))
     };
 
-    let locate_quote: Rc<dyn Fn(String)> = {
-        let msgs = messages_sig;
-        let lref = list_ref;
-        let hl = highlighted_msg;
-        Rc::new(move |target_id: String| {
-            let idx = msgs.with_untracked(|rows| rows.iter().position(|m| m.id == target_id));
-            if let Some(i) = idx
-                && let Ok(idx_u32) = u32::try_from(i)
-            {
-                lref.scroll_to_index(
-                    idx_u32,
-                    percentage(0.35),
-                    px(0.0),
-                    !crate::ui::motion::reduced(),
-                );
-                hl.set(Some(target_id));
-            }
-        })
-    };
+    let quote::Locator {
+        jump: locate_quote,
+        cancel: cancel_quote_search,
+    } = quote::locator(
+        messages_sig,
+        list_ref,
+        highlighted_msg,
+        conversation,
+        read,
+        has_older_sig,
+        next_before,
+        callbacks.on_load_older.clone(),
+        strings.locale.is_zh(),
+    );
 
     if let Some(target) = use_context::<super::navigation::Locate>() {
         let ws = bot.workspace_id.clone();
@@ -480,7 +476,7 @@ pub fn bot_conversation_view(
             })
         })
     });
-    let bottom_dock = super::composer::dock_frame()
+    let bottom_dock = message_list::frame(Some(rail)).pb(px(14.))
         .pt(px(super::surface_effects::DOCK_FADE))
         .style_with(move |s| {
             if empty.get() {
@@ -491,7 +487,7 @@ pub fn bot_conversation_view(
         })
         .flex_shrink_0()
         .child(
-            super::composer::dock_column()
+            message_list::column().test_id("main-composer-column").flex_shrink_0()
                 .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
                         // Measure only in-flow dock content. The fade and picker do not reserve space.
                         let h = b.size.height.0;
@@ -825,6 +821,7 @@ pub fn bot_conversation_view(
                 list_ref,
                 airspace,
                 on_load_older,
+                cancel_quote_search,
                 row_callbacks,
             )
             .bind_opacity(&alpha)

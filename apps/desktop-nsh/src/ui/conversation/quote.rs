@@ -136,6 +136,127 @@ pub(crate) fn bar(p: FrostPalette, author: &str, raw: &str, prefix: Option<&'sta
         )
 }
 
+pub(super) struct Locator {
+    pub jump: std::rc::Rc<dyn Fn(String)>,
+    pub cancel: std::rc::Rc<dyn Fn()>,
+}
+
+/// A quoted input can predate the visible page. Only an explicit click
+/// requests history. Stop on a failed read or a changed conversation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn locator(
+    rows: Signal<crate::state::History<crate::rpc::ConversationMessage>>,
+    list: ElementRef,
+    highlight: Signal<Option<String>>,
+    conversation: Signal<String>,
+    read: Signal<crate::state::reads::Window>,
+    has_older: Signal<bool>,
+    before: Signal<Option<String>>,
+    load: std::rc::Rc<dyn Fn(Option<String>)>,
+    zh: bool,
+) -> Locator {
+    use crate::state::reads::Read;
+    use std::rc::Rc;
+    let bus = use_context::<crate::ui::controls::NoticeBus>();
+    let pending = signal(None::<(u64, String, String)>);
+    let sequence = std::cell::Cell::new(0u64);
+    let active = std::cell::Cell::new(0u64);
+    let missing = move || {
+        if let Some(bus) = bus {
+            bus.info(if zh {
+                "当前记录中未找到原消息，可加载更早消息后重试。"
+            } else {
+                "Original message not found. Load earlier messages and retry."
+            });
+        }
+    };
+    let last_cursor = std::cell::RefCell::new(None);
+    let pages = std::cell::Cell::new(0);
+    effect(move || {
+        let Some((ticket, scope, id)) = pending.get() else {
+            return;
+        };
+        if active.replace(ticket) != ticket {
+            last_cursor.take();
+            pages.set(0);
+        }
+        if scope != conversation.get() {
+            pending.set(None);
+            return;
+        }
+        let target = rows.with(|rows| {
+            rows.iter()
+                .enumerate()
+                .find(|(_, m)| m.id == id || m.input_id.as_ref() == Some(&id))
+                .map(|(i, m)| (i, m.id.clone()))
+        });
+        if let Some((index, key)) = target
+            && let Ok(index) = u32::try_from(index)
+        {
+            pending.set(None);
+            list.scroll_to_index(
+                index,
+                percentage(0.35),
+                px(0.),
+                !crate::ui::motion::reduced(),
+            );
+            highlight.set(Some(key));
+            return;
+        }
+        let older = read.with(|r| r.older.clone());
+        if matches!(older, Read::Pending(_)) {
+            return;
+        }
+        let cursor = before.get();
+        if has_older.get()
+            && cursor.is_some()
+            && cursor != *last_cursor.borrow()
+            && pages.get() < 8
+            && !(pages.get() > 0 && older == Read::Failed)
+        {
+            last_cursor.replace(cursor.clone());
+            pages.set(pages.get() + 1);
+            load(cursor);
+            return;
+        }
+        if pages.get() > 0
+            && cursor == *last_cursor.borrow()
+            && older != Read::Failed
+            && has_older.get()
+        {
+            // Allow the request to enter the bridge before another signal fires.
+            return;
+        }
+        pending.set(None);
+        missing();
+    });
+    let cancel = Rc::new(move || {
+        if pending.with_untracked(|item| item.is_some()) {
+            pending.set(None)
+        }
+    });
+    let jump = Rc::new(move |id| {
+        let ticket = sequence.get().wrapping_add(1);
+        sequence.set(ticket);
+        pending.set(Some((ticket, conversation.get_untracked(), id)));
+        // No admission / no cursor change / disconnected bridge: a late page
+        // must never take the reader back to an abandoned search.
+        if pending.with_untracked(|item| item.is_some()) {
+            spawn(async move {
+                nsh_core::element::timer(std::time::Duration::from_secs(8)).await;
+                if matches!(pending.try_get(),Some(Some((n,_,_))) if n==ticket) {
+                    pending.set(None);
+                    missing();
+                }
+            });
+        }
+    });
+    Locator { jump, cancel }
+}
+
+#[cfg(test)]
+mod tests;
+
 #[test]
 fn excerpt_preserves_code_and_strips_nested_markdown() {
     assert_eq!(

@@ -17,6 +17,7 @@ pub mod files_view;
 pub mod open_target;
 pub mod openui_view;
 pub mod pages_view;
+mod plan;
 pub mod preview_view;
 pub mod tab_strip;
 pub mod terminal_view;
@@ -61,6 +62,8 @@ use crate::{
 /// Callbacks wired from [`workbench_surface_view`] to shell / ResourceWindow / Core RPC.
 #[derive(Clone)]
 pub struct WorkbenchCallbacks {
+    /// Read only while Plan is mounted. None means no projection has arrived yet.
+    pub open_matters: Rc<dyn Fn() -> Option<Vec<crate::rpc::MatterProjectionItem>>>,
     pub on_open_file: Rc<dyn Fn(String)>,
     pub on_approve_external_preview: Rc<dyn Fn(String)>,
     pub on_cancel_external_preview: Rc<dyn Fn()>,
@@ -119,12 +122,49 @@ pub fn workbench_surface_view(
     });
 
     let wide = super::work_panel::width();
+    let preview_path = workspace
+        .preview_path
+        .clone()
+        .filter(|path| !has_gate && !path.trim().is_empty());
+    let open = callbacks.on_open_target.clone();
     let tab_bar = dynamic(move || {
-        if show_split_files_rail || wide.get() {
+        let full = show_split_files_rail || wide.get();
+        let path = preview_path
+            .as_ref()
+            .filter(|_| active_tab.get() == WorkbenchTabId::Preview);
+        let tabs = if full {
             workbench_tab_strip(theme, strings, active_tab, |_| {})
         } else {
-            tab_strip::compact(theme, strings, active_tab)
-        }
+            tab_strip::compact(theme, strings, active_tab, path.is_some())
+        };
+        view()
+            .test_id("workbench-toolbar")
+            .w_full()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                view()
+                    .test_id("workbench-tabs")
+                    .min_w_0()
+                    .flex_1()
+                    .child(tabs),
+            )
+            .when_some(path, |row, path| {
+                row.child(
+                    open_target::split_button(
+                        theme,
+                        strings,
+                        path.clone(),
+                        false,
+                        airspace,
+                        open.clone(),
+                        !full,
+                    )
+                    .test_id("preview-open"),
+                )
+            })
     });
 
     let ws_cloned = workspace.clone();
@@ -146,6 +186,11 @@ pub fn workbench_surface_view(
             Rc::new(move |draft| active_selection.set(Some(draft)));
 
         match active_tab.get() {
+            WorkbenchTabId::Plan
+                if ws_cloned.plan_items.is_empty() && ws_cloned.plan_goal.trim().is_empty() =>
+            {
+                plan::open_matters(theme, strings, (cbs.open_matters)())
+            }
             WorkbenchTabId::Plan => workbench_plan_view(theme, strings, &ws_cloned),
             WorkbenchTabId::Files => workbench_files_view(
                 theme,
@@ -276,29 +321,15 @@ pub fn workbench_surface_view(
                 ws_cloned.workspace_root.clone(),
                 terminal_mounted,
             ),
-            WorkbenchTabId::Preview => {
-                let mut panel = view().flex_1().min_h_0().w_full().flex_col();
-                if let Some(path) = &ws_cloned.preview_path {
-                    panel = panel.child(open_target_split_button(
-                        theme,
-                        locale,
-                        strings,
-                        path.clone(),
-                        false,
-                        airspace,
-                        cbs.on_open_target.clone(),
-                    ));
-                }
-                panel.child(workbench_preview_view(
-                    theme,
-                    strings,
-                    ws_cloned.controlled_preview.as_ref(),
-                    &ws_cloned.openui_results,
-                    airspace,
-                    webview_available_override,
-                    Rc::clone(&cbs.on_cleanup_openui),
-                ))
-            }
+            WorkbenchTabId::Preview => workbench_preview_view(
+                theme,
+                strings,
+                ws_cloned.controlled_preview.as_ref(),
+                &ws_cloned.openui_results,
+                airspace,
+                webview_available_override,
+                Rc::clone(&cbs.on_cleanup_openui),
+            ),
         }
     });
 
@@ -403,3 +434,6 @@ fn workbench_plan_view(
 }
 
 pub(super) mod matter_changes;
+
+#[cfg(test)]
+mod tests;

@@ -69,6 +69,14 @@ impl PeerRpcClient {
         self.call::<WorkerQueueList>(req).await
     }
 
+    pub(crate) async fn set_worker_effort(
+        &self,
+        req: &peer_contract::worker_delivery::SetWorkerEffortRequest,
+    ) -> Result<peer_contract::worker_delivery::WorkerEffortView, LocalCoreError> {
+        self.call::<peer_contract::registry::SetWorkerEffort>(req)
+            .await
+    }
+
     pub async fn worker_queue_action(
         &self,
         req: &QueueActionRequest,

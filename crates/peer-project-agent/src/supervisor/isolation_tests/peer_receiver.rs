@@ -27,7 +27,10 @@ enum Stop {
     Archive,
 }
 
+mod effort;
+
 struct Observe<'a> {
+    change_effort: bool,
     desktop_input: bool,
     tray_actions: bool,
     stop: Stop,
@@ -57,11 +60,17 @@ impl ConversationOutput for Observe<'_> {
             let ConversationEvent::Started { conversation_id } = event else {
                 return Ok(());
             };
-            if self.tray_actions && self.seen>0 {
-                assert!(self.seen<=2);
-                let current=self.supervisor.read_plan(&self.plan).unwrap();
-                assert_eq!(current["delegationOrigin"]["workerConversationId"],conversation_id);
-                self.seen+=1;
+            if self.change_effort {
+                effort::on_start(self);
+            }
+            if self.tray_actions && self.seen > 0 {
+                assert!(self.seen <= 2);
+                let current = self.supervisor.read_plan(&self.plan).unwrap();
+                assert_eq!(
+                    current["delegationOrigin"]["workerConversationId"],
+                    conversation_id
+                );
+                self.seen += 1;
                 return Ok(());
             }
             if self.seen > 0 && matches!(self.stop, Stop::SoloFinish | Stop::SoloSeries) {
@@ -632,7 +641,24 @@ async fn run_input(matter: bool, stop: Stop, cold: Option<bool>, desktop_input: 
     run_case(matter,stop,cold,desktop_input,false).await;
 }
 
-async fn run_case(matter:bool,stop:Stop,cold:Option<bool>,desktop_input:bool,tray_actions:bool) {
+async fn run_case(
+    matter: bool,
+    stop: Stop,
+    cold: Option<bool>,
+    desktop_input: bool,
+    tray_actions: bool,
+) {
+    exercise_native(matter, stop, cold, desktop_input, tray_actions, false).await;
+}
+
+async fn exercise_native(
+    matter: bool,
+    stop: Stop,
+    cold: Option<bool>,
+    desktop_input: bool,
+    tray_actions: bool,
+    change_effort: bool,
+) {
     let advancing = matches!(
         stop,
         Stop::Next | Stop::Series | Stop::Finish | Stop::MatterPair
@@ -646,6 +672,9 @@ async fn run_case(matter:bool,stop:Stop,cold:Option<bool>,desktop_input:bool,tra
         peer_runtime::manifest::RuntimeInstanceStore::create_isolated_worker_root(&root).unwrap();
     let f = Fixture::at_root(home, &root);
     let supervisor = f.host.supervisor();
+    if change_effort {
+        effort::setup(&root);
+    }
     let (session, plan) = if matter {
         use crate::matter::{LiveDispatch, MatterService};
         let profile = supervisor.profiles.read_strict(&f.scope).unwrap().unwrap();
@@ -689,6 +718,7 @@ async fn run_case(matter:bool,stop:Stop,cold:Option<bool>,desktop_input:bool,tra
         cancel.cancel();
     }
     let mut output = Observe {
+        change_effort,
         tray_actions,
         desktop_input,
         stop,
@@ -699,7 +729,11 @@ async fn run_case(matter:bool,stop:Stop,cold:Option<bool>,desktop_input:bool,tra
         recorded: None,
     };
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut model = mock_model("http://127.0.0.1:1");
+    let mut model = if change_effort {
+        effort::model()
+    } else {
+        mock_model("http://127.0.0.1:1")
+    };
     if finish {
         let capture = requests.clone();
         model = model.with_fixture_stream(move |body| {
@@ -740,6 +774,16 @@ async fn run_case(matter:bool,stop:Stop,cold:Option<bool>,desktop_input:bool,tra
             &cancel,
         )
         .await;
+    if change_effort {
+        assert!(
+            result.is_ok(),
+            "{:?}, started={} requests={}",
+            result.as_ref().err(),
+            output.seen,
+            requests.lock().unwrap().len()
+        );
+        effort::verify(&requests.lock().unwrap(), matter);
+    }
     assert!(supervisor.followup_episode(&session, 0).is_none());
     if tray_actions {
         assert_eq!(result.unwrap().status,"completed");

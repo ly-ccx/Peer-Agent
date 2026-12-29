@@ -560,12 +560,12 @@ pub(super) fn live(
 #[derive(Clone, Copy)]
 pub(super) struct WorkerLabel(pub Signal<String>);
 
-pub(super) fn identity(
+pub(super) fn identity_labels(
     run: &MatterRunItem,
     key: &RunKey,
     session: &Value,
     strings: UiStrings,
-) -> String {
+) -> (String, String) {
     use crate::rpc::matter::identity_field;
     let live = &session["runtimeIdentity"];
     let verified =
@@ -605,16 +605,29 @@ pub(super) fn identity(
     )
     .or_else(|| run.effort.clone())
     .filter(|s| !s.trim().is_empty());
-    [
-        Some(brand),
-        model,
-        effort.map(|v| strings.effort_display_label(&v)),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ")
+    let header = [Some(brand), model]
+        .into_iter()
+        .flatten()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    // History identifies the effort actually admitted, even after a future choice.
+    let transcript = if let Some(v) = effort {
+        format!("{} · {}", header, strings.effort_display_label(&v))
+    } else {
+        header.clone()
+    };
+    (header, transcript)
+}
+
+#[cfg(test)]
+pub(super) fn identity(
+    run: &MatterRunItem,
+    key: &RunKey,
+    session: &Value,
+    strings: UiStrings,
+) -> String {
+    identity_labels(run, key, session, strings).1
 }
 
 #[test]
@@ -629,6 +642,10 @@ fn verified_identity_ignores_other_epochs() {
     let key = run.review_key("w");
     let strings = UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn);
     let mut s = serde_json::json!({"workspaceId":"w","sessionId":"s","conversationId":"c","followUpEpoch":2,"runtimeIdentity":{"model":"gpt-6.3-astra","effort":"high"}});
+    assert_eq!(
+        identity_labels(&run, &key, &s, strings).0,
+        "Peer Core · gpt-6.3-astra"
+    );
     assert_eq!(
         identity(&run, &key, &s, strings),
         "Peer Core · gpt-6.3-astra · 高"

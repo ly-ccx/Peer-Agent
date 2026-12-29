@@ -33,7 +33,7 @@ const ui = sources(desktop);
 const server = sources(core);
 const rpcs = entries.filter((m) => m[4].includes("=>"));
 const notices = entries.filter((m) => !m[4].includes("=>"));
-assert.equal(rpcs.length, 199, "unexpected RPC inventory");
+assert.equal(rpcs.length, 201, "unexpected RPC inventory");
 assert.equal(notices.length, 48, "unexpected notification inventory");
 assert(!/\bReceipt\b/.test(source), "generic Receipt response");
 
@@ -41,7 +41,10 @@ assert(!/\bReceipt\b/.test(source), "generic Receipt response");
 // operation, first argument and count, including calls whose argument is a constant.
 function checkTransport(files, operations, forwards) {
   const allowed = new Set(forwards);
-  for (const [path, text] of files) {
+  for (const [path, raw] of files) {
+    // Match the typed inventory's production boundary. Fixture clients may
+    // send raw requests to exercise rejection paths.
+    const text = production(raw);
     for (const [, operation, expression] of text.matchAll(operations)) {
       const key = [path, operation, expression.trim()].join(" ");
       assert(allowed.delete(key), "Unregistered call or emission in " + key);
@@ -89,7 +92,7 @@ function production(text) {
 
 function typedSites(files, operation, methods) {
   const sites = new Map(methods.map((m) => [m[1], new Set()]));
-  const pattern = new RegExp("\\b(?:" + operation + ")\\s*::\\s*<\\s*(?:peer_contract::registry::)?(\\w+)\\s*,?\\s*>\\s*\\(", "g");
+  const pattern = new RegExp("\\b(?:" + operation + ")\\s*::\\s*<\\s*(?:peer_contract::(?:registry|conversation|delivery_receipt)::)?(\\w+)\\s*,?\\s*>\\s*\\(", "g");
   for (const [path, text] of files) {
     for (const [, marker] of production(text).matchAll(pattern)) {
       if (marker === "E" && path === "rpc/mod.rs" && text.includes("self.call::<E>(&request)")) continue;
@@ -149,8 +152,47 @@ for (const [marker, [constant, suffix, handler]] of compatibility) {
   assert.equal(body, expected, "wrong compatibility route " + marker);
 }
 assert(/#\[cfg\(test\)\]\s*mod legacy_tests;/.test(read(desktop + "/rpc/mod.rs")), "legacy test module must be isolated");
+// Receipt controls use RpcEndpoint directly outside registry.rs. Count
+// these wire methods once, and check both typed views of submitInput
+// without inflating the method count with a second registration.
+const receiptRoutes = production(read(core + "/project_io.rs"));
+const extra = [], aliases = [];
+for (const [file, raw] of sources(contract)) {
+  const code = production(raw);
+  function register(marker, key, request, response) {
+    if (key === "crate::registry::PROJECT_BOT_SUBMIT_INPUT") {
+      aliases.push([null, marker, key, null, request + " => " + response]);
+      return;
+    }
+    const declaration = new RegExp("pub const " + key + ": &str = ").exec(code);
+    assert(declaration, "missing method constant " + key);
+    const method = /^"([^"]+)";/.exec(raw.slice(declaration.index + declaration[0].length))?.[1];
+    assert(method && !entries.concat(extra).some(m => m[3] === method), "invalid or duplicate wire method " + key);
+    assert(new RegExp("peer_contract::delivery_receipt::" + key + "\\s*=>").test(receiptRoutes),
+      "missing receipt route " + key);
+    extra.push([null, marker, key, method, request + " => " + response]);
+  }
+  for (const [, marker, key, req, res] of code.matchAll(/impl crate::RpcEndpoint for (\w+)\s*\{\s*const METHOD:\s*&'static str\s*=\s*([\w:]+);\s*type Request\s*=\s*([\w:]+);\s*type Response\s*=\s*([\w:]+);/g)) {
+    register(marker, key, req, res);
+  }
+  if (file === "delivery_receipt/queue_control.rs") {
+    assert(/impl crate::RpcEndpoint for \$name\s*\{\s*const METHOD:\s*&'static str\s*=\s*\$method;\s*type Request\s*=\s*\$req;\s*type Response\s*=\s*TrayReceipt;/.test(code),
+      "unrecognized queue endpoint macro");
+    for (const [, marker, key, req] of code.matchAll(/^endpoint!\((\w+),\s*(\w+),\s*(\w+)\);/gm)) {
+      register(marker, key, req, "TrayReceipt");
+    }
+  }
+}
+assert.equal(extra.length, 10, "unexpected receipt method count");
+assert.deepEqual(aliases.map(m => m[1]).sort(), ["BoundSubmit", "ScopedInput"]);
+const allMethods = rpcs.concat(extra);
+assert.equal(new Set(allMethods.concat(aliases).map(m => m[1])).size, allMethods.length + aliases.length);
 const calls = typedSites(ui, "call|call_control|checked_request|edit_request",
-  rpcs.filter(m => !compatibility.has(m[1]) && !pinnedMethods.has(m[1])));
+  allMethods.filter(m => !compatibility.has(m[1]) && !pinnedMethods.has(m[1])).concat(aliases));
+for (const [, marker] of aliases) {
+  for (const site of calls.get(marker)) calls.get("ProjectBotSubmitInput").add(site);
+  calls.delete(marker);
+}
 const pinned = typedSites(server.filter(([p]) => p === "local_client/directory.rs"), "directory_request", directory);
 for (const [marker, [, , file, pattern]] of pinnedMethods) {
   assert(pattern.test(desktopCode.get(file)), "missing pinned consumer " + marker);
@@ -169,14 +211,14 @@ assert(/return self\.dispatch_directory_rpc\(method, params, cancel, deadline\)/
   && /self\.directory_rpc\(method, params, &cancel, deadline\)\.await/.test(routesCode)
   && /service\.read\(&caller\)/.test(service) && /service\.mutate\(&caller, &req\)/.test(service)
   && /peer_protocol::directory::handles\(method\)/.test(service), "missing directory Core dispatch");
-assert.equal(calls.size + compatibility.size, rpcs.length, "unclassified registration");
+assert.equal(calls.size + compatibility.size, allMethods.length, "unclassified registration");
 const emissions = typedSites(server, "emit|emit_caller", notices);
 const decodes = typedSites(ui, "decode_notification", notices);
-console.log("NSH and local client typed RPC " + calls.size + "/199, server compatibility " + compatibility.size + ", Receipt 0");
+console.log("NSH and local client typed RPC " + calls.size + "/" + allMethods.length + ", server compatibility " + compatibility.size + ", Receipt 0");
 console.log("Core typed emit " + emissions.size + "/48, NSH typed decode " + decodes.size + "/48");
 if (process.argv.includes("--inventory")) {
   console.log("\n| 方法 | 契约 | 关联类型 | 调用或发射 | 接收 |\n|---|---|---|---|---|");
-  for (const [, marker, , method, types] of entries) {
+  for (const [, marker, , method, types] of entries.concat(extra)) {
     console.log("| " + [method, marker, "\x60" + types + "\x60", [...(calls.get(marker) ?? emissions.get(marker) ?? ["server compatibility"])].join(", "),
       compatibility.has(marker) ? (compatibility.get(marker)[2] ?? "CONDITIONAL_EDIT_REQUIRED") : decodes.has(marker) ? [...decodes.get(marker)].join(", ") : "NSH E::Response"].join(" | ") + " |");
   }
@@ -241,10 +283,21 @@ if (process.env.NODE_TEST_CONTEXT) {
   rejects("lost new Core dispatch", core + "/server/directory.rs", s => s.replace("service.mutate(&caller", "service.other(&caller"), /missing directory Core dispatch/);
   rejects("missing real read consumer", desktop + "/rpc/directory.rs", s => s.replace(".read_directory(generation)", ".other(generation)") + '\nconst FAKE: &str = "rpc.inner().read_directory(generation).await";', /missing pinned consumer ReadDirectory/);
   rejects("missing real write consumer", desktop + "/state_wave4/provider_save.rs", s => s.replace(".mutate_directory(generation", ".other(generation") + "\n#[cfg(test)] mod fake { fn write(){rpc.inner().mutate_directory(generation, &request, Default::default()).await;} }", /missing pinned consumer MutateDirectory/);
+  for (const marker of ["ReadDeliveryReceipt", "SetWorkerEffort"]) {
+    rejects("missing desktop consumer " + marker, desktop + "/rpc/worker_delivery.rs",
+      s => s.replace("call::<peer_contract::registry::" + marker + ">", "missing::<" + marker + ">"),
+      new RegExp("orphan registration " + marker));
+  }
   rejects("missing pinned directory call", core + "/local_client/directory.rs", s => s.replace("directory_request::<MutateDirectory>", "missing::<MutateDirectory>"), /orphan registration MutateDirectory/);
   rejects("generic response", registry, s => s.replace("=> Vec<ConversationMeta>;", "=> Receipt;"), /generic Receipt response/);
   rejects("untyped emit", core + "/server.rs", s => "peer.notify(peer_contract::registry::BUS_EVENT, json!({}));\n" + s, /Unregistered call or emission/);
   rejects("raw JSON envelope", core + "/server.rs", s => 'writer.send_value(&json!({"method":peer_contract::registry::BUS_EVENT,"params":{}}));\n' + s, /raw method constant/);
+  rejects("missing receipt route", core + "/project_io.rs",
+    s => s.replace("QUEUE_REMOVE =>", "MISSING =>"), /missing receipt route QUEUE_REMOVE/);
+  rejects("missing receipt call", desktop + "/state/worker_queue/controls.rs",
+    s => s.replace("call::<CancelQueued>", "missing::<CancelQueued>"), /orphan registration CancelQueued/);
+  rejects("raw call after an inline test", desktop + "/state/workspace_link.rs",
+    s => s + '\nfn real() { client.request("bad.rpc", params); }', /Unregistered call or emission/);
   rejects("orphan RPC", desktop + "/rpc/mod.rs", s => 'client.request("orphan.rpc", json!({}));\n' + s, /Unregistered call or emission/);
   rejects("Value ratchet", desktop + "/rpc/mod.rs", s => s + "\ntype Regression = serde_json::Value;", /NSH RPC Value count rose/);
   rejects("missing decoder", desktop + "/state/notifications.rs", s => s.replace("decode_notification::<BusEvent>", "ignore::<BusEvent>"), /orphan registration BusEvent/);

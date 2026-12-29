@@ -1586,3 +1586,86 @@ async fn t6_negative_security_fences_effect_unknown_idempotency_and_cross_bot() 
     assert!(model.requests.lock().unwrap().is_empty());
     engine.shutdown_and_drain().await;
 }
+
+#[tokio::test]
+async fn worker_effort_recovery_uses_the_exact_admission_and_keeps_dispatch_immutable() {
+    let home = tempfile::tempdir().unwrap();
+    let cancel = CancellationToken::new();
+    let engine = CoreEngine::new(
+        CoreServerConfig::new("test", home.path().into()),
+        cancel.clone(),
+        None,
+    )
+    .unwrap();
+    let host = &engine.project_host;
+    let config = json!({"version":2,"channels":[{"id":"group","provider":"openai","channelId":"openai-compatible",
+        "authMethod":"api_key","baseUrl":"http://127.0.0.1:9/v1"}],"models":[
+        {"id":"entry","model":"worker","groupId":"group","enabled":true,"supportsReasoning":true,
+         "reasoningEffortLevels":["low","high"],"reasoningDefaultEffort":"low"}]});
+    std::fs::write(home.path().join("llm-providers.json"), config.to_string()).unwrap();
+    let origin = json!({"executionGeneration":"g2","activeAttemptId":"a2","followUpEpoch":2,
+        "continueWorkerConversation":true,
+        "workerRuntimeSelection":{"binding":{"kind":"peer","instanceId":"local:peer"},"fingerprint":"fp"},
+        "modelSelection":{"worker":{"providerId":"group","family":"openai","modelProviderId":"entry",
+            "modelId":"worker","reasoningEffort":"low","fastMode":false}},
+        "runtimeAdmission":{"generation":"g2","epoch":2,"identity":{
+            "runRuntimeKind":"peer","runtimeInstanceId":"local:peer","instanceConfigFingerprint":"fp",
+            "modelProviderId":"entry","model":"worker","effort":"high","runId":"r","turnId":"a2","attemptId":"a2"}}});
+    let model = host
+        .load_worker_model("ws", &origin, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(model.provider_id(), "entry");
+    assert_eq!(model.reasoning_effort(), Some("high"));
+    assert_eq!(origin["modelSelection"]["worker"]["reasoningEffort"], "low");
+    for field in [
+        "/activeAttemptId",
+        "/workerRuntimeSelection/fingerprint",
+        "/workerRuntimeSelection/binding/instanceId",
+        "/runtimeAdmission/identity/modelProviderId",
+        "/runtimeAdmission/identity/model",
+        "/continueWorkerConversation",
+    ] {
+        let mut mismatch = origin.clone();
+        *mismatch.pointer_mut(field).unwrap() = json!("changed");
+        assert!(
+            host.load_worker_model("ws", &mismatch, &cancel)
+                .await
+                .is_err(),
+            "{field}"
+        );
+    }
+    // Two absent fields comparing equal must not establish continuity.
+    for (dispatch, admitted, value) in [
+        (
+            "/executionGeneration",
+            "/runtimeAdmission/generation",
+            Value::Null,
+        ),
+        ("/followUpEpoch", "/runtimeAdmission/epoch", Value::Null),
+        (
+            "/activeAttemptId",
+            "/runtimeAdmission/identity/attemptId",
+            json!(""),
+        ),
+        (
+            "/runtimeAdmission/identity/modelProviderId",
+            "/runtimeAdmission/identity/modelProviderId",
+            Value::Null,
+        ),
+        (
+            "/runtimeAdmission/identity/model",
+            "/runtimeAdmission/identity/model",
+            Value::Null,
+        ),
+    ] {
+        let mut incomplete = origin.clone();
+        *incomplete.pointer_mut(dispatch).unwrap() = value.clone();
+        *incomplete.pointer_mut(admitted).unwrap() = value;
+        assert!(
+            host.recover_worker_selection(&incomplete, None).is_err(),
+            "{admitted}"
+        );
+    }
+    engine.shutdown_and_drain().await;
+}

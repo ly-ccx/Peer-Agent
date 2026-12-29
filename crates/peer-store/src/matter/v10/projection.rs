@@ -2010,6 +2010,9 @@ impl MatterKernelV10 {
             m["entityId"] = json!(id);
             m["purpose"] = json!(purpose);
             attach_failure_origin(tx, l, m)?;
+            if kind == "attempt" && purpose == "answer" {
+                direct_quote::attach_retry_preview(tx, l, m)?;
+            }
         }
         Ok(page)
     }

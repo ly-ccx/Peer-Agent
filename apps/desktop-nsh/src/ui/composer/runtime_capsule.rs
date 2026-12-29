@@ -444,17 +444,6 @@ pub fn unified_runtime_popover_overlay(
     let active_model_sig = signal(active_model_initial);
     let selected_effort_idx = signal(0usize);
 
-    let popup = nsh_core::element::element_ref();
-    let dismiss = move || {
-        if !popover_open.get_untracked() {
-            return;
-        }
-        popover_open.set(false);
-        airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
-        // A pointer-opened menu returns to the previous editor. Keyboard
-        // navigation returns to the trigger, without overriding a new focus.
-        anchor.get_untracked().focus_back(popup);
-    };
     // Track confirmed and optimistic model changes, including rollback.
     effect(move || {
         if let Some(binding) = choice.get()
@@ -470,29 +459,6 @@ pub fn unified_runtime_popover_overlay(
             }
         }
     });
-    // Anchored NSH overlays can create a separate AppKit panel outside the
-    // window. Keep the picker in the root and measure in scrolled page space.
-    let trigger = signal(None);
-    let height = signal(336_f32);
-    let width = signal(480_f32);
-    // The window size can arrive before the new layout. Follow the actual
-    // trigger through ancestor movement, scrolling and zoom in the same
-    // layout commit, for exactly the lifetime of the mounted picker.
-    nsh_core::element::watch_measure(
-        move || anchor.get_untracked().node(),
-        move |m, viewport| {
-            if m.page.y.0 < viewport.height.0
-                && m.page.x.0 < viewport.width.0
-                && m.page.y.0 + m.frame.size.height.0 > 0.
-                && m.page.x.0 + m.frame.size.width.0 > 0.
-            {
-                trigger.set(Some(*m));
-            } else if popover_open.get_untracked() {
-                dismiss();
-            }
-        },
-    );
-
     // Fine-grained reactive slices inside ONE static `popover` + TWO static `scroll`
     // containers (`picker_popover_mounts == 1` across streaming & engine switches, r45f Fix 14).
     let active_engine_memo: Memo<Option<RuntimeEngineOption>> = computed(move || {
@@ -906,54 +872,35 @@ pub fn unified_runtime_popover_overlay(
         if let Some(eng) = active_ref
             && !effort_segments.is_empty()
         {
-            let opts: Vec<(usize, String)> = effort_segments
-                .iter()
-                .enumerate()
-                .map(|(i, (_, lbl))| (i, lbl.clone()))
-                .collect();
-            let wires: Vec<String> = effort_segments
-                .iter()
-                .map(|(wire, _)| wire.clone())
-                .collect();
             let eng_clone = eng.clone();
             let model_for_commit = effective_model_for_engine.clone();
             let commit_effort = Rc::clone(&on_commit_effort);
 
-            let effort_seg = segmented_with_palette(
+            let effort_seg = effort_control(
                 theme,
-                |t| {
-                    crate::ui::surface_effects::panel_palette(
-                        t,
-                        crate::ui::surface_effects::Panel::Composer,
-                    )
-                },
                 selected_effort_idx,
-                opts,
-                Rc::new(move |idx: usize| {
-                    if let Some(eff) = wires.get(idx) {
-                        let binding = RuntimeBinding {
-                            fast_mode: current_fast,
-                            kind: eng_clone.kind.clone(),
-                            instance_id: eng_clone.instance_id.clone(),
-                            model: model_for_commit.clone().or_else(|| {
-                                if roster {
-                                    None
-                                } else {
-                                    eng_clone.models.first().map(|m| m.id.clone())
-                                }
-                            }),
-                            effort: Some(eff.clone()),
-                            acp_product_id: eng_clone.acp_product_id.clone(),
-                        }
-                        .sanitized_for_rpc();
-                        if choice.get_untracked().as_ref() != Some(&binding) {
-                            commit_effort(binding);
-                        }
+                &effort_segments,
+                Rc::new(move |eff| {
+                    let binding = RuntimeBinding {
+                        fast_mode: current_fast,
+                        kind: eng_clone.kind.clone(),
+                        instance_id: eng_clone.instance_id.clone(),
+                        model: model_for_commit.clone().or_else(|| {
+                            if roster {
+                                None
+                            } else {
+                                eng_clone.models.first().map(|m| m.id.clone())
+                            }
+                        }),
+                        effort: Some(eff.clone()),
+                        acp_product_id: eng_clone.acp_product_id.clone(),
+                    }
+                    .sanitized_for_rpc();
+                    if choice.get_untracked().as_ref() != Some(&binding) {
+                        commit_effort(binding);
                     }
                 }),
             )
-            .flex_shrink_0()
-            .flex_wrap()
             .test_id("runtime-effort-segmented");
 
             if effort_segments.len() < 5 {
@@ -1026,6 +973,146 @@ pub fn unified_runtime_popover_overlay(
         }
     });
 
+    runtime_panel(
+        presence,
+        anchor,
+        popover_open,
+        airspace,
+        (480., 336.),
+        move |popup, width, list_height| {
+            popover(theme, Panel::Composer)
+                .test_id("runtime-picker-popover")
+                .element_ref(&popup)
+                .cursor(nsh_core::Cursor::Default)
+                .w_full()
+                .flex_col()
+                .child(
+                    view()
+                        .w_full()
+                        .max_h(move || px(list_height.get() + 43.))
+                        .flex_row()
+                        .items_stretch()
+                        .child(
+                            view()
+                                .w(move || px((width.get() * 0.4).min(174.)))
+                                .flex_shrink_0()
+                                .flex_col()
+                                .child(heading(strings.runtime_engines_heading))
+                                .child(
+                                    scroll()
+                                        .w_full()
+                                        .max_h(move || px(list_height.get()))
+                                        .child(left_col_view),
+                                ),
+                        )
+                        .child(view().w(px(0.5)).flex_shrink_0().bg(move || {
+                            crate::ui::surface_effects::panel_palette(
+                                theme.get(),
+                                crate::ui::surface_effects::Panel::Composer,
+                            )
+                            .hairline
+                        }))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .child(
+                                    heading(strings.runtime_models_heading)
+                                        .test_id("runtime-picker-models"),
+                                )
+                                .child(
+                                    scroll()
+                                        .w_full()
+                                        .max_h(move || px(list_height.get()))
+                                        .child(right_col_view),
+                                ),
+                        ),
+                )
+                .child(effort_bar)
+        },
+    )
+}
+
+pub(crate) fn effort_control(
+    theme: Signal<FrostTheme>,
+    selected_effort_idx: Signal<usize>,
+    effort_segments: &[(String, String)],
+    commit: Rc<dyn Fn(String)>,
+) -> View {
+    let opts: Vec<(usize, String)> = effort_segments
+        .iter()
+        .enumerate()
+        .map(|(i, (_, lbl))| (i, lbl.clone()))
+        .collect();
+    let wires: Vec<String> = effort_segments
+        .iter()
+        .map(|(wire, _)| wire.clone())
+        .collect();
+    segmented_with_palette(
+        theme,
+        |t| {
+            crate::ui::surface_effects::panel_palette(
+                t,
+                crate::ui::surface_effects::Panel::Composer,
+            )
+        },
+        selected_effort_idx,
+        opts,
+        Rc::new(move |idx: usize| {
+            if let Some(eff) = wires.get(idx) {
+                commit(eff.clone());
+            }
+        }),
+    )
+    .flex_shrink_0()
+    .flex_wrap()
+}
+
+/// Shared in-window geometry, focus restoration and dismissal for the Bot
+/// picker and the Worker's effort-only popover.
+pub(crate) fn runtime_panel(
+    presence: crate::ui::motion::Presence,
+    anchor: Signal<nsh_core::element::ElementRef>,
+    popover_open: Signal<bool>,
+    airspace: OverlayAirspaceCoordinator,
+    size: (f32, f32),
+    content: impl FnOnce(nsh_core::element::ElementRef, Signal<f32>, Memo<f32>) -> View,
+) -> AnyElement {
+    let popup = nsh_core::element::element_ref();
+    let dismiss = move || {
+        if !popover_open.get_untracked() {
+            return;
+        }
+        popover_open.set(false);
+        airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
+        // A pointer-opened menu returns to the previous editor. Keyboard
+        // navigation returns to the trigger, without overriding a new focus.
+        anchor.get_untracked().focus_back(popup);
+    };
+    // Anchored NSH overlays can create a separate AppKit panel outside the
+    // window. Keep the picker in the root and measure in scrolled page space.
+    let trigger = signal(None);
+    let height = signal(size.1);
+    let width = signal(size.0);
+    // The window size can arrive before the new layout. Follow the actual
+    // trigger through ancestor movement, scrolling and zoom in the same
+    // layout commit, for exactly the lifetime of the mounted picker.
+    nsh_core::element::watch_measure(
+        move || anchor.get_untracked().node(),
+        move |m, viewport| {
+            if m.page.y.0 < viewport.height.0
+                && m.page.x.0 < viewport.width.0
+                && m.page.y.0 + m.frame.size.height.0 > 0.
+                && m.page.x.0 + m.frame.size.width.0 > 0.
+            {
+                trigger.set(Some(*m));
+            } else if popover_open.get_untracked() {
+                dismiss();
+            }
+        },
+    );
+
     // Constrain column scroll viewports before choosing a side. Neither list
     // is allowed to resize the native editor or its dock.
     let list_height = computed(move || {
@@ -1035,57 +1122,7 @@ pub fn unified_runtime_popover_overlay(
         });
         (space - 116.).clamp(32., 237.)
     });
-    let static_popover = popover(theme, Panel::Composer)
-        .test_id("runtime-picker-popover")
-        .element_ref(&popup)
-        .cursor(nsh_core::Cursor::Default)
-        .w_full()
-        .flex_col()
-        .child(
-            view()
-                .w_full()
-                .max_h(move || px(list_height.get() + 43.))
-                .flex_row()
-                .items_stretch()
-                .child(
-                    view()
-                        .w(move || px((width.get() * 0.4).min(174.)))
-                        .flex_shrink_0()
-                        .flex_col()
-                        .child(heading(strings.runtime_engines_heading))
-                        .child(
-                            scroll()
-                                .w_full()
-                                .max_h(move || px(list_height.get()))
-                                .child(left_col_view),
-                        ),
-                )
-                .child(view().w(px(0.5)).flex_shrink_0().bg(move || {
-                    crate::ui::surface_effects::panel_palette(
-                        theme.get(),
-                        crate::ui::surface_effects::Panel::Composer,
-                    )
-                    .hairline
-                }))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w_0()
-                        .flex_col()
-                        .child(
-                            heading(strings.runtime_models_heading)
-                                .test_id("runtime-picker-models"),
-                        )
-                        .child(
-                            scroll()
-                                .w_full()
-                                .max_h(move || px(list_height.get()))
-                                .child(right_col_view),
-                        ),
-                ),
-        )
-        .child(effort_bar);
-
+    let static_popover = content(popup, width, list_height);
     overlay()
         .w_full()
         .h_full()
@@ -1100,7 +1137,7 @@ pub fn unified_runtime_popover_overlay(
         .child(
             presence
                 .bind(view().absolute())
-                .w(move || px((nsh_core::element::window().width.0 - 20.).clamp(1., 480.)))
+                .w(move || px((nsh_core::element::window().width.0 - 20.).clamp(1., size.0)))
                 .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
                     if height.get_untracked() != b.size.height.0 {
                         height.set(b.size.height.0)

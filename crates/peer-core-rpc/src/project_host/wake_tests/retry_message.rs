@@ -408,6 +408,27 @@ pub(super) async fn exercise(
     assert_eq!(replied.len(), 1, "unexpected answers to original");
     assert_eq!(replied[0]["content"], "Explicit retry completed.");
     assert_eq!(
+        replied[0]["quoteRefs"],
+        json!([selected["id"], selected["content"]])
+    );
+    assert_eq!(messages.last().unwrap()["id"], replied[0]["id"]);
+    let tail = rpc(
+        &mut client,
+        39,
+        "project.bot.readConversation",
+        json!({"workspaceId":w,"conversationId":logical,"limit":1,"view":"interactions"}),
+    )
+    .await;
+    let last = &tail["result"]["messages"][0];
+    assert_eq!(last["id"], replied[0]["id"]);
+    assert_eq!(last["quoteRefs"], replied[0]["quoteRefs"]);
+    assert!(
+        messages
+            .iter()
+            .filter(|m| m["role"] == "assistant" && m["id"] != last["id"])
+            .all(|m| m["quoteRefs"].is_null())
+    );
+    assert_eq!(
         db.query_row(
             "SELECT count(*) FROM turn_attempts WHERE input_id='later'",
             [],

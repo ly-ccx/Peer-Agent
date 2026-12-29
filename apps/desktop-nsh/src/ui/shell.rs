@@ -3411,7 +3411,21 @@ pub fn build_workbench_callbacks(
     let snap_edit = local_snapshot;
     let snap_fb = local_snapshot;
 
+    let plan_ws = workspace_id.clone();
+    let plan =
+        use_context::<super::runtime_fields::RuntimeFields>().map(|f| f.projection(&plan_ws));
     WorkbenchCallbacks {
+        open_matters: Rc::new(move || {
+            let active = |p: &crate::rpc::ProjectionSnapshot| {
+                p.active_items().into_iter().cloned().collect()
+            };
+            if let Some(project) = plan {
+                project.with(|p| p.as_ref().map(active))
+            } else {
+                local_snapshot
+                    .and_then(|state| state.with(|s| s.projections.get(&plan_ws).map(active)))
+            }
+        }),
         on_open_file: Rc::new(move |path: String| {
             b_open.send_worker_command(AppCommand::OpenWorkspaceFile {
                 workspace_id: ws_open.clone(),

@@ -259,7 +259,8 @@ fn flush_markdown_with_math_guard(
 /// inherits exact Paper/Obsidian typography, code-block backgrounds, inline code
 /// chips, table borders, and neutral links.
 pub fn provide_frost_text_view_theme(theme: Signal<FrostTheme>) {
-    provide_context(super::lexical::highlighter(theme));
+    // Leave CodeHighlighter unset. NSH shares the editor's native grammar
+    // registry and schedules costly streamed blocks off the UI thread.
     let sizes = use_context::<ChatSizes>().unwrap_or_else(|| ChatSizes(signal((14, 13))));
     provide_context(
         TextViewParts::new()
@@ -661,5 +662,44 @@ impl ChatSizes {
     }
     pub fn code(self) -> f32 {
         self.0.get().1 as f32
+    }
+}
+
+#[cfg(test)]
+mod highlighted_code {
+    use super::*;
+    use crate::ui::i18n::Locale;
+    use nsh_core::geometry::size;
+
+    fn program() -> String {
+        let mut source = "let 名字 = \"\u{1f600}\";\n".to_string();
+        source.push_str(&"// 继续输出\n".repeat(301));
+        source.push_str("let end = 123;");
+        source
+    }
+
+    #[component]
+    fn NativeFencedCode() -> impl IntoElement {
+        provide_frost_text_view_theme(signal(FrostTheme::Paper));
+        let source = signal(format!("\x60\x60\x60rust\n{}\n\x60\x60\x60", program()));
+        view().w_full().flex_col().child(markdown_content(
+            UiStrings::for_locale(Locale::ZhCn),
+            move || source.get(),
+            false,
+            Rc::new(|_| {}),
+        ))
+    }
+    #[test]
+    fn native_highlight_leaves_unicode_and_long_code_intact_on_copy() {
+        let mut cfg =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<NativeFencedCode>());
+        cfg.viewport = size(px(800.), px(640.));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.first_render().unwrap();
+        app.wait(std::time::Duration::from_millis(350)).unwrap();
+        app.press("复制代码").unwrap();
+        app.wait(std::time::Duration::from_millis(100)).unwrap();
+        let copied = app.screen().clipboard().unwrap();
+        assert_eq!(copied.strip_suffix('\n').unwrap_or(copied), program());
     }
 }

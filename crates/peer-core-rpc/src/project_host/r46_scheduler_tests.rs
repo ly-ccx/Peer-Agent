@@ -1182,3 +1182,5 @@ async fn r46_idle_worker_promotion_preserves_the_only_start_notification() {
     );
     engine.shutdown_and_drain().await;
 }
+
+mod effort_rpc;

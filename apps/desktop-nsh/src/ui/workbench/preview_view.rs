@@ -94,8 +94,13 @@ pub fn workbench_preview_view(
     }
 
     let preview_cloned = preview.cloned();
+    let single = has_content && openui_results.is_empty();
+    let load_failed = signal(false);
     let preview_card =
         raised_section_card(theme)
+            .test_id("preview-card")
+            .w_full()
+            .when(single, |v| v.flex_1().min_h_0())
             .p(px(11.0))
             .flex_col()
             .gap(px(8.0))
@@ -104,8 +109,13 @@ pub fn workbench_preview_view(
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
+                    .w_full()
+                    .flex_shrink_0()
                     .child(
                         view()
+                            .flex_1()
+                            .min_w_0()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
@@ -114,19 +124,28 @@ pub fn workbench_preview_view(
                                 text(preview.map(|pr| pr.title.clone()).unwrap_or_else(|| {
                                     strings.wb_preview_controlled_title.to_owned()
                                 }))
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(FONT_SIZE_META))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.graphite_base),
                             ),
                     )
-                    .child(neutral_badge(theme, "incognito")),
+                    .child(neutral_badge(
+                        theme,
+                        if strings.locale.is_zh() {
+                            "离线预览"
+                        } else {
+                            "Offline preview"
+                        },
+                    )),
             )
             .child(dynamic(move || {
                 let pal = theme.get().palette();
                 let dark = theme.get().is_dark();
                 let state = resolve_controlled_preview_state(
                     airspace.is_active(),
-                    wv_avail.get(),
+                    wv_avail.get() && !load_failed.get(),
                     embedded_capture,
                 );
                 match state {
@@ -182,18 +201,25 @@ pub fn workbench_preview_view(
                             .map(|pr| pr.html_content.as_str())
                             .unwrap_or_default();
                         match build_inline_canvas_html(raw_html, dark) {
-                            Ok(html) => view().w_full().h(px(488.0)).child(
-                                web_view_html(html, None)
-                                    .incognito(true)
-                                    .allow_navigation(Vec::<String>::new())
-                                    .element_ref(&web_ref)
-                                    .on_load(|_: &WebNavigation| {})
-                                    .on_message(|raw: &str| {
-                                        let _ = parse_canvas_message(raw);
-                                    })
-                                    .on_error(|_: &str| {})
-                                    .flex_1(),
-                            ),
+                            Ok(html) => view()
+                                .w_full()
+                                .min_h_0()
+                                .when(single, |v| v.flex_1())
+                                .when(!single, |v| v.h(px(488.)))
+                                .child(
+                                    web_view_html(html, None)
+                                        .incognito(true)
+                                        .allow_navigation(Vec::<String>::new())
+                                        .element_ref(&web_ref)
+                                        .on_load(|_: &WebNavigation| {})
+                                        .on_message(|raw: &str| {
+                                            let _ = parse_canvas_message(raw);
+                                        })
+                                        .on_error(move |_: &str| {
+                                            let _ = load_failed.try_set(true);
+                                        })
+                                        .flex_1(),
+                                ),
                             Err(_) => view().p(px(10.0)).child(
                                 text(strings.canvas_oversize_notice)
                                     .text_size(px(FONT_SIZE_MICRO))
@@ -203,6 +229,10 @@ pub fn workbench_preview_view(
                     }
                 }
             }));
+
+    if single {
+        return preview_card;
+    }
 
     let openui_section = view()
         .flex_col()

@@ -169,6 +169,14 @@ pub(crate) fn decode(workspace: &str, row: Value) -> Decoded {
             }
         }
     }
+    if let Some(quote) = row.get("retryQuote")
+        && out["kind"] == "agent_reply"
+        && out["replyTo"]
+            .as_array()
+            .is_some_and(|refs| refs.contains(&quote[0]))
+    {
+        out["quoteRefs"] = quote.clone();
+    }
     out["id"] = row["id"].clone();
     out["conversationId"] = row["conversation"].clone();
     if out["createdAt"].is_null() {

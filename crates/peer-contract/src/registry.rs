@@ -236,6 +236,7 @@ FileResolveDocument FILE_RESOLVE_DOCUMENT "file.resolve_document" DocumentRefLoo
 FileReadImageDataUrl FILE_READ_IMAGE_DATA_URL "file.read_image_data_url" DocumentRefLookupParams => ReadImageDataUrlResult;
 ReadDeliveryReceipt READ_DELIVERY_RECEIPT "worker.delivery.receipt" ReceiptQuery => AdmissionReceipt;
 WorkerDeliverySend WORKER_DELIVERY_SEND "worker.delivery.send" WorkerSendRequest => WorkerSendResponse;
+SetWorkerEffort SET_WORKER_EFFORT "worker.effort.set" SetWorkerEffortRequest => WorkerEffortView;
 WorkerQueueList WORKER_QUEUE_LIST "worker.queue.list" QueueListRequest => QueueListResponse;
 WorkerQueueAction WORKER_QUEUE_ACTION "worker.queue.action" QueueActionRequest => QueueActionResponse;
 }

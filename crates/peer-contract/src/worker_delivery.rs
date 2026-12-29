@@ -292,3 +292,27 @@ pub struct QueueDeltaNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<BackgroundCoordSummaryWire>,
 }
+
+/// A user preference for the next Worker turn. The active turn keeps its
+/// own RuntimeFrozenIdentity. The client cannot supply a new runtime binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetWorkerEffortRequest {
+    pub workspace_id: String,
+    pub session_id: String,
+    pub follow_up_epoch: u64,
+    pub expected_key: String,
+    pub expected_revision: u64,
+    pub effort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerEffortView {
+    pub key: String,
+    pub revision: u64,
+    pub instance_id: String,
+    pub model_id: String,
+    pub current_effort: Option<String>,
+    pub next_effort: Option<String>,
+}

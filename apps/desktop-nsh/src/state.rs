@@ -88,6 +88,8 @@ pub use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;
+mod reply_order;
+use reply_order::position_replies;
 pub use receipts::RecordedRetry;
 pub(crate) mod send_check;
 pub(crate) mod subscription;
@@ -3960,46 +3962,6 @@ fn prune_history(rows: &mut History<ConversationMessage>) {
         }
     }
 }
-// Core seq is append order, so later inputs may already precede the
-// committed answer. Keep cursor order in Core and move only explicit replies
-// across later user rows, preserving the order of replies to the same input.
-fn position_replies(rows: &mut [Arc<ConversationMessage>]) {
-    let mut inputs = std::collections::HashMap::new();
-    let mut users = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if row.role == ConversationRole::User {
-            inputs.insert(row.id.clone(), users.len());
-            if let Some(id) = &row.input_id {
-                inputs.insert(id.clone(), users.len());
-            }
-            users.push(i);
-        }
-    }
-    for i in 0..rows.len() {
-        let row = &rows[i];
-        if row.role != ConversationRole::Assistant {
-            continue;
-        }
-        if let Some(anchor) = row
-            .reply_to
-            .iter()
-            .filter_map(|id| inputs.get(id))
-            .max()
-            .copied()
-            && let Some(&next) = users.get(anchor + 1)
-            && next < i
-        {
-            rows[next..=i].rotate_right(1);
-            for user in &mut users[anchor + 1..] {
-                if *user >= i {
-                    break;
-                }
-                *user += 1;
-            }
-        }
-    }
-}
-
 /// Inserts a retained local (e.g. `NeedsRecovery` / `Sending`) user row back into its
 /// original timeline position using its recorded `(created_ms, anchor_after_message_id)`
 /// rather than blindly pinning old failed messages underneath newer replies (r45f Fix 16B).

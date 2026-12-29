@@ -7,7 +7,7 @@
 //! - `zero_remount_invariant`: background `#74/#75` pushes + `elapsed_label` ticks
 //!   never remount `#68` detail, three-pane shell, or conversation list.
 //! - `token_fanout_bench`: `Cow::Borrowed` zero-alloc prose sanitizer & zero-clone
-//!   scrubber turn index + bounded lexical highlighter.
+//!   scrubber turn index.
 
 #![forbid(unsafe_code)]
 

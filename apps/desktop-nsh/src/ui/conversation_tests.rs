@@ -4062,3 +4062,5 @@ mod joint;
 mod subscription_login;
 #[cfg(all(target_os = "macos", feature = "local-daily", not(feature = "local-acceptance")))]
 mod retry_recorded;
+
+mod retry_order;

@@ -102,6 +102,9 @@ impl SessionSupervisor {
         let mut selection: super::runtime_identity::WorkerSelection =
             serde_json::from_value(origin["workerRuntimeSelection"].clone())
                 .map_err(|_| ProjectError::code("invalid_runtime_binding"))?;
+        if let Some(effort) = self.continuation_effort(plan)? {
+            selection.binding.effort = Some(effort);
+        }
         let instance = RuntimeInstanceStore::new(&self.data_home)
             .freeze(Some(&selection.binding))
             .map_err(|error| ProjectError::code(error.code))?;

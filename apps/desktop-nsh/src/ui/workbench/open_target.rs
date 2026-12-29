@@ -44,6 +44,27 @@ pub fn open_target_split_button(
     airspace: OverlayAirspaceCoordinator,
     on_action: Option<Rc<dyn Fn(OpenTargetSelection)>>,
 ) -> View {
+    debug_assert_eq!(strings.locale, locale);
+    split_button(
+        theme,
+        strings,
+        target_path,
+        is_dir,
+        airspace,
+        on_action,
+        false,
+    )
+}
+
+pub(super) fn split_button(
+    theme: Signal<FrostTheme>,
+    strings: UiStrings,
+    target_path: String,
+    is_dir: bool,
+    airspace: OverlayAirspaceCoordinator,
+    on_action: Option<Rc<dyn Fn(OpenTargetSelection)>>,
+    compact: bool,
+) -> View {
     let button = nsh_core::element::element_ref();
     let editors_list = {
         let detected = detect_installed_editors();
@@ -82,21 +103,25 @@ pub fn open_target_split_button(
             }
         })
         .h(px(28.0))
-        .px(px(9.0))
+        .test_id("open-primary")
+        .px(px(if compact { 7. } else { 9. }))
         .rounded_l(px(RADIUS_CONTROL))
         .bg(p.control_fill)
         .flex_row()
         .items_center()
         .gap(px(5.0))
         .child(peer_icon(PeerIconName::ExternalLink, 12.5, p.graphite_soft))
-        .child(dynamic(move || {
-            let pal = theme.get().palette();
-            text(preferred_name.get())
-                .text_size(px(FONT_SIZE_MICRO))
-                .font_weight(FontWeight::MEDIUM)
-                .whitespace_nowrap()
-                .text_color(pal.graphite_base)
-        }));
+        .when(!compact, |v| {
+            v.child(dynamic(move || {
+                let pal = theme.get().palette();
+                text(preferred_name.get())
+                    .text_size(px(FONT_SIZE_MICRO))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_w(px(148.))
+                    .truncate()
+                    .text_color(pal.graphite_base)
+            }))
+        });
 
     let chevron_half =
         crate::ui::controls::peer_pressable(theme, strings.wb_open_in_editor, move || {
@@ -146,7 +171,7 @@ pub fn open_target_split_button(
             let path = target_path.clone();
             let cb = on_action.clone();
             entries.push(Some(Item::new(
-                EditorPlatform::current().reveal_label(locale.is_zh()),
+                EditorPlatform::current().reveal_label(strings.locale.is_zh()),
                 move || {
                     if let Some(f) = &cb {
                         f(OpenTargetSelection::Reveal { path: path.clone() });
@@ -184,6 +209,7 @@ pub fn open_target_split_button(
 
     view()
         .relative()
+        .flex_shrink_0()
         .flex_row()
         .items_center()
         .gap(px(1.0))

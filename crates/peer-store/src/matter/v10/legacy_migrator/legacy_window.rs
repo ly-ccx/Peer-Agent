@@ -395,6 +395,9 @@ impl InteractionSnapshot<'_> {
             self.before = g.first.seq;
             row["collapsedDuplicates"] = json!({"count":g.count,"firstAt":g.first.time,"lastAt":g.last.time,"firstId":g.first.id});
         }
+        if row["entityKind"] == "attempt" && row["purpose"] == "answer" {
+            super::direct_quote::attach_retry_preview(&self.tx, &self.logical, &mut row)?;
+        }
         Ok(Some(row))
     }
     pub fn linked_turn(&self, row: &Value) -> Result<Option<Value>> {

@@ -138,21 +138,26 @@ pub(super) fn compact(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     tab: Signal<WorkbenchTabId>,
+    with_open: bool,
 ) -> View {
     use crate::ui::native_menu::{Item, menu_button};
     let zh = strings.locale.is_zh();
-    let main = [
-        WorkbenchTabId::Files,
-        WorkbenchTabId::Documents,
-        WorkbenchTabId::Changes,
-    ];
+    let main: &'static [WorkbenchTabId] = match (with_open, zh) {
+        (true, true) | (false, false) => &[WorkbenchTabId::Files, WorkbenchTabId::Documents],
+        (true, false) => &[WorkbenchTabId::Files],
+        (false, true) => &[
+            WorkbenchTabId::Files,
+            WorkbenchTabId::Documents,
+            WorkbenchTabId::Changes,
+        ],
+    };
     let mut row = view()
         .flex_row()
         .w_full()
         .items_center()
         .gap(px(4.))
         .flex_shrink_0();
-    for t in main {
+    for &t in main {
         row = row.child(
             crate::ui::controls::peer_pressable(theme, t.label(strings), move || tab.set(t))
                 .px(px(10.))

@@ -95,12 +95,10 @@ pub fn task_workspace_card(
     let session = signal(serde_json::Value::Null);
     let key = run.review_key(&detail.workspace_id);
     let frozen = run.clone();
-    let identity = signal(super::worker_stream::identity(
-        run,
-        &key,
-        &serde_json::Value::Null,
-        strings,
-    ));
+    let (title, transcript) =
+        super::worker_stream::identity_labels(run, &key, &serde_json::Value::Null, strings);
+    let header_identity = signal(title);
+    let identity = signal(transcript);
     provide_context(super::worker_stream::WorkerLabel(identity));
     let stage_has_failure = run.is_failed()
         || run.state == "unknown"
@@ -116,7 +114,10 @@ pub fn task_workspace_card(
     provide_context(super::worker_stream::RunStatus(run_status_hint.to_owned()));
     provide_context(super::worker_stream::StageHasFailure(stage_has_failure));
     effect(move || {
-        identity.set(session.with(|s| super::worker_stream::identity(&frozen, &key, s, strings)))
+        let (title, transcript) =
+            session.with(|s| super::worker_stream::identity_labels(&frozen, &key, s, strings));
+        header_identity.set(title);
+        identity.set(transcript);
     });
     let info = signal(
         super::fixture::suite("r36-subagent-done-orca-matter")
@@ -207,12 +208,9 @@ pub fn task_workspace_card(
                     15.,
                     dark,
                 ))
-                .child(
-                    view()
-                        .min_w_0()
-                        .flex_shrink(1.)
-                        .child(super::worker_transcript::identity_view(theme, identity)),
-                )
+                .child(view().min_w_0().flex_shrink(1.).child(
+                    super::worker_transcript::identity_view(theme, header_identity),
+                ))
                 .child(
                     view().flex_shrink_0().child(
                         text(move || live_capsule.get().1)
@@ -780,12 +778,15 @@ pub fn standalone_worker_workspace_card(
     };
     let session = signal(serde_json::Value::Null);
     let key = synthetic_run.review_key(workspace_id);
-    let identity = signal(super::worker_stream::identity(
-        &synthetic_run,
-        &key,
-        &serde_json::Value::Null,
-        strings,
-    ));
+    let frozen = synthetic_run.clone();
+    let identity = signal(
+        super::worker_stream::identity_labels(&frozen, &key, &serde_json::Value::Null, strings).1,
+    );
+    effect(move || {
+        identity.set(
+            session.with(|s| super::worker_stream::identity_labels(&frozen, &key, s, strings).1),
+        )
+    });
     provide_context(super::worker_stream::WorkerLabel(identity));
     let stage_has_failure = synthetic_run.is_failed()
         || synthetic_run.state == "unknown"
@@ -920,7 +921,7 @@ pub fn standalone_worker_workspace_card(
         session_id.to_owned(),
         follow_up_epoch,
         runtime_id,
-        synthetic_run.is_active(),
+        session,
     );
     view()
         .test_id("task-workspace")

@@ -349,6 +349,8 @@ impl SessionSupervisor {
                 );
                 return Err(ProjectError::new("WORKSPACE_NOT_FOUND", detail));
             }
+            let continued = self.continued_peer_model(&plan, worker_model)?;
+            let worker_model = continued.as_ref().unwrap_or(worker_model);
             self.record_launched_worker_model(&mut plan, worker_model)?;
             // The session follows the Bot's current policy on every call. A
             // policy that cannot be read fails the session rather than falling

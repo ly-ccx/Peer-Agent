@@ -757,6 +757,25 @@ pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, R
     serde_json::to_value(resp).map_err(|e| RpcError::internal_error(e.to_string()))
 }
 
+pub(crate) fn handle_effort(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
+    let req: peer_contract::worker_delivery::SetWorkerEffortRequest =
+        serde_json::from_value(params)
+            .map_err(|_| RpcError::invalid_params("invalid_worker_effort"))?;
+    if !peer_project_agent::is_valid_workspace_id(&req.workspace_id) {
+        return Err(RpcError::invalid_params("invalid_worker_target"));
+    }
+    let host = ctx.project_host.host();
+    if !host.holds_lease(&req.workspace_id) {
+        return Err(RpcError::invalid_params("LEASE_REQUIRED"));
+    }
+    let view = host
+        .supervisor()
+        .set_worker_effort(&req)
+        .map_err(|e| RpcError::invalid_params(e.code))?;
+    ctx.project_host.emit_changed(vec![req.workspace_id]);
+    serde_json::to_value(view).map_err(|e| RpcError::internal_error(e.to_string()))
+}
+
 pub(crate) fn handle_list(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
     let req: QueueListRequest = serde_json::from_value(params)
         .map_err(|e| RpcError::invalid_params(format!("invalid worker.queue.list: {e}")))?;

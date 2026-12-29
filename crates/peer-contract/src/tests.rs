@@ -793,6 +793,14 @@ fn example(name: &str) -> Value {
                 "version": 1
             }]
         }),
+        "SetWorkerEffortRequest" => json!({
+            "workspaceId":"w","sessionId":"s","followUpEpoch":2,
+            "expectedKey":"key","expectedRevision":3,"effort":"high"
+        }),
+        "WorkerEffortView" => json!({
+            "key":"key","revision":4,"instanceId":"local:peer","modelId":"model",
+            "currentEffort":"medium","nextEffort":"high"
+        }),
         "QueueActionRequest" => json!({
             "workspaceId": "ws-1",
             "targetKind": "main_chat",

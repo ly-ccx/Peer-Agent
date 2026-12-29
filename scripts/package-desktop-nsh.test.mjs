@@ -25,7 +25,7 @@ import {
 } from './package-desktop-nsh.mjs';
 
 function assertLicenseNotices(dir) {
-  for (const source of ['LICENSE', 'NOTICE', 'apps/desktop-nsh/assets/LUCIDE-LICENSE']) {
+  for (const source of ['LICENSE', 'NOTICE', 'apps/desktop-nsh/assets/LUCIDE-LICENSE', 'apps/desktop-nsh/assets/THIRD_PARTY_NOTICES.md']) {
     assert.deepEqual(
       readFileSync(path.join(dir, path.basename(source))),
       readFileSync(path.join(REPOSITORY_ROOT, source)),

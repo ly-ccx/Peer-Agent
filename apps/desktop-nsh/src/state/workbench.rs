@@ -112,19 +112,6 @@ pub(super) async fn load(rpc: &PeerRpcClient, bridge: &RuntimeBridge, ws: &str, 
         if let Ok(pages) = pages {
             wb.pages = pages;
         }
-        if let Some(projection) = s.projections.get(ws) {
-            wb.plan_title = bot.display_name().to_owned();
-            wb.plan_items = projection
-                .active_items()
-                .iter()
-                .map(|m| WorkbenchPlanItem {
-                    id: m.matter_id.clone(),
-                    title: m.title.clone(),
-                    done: false,
-                    verification_note: None,
-                })
-                .collect();
-        }
     });
 }
 

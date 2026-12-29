@@ -148,6 +148,37 @@ fn preparing_reply(
     )
 }
 
+fn quote_link(
+    theme: Signal<FrostTheme>,
+    author: &str,
+    quote: &QuoteReference,
+    test_id: &str,
+    jump_cb: Rc<dyn Fn(String)>,
+) -> View {
+    let p = theme.get().palette();
+    let id = quote.message_id.clone();
+    crate::ui::controls::peer_pressable(
+        theme,
+        format!("{} · {}", author, quote.excerpt),
+        move || jump_cb(id.clone()),
+    )
+    .test_id(test_id)
+    .self_start()
+    .max_w(percentage(1.))
+    .h(px(30.))
+    .px(px(9.))
+    .rounded(px(RADIUS_CHIP))
+    .overflow_hidden()
+    .flex_row()
+    .items_center()
+    .gap(px(5.))
+    .bg(p.graphite_base.opacity(0.06))
+    .hover(move |s| s.bg(p.graphite_base.opacity(0.10)))
+    .active(|s| s.bg(p.graphite_base.opacity(0.14)))
+    .child(super::quote::bar(p, author, &quote.excerpt, None).flex_shrink(1.))
+    .child(peer_icon(PeerIconName::ArrowUpRight, 12., p.graphite_fade))
+}
+
 /// Renders a right-aligned human message bubble with optional clickable quote chip,
 /// attachment chips, honest delivery receipt, and borderless action bar.
 pub(super) fn user_message_bubble(
@@ -245,34 +276,15 @@ pub(super) fn user_message_bubble(
                 name => name,
             };
             Some(
-                crate::ui::controls::peer_pressable(
-                    theme,
-                    format!("{} · {}", author, quote.excerpt),
-                    move || jump_cb(quote.message_id.clone()),
-                )
-                .test_id("user-quote")
-                .self_start()
-                .max_w(percentage(1.))
-                .h(px(30.))
-                .px(px(9.))
-                .rounded(px(RADIUS_CHIP))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap(px(5.))
-                .bg(p.graphite_base.opacity(0.06))
-                .hover(move |s| s.bg(p.graphite_base.opacity(0.10)))
-                .active(|s| s.bg(p.graphite_base.opacity(0.14)))
-                .child(super::quote::bar(p, author, &quote.excerpt, None).flex_shrink(1.))
-                .child(peer_icon(PeerIconName::ArrowUpRight, 12., p.graphite_fade))
-                // Cap the nowrap contribution without overriding the narrow column limit.
-                .when(reply.trim().chars().count() <= 8, |bar| {
-                    view()
-                        .flex_row()
-                        .self_start()
-                        .max_w(percentage(1.))
-                        .child(bar.max_w(px(260.)).flex_shrink(1.))
-                }),
+                quote_link(theme, author, &quote, "user-quote", jump_cb)
+                    // Cap the nowrap contribution without overriding the narrow column limit.
+                    .when(reply.trim().chars().count() <= 8, |bar| {
+                        view()
+                            .flex_row()
+                            .self_start()
+                            .max_w(percentage(1.))
+                            .child(bar.max_w(px(260.)).flex_shrink(1.))
+                    }),
             )
         }))
         .child(dynamic(move || {
@@ -617,6 +629,7 @@ pub(super) fn bot_message_bubble(
         callbacks.on_open_link.clone(),
         callbacks.on_expand_canvas.clone(),
         callbacks.on_quote.clone(),
+        callbacks.on_jump_message.clone(),
         Some(&callbacks.cards),
     )
 }
@@ -634,6 +647,7 @@ pub(crate) fn reply_content(
     on_open_link: Rc<dyn Fn(String)>,
     on_expand_canvas: crate::ui::canvas::ExpandCanvas,
     quote_cb: Rc<dyn Fn(QuoteReference)>,
+    jump: Rc<dyn Fn(String)>,
     cards: Option<&CardCallbacks>,
 ) -> View {
     let p = theme.get().palette();
@@ -672,6 +686,16 @@ pub(crate) fn reply_content(
             .gap(px(6.0));
         if wide {
             bubble = bubble.w_full();
+        }
+        if let Some(quote) = &msg.quote {
+            let author = if strings.locale.is_zh() { "你" } else { "You" };
+            bubble = bubble.child(quote_link(
+                theme,
+                author,
+                quote,
+                &format!("reply-quote-{}", msg.id),
+                jump,
+            ));
         }
         bubble = if let Some(active) = live {
             bubble.child(super::markdown::streaming_segments_view(

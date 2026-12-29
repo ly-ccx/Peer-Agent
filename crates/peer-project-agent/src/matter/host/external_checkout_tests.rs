@@ -41,6 +41,17 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 #[tokio::test]
 async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once() {
+    exercise_checkout(false).await;
+}
+
+#[tokio::test]
+async fn worker_effort_is_worker_local_and_applies_only_on_the_next_acp_admission() {
+    exercise_checkout(true).await;
+}
+
+mod effort;
+
+async fn exercise_checkout(effort_case: bool) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("data");
     std::fs::create_dir_all(&home).unwrap();
@@ -88,6 +99,11 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
             continue
         if worker and "write the fixture" in mode:
             pathlib.Path("worker-prompt-observed").touch()"#);
+    let fixture = if effort_case {
+        effort::with_options(fixture)
+    } else {
+        fixture
+    };
     std::fs::write(&executable, fixture).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     RuntimeInstanceStore::new(&home)
@@ -141,6 +157,11 @@ async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once()
     std::fs::write(home.join("settings.json"), json!({
         "modelRouting":{"roles":{"verifier":{"mode":"fixed","target":{"runtimeId":"offline-acp","modelId":"default"}}}},
     }).to_string()).unwrap();
+
+    if effort_case {
+        effort::exercise(&home, &workspace, &host, scope, handoff, &service).await;
+        return;
+    }
 
     // ADR 164: external runtimes are admitted for in-place execution without forcing a worktree.
     let in_place = service
