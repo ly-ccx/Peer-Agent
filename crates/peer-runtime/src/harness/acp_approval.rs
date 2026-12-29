@@ -395,12 +395,24 @@ fn admit_acp_tool_with_roots(
     if payload_secret(tool) {
         return deny("protected_payload_denied");
     }
+    let managed_bot_sandbox = workspace
+        .canonicalize()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .is_some_and(|parent| parent.ends_with("projects/managed"));
+    let local_access =
+        permissions.translator() == RuntimePermissionTranslator::FullAccess && !managed_bot_sandbox;
+    let scope = LocationPolicy {
+        allow_parent_read: local_access,
+        full_local: local_access && !worker,
+    };
     if let Some(command) = crate::harness::managed_cli::acp_raw_command(tool)
         && (crate::approval_kernel::command_accesses_protected_with_roots(
             command,
             attachment_root,
             verified_read_roots,
-        ) || command.to_ascii_lowercase().contains(".gemini"))
+        ) || peer_policy::restricted_engine_command(command, scope.full_local))
     {
         return deny("protected_command_denied");
     }
@@ -447,27 +459,11 @@ fn admit_acp_tool_with_roots(
         }
         return deny_by_mode();
     }
-    let managed_bot_sandbox = workspace
-        .canonicalize()
-        .ok()
-        .as_deref()
-        .and_then(Path::parent)
-        .is_some_and(|parent| {
-            parent.file_name().and_then(|n| n.to_str()) == Some("managed")
-                && parent
-                    .parent()
-                    .and_then(Path::file_name)
-                    .and_then(|n| n.to_str())
-                    == Some("projects")
-        });
-    let allow_external_parent_read = matches!(class, AcpClass::Read | AcpClass::Search)
-        && permissions.translator() == RuntimePermissionTranslator::FullAccess
-        && !managed_bot_sandbox;
     let in_workspace = match inspect_locations_with_roots(
         workspace,
         tool,
         &class,
-        allow_external_parent_read,
+        scope,
         attachment_root,
         verified_read_roots,
     ) {
@@ -758,8 +754,12 @@ fn evaluate_acp_verdict(
 }
 
 fn is_blocked_target(path: &Path) -> bool {
+    blocked_target(path, false)
+}
+
+fn blocked_target(path: &Path, full_local: bool) -> bool {
     peer_policy::has_forbidden_dir_segment(path, ".git")
-        || peer_policy::has_forbidden_dir_segment(path, ".gemini")
+        || peer_policy::restricted_engine_path(path, full_local)
         || peer_policy::is_protected_runtime_path(path)
 }
 
@@ -1098,6 +1098,12 @@ fn file_targets(tool: &Value, include_raw: bool) -> impl Iterator<Item = &Value>
         )
 }
 
+#[derive(Clone, Copy)]
+struct LocationPolicy {
+    allow_parent_read: bool,
+    full_local: bool,
+}
+
 fn inspect_locations(
     workspace: &Path,
     tool: &Value,
@@ -1109,7 +1115,10 @@ fn inspect_locations(
         workspace,
         tool,
         class,
-        allow_external_parent_read,
+        LocationPolicy {
+            allow_parent_read: allow_external_parent_read,
+            full_local: false,
+        },
         attachment_root,
         &[],
     )
@@ -1119,7 +1128,7 @@ fn inspect_locations_with_roots(
     workspace: &Path,
     tool: &Value,
     class: &AcpClass,
-    allow_external_parent_read: bool,
+    scope: LocationPolicy,
     attachment_root: Option<&Path>,
     verified_read_roots: &[PathBuf],
 ) -> LocationScope {
@@ -1139,7 +1148,7 @@ fn inspect_locations_with_roots(
             &canonical_workspace,
             path,
             class,
-            allow_external_parent_read,
+            scope,
             attachment_root,
             verified_read_roots,
         ) {
@@ -1159,7 +1168,7 @@ fn inspect_location_with_roots(
     canonical_workspace: &Path,
     raw_str: &str,
     class: &AcpClass,
-    allow_external_parent_read: bool,
+    scope: LocationPolicy,
     attachment_root: Option<&Path>,
     verified_read_roots: &[PathBuf],
 ) -> LocationScope {
@@ -1200,19 +1209,19 @@ fn inspect_location_with_roots(
     {
         return LocationScope::InWorkspace;
     }
-    if has_parent_dir && !allow_external_parent_read {
+    if has_parent_dir && !(is_read && scope.allow_parent_read) {
         return LocationScope::Blocked;
     }
-    if has_parent_dir && is_blocked_target(raw) {
+    if has_parent_dir && blocked_target(raw, scope.full_local) {
         return LocationScope::Blocked;
     }
     let joined = canonical_workspace.join(raw);
     if !has_parent_dir {
         if let Ok(raw_rel) = joined.strip_prefix(canonical_workspace) {
-            if is_blocked_target(raw_rel) {
+            if blocked_target(raw_rel, scope.full_local) {
                 return LocationScope::Blocked;
             }
-        } else if is_blocked_target(&joined) {
+        } else if blocked_target(&joined, scope.full_local) {
             return LocationScope::Blocked;
         }
     }
@@ -1225,7 +1234,7 @@ fn inspect_location_with_roots(
             let Ok(canonical) = joined.canonicalize() else {
                 return LocationScope::Blocked;
             };
-            classify_resolved_path(canonical_workspace, &canonical, write_mutation)
+            classify_resolved_path(canonical_workspace, &canonical, write_mutation, scope)
         }
         Ok(meta) if meta.file_type().is_symlink() => {
             if matches!(class, AcpClass::Edit) {
@@ -1237,7 +1246,7 @@ fn inspect_location_with_roots(
             if canonical.is_dir() && write_mutation {
                 return LocationScope::Blocked;
             }
-            classify_resolved_path(canonical_workspace, &canonical, write_mutation)
+            classify_resolved_path(canonical_workspace, &canonical, write_mutation, scope)
         }
         Ok(meta) if meta.is_file() => {
             if matches!(class, AcpClass::Edit) {
@@ -1252,7 +1261,7 @@ fn inspect_location_with_roots(
             let Ok(canonical) = joined.canonicalize() else {
                 return LocationScope::Blocked;
             };
-            classify_resolved_path(canonical_workspace, &canonical, write_mutation)
+            classify_resolved_path(canonical_workspace, &canonical, write_mutation, scope)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if has_parent_dir {
@@ -1276,7 +1285,7 @@ fn inspect_location_with_roots(
             for segment in tail.into_iter().rev() {
                 resolved.push(segment);
             }
-            classify_resolved_path(canonical_workspace, &resolved, write_mutation)
+            classify_resolved_path(canonical_workspace, &resolved, write_mutation, scope)
         }
         _ => LocationScope::Blocked,
     }
@@ -1286,16 +1295,17 @@ fn classify_resolved_path(
     canonical_workspace: &Path,
     resolved: &Path,
     write_mutation: bool,
+    scope: LocationPolicy,
 ) -> LocationScope {
     if let Ok(relative) = resolved.strip_prefix(canonical_workspace) {
         if write_mutation && relative.as_os_str().is_empty() {
             return LocationScope::Blocked;
         }
-        if is_blocked_target(relative) {
+        if blocked_target(relative, scope.full_local) {
             return LocationScope::Blocked;
         }
         LocationScope::InWorkspace
-    } else if is_blocked_target(resolved) {
+    } else if blocked_target(resolved, scope.full_local) {
         LocationScope::Blocked
     } else {
         LocationScope::OutsideWorkspace
@@ -1616,6 +1626,131 @@ mod tests {
             assert!(denial.get("deniedTargetSummary").is_none());
             assert!(denial.get("deniedToolName").is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_output_links_use_the_resolved_location_and_access_tier() {
+        use std::{fs, os::unix::fs::symlink};
+        let (dir, workspace) = workspace();
+        let profile = dir.path().join(".gemini");
+        fs::create_dir_all(profile.join("tmp")).unwrap();
+        for (name, source, allowed) in [
+            ("work-link", "tmp/result.txt", true),
+            ("profile-link", "settings.json", false),
+        ] {
+            let target = profile.join(source);
+            fs::write(&target, "fixture").unwrap();
+            symlink(&target, workspace.join(name)).unwrap();
+            let request = permission(
+                json!({"toolCallId":"read", "kind":"read", "locations":[{"path":name}]}),
+                &["allow_once", "reject_once"],
+            );
+            let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+            assert_eq!(
+                matches!(
+                    admit_acp_tool(&workspace, &request, full),
+                    AcpAdmission::Allow
+                ),
+                allowed
+            );
+            let scoped = RuntimePermissionTranslator::AutoWorkspace.generic_acp();
+            assert!(matches!(
+                admit_acp_tool(&workspace, &request, scoped),
+                AcpAdmission::Deny(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn full_local_engine_outputs_follow_normal_command_and_file_approval() {
+        let (dir, workspace) = workspace();
+        let output =
+            dir.path().canonicalize().unwrap().join(
+                ".gemini/antigravity-cli/brain/example/.system_generated/steps/18/output.txt",
+            );
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, "alpha\nbeta").unwrap();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        let run = |command: &str| {
+            permission(
+                json!({"toolCallId":"step-20", "kind":"execute",
+                "rawInput":{"command":command, "toolName":"run_command"}}),
+                &["allow_once", "reject_once"],
+            )
+        };
+        let search = run(&format!(
+            r#"rg -n "alpha|beta" "{}" | head -n 60"#,
+            output.display()
+        ));
+        assert!(matches!(
+            admit_acp_tool(&workspace, &search, full),
+            AcpAdmission::Allow
+        ));
+        for kind in ["read", "edit"] {
+            let request = permission(
+                json!({"toolCallId":"file", "kind":kind, "locations":[{"path":output}]}),
+                &["allow_once", "reject_once"],
+            );
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &request, full),
+                    AcpAdmission::Allow
+                ),
+                "{kind}"
+            );
+        }
+        for command in [
+            r"rg '\.gemini' src",
+            "rg 'foo.gemini' src",
+            "printf .gemini",
+            "cat .gemini/tmp/other.txt",
+        ] {
+            assert!(
+                matches!(
+                    admit_acp_tool(&workspace, &run(command), full),
+                    AcpAdmission::Allow
+                ),
+                "{command}"
+            );
+        }
+        for command in [
+            "cat ~/.gemini/oauth_creds.json",
+            "cat .gemini/settings.json",
+        ] {
+            assert!(
+                matches!(admit_acp_tool(&workspace,&run(command),full),AcpAdmission::Deny(d)
+                if d.denial_reason_code=="protected_command_denied"),
+                "{command}"
+            );
+        }
+        assert!(matches!(
+            admit_acp_tool_scoped(&workspace, &search, full, None, true, None),
+            AcpAdmission::Deny(_)
+        ));
+        for tier in [
+            RuntimePermissionTranslator::Ask,
+            RuntimePermissionTranslator::AutoWorkspace,
+        ] {
+            assert!(matches!(
+                admit_acp_tool(&workspace, &search, tier.generic_acp()),
+                AcpAdmission::Deny(_)
+            ));
+        }
+        let managed = dir.path().join("projects/managed/fixture");
+        std::fs::create_dir_all(&managed).unwrap();
+        assert!(matches!(
+            admit_acp_tool(&managed, &search, full),
+            AcpAdmission::Deny(_)
+        ));
+        assert!(matches!(
+            admit_acp_tool(
+                &workspace,
+                &search,
+                RuntimePermissionTranslator::ReadOnly.generic_acp()
+            ),
+            AcpAdmission::Deny(_)
+        ));
     }
 
     #[test]

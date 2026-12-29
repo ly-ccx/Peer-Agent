@@ -1,4 +1,5 @@
 mod diagnostics;
+pub use diagnostics::ConfirmedRejection;
 mod worker;
 use super::*;
 use std::{
@@ -335,7 +336,7 @@ pub struct BotProjectionDbSnapshot {
     pub resources: Vec<ResourceRecord>,
     pub views: Vec<ViewRecord>,
     pub attempts: Vec<AttemptRecord>,
-    pub effort_rejections: BTreeSet<String>,
+    pub confirmed_rejections: BTreeMap<String, ConfirmedRejection>,
     pub gates: Vec<GateRecord>,
     pub gate_continuations: Vec<GateContinuationRecord>,
     pub mailbox: Vec<MailRecord>,
@@ -895,7 +896,7 @@ impl MatterKernelV10 {
             results: hydrated.results,
             resources: hydrated.resources,
             views: hydrated.views,
-            effort_rejections: diagnostics::effort_rejections(&tx, &attempts, l, b)?,
+            confirmed_rejections: diagnostics::confirmed_rejections(&tx, &attempts, l, b)?,
             attempts,
             gates: hydrated.gates,
             gate_continuations: hydrated.gate_continuations,

@@ -1,9 +1,9 @@
 //! Keep the projected action the user saw. A late click must never pick a
-//! successor, submit the text from a bubble, or touch the current editor.
+//! successor. Retrying and drafting a follow-up are different operations.
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedRetry {
+struct RecordedTarget {
     source: send_check::ClickSource,
     bot: String,
     input: String,
@@ -13,18 +13,30 @@ pub struct RecordedRetry {
     version: u64,
 }
 
-impl RecordedRetry {
-    pub(in crate::state) fn workspace(&self) -> &str {
-        &self.source.origin.workspace
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedRetry(RecordedTarget);
 
-    fn offered(
-        s: &RuntimeSnapshot,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedFollowUp {
+    target: RecordedTarget,
+    excerpt: String,
+}
+
+struct RecordedMessage<'a> {
+    target: RecordedTarget,
+    projection: &'a ProjectionSnapshot,
+    attempt: &'a TurnAttemptProjection,
+    message: &'a ConversationMessage,
+}
+
+impl RecordedTarget {
+    fn capture<'a>(
+        s: &'a RuntimeSnapshot,
         ws: &str,
         input: &str,
         row: &str,
         diagnostic: &str,
-    ) -> Option<Self> {
+    ) -> Option<RecordedMessage<'a>> {
         if !cfg!(all(
             target_os = "macos",
             feature = "local-daily",
@@ -50,7 +62,8 @@ impl RecordedRetry {
             .messages
             .iter()
             .filter(|m| m.role == ConversationRole::User && m.input_id.as_deref() == Some(input));
-        if rows.next()?.id != row || rows.next().is_some() {
+        let message = rows.next()?;
+        if message.id != row || rows.next().is_some() {
             return None;
         }
         let mut attempts = p
@@ -60,32 +73,108 @@ impl RecordedRetry {
         let a = attempts.next()?;
         if attempts.next().is_some()
             || a.state != AttemptState::Failed
-            || !a.retryable
             || a.version == 0
             || a.attempt_id.is_empty()
             || a.failure.as_ref()?.fields().diagnostic_id != diagnostic
-            || retry(p, a)?.action_id != format!("retry_attempt-{}", a.attempt_id)
         {
             return None;
         }
+        Some(RecordedMessage {
+            target: Self {
+                source,
+                bot: bot.effective_bot_id().into(),
+                input: input.into(),
+                row: row.into(),
+                diagnostic: diagnostic.into(),
+                attempt: a.attempt_id.clone(),
+                version: a.version,
+            },
+            projection: p,
+            attempt: a,
+            message,
+        })
+    }
+}
+
+impl RecordedFollowUp {
+    fn offered(
+        s: &RuntimeSnapshot,
+        ws: &str,
+        input: &str,
+        row: &str,
+        diagnostic: &str,
+    ) -> Option<Self> {
+        let RecordedMessage {
+            target,
+            projection: p,
+            attempt: a,
+            message,
+        } = RecordedTarget::capture(s, ws, input, row, diagnostic)?;
+        if !command_denial(a) || retry(p, a).is_some() {
+            return None;
+        }
         Some(Self {
-            source,
-            bot: bot.effective_bot_id().into(),
-            input: input.into(),
-            row: row.into(),
-            diagnostic: diagnostic.into(),
-            attempt: a.attempt_id.clone(),
-            version: a.version,
+            target,
+            excerpt: message.content.chars().take(120).collect(),
         })
     }
 
+    pub(in crate::state) fn quote(
+        &self,
+        s: &RuntimeSnapshot,
+        source: &send_check::ClickSource,
+        sender: &str,
+    ) -> Option<QuoteReference> {
+        let t = &self.target;
+        if source != &t.source
+            || Self::offered(
+                s,
+                &t.source.origin.workspace,
+                &t.input,
+                &t.row,
+                &t.diagnostic,
+            )
+            .as_ref()
+                != Some(self)
+        {
+            return None;
+        }
+        Some(QuoteReference {
+            message_id: t.row.clone(),
+            sender_name: sender.into(),
+            excerpt: self.excerpt.clone(),
+        })
+    }
+}
+
+impl RecordedRetry {
+    pub(in crate::state) fn workspace(&self) -> &str {
+        &self.0.source.origin.workspace
+    }
+
+    fn offered(
+        s: &RuntimeSnapshot,
+        ws: &str,
+        input: &str,
+        row: &str,
+        diagnostic: &str,
+    ) -> Option<Self> {
+        let RecordedMessage {
+            target,
+            projection: p,
+            attempt: a,
+            ..
+        } = RecordedTarget::capture(s, ws, input, row, diagnostic)?;
+        (a.retryable && retry(p, a)?.action_id == format!("retry_attempt-{}", a.attempt_id))
+            .then_some(Self(target))
+    }
     fn current(&self, s: &RuntimeSnapshot) -> bool {
         Self::offered(
             s,
             self.workspace(),
-            &self.input,
-            &self.row,
-            &self.diagnostic,
+            &self.0.input,
+            &self.0.row,
+            &self.0.diagnostic,
         )
         .as_ref()
             == Some(self)
@@ -94,11 +183,11 @@ impl RecordedRetry {
     fn action_params(&self) -> peer_contract::responses::ProjectionActionParams {
         peer_contract::responses::ProjectionActionParams {
             workspace_id: self.workspace().into(),
-            bot_id: self.bot.clone(),
-            logical_conversation_id: self.source.logical.clone(),
-            action_id: format!("retry_attempt-{}", self.attempt),
-            operation_id: format!("retry-{}-{}", self.attempt, self.version),
-            expected_version: self.version,
+            bot_id: self.0.bot.clone(),
+            logical_conversation_id: self.0.source.logical.clone(),
+            action_id: format!("retry_attempt-{}", self.0.attempt),
+            operation_id: format!("retry-{}-{}", self.0.attempt, self.0.version),
+            expected_version: self.0.version,
             attempt_id: None,
             confirmed: None,
             retry_input: None,
@@ -117,9 +206,9 @@ impl RecordedRetry {
                     bridge,
                     rpc,
                     &s,
-                    &self.source,
+                    &self.0.source,
                     self.workspace(),
-                    &self.input,
+                    &self.0.input,
                 )
         }) {
             return false;
@@ -133,13 +222,23 @@ impl RecordedRetry {
                     result.status.as_deref() == Some("committed")
                         && result
                             .receipt
-                            .is_some_and(|id| !id.trim().is_empty() && id != self.attempt)
+                            .is_some_and(|id| !id.trim().is_empty() && id != self.0.attempt)
                 })
             })
     }
 }
 
 impl RuntimeBridge {
+    pub(crate) fn recorded_follow_up(
+        &self,
+        ws: &str,
+        input: &str,
+        row: &str,
+        diagnostic: &str,
+    ) -> Option<RecordedFollowUp> {
+        RecordedFollowUp::offered(&*self.snapshot.lock().ok()?, ws, input, row, diagnostic)
+    }
+
     pub(crate) fn recorded_retry(
         &self,
         ws: &str,

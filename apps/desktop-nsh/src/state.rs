@@ -88,6 +88,7 @@ pub use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;
+pub(crate) use receipts::RecordedFollowUp;
 pub use receipts::RecordedRetry;
 pub(crate) mod send_check;
 pub(crate) mod subscription;

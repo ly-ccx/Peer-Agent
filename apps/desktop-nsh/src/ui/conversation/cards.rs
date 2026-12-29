@@ -88,14 +88,15 @@ pub(super) fn anchored_cards(
                 handoff.clone(),
                 Rc::clone(&callbacks.on_act_handoff),
             ),
-            ConversationCard::Failure(fail) => failure_card(
+            ConversationCard::Failure(fail) => failure_parts(
                 theme,
                 strings,
                 fail.clone(),
                 Rc::clone(&callbacks.on_retry_turn),
                 anchor.clone(),
                 None,
-            ),
+            )
+            .standalone(theme),
         };
         stack = stack.child(el);
     }
@@ -1068,15 +1069,46 @@ pub fn handoff_card(
         })
 }
 
-/// ADR 163 in-place turn failure card with collapsible redacted diagnostics & Retry CTA.
-pub fn failure_card(
+/// A user input shares its metadata row with recovery controls. A standalone
+/// turn failure still needs its own title and row.
+pub(super) struct FailureParts {
+    pub title: &'static str,
+    pub controls: View,
+    pub details: View,
+}
+
+impl FailureParts {
+    fn standalone(self, theme: Signal<FrostTheme>) -> View {
+        view()
+            .w_full()
+            .flex_col()
+            .items_end()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        text(self.title)
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(theme.get().palette().state_danger),
+                    )
+                    .child(self.controls),
+            )
+            .child(self.details)
+    }
+}
+
+pub(super) fn failure_parts(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     fail: FailureCardModel,
     on_retry: Rc<dyn Fn(String)>,
     anchor: Option<String>,
     input: Option<String>,
-) -> View {
+) -> FailureParts {
     let zh = strings.locale.is_zh();
     let explanation =
         crate::state::failure::present(&fail.cause_code, &fail.diagnostic_id, false, zh);
@@ -1092,6 +1124,19 @@ pub fn failure_card(
     } else {
         None
     };
+    let notice = signal(None);
+    let follow_up = (recorded && fail.cause_code == "acp_command_denied")
+        .then(|| {
+            super::recovery::FollowUpEditor::control(
+                theme,
+                strings,
+                input.as_deref(),
+                anchor.as_deref(),
+                &fail.diagnostic_id,
+                notice,
+            )
+        })
+        .flatten();
     let recover = anchor
         .filter(|id| !id.is_empty() && (local || frozen))
         .zip(use_context::<super::recovery::Restore>());
@@ -1104,117 +1149,157 @@ pub fn failure_card(
     let diag_open = signal(crate::ui::matter::fixture::suite(
         "r38-failure-card-human-clean",
     ));
-    view()
-        .w_full()
-        .flex_col()
-        .items_end()
+    let can_retry = offer.is_some();
+    let feedback = recover.as_ref().map(|(_, restore)| restore.1);
+    let fill = recover.clone();
+    let controls = view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(4.))
+        .when_some(follow_up, |row, button| row.child(button))
         .child(dynamic(move || {
-            let p = theme.get().palette();
             let open = diag_open.get();
             let label = match (open, zh) {
                 (true, true) => "收起详情",
                 (true, false) => "Hide details",
-                (_, true) => "查看详情",
-                (_, false) => "Details",
+                (false, true) => "查看详情",
+                (false, false) => "Details",
             };
-            let mut row = view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap(px(7.))
-                .child(
-                    text(explanation.title)
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(p.state_danger),
-                )
-                .child(
-                    secondary_button(theme, label, None, move || diag_open.update(|v| *v = !*v))
-                        .test_id("failure-details"),
-                );
-            if let Some(settings) = settings.clone() {
+            let local_unsent = local
+                && fill.as_ref().is_some_and(|(id, _)| {
+                    unsent.is_some_and(|ids| ids.with(|rows| rows.contains(id)))
+                });
+            let mut row = view().flex_row().items_center().flex_wrap().gap(px(4.));
+            if !open && (can_retry || local_unsent) {
                 row = row.child(
-                    secondary_button(
-                        theme,
-                        if zh {
-                            "检查引擎设置"
-                        } else {
-                            "Check engine settings"
-                        },
-                        None,
-                        move || (settings.0)(),
-                    )
-                    .test_id("check-engine-settings"),
+                    PeerButton::secondary(theme, if zh { "重试" } else { "Retry" })
+                        .height(24.)
+                        .padding_x(8.)
+                        .icon_leading(PeerIconName::Refresh, 12.)
+                        .on_press(move || diag_open.set(true))
+                        .build()
+                        .test_id("review-retry"),
                 );
             }
-            let mut col = view()
-                .w_full()
-                .items_end()
-                .flex_col()
-                .gap(px(4.))
-                .child(row);
-            if let Some((id, restore)) = recover.clone()
-                && (!local || unsent.is_some_and(|ids| ids.with(|rows| rows.contains(&id))))
+            if (local_unsent || (frozen && open))
+                && let Some((id, restore)) = fill.clone()
             {
-                let notice = restore.1;
-                let mut actions = view().flex_row().items_center().gap(px(7.)).child(
-                    secondary_button(
+                row = row.child(
+                    PeerButton::ghost(
                         theme,
                         if zh {
                             "填回输入框"
                         } else {
                             "Restore to input"
                         },
-                        None,
-                        move || (restore.0)(id.clone()),
                     )
+                    .height(24.)
+                    .padding_x(6.)
+                    .on_press(move || (restore.0)(id.clone()))
+                    .build()
                     .test_id("restore-failed-input"),
                 );
-                if local && open {
-                    let retry = on_retry.clone();
-                    let tid = fail.turn_id.clone();
-                    actions = actions.child(
-                        secondary_button(
-                            theme,
-                            if zh { "原地重试" } else { "Retry in place" },
-                            Some(PeerIconName::Refresh),
-                            move || retry(tid.clone()),
-                        )
-                        .test_id("retry-failed-input"),
-                    );
-                }
-                if open || local {
-                    col = col.child(actions);
-                }
-                col = col.child(dynamic(move || {
-                    notice.get().map(|s| text(s).text_color(p.graphite_soft))
-                }));
             }
-            let mut expl = explanation.clone();
-            let offer = offer.clone();
-            if offer.is_some() {
-                expl.detail = if zh {
-                    "原请求尚未发出。重试会用原文和附件发起一次新请求，可能产生费用。"
-                } else {
-                    "The request was not sent. Retrying sends the original message and attachments once and may incur charges."
-                };
-            } else if recorded && !expl.unknown {
-                expl.detail = if zh {
-                    "无法确认可以安全重试。请先核对原消息和执行记录，避免重复操作。"
-                } else {
-                    "A safe retry could not be verified. Review the message and activity to avoid repeating an action."
-                };
+            if let Some(settings) = settings.clone() {
+                row = row.child(
+                    PeerButton::secondary(
+                        theme,
+                        if zh {
+                            "检查引擎设置"
+                        } else {
+                            "Check engine settings"
+                        },
+                    )
+                    .height(24.)
+                    .padding_x(8.)
+                    .on_press(move || (settings.0)())
+                    .build()
+                    .test_id("check-engine-settings"),
+                );
             }
-            col.child(peer_collapse(
-                move || diag_open.get(),
-                move || {
-                    let details = failure_details(theme, strings, &expl);
-                    match offer.clone() {
-                        Some(retry) => details.child(retry.control(theme, zh)),
-                        None => details,
-                    }
-                },
-            ))
+            row.child(
+                PeerButton::ghost(theme, label)
+                    .height(24.)
+                    .padding_x(6.)
+                    .expanded_when(move || Some(diag_open.get()))
+                    .on_press(move || diag_open.update(|open| *open = !*open))
+                    .build()
+                    .test_id("failure-details"),
+            )
+        }));
+    let mut expl = explanation;
+    if can_retry {
+        expl.detail = if zh {
+            "原请求尚未发出。重试会用原文和附件发起一次新请求，可能产生费用。"
+        } else {
+            "The request was not sent. Retrying sends the original message and attachments once and may incur charges."
+        };
+    } else if recorded
+        && !expl.unknown
+        && !matches!(
+            fail.cause_code.as_str(),
+            "acp_command_denied" | "model_effort_rejected"
+        )
+    {
+        expl.detail = if zh {
+            "无法确认可以安全重试。请先核对原消息和执行记录，避免重复操作。"
+        } else {
+            "A safe retry could not be verified. Review the message and activity to avoid repeating an action."
+        };
+    }
+    let title = expl.title;
+    let details = view()
+        .w_full()
+        .min_w_0()
+        .flex_col()
+        .items_end()
+        .child(dynamic(move || {
+            notice.get().map(|s| {
+                text(s)
+                    .text_color(theme.get().palette().graphite_soft)
+                    .text_size(px(FONT_SIZE_META))
+            })
         }))
+        .child(dynamic(move || {
+            feedback
+                .and_then(|f| f.get())
+                .map(|s| text(s).text_color(theme.get().palette().graphite_soft))
+        }))
+        .child(peer_collapse(
+            move || diag_open.get(),
+            move || {
+                let mut details = failure_details(theme, strings, &expl);
+                if let Some(offer) = offer {
+                    details = details.child(offer.control(theme, zh));
+                }
+                if local && let Some((id, _)) = recover {
+                    let tid = fail.turn_id;
+                    details = details.child(dynamic(move || {
+                        let retry = on_retry.clone();
+                        let tid = tid.clone();
+                        (diag_open.get()
+                            && unsent.is_some_and(|ids| ids.with(|rows| rows.contains(&id))))
+                        .then(|| {
+                            secondary_button(
+                                theme,
+                                if zh { "原地重试" } else { "Retry in place" },
+                                Some(PeerIconName::Refresh),
+                                move || retry(tid.clone()),
+                            )
+                            .self_end()
+                            .test_id("retry-failed-input")
+                        })
+                    }));
+                }
+                details
+            },
+        ));
+    FailureParts {
+        title,
+        controls,
+        details,
+    }
 }
 
 pub(crate) fn failure_details(
@@ -1264,6 +1349,7 @@ pub(crate) fn failure_details(
                     }
                 },
             )
+            .self_end()
             .test_id(title)
         }))
 }

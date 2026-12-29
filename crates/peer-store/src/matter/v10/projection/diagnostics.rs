@@ -1,24 +1,83 @@
-//! Match the private provider receipt and the terminal turn inside the same
-//! erasure-fenced snapshot. Only the matching attempt IDs leave this module.
+//! Only the rejection classification and attempt ID leave the erasure-fenced
+//! snapshot. Never project a tool command, file name, private output or receipt.
 use super::*;
+use peer_protocol::projection::{CauseCode, FailureStage, FailureSubjectV1, FailureV1};
 
-pub(super) fn effort_rejections(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmedRejection {
+    ReasoningEffort,
+    AcpCommand,
+}
+
+fn candidate(a: &AttemptRecord) -> Option<ConfirmedRejection> {
+    if a.state != "failed"
+        || a.timeline_message_id.is_some()
+        || a.superseded_by_attempt_id.is_some()
+        || a.input_ref.starts_with("archive:")
+    {
+        return None;
+    }
+    match (
+        a.failure_stage.as_deref()?,
+        a.failure_cause_code.as_deref()?,
+    ) {
+        ("model_load", "UNKNOWN") => Some(ConfirmedRejection::ReasoningEffort),
+        ("acp_turn", "ENGINE_ERROR") => Some(ConfirmedRejection::AcpCommand),
+        _ => None,
+    }
+}
+
+fn confirmed_command(a: &AttemptRecord, receipt: &Value, end: &Value) -> bool {
+    let denial = &receipt["denial"];
+    let meta = &end["meta"];
+    let interruption = &meta["externalInterruption"];
+    let Some(failure) = a
+        .diagnostic_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<FailureV1>(raw).ok())
+    else {
+        return false;
+    };
+    let Ok(interrupted) = serde_json::from_value::<FailureV1>(interruption["failure"].clone())
+    else {
+        return false;
+    };
+    let f = failure.fields();
+    let mut original = interrupted.fields().clone();
+    // Older settlements changed only the retry flag after the driver stopped.
+    // It is not proof that the engine never received the request.
+    original.retryable = f.retryable;
+    original == *f
+        && f.failure_stage == FailureStage::AcpTurn
+        && f.cause_code == CauseCode::EngineError
+        && f.stop_confirmed == Some(true)
+        && matches!(&f.subject, FailureSubjectV1::Attempt{attempt_id} if attempt_id == &a.attempt_id)
+        && receipt["processStopped"] == true
+        && receipt["transportClosed"] == true
+        && denial["denialReasonCode"] == "protected_command_denied"
+        && denial["deniedTool"] == "command"
+        && denial["deniedTargetCategory"] == "command_policy"
+        && meta["diagnostic"] == *denial
+        && meta["externalFailureCode"] == "acp_permission_interrupted"
+        && interruption["engine"] == "acp"
+        && interruption["stopConfirmed"] == true
+        && end["turnKind"] == "user"
+}
+
+pub(super) fn confirmed_rejections(
     tx: &Connection,
     attempts: &[AttemptRecord],
     logical: &str,
     bot: &str,
-) -> Result<BTreeSet<String>> {
-    let mut confirmed = BTreeSet::new();
-    let candidates = attempts.iter().filter(|a| {
-        a.state == "failed"
-            && a.failure_stage.as_deref() == Some("model_load")
-            && a.failure_cause_code.as_deref() == Some("UNKNOWN")
-            && a.timeline_message_id.is_none()
-            && a.superseded_by_attempt_id.is_none()
-            && a.model_turn_id.is_some()
-            && !a.input_ref.starts_with("archive:")
-    });
-    let mut candidates = candidates.peekable();
+) -> Result<BTreeMap<String, ConfirmedRejection>> {
+    let mut confirmed = BTreeMap::new();
+    let mut candidates = attempts
+        .iter()
+        .filter_map(|a| {
+            let turn = a.model_turn_id.as_deref().filter(|s| !s.is_empty())?;
+            Some((a, turn, candidate(a)?))
+        })
+        .peekable();
     if candidates.peek().is_none() {
         return Ok(confirmed);
     }
@@ -29,17 +88,32 @@ pub(super) fn effort_rejections(
          JOIN foreground_execution_records t USING(logical_conversation_id, generation, attempt_id, turn_id)
          WHERE i.logical_conversation_id=?1 AND i.input_id=?2 AND i.input_ref=?3
            AND i.binding_json->>'bot'=?4
-           AND r.attempt_id=?5 AND r.turn_id=?6 AND r.record_id='provider-failure-'||?6
+           AND r.attempt_id=?5 AND r.turn_id=?6 AND r.record_id=?7
            AND t.record_id=?6 AND r.record_json IS NOT NULL AND t.record_json IS NOT NULL
-           AND NOT EXISTS(SELECT 1 FROM effect_proofs WHERE attempt_id=?5)",
+           AND NOT EXISTS(SELECT 1 FROM effect_proofs WHERE attempt_id=?5)
+           AND (NOT ?8 OR (
+                i.binding_json->>'$.binding.kind'='acp' AND i.binding_json->>'$.locked.kind'='acp'
+                AND EXISTS(SELECT 1 FROM foreground_execution_state s
+                    WHERE s.logical_conversation_id=i.logical_conversation_id AND s.generation=i.generation
+                    AND s.attempt_id=?5 AND s.turn_id=?6 AND s.phase='closed')))",
     )?;
-    for a in candidates {
-        let Some(turn) = a.model_turn_id.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
+    for (a, turn, rejection) in candidates {
+        let receipt_id = match rejection {
+            ConfirmedRejection::ReasoningEffort => format!("provider-failure-{turn}"),
+            ConfirmedRejection::AcpCommand => format!("acp-closed:{turn}"),
         };
         let matched = query
             .query_row(
-                params![logical, a.input_id, a.input_ref, bot, a.attempt_id, turn],
+                params![
+                    logical,
+                    a.input_id,
+                    a.input_ref,
+                    bot,
+                    a.attempt_id,
+                    turn,
+                    receipt_id,
+                    rejection == ConfirmedRejection::AcpCommand
+                ],
                 |row| {
                     let verified = |index| -> rusqlite::Result<Option<Value>> {
                         let raw: String = row.get(index)?;
@@ -54,24 +128,29 @@ pub(super) fn effort_rejections(
                     };
                     let d = &receipt["diagnostic"];
                     Ok(receipt["kind"] == "execution_progress"
-                        && receipt["id"] == format!("provider-failure-{turn}")
+                        && receipt["id"] == receipt_id
                         && receipt["turnId"] == turn
-                        && d["errorCode"] == "model_http_rejected"
-                        && d["httpStatus"] == 400
-                        && d["providerCode"] == "invalid_request_error"
-                        && d["providerParam"] == "reasoning.effort"
                         && end["kind"] == "agent_turn"
                         && end["id"] == turn
                         && end["turnId"] == turn
                         && end["role"] == "assistant"
-                        && end["meta"]["modelRejected"] == true
                         && end["content"] == ""
-                        && end["rounds"].as_array().is_some_and(Vec::is_empty))
+                        && match rejection {
+                            ConfirmedRejection::ReasoningEffort => {
+                                d["errorCode"] == "model_http_rejected"
+                                    && d["httpStatus"] == 400
+                                    && d["providerCode"] == "invalid_request_error"
+                                    && d["providerParam"] == "reasoning.effort"
+                                    && end["meta"]["modelRejected"] == true
+                                    && end["rounds"].as_array().is_some_and(Vec::is_empty)
+                            }
+                            ConfirmedRejection::AcpCommand => confirmed_command(a, &receipt, &end),
+                        })
                 },
             )
             .optional()?;
         if matched == Some(true) {
-            confirmed.insert(a.attempt_id.clone());
+            confirmed.insert(a.attempt_id.clone(), rejection);
         }
     }
     Ok(confirmed)

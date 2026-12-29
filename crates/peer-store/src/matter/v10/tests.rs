@@ -3990,10 +3990,16 @@ fn external_model_dispatch_without_a_pending_write_does_not_pause_input() -> Res
                 ),
                 0
             );
-            assert_eq!(
-                k.retry_attempt(op("retry"), &id, claim.version + 2).is_ok(),
-                launched
-            );
+            // The historical driver flag above is not proof of non-dispatch.
+            // A recorded turn must never start a second attempt, even if
+            // a later transport callback labels it rejected before launch.
+            let retry = k.retry_attempt(op("retry"), &id, claim.version + 2);
+            if launched {
+                assert!(matches!(retry, Err(Error::Fenced)), "{retry:?}");
+            } else {
+                assert!(matches!(retry, Err(Error::Conflict)), "{retry:?}");
+            }
+            assert_eq!(count(&k.db, "SELECT count(*) FROM turn_attempts"), 1);
             if expected == "failed" {
                 let next = k.admit_foreground(ForegroundSubmission {
                     workspace: "w",
@@ -4007,10 +4013,11 @@ fn external_model_dispatch_without_a_pending_write_does_not_pause_input() -> Res
                     now: F.now,
                 })?;
                 assert_ne!(next, id);
-                assert!(
-                    k.claim_next_due_input(op("claim-after-login"), &l, 1000)?
-                        .is_some()
-                );
+                let claimed = k
+                    .claim_next_due_input(op("claim-after-login"), &l, 1000)?
+                    .expect("the independent next message must be claimable");
+                assert_eq!(claimed.attempt_id, next);
+                assert_eq!(claimed.input_id, "after-login");
             }
             if expected == "effect_unknown" {
                 assert!(k.erase_workspace(F, false).is_err())

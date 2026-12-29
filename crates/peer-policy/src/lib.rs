@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 mod approval;
+mod engine_files;
+pub use engine_files::{restricted_engine_command, restricted_engine_path};
+#[cfg(test)]
+mod engine_files_tests;
 pub use approval::*;
 
 /// Uniform typed read-only tool set granted equally to built-in and external
@@ -224,7 +228,8 @@ pub fn classify_path(path: &Path) -> PathVerdict {
         });
     }
 
-    if norm_lower.ends_with(".config/gh/hosts.yml") {
+    if norm_lower.ends_with(".config/gh/hosts.yml") || engine_files::protected_engine_state(&parts)
+    {
         return PathVerdict::Denied(PathDenial {
             code: PathDenialCode::SensitiveCredentialRoot,
             message_zh: "已阻止访问凭据文件",
@@ -967,33 +972,24 @@ pub fn command_references_protected_path(command: &str) -> bool {
     {
         return true;
     }
-    if command_accesses_restricted_git_meta(command, &lower) {
+    if engine_files::references_engine_state(&lower)
+        || command_accesses_restricted_git_meta(command, &lower)
+    {
         return true;
     }
     lower
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '\'' | '"'
-                        | ';'
-                        | '&'
-                        | '|'
-                        | '('
-                        | ')'
-                        | '<'
-                        | '>'
-                        | '='
-                        | ':'
-                        | ','
-                        | '`'
-                        | '/'
-                        | '\\'
-                )
-        })
+        .split(|c| command_delimiter(c) || matches!(c, '/' | '\\'))
         .any(|segment| {
             segment == ".claude" || (segment.starts_with(".env") && !is_env_template_name(segment))
         })
+}
+
+fn command_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\'' | '"' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '=' | ':' | ',' | '`'
+        )
 }
 
 /// Variant of [`command_references_protected_path`] that masks exact,

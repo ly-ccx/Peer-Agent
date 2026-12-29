@@ -890,6 +890,31 @@ for raw in sys.stdin:
 #[cfg(unix)]
 #[tokio::test]
 async fn acp_terminal_denial_does_not_replay_on_heartbeats_and_rejects_unproven_retry() {
+    exercise_acp_approval(AcpFixture::ManagedEdit).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_local_acp_can_read_its_earlier_output_and_finish_one_reply() {
+    exercise_acp_approval(AcpFixture::SearchOutput).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_acp_command_denial_is_explained_without_a_second_dispatch() {
+    exercise_acp_approval(AcpFixture::ProtectedCommand).await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcpFixture {
+    ManagedEdit,
+    SearchOutput,
+    ProtectedCommand,
+}
+
+#[cfg(unix)]
+async fn exercise_acp_approval(case: AcpFixture) {
     use peer_protocol::{
         runtime_harness::{RuntimeBinding, RuntimeKind},
         runtime_manifest::RuntimeInstanceUpsertInput,
@@ -904,6 +929,15 @@ async fn acp_terminal_denial_does_not_replay_on_heartbeats_and_rejects_unproven_
     let protected = home
         .path()
         .join(".peer-agent/goal-plans/worktrees/fixture/test-marker");
+    let output = home
+        .path()
+        .join(".gemini/antigravity-cli/brain/example/.system_generated/steps/18/output.txt");
+    if case == AcpFixture::SearchOutput {
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, "alpha\nbeta").unwrap();
+    } else if case == AcpFixture::ProtectedCommand {
+        fs::write(home.path().join("deny-command"), "").unwrap();
+    }
     let script = r#"#!/usr/bin/env python3
 import json, pathlib, sys
 
@@ -915,6 +949,8 @@ home = pathlib.Path(__file__).parent
 log = home / "prompts.log"
 protected = str(home / ".peer-agent/goal-plans/worktrees/fixture/test-marker")
 session = "session-denial"
+output = home / ".gemini/antigravity-cli/brain/example/.system_generated/steps/18/output.txt"
+deny_command = (home / "deny-command").exists()
 prompt = None
 
 def emit(**fields):
@@ -957,6 +993,11 @@ for raw in sys.stdin:
         call = {"toolCallId": "blocked-edit", "kind": "edit", "title": "File " + protected,
                 "locations": [{"path": protected}], "rawInput": {"toolName": "edit_file", "path": protected},
                 "status": "pending"}
+        if output.is_file() or deny_command:
+            # This mock sends a permission request only. It never spawns a shell.
+            command = 'rg -n "alpha|beta" "' + str(output) + '" | head -n 60' if output.is_file() else 'cat .env'
+            call = {"toolCallId": "step-20", "kind": "execute", "title": "Run command",
+                    "name": "run_command", "rawInput": {"CommandLine": command}, "status": "pending"}
         update("tool_call", **call)
         emit(id="review-write", method="session/request_permission", params={
             "sessionId": session, "toolCall": call, "options": [
@@ -965,8 +1006,15 @@ for raw in sys.stdin:
             ]
         })
     elif id_ == "review-write":
+        if output.is_file():
+            assert frame["result"]["outcome"]["optionId"] == "accept", frame
+            assert output.read_text().splitlines() == ["alpha","beta"]
+            update("tool_call_update", toolCallId="step-20", status="completed", rawOutput={"result":"two lines"})
+            update("agent_message_chunk",content={"type":"text","text":"Found both fixture lines."})
+            reply(prompt,stopReason="end_turn")
+            continue
         assert frame["result"]["outcome"]["optionId"] == "deny", frame
-        update("tool_call_update", toolCallId="blocked-edit", status="failed",
+        update("tool_call_update", toolCallId=call["toolCallId"], status="failed",
                rawOutput={"error": "permission denied for " + protected})
         reply(prompt, stopReason="end_turn")
     elif id_ is not None:
@@ -987,10 +1035,17 @@ for raw in sys.stdin:
     .unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     let store = RuntimeInstanceStore::new(home.path());
-    let mut settings = preset(ManifestCatalog::get("opencode").unwrap()).settings;
-    let config_dir = home.path().join("fixture-opencode-config");
-    fs::create_dir_all(&config_dir).unwrap();
-    settings.config_dir = Some(config_dir.to_string_lossy().into_owned());
+    let product = if case == AcpFixture::ManagedEdit {
+        "opencode"
+    } else {
+        "antigravity_acp"
+    };
+    let mut settings = preset(ManifestCatalog::get(product).unwrap()).settings;
+    if case == AcpFixture::ManagedEdit {
+        let config_dir = home.path().join("fixture-opencode-config");
+        fs::create_dir_all(&config_dir).unwrap();
+        settings.config_dir = Some(config_dir.to_string_lossy().into_owned());
+    }
     settings.binary_path = Some(binary.to_str().unwrap().into());
     let instance_id = settings.instance_id.clone();
     store
@@ -1007,7 +1062,19 @@ for raw in sys.stdin:
         .bind_workspace(project.path(), Some("ACP denial"))
         .unwrap();
     let workspace = &entry.workspace_id;
-    register_scoped(runtime, workspace);
+    let bot = register_scoped(runtime, workspace);
+    if case != AcpFixture::ManagedEdit {
+        let policies = PolicyStore::new(home.path());
+        let policy = policies.read_or_register(workspace, &now_iso()).unwrap();
+        policies
+            .update_existing(
+                workspace,
+                policy.revision,
+                peer_protocol::LocalAccessLevel::FullLocal,
+                &now_iso(),
+            )
+            .unwrap();
+    }
     runtime.host.ensure_lease(workspace).unwrap();
     let conversation = runtime.host.logical_main(&profile).unwrap();
     runtime
@@ -1018,7 +1085,7 @@ for raw in sys.stdin:
             &RuntimeBinding {
                 kind: RuntimeKind::Acp,
                 instance_id: Some(instance_id),
-                acp_product_id: Some("opencode".into()),
+                acp_product_id: Some(product.into()),
                 model: Some("fixture-model".into()),
                 ..Default::default()
             },
@@ -1064,8 +1131,65 @@ for raw in sys.stdin:
     wait_for_pump_exit(runtime, workspace).await;
     schedule(&engine, &[workspace]);
     wait_terminal(home.path(), "denied-input").await;
-    let before = history();
     let (state, original, retryable) = attempt(home.path(), "denied-input");
+    if case == AcpFixture::SearchOutput {
+        assert_eq!(state, "answered");
+        // Delivery can follow the attempt's terminal transition.
+        let reply = timeout(DEADLINE, async {
+            loop {
+                if let Some(reply) = runtime
+                    .host
+                    .find_reply_for_input(workspace, "denied-input")
+                    .unwrap()
+                {
+                    break reply;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the reply must be committed to the original input");
+        assert_eq!(reply["content"], "Found both fixture lines.");
+    }
+    let before = history();
+    if case != AcpFixture::ManagedEdit {
+        let k = peer_store::matter::v10::MatterKernelV10::open_live_readonly(home.path()).unwrap();
+        let snapshot = k
+            .read_bot_projection_snapshot(workspace, &bot, &conversation, None, 32)
+            .unwrap();
+        let attempt = snapshot
+            .attempts
+            .iter()
+            .find(|a| a.input_id == "denied-input")
+            .unwrap();
+        if case == AcpFixture::SearchOutput {
+            assert!(snapshot.confirmed_rejections.is_empty());
+            assert_eq!(
+                before
+                    .iter()
+                    .filter(|r| r["content"] == "Found both fixture lines.")
+                    .count(),
+                1,
+                "{before:?}"
+            );
+        } else {
+            assert_eq!(state, "failed");
+            assert_eq!(
+                snapshot.confirmed_rejections.get(&attempt.attempt_id),
+                Some(&peer_store::matter::v10::ConfirmedRejection::AcpCommand)
+            );
+            assert!(!before.iter().any(|row| row["kind"] == "agent_reply"));
+            assert!(
+                runtime
+                    .host
+                    .retry_turn(workspace, original.as_ref().unwrap())
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read_to_string(&prompt_log).unwrap(), "user\n");
+        engine.shutdown_and_drain().await;
+        return;
+    }
     assert_eq!(state, "failed", "{before:?}");
     assert_eq!(retryable, 1);
     let original = original.unwrap();

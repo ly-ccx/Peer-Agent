@@ -731,28 +731,37 @@ async fn exercise_action(case: &str) {
             .receipt["matterId"]
             .clone()
     };
+    let daily_retry = cfg!(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    )) && matches!(case, "direct" | "bound");
     let method = match case {
         "direct" | "bound" | "pending" => {
-            if case == "bound" {
-                host.submit_matter_input(
-                    &peer_project_agent::SubmitInputRequest {
-                        workspace_id: w,
-                        input_id: "original",
-                        surface: "test",
-                        text: "retry me",
-                        anchor_refs: vec![],
-                        quote_refs: vec![],
-                        task_refs: vec![],
-                        attachment_refs: vec![],
-                        attachments: vec![],
-                        answer_to: None,
-                        history_ref: None,
-                        history_snapshot_id: None,
-                        history_confirmed: None,
-                    },
-                    create().as_str().unwrap(),
-                )
-                .unwrap();
+            if case == "bound" || daily_retry {
+                let request = peer_project_agent::SubmitInputRequest {
+                    workspace_id: w,
+                    input_id: "original",
+                    surface: if daily_retry { "desktop" } else { "test" },
+                    text: "retry me",
+                    anchor_refs: vec![],
+                    quote_refs: vec![],
+                    task_refs: vec![],
+                    attachment_refs: vec![],
+                    attachments: vec![],
+                    answer_to: None,
+                    history_ref: None,
+                    history_snapshot_id: None,
+                    history_confirmed: None,
+                };
+                if case == "bound" {
+                    host.submit_matter_input(&request, create().as_str().unwrap())
+                        .unwrap();
+                } else {
+                    #[cfg(all(feature = "local-daily", target_os = "macos"))]
+                    host.submit_desktop_input_observed(&request, &l, None, |_, _, _| {})
+                        .unwrap();
+                }
             } else {
                 host.submit_user_input(w, "original", "retry me", None)
                     .unwrap();
@@ -882,23 +891,77 @@ async fn exercise_action(case: &str) {
     let (r, t) = tokio::io::split(server);
     let conn = tokio::spawn(crate::serve_connection(engine.clone(), r, t));
     let mut client = BufReader::new(client);
-    let init=exchange(&mut client,1,"core.initialize",json!({"protocolVersion":crate::PROTOCOL_VERSION,"client":{"name":"test","version":"1.0.0"}}),false).await;
+    let init = exchange(
+        &mut client,
+        1,
+        "core.initialize",
+        json!({"protocolVersion":crate::PROTOCOL_VERSION,"client":{"name":"scheduler-fixture","version":"1.0.0"}}),
+        false,
+    )
+    .await;
     assert_eq!(init["result"]["protocolVersion"], crate::PROTOCOL_VERSION);
     let mut q = json!({"workspaceId":w,"botId":bot,"logicalConversationId":l});
     let mut query = q.clone();
     query["locale"] = json!("en");
     query["limit"] = json!(32);
-    let view = exchange(&mut client, 2, "project.bot.readProjectionV1", query, false).await;
+    let read = "project.bot.readProjectionV1";
+    if daily_retry {
+        // The initial connection has no desktop authority.
+        let plain = exchange(&mut client, 20, read, query.clone(), false).await;
+        assert_eq!(
+            plain["result"]["attempts"][0]["retryable"], false,
+            "{plain}"
+        );
+        assert_eq!(plain["result"]["actions"], json!([]));
+        engine.hub.scheduler_test_desktop();
+    }
+    let view = exchange(&mut client, 2, read, query, false).await;
+    if daily_retry && case == "bound" {
+        // A task-bound input stays ineligible even on a negotiated desktop.
+        let a = &view["result"]["attempts"][0];
+        assert_eq!(a["retryable"], false, "{view}");
+        assert_eq!(view["result"]["actions"], json!([]));
+        let id = a["attemptId"].as_str().unwrap();
+        q["actionId"] = json!(format!("retry_attempt-{id}"));
+        q["expectedVersion"] = a["version"].clone();
+        q["operationId"] = json!(format!("retry-{id}-{}", a["version"]));
+        let rejected = exchange(&mut client, 21, method, q, false).await;
+        assert!(rejected["error"].is_object(), "{rejected}");
+        assert!(
+            timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+        let state = snap();
+        assert_eq!(state.attempts.len(), 1);
+        assert_eq!(state.attempts[0].state, "failed");
+        assert!(state.attempts[0].superseded_by_attempt_id.is_none());
+        tokio::io::AsyncWriteExt::shutdown(client.get_mut())
+            .await
+            .unwrap();
+        conn.await.unwrap().unwrap();
+        engine.shutdown_and_drain().await;
+        return;
+    }
     let action = &view["result"]["actions"][0];
     assert!(action["enabled"] == true, "{case}: {view}");
     q["actionId"] = action["actionId"].clone();
-    q["operationId"] = json!("apply");
+    let operation = |version: &Value| {
+        if daily_retry {
+            let id = view["result"]["attempts"][0]["attemptId"].as_str().unwrap();
+            json!(format!("retry-{id}-{version}"))
+        } else {
+            json!("apply")
+        }
+    };
+    q["operationId"] = operation(&action["version"]);
     q["expectedVersion"] = action["version"].clone();
     if case == "gate" {
         q["answers"] = json!([{"questionId":"q","optionId":"a"}]);
     }
     let mut bad = q.clone();
     bad["expectedVersion"] = json!(999);
+    bad["operationId"] = operation(&bad["expectedVersion"]);
     let rejected = exchange(&mut client, 3, method, bad, false).await;
     assert_eq!(rejected["error"]["code"], -32009, "{case}: {rejected}");
     let quiet = async |client: &mut BufReader<tokio::io::DuplexStream>| {

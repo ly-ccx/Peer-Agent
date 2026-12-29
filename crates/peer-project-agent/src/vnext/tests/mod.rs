@@ -308,4 +308,5 @@ fn r05_kill_and_reopen_recovery() {
 mod access;
 mod faults;
 mod matrix;
+mod command_denial;
 mod views;

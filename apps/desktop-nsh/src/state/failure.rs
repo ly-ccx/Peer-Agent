@@ -146,6 +146,10 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "登录未通过，请检查账号设置。",
             "Check your sign-in settings.",
         ),
+        "acp_command_denied" => (
+            "命令被拦截，回复中断",
+            "Command blocked. Reply interrupted.",
+        ),
         "model_effort_rejected" => (
             "模型不接受这个思考档位，请重新选择。",
             "This model rejected the reasoning level. Choose another.",
@@ -269,6 +273,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "执行已结束，但未提交可验收的交付报告。请核对过程记录后决定是否补交或重跑。"
         } else {
             "Execution ended without a delivery report. Check the trace before retrying."
+        }
+    } else if key == "acp_command_denied" {
+        if zh {
+            "引擎已收到消息。本机权限拦下了一条命令，引擎未返回正文。继续提问只会填写草稿，检查后再发送。"
+        } else {
+            "The engine received the message. A local permission blocked a command and the engine returned no answer. Review the follow-up draft before sending it."
         }
     } else if key == "model_effort_rejected" {
         if zh {

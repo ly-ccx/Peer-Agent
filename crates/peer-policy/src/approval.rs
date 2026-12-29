@@ -106,6 +106,14 @@ pub struct ApprovalContext {
 }
 
 impl ApprovalContext {
+    fn full_local_owner(&self) -> bool {
+        self.access_level == AccessTier::FullLocal
+            && !self.is_read_only_worker
+            && !self.is_worktree_isolated
+            && !self.managed_bot_sandbox
+            && !self.is_remote
+    }
+
     pub fn new(
         access_level: AccessTier,
         is_read_only_worker: bool,
@@ -344,7 +352,7 @@ impl ApprovalKernel {
         if raw_str.is_empty() || raw_str.contains(['\r', '\n', '\0']) {
             return deny("protected_tool_target_denied", "路径为空或包含非法字符。");
         }
-        if has_forbidden_dir_segment(path, ".gemini") {
+        if crate::restricted_engine_path(path, ctx.full_local_owner()) {
             return deny(
                 "protected_tool_target_denied",
                 "已阻止访问受保护的 CLI 配置目录。",
@@ -417,7 +425,9 @@ impl ApprovalKernel {
                 "禁止修改未经授权的托管 Worktree 目录。",
             );
         }
-        if has_forbidden_dir_segment(path, ".gemini") || has_forbidden_dir_segment(path, ".git") {
+        if crate::restricted_engine_path(path, ctx.full_local_owner())
+            || has_forbidden_dir_segment(path, ".git")
+        {
             return deny(
                 "protected_tool_target_denied",
                 "禁止直接写入 .git 或受保护配置目录。",
@@ -486,7 +496,7 @@ impl ApprovalKernel {
             return deny("read_only_shell_denied", "命令为空，未执行任何操作。");
         };
         let cmd = effective.as_ref();
-        if cmd.to_ascii_lowercase().contains(".gemini")
+        if crate::restricted_engine_command(cmd, ctx.full_local_owner())
             || command_accesses_protected_with_roots(
                 cmd,
                 ctx.attachment_root.as_deref(),
@@ -704,6 +714,11 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
         .components()
         .any(|c| matches!(c, Component::ParentDir));
     let canon_target = best_effort_canonical(&joined);
+    if crate::restricted_engine_path(&canon_target, ctx.full_local_owner())
+        || crate::engine_files::protected_engine_state(&crate::path_parts(&canon_target))
+    {
+        return None;
+    }
     let canon_home = ctx.data_home.as_deref().map(best_effort_canonical);
 
     // Check explicit write roots (or workspace root) first.

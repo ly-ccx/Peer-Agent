@@ -1994,7 +1994,10 @@ fn historical_failure(
     serde_json::from_value(payload).map_err(|_| Error::Incompatible)
 }
 
-fn attempt_failure(a: &db::AttemptRecord, rejected_effort: bool) -> Result<FailureV1> {
+fn attempt_failure(
+    a: &db::AttemptRecord,
+    rejection: Option<db::ConfirmedRejection>,
+) -> Result<FailureV1> {
     let real_duration = (!a.input_ref.starts_with("archive:") && a.updated_at > a.created_at)
         .then_some((a.updated_at - a.created_at) as u64);
     let failure = failure(a.diagnostic_json.as_deref(), || {
@@ -2020,19 +2023,28 @@ fn attempt_failure(a: &db::AttemptRecord, rejected_effort: bool) -> Result<Failu
         )
     })?;
     let fields = failure.fields();
-    if !rejected_effort
-        || fields.failure_stage != FailureStage::ModelLoad
-        || fields.cause_code != CauseCode::Unknown
-        || !matches!(&fields.subject, FailureSubjectV1::Attempt {attempt_id} if attempt_id == &a.attempt_id)
+    if !matches!(&fields.subject, FailureSubjectV1::Attempt {attempt_id} if attempt_id == &a.attempt_id)
     {
         return Ok(failure);
     }
-    // A provider rejected this model option. Keep the original diagnostic ID.
-    // An incompatible frozen binding is reported separately at the Frozen stage.
+    let cause = match (rejection, fields.failure_stage, fields.cause_code) {
+        (
+            Some(db::ConfirmedRejection::ReasoningEffort),
+            FailureStage::ModelLoad,
+            CauseCode::Unknown,
+        ) => CauseCode::ModelMismatch,
+        (
+            Some(db::ConfirmedRejection::AcpCommand),
+            FailureStage::AcpTurn,
+            CauseCode::EngineError,
+        ) if fields.stop_confirmed == Some(true) => CauseCode::AdmissionDenied,
+        _ => return Ok(failure),
+    };
+    // A read-time explanation never mutates audit records or diagnostic identity.
     let mut fields = fields.clone();
     let zh = fields.user_safe_message
         == user_safe_message(fields.failure_stage, fields.cause_code, true);
-    fields.cause_code = CauseCode::ModelMismatch;
+    fields.cause_code = cause;
     fields.user_safe_message =
         user_safe_message(fields.failure_stage, fields.cause_code, zh).into();
     fields.retryable = false;
@@ -2436,8 +2448,8 @@ pub fn read_with_window(
         {
             continue;
         }
-        let rejected_effort = s.effort_rejections.contains(id);
-        let retryable = a.retryable != 0 && !rejected_effort;
+        let rejection = s.confirmed_rejections.get(id).copied();
+        let retryable = a.retryable != 0 && rejection.is_none();
         let mut ids = vec![];
         let replacement = a
             .superseded_by_attempt_id
@@ -2488,7 +2500,7 @@ pub fn read_with_window(
             actions.push(act)
         }
         let failure_opt = match st {
-            AttemptState::Failed => Some(attempt_failure(a, rejected_effort)?),
+            AttemptState::Failed => Some(attempt_failure(a, rejection)?),
             AttemptState::EffectUnknown => a
                 .diagnostic_json
                 .as_deref()
@@ -2626,7 +2638,7 @@ pub fn read_archived_matters_page(
         resources: page.resources,
         views: page.views,
         attempts: Vec::new(),
-        effort_rejections: Default::default(),
+        confirmed_rejections: Default::default(),
         gates: page.gates,
         gate_continuations: Vec::new(),
         mailbox: page.mailbox,

@@ -509,6 +509,39 @@ impl RuntimeBridge {
         self.drafts.lock().ok()?.point(editor, source)
     }
 
+    /// Claim an empty, unchanged main editor before publishing the editable
+    /// follow-up. No attachment, submission or tool grant is copied.
+    pub(crate) fn prepare_follow_up(
+        &self,
+        point: EditPoint,
+        click: &RecordedFollowUp,
+        sender: &str,
+        text: &str,
+    ) -> Option<QuoteReference> {
+        let snapshot = self.snapshot.lock().ok()?;
+        let quote = click.quote(&snapshot, &point.source, sender)?;
+        let mut book = self.drafts.lock().ok()?;
+        let key = &point.editor.key;
+        if !book.target(&point.editor, &point.source)
+            || book.revisions.get(key) != Some(&point.revision)
+            || book.composing
+            || book.occupied(key)
+            || !book.staging.is_empty()
+        {
+            return None;
+        }
+        book.save(
+            key.clone(),
+            Draft {
+                text: text.to_owned(),
+                quote: Some(quote.clone()),
+                ..Default::default()
+            },
+        );
+        book.quotes.insert(key.clone(), point.source);
+        Some(quote)
+    }
+
     pub(crate) fn select_quote(&self, point: EditPoint, quote: &QuoteReference) -> bool {
         let Ok(s) = self.snapshot.lock() else {
             return false;

@@ -347,6 +347,11 @@ fn user_footer(
     callbacks: &MessageRowCallbacks,
 ) -> View {
     let p = theme.get().palette();
+    let failure_card = msg.cards.iter().find_map(|card| match card {
+        crate::rpc::ConversationCard::Failure(f) => Some(f),
+        _ => None,
+    });
+    let stage = failure_card.map(|f| f.stage_label.as_str());
     let receipt_text = match msg.delivery_state {
         DeliveryReceiptState::Replied => strings.receipt_replied,
         DeliveryReceiptState::Sending => strings.receipt_sending,
@@ -407,25 +412,22 @@ fn user_footer(
                 "Waiting for the engine or conversation to recover"
             }
         }
-        DeliveryReceiptState::NeedsRecovery => {
-            let stage = msg.cards.iter().find_map(|card| match card {
-                crate::rpc::ConversationCard::Failure(f) => Some(f.stage_label.as_str()),
-                _ => None,
-            });
-            match (stage, strings.locale.is_zh()) {
-                (Some("paused"), true) => "已暂停",
-                (Some("paused"), false) => "Paused",
-                (Some("submit"), true) => "未发出",
-                (Some("submit"), false) => "Not sent",
-                _ => strings.receipt_needs_recovery,
-            }
-        }
+        DeliveryReceiptState::NeedsRecovery => match (stage, strings.locale.is_zh()) {
+            (Some("paused"), true) => "已暂停",
+            (Some("paused"), false) => "Paused",
+            (Some("submit"), true) => "未发出",
+            (Some("submit"), false) => "Not sent",
+            _ => strings.receipt_needs_recovery,
+        },
     };
 
     let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let scope = use_context::<crate::state::drafts::Key>();
     let original = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
-    let provisional = matches!(msg.delivery_state, DeliveryReceiptState::Sending | DeliveryReceiptState::Uncertain);
+    let provisional = matches!(
+        msg.delivery_state,
+        DeliveryReceiptState::Sending | DeliveryReceiptState::Uncertain
+    );
     let zh = strings.locale.is_zh();
     let copy_text = msg.content.clone();
     let quote_cb = Rc::clone(&callbacks.on_quote);
@@ -451,25 +453,46 @@ fn user_footer(
             (target, actions.unsent, Rc::clone(&actions.remove))
         });
 
-    let mut result = view().items_end().child(
+    let failure = failure_card.map(|fail| {
+        let id = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
+        let retry = callbacks.on_retry_input.clone();
+        super::cards::failure_parts(
+            theme,
+            strings,
+            fail.clone(),
+            Rc::new(move |_| retry(id.clone())),
+            Some(msg.id.clone()),
+            msg.input_id.clone(),
+        )
+    });
+    let (controls, details) = failure
+        .map(|parts| ((parts.title, parts.controls), parts.details))
+        .unzip();
+    let show_status = controls.is_none() || stage == Some("paused");
+    let mut result = view().w_full().flex_col().items_end().child(
         view()
+            .test_id("message-receipt")
+            .max_w_full()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(6.0))
             .px(px(4.0))
-            .child(
-                text(move || {
-                    if provisional && let Some(fields) = fields
-                        && let Some(crate::state::drafts::Key::Bot(ws, _)) = &scope
-                        && let Some(label) = fields.live.with(|s| {
-                            crate::state::send_check::label(s, ws, &original, zh)
-                        })
-                    {
-                        return label;
-                    }
-                    receipt_text
-                })
+            .when(show_status, |r| {
+                r.child(
+                    text(move || {
+                        if provisional
+                            && let Some(fields) = fields
+                            && let Some(crate::state::drafts::Key::Bot(ws, _)) = &scope
+                            && let Some(label) = fields
+                                .live
+                                .with(|s| crate::state::send_check::label(s, ws, &original, zh))
+                        {
+                            return label;
+                        }
+                        receipt_text
+                    })
                     .text_size(px(FONT_SIZE_MICRO))
                     .text_color(
                         if msg.delivery_state == DeliveryReceiptState::NeedsRecovery {
@@ -478,7 +501,15 @@ fn user_footer(
                             p.graphite_fade
                         },
                     ),
-            )
+                )
+            })
+            .when_some(controls.as_ref().map(|(title, _)| *title), |r, title| {
+                r.child(
+                    text(title)
+                        .text_size(px(FONT_SIZE_MICRO))
+                        .text_color(p.state_danger),
+                )
+            })
             .when(!msg.timestamp_label.is_empty(), |r| {
                 r.child(
                     text(msg.timestamp_label.clone())
@@ -486,6 +517,7 @@ fn user_footer(
                         .text_color(p.graphite_fade),
                 )
             })
+            .when_some(controls, |r, (_, buttons)| r.child(buttons))
             .when(!copy_text.trim().is_empty(), |r| {
                 r.child(actions::copy_button(
                     theme,
@@ -536,20 +568,8 @@ fn user_footer(
             check,
         ));
     }
-    for card in &msg.cards {
-        if let crate::rpc::ConversationCard::Failure(fail) = card {
-            let id = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
-            let retry = callbacks.on_retry_input.clone();
-            result = result.child(super::cards::failure_card(
-                theme,
-                strings,
-                fail.clone(),
-                Rc::new(move |_| retry(id.clone())),
-                Some(msg.id.clone()),
-                msg.input_id.clone(),
-            ));
-            break;
-        }
+    if let Some(details) = details {
+        result = result.child(details);
     }
     result
 }

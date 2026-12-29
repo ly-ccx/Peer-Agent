@@ -6,6 +6,24 @@ use peer_contract::projection::{
     ActionSubject, AttemptState, NeedsYouActionProjection, TurnAttemptProjection,
 };
 
+fn command_denial(a: &TurnAttemptProjection) -> bool {
+    use peer_contract::projection::{CauseCode, FailureStage, FailureSubjectV1};
+    let Some(failure) = &a.failure else {
+        return false;
+    };
+    let f = failure.fields();
+    a.state == AttemptState::Failed
+        && !a.retryable
+        && a.message_id.is_none()
+        && a.superseded_by_attempt_id.is_none()
+        && a.action_ids.is_empty()
+        && f.failure_stage == FailureStage::AcpTurn
+        && f.cause_code == CauseCode::AdmissionDenied
+        && f.stop_confirmed == Some(true)
+        && !f.retryable
+        && matches!(&f.subject, FailureSubjectV1::Attempt { attempt_id } if attempt_id == &a.attempt_id)
+}
+
 fn retry<'a>(
     p: &'a ProjectionSnapshot,
     attempt: &TurnAttemptProjection,
@@ -278,6 +296,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     let diag = a.failure.as_ref().map(|f| f.fields());
                     let zh = s.locale.starts_with("zh");
                     let code = match diag {
+                        Some(_) if command_denial(a) => "acp_command_denied",
                         Some(d)
                             if d.cause_code
                                 == peer_contract::projection::CauseCode::ModelMismatch
@@ -391,6 +410,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
 }
 
 mod recorded;
+pub(crate) use recorded::RecordedFollowUp;
 pub use recorded::RecordedRetry;
 
 #[cfg(test)]
