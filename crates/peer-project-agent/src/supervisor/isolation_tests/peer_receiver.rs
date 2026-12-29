@@ -34,6 +34,7 @@ struct Observe<'a> {
     desktop_input: bool,
     tray_actions: bool,
     stop: Stop,
+    host: &'a crate::NativeProjectHost,
     supervisor: &'a SessionSupervisor,
     plan: String,
     cancel: CancellationToken,
@@ -718,6 +719,7 @@ async fn exercise_native(
         cancel.cancel();
     }
     let mut output = Observe {
+        host: &f.host,
         change_effort,
         tray_actions,
         desktop_input,

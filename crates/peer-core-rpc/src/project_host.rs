@@ -1887,9 +1887,8 @@ impl ProjectHostRuntime {
     }
 
     /// An idle project may have no active obligations at startup. Acquire only
-    /// this input's writer through the normal owner. Acquiring a lease does not
-    /// declare workspace recovery complete or wake the scheduler.
-    #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+    /// the addressed writer for an input or a Worker preference. This does
+    /// not declare workspace recovery complete or wake the scheduler.
     pub(crate) fn desktop_input_writer(&self, workspace: &str) -> bool {
         if !self.is_enabled() || self.is_yield_cooled_down(workspace) {
             return false;

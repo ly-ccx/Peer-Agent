@@ -152,6 +152,7 @@ fn render(
     let zh = strings.locale.is_zh();
     let receipt = signal(None::<WorkerEffortView>);
     let pending = state.saving;
+    let composer = Owner::current();
     let enabled = computed(move || state.visible.get() && state.editable.get());
     let failed = signal(false);
     let open = signal(false);
@@ -338,7 +339,7 @@ fn render(
                     };
                     let future = save(req);
                     let expected = fact.clone();
-                    let _job = spawn(async move {
+                    let submit = async move {
                         let result = future.await;
                         if !pending.try_set(false) {
                             return;
@@ -361,7 +362,10 @@ fn render(
                             }
                             _ => failed.set(true),
                         }
-                    });
+                    };
+                    // Closing the popover disposes its owner before a slow
+                    // receipt arrives. Keep the save with this editor only.
+                    let _job = composer.run(|| spawn(submit));
                 });
                 popover(theme, Panel::Composer)
                     .test_id("worker-effort-menu")

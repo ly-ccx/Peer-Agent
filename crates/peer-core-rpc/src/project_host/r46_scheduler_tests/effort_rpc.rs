@@ -26,10 +26,8 @@ async fn read_effort(engine: &Arc<CoreEngine>) -> WorkerEffortView {
         .expect("preference survived typed session projection")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_effort_roundtrips_through_registered_local_rpc_and_session_detail() {
+fn seed_effort(engine: &Arc<CoreEngine>, home: &Path, ws: &str, root: &str) -> Value {
     use peer_runtime::manifest::RuntimeInstanceStore;
-    let (_dir, home, engine, ws, root) = idle_workspace();
     std::fs::write(home.join("llm-providers.json"),json!({"version":2,
         "channels":[{"id":"openai","channelId":"openai-compatible","provider":"openai",
             "authMethod":"api_key","apiKeyConfigured":true,"baseUrl":"http://127.0.0.1:1/v1"}],
@@ -41,7 +39,7 @@ async fn worker_effort_roundtrips_through_registered_local_rpc_and_session_detai
         model: Some("openai::mock-e2e-model".into()),
         effort: Some("low".into()),
     };
-    let (binding, instance) = RuntimeInstanceStore::new(&home)
+    let (binding, instance) = RuntimeInstanceStore::new(home)
         .freeze_worker(Some(&spec), None)
         .unwrap();
     let fp = peer_project_agent::sha256_json(&json!(instance.instance.settings));
@@ -59,6 +57,14 @@ async fn worker_effort_roundtrips_through_registered_local_rpc_and_session_detai
                 "model":"mock-e2e-model","effort":"low","runId":"plan-effort","turnId":"a1","attemptId":"a1"}}}});
     let supervisor = engine.project_host.host.supervisor();
     supervisor.save_plan_json(&plan).unwrap();
+    plan
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_effort_roundtrips_through_registered_local_rpc_and_session_detail() {
+    let (_dir, home, engine, ws, root) = idle_workspace();
+    let plan = seed_effort(&engine, &home, &ws, &root);
+    let supervisor = engine.project_host.host.supervisor();
     let before = read_effort(&engine).await;
     assert_eq!(before.revision, 0);
     assert_eq!(before.current_effort.as_deref(), Some("low"));
@@ -89,5 +95,62 @@ async fn worker_effort_roundtrips_through_registered_local_rpc_and_session_detai
         after["delegationOrigin"]["runtimeAdmission"],
         plan["delegationOrigin"]["runtimeAdmission"]
     );
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_effort_on_reopen_claims_only_the_idle_writer_and_preserves_recovery() {
+    let (_dir, home, owner, ws, root) = idle_workspace();
+    seed_effort(&owner, &home, &ws, &root);
+    let engine = start_engine(&home, "http://127.0.0.1:1/unreachable".into());
+    let rt = &engine.project_host;
+    let before = read_effort(&engine).await;
+    let request = SetWorkerEffortRequest {
+        workspace_id: ws.clone(),
+        session_id: "effort-session".into(),
+        follow_up_epoch: 1,
+        expected_key: before.key.clone(),
+        expected_revision: 0,
+        effort: "high".into(),
+    };
+    let change = || rpc_call(&engine, SET_WORKER_EFFORT, json!(&request));
+    let assert_refused = |reply: Value| {
+        assert_eq!(reply["error"]["message"], "LEASE_REQUIRED", "{reply}");
+        assert!(!rt.host.holds_lease(&ws));
+    };
+    // A second copy of the desktop cannot take the first one's workspace.
+    assert_refused(change().await);
+    assert!(owner.project_host.host.holds_lease(&ws));
+    assert!(!owner.project_host.host.takeover_requested(&ws));
+    owner.shutdown_and_drain().await;
+    assert!(rt.host.active_lease(&ws).unwrap().is_none());
+
+    rt.enabled.store(false, Ordering::SeqCst);
+    assert_refused(change().await);
+    rt.enabled.store(true, Ordering::SeqCst);
+    rt.mark_yielded(&ws);
+    assert_refused(change().await);
+    rt.clear_yield_cooldown(&ws);
+
+    let mut stale = request.clone();
+    stale.follow_up_epoch += 1;
+    let reply = rpc_call(&engine, SET_WORKER_EFFORT, json!(stale)).await;
+    assert!(reply["error"].is_object(), "{reply}");
+    assert!(!rt.host.holds_lease(&ws));
+    assert_eq!(read_effort(&engine).await, before);
+    assert!(!rt.is_workspace_ready(&ws));
+
+    // Reopening an idle project doesn't schedule recovery. Changing a
+    // preference must work without first sending a message to the project.
+    let saved = change().await;
+    assert_eq!(saved["result"]["nextEffort"], "high", "{saved}");
+    assert!(rt.host.holds_lease(&ws));
+    assert!(!rt.is_workspace_ready(&ws));
+    let after = read_effort(&engine).await;
+    assert_eq!(after.current_effort, before.current_effort);
+    assert_eq!(after.next_effort.as_deref(), Some("high"));
+    assert_eq!(after.revision, 1);
+    assert_eq!(change().await["result"], saved["result"]);
+    assert_eq!(read_effort(&engine).await, after);
     engine.shutdown_and_drain().await;
 }

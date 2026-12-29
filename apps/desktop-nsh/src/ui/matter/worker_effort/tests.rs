@@ -143,10 +143,15 @@ fn EffortTest() -> impl IntoElement {
     let strings = UiStrings::for_locale(Locale::En);
     let session = signal(session(fact()));
     let calls = signal(0u32);
+    let receipt = Rc::new(std::cell::RefCell::new(None));
+    let queued = receipt.clone();
     let save: Save = Rc::new(move |req| {
         calls.update(|n| *n += 1);
         let n = calls.get_untracked();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(queued.borrow_mut().replace(tx).is_none());
         Box::pin(async move {
+            rx.await.unwrap();
             assert_eq!(req.workspace_id, "workspace");
             assert_eq!(req.session_id, "worker-97");
             assert_eq!(req.follow_up_epoch, 3);
@@ -170,6 +175,18 @@ fn EffortTest() -> impl IntoElement {
         .flex_col()
         .justify_end()
         .child(text(move || format!("calls {}", calls.get())))
+        .child(
+            peer_pressable(theme, "Deliver receipt", move || {
+                receipt
+                    .borrow_mut()
+                    .take()
+                    .unwrap()
+                    .send(())
+                    .expect("closing the menu cancelled the save");
+            })
+            .test_id("deliver-effort-receipt")
+            .child(text("Deliver receipt")),
+        )
         .child(
             nsh_core::element::input()
                 .test_id("draft")
@@ -209,6 +226,17 @@ fn worker_effort_picker_commits_only_an_acknowledged_change_and_preserves_the_dr
         assert!(panel.origin.y.0 >= 0. && panel.origin.y + panel.size.height <= button.origin.y);
         assert!(!app.screen().texts().iter().any(|t| *t == "Max"));
         app.press("High").unwrap();
+        app.wait_for("Saving…").unwrap();
+        // The engine may reply after the entire menu subtree was unmounted.
+        app.wait(std::time::Duration::from_millis(350)).unwrap();
+        assert!(
+            app.screen()
+                .layout("id:worker-effort-menu")
+                .unwrap()
+                .is_none()
+        );
+        assert!(app.shows("Saving…"));
+        app.press("id:deliver-effort-receipt").unwrap();
         app.wait_for(label).unwrap();
         app.wait_for(&format!("calls {}", i + 1)).unwrap();
         app.wait(std::time::Duration::from_millis(225)).unwrap();

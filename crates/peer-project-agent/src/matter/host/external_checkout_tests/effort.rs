@@ -107,17 +107,21 @@ fn change(host: &crate::NativeProjectHost, scope: &str, session: &str, home: &Pa
         expected_revision: view.revision,
         effort: "unlisted".into(),
     };
-    assert!(supervisor.set_worker_effort(&request).is_err());
+    let writer = |ws: &str| host.holds_lease(ws);
+    assert!(supervisor.set_worker_effort(&request, writer).is_err());
     request.effort = "high".into();
     request.follow_up_epoch = 2;
-    assert!(supervisor.set_worker_effort(&request).is_err());
+    assert!(supervisor.set_worker_effort(&request, writer).is_err());
     request.follow_up_epoch = 0;
-    let next = supervisor.set_worker_effort(&request).unwrap();
+    let next = supervisor.set_worker_effort(&request, writer).unwrap();
     assert_eq!(next.current_effort.as_deref(), Some("low"));
     assert_eq!(next.next_effort.as_deref(), Some("high"));
-    assert_eq!(supervisor.set_worker_effort(&request).unwrap(), next);
+    assert_eq!(
+        supervisor.set_worker_effort(&request, writer).unwrap(),
+        next
+    );
     request.effort = "medium".into();
-    assert!(supervisor.set_worker_effort(&request).is_err());
+    assert!(supervisor.set_worker_effort(&request, writer).is_err());
     let stored = crate::get_session_projected(home, session, Some("report")).unwrap();
     assert_eq!(stored["workerEffort"], json!(next));
     assert_eq!(stored["runtimeIdentity"], frozen);

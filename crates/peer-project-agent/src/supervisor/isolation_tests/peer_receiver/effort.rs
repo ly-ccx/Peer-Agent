@@ -72,14 +72,17 @@ pub(super) fn on_start(out: &Observe<'_>) {
     }
     let next = if out.seen == 0 { "high" } else { "low" };
     let result = sup
-        .set_worker_effort(&peer_contract::worker_delivery::SetWorkerEffortRequest {
-            workspace_id: o["workspaceId"].as_str().unwrap().to_owned(),
-            session_id: o["sessionId"].as_str().unwrap().to_owned(),
-            follow_up_epoch: o["followUpEpoch"].as_u64().unwrap_or_default(),
-            expected_revision: fact.revision,
-            expected_key: fact.key,
-            effort: next.to_owned(),
-        })
+        .set_worker_effort(
+            &peer_contract::worker_delivery::SetWorkerEffortRequest {
+                workspace_id: o["workspaceId"].as_str().unwrap().to_owned(),
+                session_id: o["sessionId"].as_str().unwrap().to_owned(),
+                follow_up_epoch: o["followUpEpoch"].as_u64().unwrap_or_default(),
+                expected_revision: fact.revision,
+                expected_key: fact.key,
+                effort: next.to_owned(),
+            },
+            |ws| out.host.holds_lease(ws),
+        )
         .unwrap();
     assert_eq!(result.next_effort.as_deref(), Some(next));
     assert_eq!(

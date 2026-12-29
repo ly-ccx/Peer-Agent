@@ -764,13 +764,11 @@ pub(crate) fn handle_effort(ctx: &ServerContext, params: Value) -> Result<Value,
     if !peer_project_agent::is_valid_workspace_id(&req.workspace_id) {
         return Err(RpcError::invalid_params("invalid_worker_target"));
     }
-    let host = ctx.project_host.host();
-    if !host.holds_lease(&req.workspace_id) {
-        return Err(RpcError::invalid_params("LEASE_REQUIRED"));
-    }
+    let host = &ctx.project_host;
     let view = host
+        .host()
         .supervisor()
-        .set_worker_effort(&req)
+        .set_worker_effort(&req, |ws| host.desktop_input_writer(ws))
         .map_err(|e| RpcError::invalid_params(e.code))?;
     ctx.project_host.emit_changed(vec![req.workspace_id]);
     serde_json::to_value(view).map_err(|e| RpcError::internal_error(e.to_string()))

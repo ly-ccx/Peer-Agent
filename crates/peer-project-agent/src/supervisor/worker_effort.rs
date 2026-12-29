@@ -152,6 +152,7 @@ impl SessionSupervisor {
     pub fn set_worker_effort(
         &self,
         req: &SetWorkerEffortRequest,
+        ensure_writer: impl FnOnce(&str) -> bool,
     ) -> Result<WorkerEffortView, ProjectError> {
         if req.effort.is_empty()
             || req.effort.len() > 96
@@ -174,6 +175,12 @@ impl SessionSupervisor {
             .read_strict(target.workspace)?
             .filter(|p| p.is_active())
             .ok_or_else(stale)?;
+        // Only a validated, active session may ask the host for its writer.
+        // Acquire before driver discovery and outside the session lock. The
+        // store still checks the writer fence at commit.
+        if !ensure_writer(target.workspace) {
+            return Err(ProjectError::code("LEASE_REQUIRED"));
+        }
         let spec = target.specification(&req.effort);
         // Never hold session or SQLite locks during driver discovery.
         let (state, revision) =
