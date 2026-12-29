@@ -2,6 +2,7 @@
 //! Re-evaluate it inside the writer transaction. A queued follow-up does not
 //! consume a checkpoint version or change the execution lease.
 mod admission;
+mod desktop;
 mod advance;
 mod failure;
 pub(super) use advance::Advance;

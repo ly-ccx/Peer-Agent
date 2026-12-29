@@ -191,15 +191,17 @@ impl Advance {
             || slot.slot_phase!=Phase::StreamingOrTools || slot.drain_policy!=Drain::Auto
             || !db.prepare("SELECT 1 FROM worker_scheduler_slots WHERE scope=? AND target_kind='matter_run' AND target_id=? AND state_revision=?")?
                 .exists(params![scope,r.run,slot.state_revision])?
-            || db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_kind='matter_run' AND target_id=? AND delivery_status NOT IN ('queued','delivered')")?.exists([scope,r.run])?
             || epoch==0 && !original.last_admission_matches(&read)? {return Err(Error::Conflict)}
         if epoch > 0 {
+            let history=crate::matter::v10::queue_control::History::at_boundary(db,scope,MatterRun,r.run,
+                p["bot"].as_str().ok_or(Error::Invalid)?,epoch).map_err(|_|Error::Conflict)?;
             let claim = &p["turn"];
             if claim["epoch"]!=epoch
                 || claim["head"].as_i64().and_then(|v|v.checked_add(1))!=Some(head.version)
-                || claim["revision"].as_i64().and_then(|v|v.checked_add(1))!=Some(slot.state_revision)
-                || !db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND run_id=? AND delivery_id=? AND target_epoch=? AND version=3 AND delivery_status='delivered' AND acked_turn_id=?")?
-                .exists(params![scope,r.run,claim["delivery"].as_str(),epoch,turn])? {return Err(Error::Conflict)}
+                || !claim["revision"].as_i64().and_then(|v|v.checked_add(1))
+                    .is_some_and(|base|history.covers(base,slot.state_revision,head.version,epoch,turn))
+                || !db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND run_id=? AND delivery_id=? AND target_epoch=? AND version=? AND delivery_status='delivered' AND acked_turn_id=?")?
+                .exists(params![scope,r.run,claim["delivery"].as_str(),epoch,claim["claim"].as_i64().and_then(|n|n.checked_add(1)),turn])? {return Err(Error::Conflict)}
             v11::insert_worker_epoch_result(
                 db,
                 &v11::WorkerEpochResultRow {
@@ -243,10 +245,11 @@ impl Advance {
             )?;
             return Ok(None);
         };
+        let member_version=v11::get_delivery_by_id(db,&delivery)?.ok_or(Error::Conflict)?.version;
         let member = read
-            .checked_member(original, &delivery, 1)
+            .checked_member(original, &delivery, member_version)
             .map_err(|_| Error::Conflict)?;
-        if self.used == 0 || self.used >= self.limit || member.seq != epoch + 1 {
+        if self.used == 0 || self.used >= self.limit || member.seq <= 0 || member.delivery_status!=v11::DeliveryStatus::Queued {
             return Err(Error::Conflict);
         }
         let operation = id();
@@ -263,7 +266,7 @@ impl Advance {
             AND COALESCE(progress_json->>'workerTurnLimit',?4)>=?4 RETURNING version",
             params![generation,attempt,self.used,self.limit,now,r.run,p["version"].as_i64()],|row|row.get(0))?;
         one(db.execute("UPDATE worker_deliveries SET delivery_status='claimed',claim_owner=?,claim_lease_until=?,target_epoch=?,version=version+1,updated_at=?
-            WHERE delivery_id=? AND delivery_status='queued' AND version=1 AND claim_owner IS NULL",params![operation,until,epoch+1,now,delivery])?)?;
+            WHERE delivery_id=? AND delivery_status='queued' AND version=? AND claim_owner IS NULL",params![operation,until,epoch+1,now,delivery,member.version])?)?;
         one(db.execute("UPDATE worker_delivery_heads SET current_epoch=current_epoch+1 WHERE scope=? AND target_kind='matter_run' AND target_id=? AND version=? AND current_epoch=?",params![scope,r.run,head.version,epoch])?)?;
         one(db.execute("UPDATE worker_scheduler_slots SET active_turn_id=NULL WHERE scope=? AND target_kind='matter_run' AND target_id=? AND state_revision=?",params![scope,r.run,slot.state_revision])?)?;
         let prepared = v11::set_slot_phase(
@@ -284,7 +287,7 @@ impl Advance {
         let claim = json!({"operation":operation,"scope":scope,"run":r.run,"matter":r.matter,"session":original.session,
             "bot":p["bot"],"plan":p["plan"],"writer":f.owner,"generation":f.generation,"prepare":p["prepare"].as_str().unwrap_or(p["operation"].as_str().ok_or(Error::Invalid)?),
             "prior":cmd["dispatch"],"native":self.stopped.identity,"priorLease":p["lease"],"priorAdmission":p["admission"],"priorVersion":p["version"],
-            "reportVersion":version,"reportPath":path,"reportDigest":sha,"outcome":"completed","review":review,"evidence":digest,"delivery":delivery,"member":1,"claim":2,"epoch":epoch+1,
+            "reportVersion":version,"reportPath":path,"reportDigest":sha,"outcome":"completed","review":review,"evidence":digest,"delivery":delivery,"member":member.version,"claim":member.version+1,"epoch":epoch+1,
             "content":hash(serde_json::to_string(&(&member.body_text,&member.attachments_json))?.as_bytes()),
             "lease":lease,"until":until,"checkpoint":checkpoint,"execution":generation,"attempt":attempt,"runVersion":r.version+1,
             "revision":prepared.state_revision,"head":head.version+1,"used":self.used,"limit":self.limit});
@@ -321,11 +324,10 @@ impl MatterRead<'_> {
             || claim["run"] != row.target_id
             || claim["session"] != row.target_id
             || claim["delivery"] != row.delivery_id
-            || claim["member"] != 1
-            || claim["claim"] != 2
-            || row.version != 2
+            || claim["member"].as_i64().and_then(|v|v.checked_add(1))!=Some(row.version)
+            || claim["claim"] != row.version
+            || row.version < 2
             || row.seq <= 0
-            || row.seq != head.current_epoch
             || row.target_epoch != head.current_epoch
             || claim["epoch"] != head.current_epoch
             || claim["head"] != head.version
@@ -459,8 +461,8 @@ impl NextTurn {
                     JOIN worker_deliveries d USING(scope,target_kind,target_id) JOIN worker_checkpoints p ON p.run_id=h.run_id
                     WHERE s.scope=? AND s.target_kind='matter_run' AND s.target_id=? AND s.slot_phase='preparing' AND s.active_turn_id IS NULL
                     AND s.state_revision=? AND s.drain_policy='auto' AND h.version=? AND p.version=? AND p.resume_json->>'runtimeAdmission' IS NULL
-                    AND d.delivery_id=? AND d.version=2 AND d.delivery_status='claimed' AND d.claim_owner=? AND d.target_epoch=h.current_epoch")?
-                    .exists(params![scope,key.run_id,c["revision"].as_i64(),c["head"].as_i64(),checkpoint,c["delivery"].as_str(),op])? {return Err(E::SessionOwned)}
+                    AND d.delivery_id=? AND d.version=? AND d.delivery_status='claimed' AND d.claim_owner=? AND d.target_epoch=h.current_epoch")?
+                    .exists(params![scope,key.run_id,c["revision"].as_i64(),c["head"].as_i64(),checkpoint,c["delivery"].as_str(),c["claim"].as_i64(),op])? {return Err(E::SessionOwned)}
             record(tx.db,scope,c["matter"].as_str().ok_or(E::Invalid)?,START,op,&json!({"claim":hash(c.to_string().as_bytes())}),now).map_err(|_|E::OperationConflict)
         }, |_|{})?;
         Ok(StartedTurn(c.clone()))

@@ -385,15 +385,15 @@ pub fn inline_confirm_icon(
         .transition_colors()
         .duration(hover_ms)
         .ease_out()
-        .hover(move |s| s.bg(theme.get().palette().control_hover))
+        .hover(move |s| s.bg(move || theme.get().palette().control_hover))
         .active(move |s| {
-            let s = s.bg(theme.get().palette().control_active);
+            let s = s.bg(move || theme.get().palette().control_active);
             if reduced() { s } else { s.scale(0.96) }
         })
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(1.0))
-                .outline_color(theme.get().palette().focus_ring)
+                .outline_color(move || theme.get().palette().focus_ring)
         })
         .disabled(false)
         .disabled_style(|s| s.opacity(0.45))

@@ -1,6 +1,7 @@
 //! Zero-schema-change autonomous progression bridge, circuit breaker, quiet
 //! settlement, and finalization reply back-link on top of the ADR 163 v10 kernel.
 use super::*;
+pub(super) mod confirmed;
 
 pub const AUTONOMOUS_IDLE_LIMIT: u32 = 3;
 pub const AUTONOMOUS_TOTAL_LIMIT: u32 = 6;

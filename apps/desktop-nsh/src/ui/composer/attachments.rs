@@ -367,7 +367,7 @@ pub(crate) fn attachments_from_drop_uris_checked(
 /// Streams newly attached local-path entries through Core `attachments.ingest_path`
 /// and updates each chip in-place with Core's canonical `kind`, `blobDigest`, `mimeType`,
 /// `size`, and sanitized `name`, clearing raw `local_path` once staged.
-pub(crate) fn stage_local_attachments(
+pub(super) fn stage_local_attachments(
     owner: Option<&crate::ui::drafts::Resident>,
     added: &[ComposerAttachmentPayload],
     attachments: Signal<Vec<ComposerAttachmentPayload>>,
@@ -408,12 +408,21 @@ pub(crate) fn stage_local_attachments(
             else {
                 return;
             };
+            #[cfg(feature = "local-selftest")]
+            let sample = match &result {
+                Ok(file) => bridge.sample_upload(&stage, file).await,
+                Err(_) => None,
+            };
             let Some(mut list) = attachments.try_get() else { return };
             if !bridge.stage_current(&stage) || staging_slot(&mut list, &original).is_none() {
                 return;
             }
             match result {
                 Ok(staged) if bridge.finish_stage(&stage, &list, &staged) => {
+                    // Finish the original stage and recheck the editor after
+                    // the last read before publishing any verified bytes.
+                    #[cfg(feature = "local-selftest")]
+                    let staged = sample.unwrap_or(staged);
                     list[start + offset] = staged;
                     let _ = attachments.try_set(list);
                 }

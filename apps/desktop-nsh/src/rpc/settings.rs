@@ -513,6 +513,20 @@ pub fn oauth_status_display_label(status: Option<&str>, zh: bool) -> &'static st
                 "Signed in"
             }
         }
+        "recovery_required" => {
+            if zh {
+                "登录状态待核对"
+            } else {
+                "Check sign-in"
+            }
+        }
+        "unavailable" => {
+            if zh {
+                "暂时无法读取登录状态"
+            } else {
+                "Sign-in status unavailable"
+            }
+        }
         "expired" => {
             if zh {
                 "登录已过期"
@@ -549,12 +563,97 @@ pub struct OAuthSessionState {
 pub enum OAuthSessionPhase {
     AwaitingAuthorization,
     SubmittingCode,
+    Confirming,
+    CheckRequired,
     Completed,
     Cancelled,
     Failed,
 }
 
 impl OAuthSessionState {
+    pub(crate) fn for_channel(&self, p: &LlmProviderRecord) -> bool {
+        self.domain == "llm"
+            && !self.provider_or_server_id.is_empty()
+            && (self.provider_or_server_id == p.group_id
+                || self.provider_or_server_id == p.id
+                || p.model_entries
+                    .iter()
+                    .any(|entry| entry.id == self.provider_or_server_id))
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        matches!(
+            self.status,
+            OAuthSessionPhase::AwaitingAuthorization
+                | OAuthSessionPhase::SubmittingCode
+                | OAuthSessionPhase::Confirming
+        )
+    }
+
+    /// Only Core events or an acknowledged cancellation can consume a prompt.
+    /// Never retain browser credentials in a receipt or let a late cancel win.
+    pub(crate) fn settle_subscription(&mut self, error: Option<&str>, zh: bool) {
+        if self.domain != "llm" || !self.pending() {
+            return;
+        }
+        self.clear_prompt();
+        self.status = match error {
+            None => OAuthSessionPhase::Completed,
+            Some("CANCELLED" | "model_oauth_denied" | "grok_oauth_access_denied") => {
+                OAuthSessionPhase::Cancelled
+            }
+            Some("model_oauth_commit_unknown") => OAuthSessionPhase::CheckRequired,
+            Some(_) => OAuthSessionPhase::Failed,
+        };
+        self.message = error.map(|code| {
+            let copy = Self::safe_failure(code);
+            copy.split_once(" / ")
+                .map_or(copy, |(cn, en)| if zh { cn } else { en })
+                .to_owned()
+        });
+    }
+
+    pub(crate) fn clear_prompt(&mut self) {
+        self.authorization_url.clear();
+        self.user_code = None;
+        self.expires_at = None;
+    }
+
+    /// Display only known public outcomes. Never surface a raw callback, URL or RPC error.
+    pub(crate) fn safe_failure(code: &str) -> &'static str {
+        match code {
+            "OAUTH_IN_PROGRESS" => {
+                "已有登录在进行，请先完成或取消。 / Finish or cancel the current sign-in first."
+            }
+            "model_oauth_account_changed" => {
+                "登录账号与原账号不符，已停止。 / Sign-in stopped. Use the original account."
+            }
+            "model_oauth_account_required" | "model_oauth_binding_changed" => {
+                "无法核对原账号，已停止登录。 / Sign-in stopped. The original account could not be verified."
+            }
+            "model_oauth_timeout" | "grok_device_code_expired" => {
+                "登录已超时，请重新启动授权。 / Sign-in timed out. Start again."
+            }
+            "model_oauth_denied" | "grok_oauth_access_denied" | "CANCELLED" => "登录已取消。 / Sign-in cancelled.",
+            "model_oauth_commit_unknown" => {
+                "登录结果待核对，请刷新状态。 / Refresh to check the sign-in result."
+            }
+            "model_oauth_callback_unavailable" => {
+                "本机登录回调暂不可用，请检查是否有其他登录在进行。 / The local sign-in callback is unavailable. Check for another active sign-in."
+            }
+            "MODEL_TARGET_CHANGED"
+            | "model_oauth_admission_changed"
+            | "model_configuration_changed"
+            | "model_credential_changed"
+            | "model_oauth_conflict" => {
+                "渠道或登录状态已变化，请刷新后核对。 / The provider or account changed. Refresh and check again."
+            }
+            _ => {
+                "未能完成订阅登录，请刷新状态并核对原账号。 / Refresh and check the original subscription account."
+            }
+        }
+    }
+
     pub fn from_prompt_event(ev: &OAuthPromptEvent) -> Self {
         Self {
             domain: ev.domain.clone(),
@@ -884,11 +983,7 @@ pub fn decode_providers_list(rows: &[Provider]) -> Vec<LlmProviderRecord> {
                         context_window: p.context_window,
                         supports_vision: p.supports_vision.unwrap_or(false),
                         supports_reasoning: p.supports_reasoning.unwrap_or(false),
-                        reasoning_efforts: p
-                            .reasoning_effort_levels
-                            .clone()
-                            .or_else(|| p.reasoning_effort_values.clone())
-                            .unwrap_or_default(),
+                        reasoning_efforts: super::runtime::provider_efforts(p).to_vec(),
                         connection_state: p.connection_state.clone(),
                         last_diagnostic: p.last_diagnostic.as_ref().and_then(connection_summary),
                     });
@@ -1087,14 +1182,10 @@ pub fn apply_settings_json(
             }
         }
         if let Some(git) = raw.git {
-            if let Some(b) = git
-                .default_worktree_base
-                .or(git.default_base_branch)
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(b) = git.default_worktree_base.or(git.default_base_branch) {
                 target.default_worktree_base = b;
             }
-            if let Some(p) = git.branch_prefix.filter(|s| !s.trim().is_empty()) {
+            if let Some(p) = git.branch_prefix {
                 target.git_branch_prefix = p;
             }
         }
@@ -1728,5 +1819,46 @@ fn connection_summary(value: &peer_contract::responses::WorkerSegmentArg) -> Opt
             .iter()
             .find_map(|key| fields.get(*key).and_then(connection_summary)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod git_projection_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_empty_git_preferences_project_empty_while_absent_keeps_defaults() {
+        let mut absent = FullSettingsState::default();
+        let raw_absent: UserSettings = serde_json::from_value(serde_json::json!({
+            "git": {}
+        }))
+        .unwrap();
+        apply_settings_json(&mut absent, Some(&raw_absent), None);
+        assert_eq!(absent.default_worktree_base, "main");
+        assert_eq!(absent.git_branch_prefix, "peer/");
+
+        let mut explicit_empty = FullSettingsState::default();
+        let raw_empty: UserSettings = serde_json::from_value(serde_json::json!({
+            "git": {
+                "defaultWorktreeBase": "",
+                "branchPrefix": ""
+            }
+        }))
+        .unwrap();
+        apply_settings_json(&mut explicit_empty, Some(&raw_empty), None);
+        assert_eq!(explicit_empty.default_worktree_base, "");
+        assert_eq!(explicit_empty.git_branch_prefix, "");
+
+        let mut alias = FullSettingsState::default();
+        let raw_alias: UserSettings = serde_json::from_value(serde_json::json!({
+            "git": {
+                "defaultBaseBranch": "develop",
+                "branchPrefix": "feat/"
+            }
+        }))
+        .unwrap();
+        apply_settings_json(&mut alias, Some(&raw_alias), None);
+        assert_eq!(alias.default_worktree_base, "develop");
+        assert_eq!(alias.git_branch_prefix, "feat/");
     }
 }

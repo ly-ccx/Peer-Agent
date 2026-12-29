@@ -1531,7 +1531,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         c.messages[0].timestamp_label = "10:48".into();
         c.messages[1].timestamp_label = "10:57".into();
         let a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"a1","conversationId":"","phase":"responding","revision":1,"startedAtMs":origin,
-      "modelSpans":[{"offsetMs":0,"durationMs":11500}],
+      "modelSpans":[{"startedAtMs":origin,"endedAtMs":origin+11500,"durationMs":11500}],
       "segments":[{"id":"s1","name":"read_file","startedAtMs":origin+11500,"durationMs":800,"status":"succeeded"},
       {"id":"s2","name":"search_files","startedAtMs":origin+12300,"durationMs":800,"status":"succeeded"},
       {"id":"s3","name":"read_file","startedAtMs":origin+13100,"durationMs":800,"status":"succeeded"},
@@ -1542,7 +1542,7 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
         assert_eq!(rows[1].id, "live:a1");
         rows[1].timestamp_label = "10:49".into();
     } else if matches!(suite, "r23-chat" | "r23-process") {
-        let mut a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"current","conversationId":"","phase":"responding","revision":5,"elapsedMs":10300,"modelSpans":[{"offsetMs":0,"durationMs":2500},{"offsetMs":4500,"durationMs":1100}],"replyTo":["next"],"replyText":"正在核对正文与代码块的对比度。","runtimeContextUsage":{"used":97580,"size":1048576}}})).unwrap();
+        let mut a=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":ws,"status":"active","activity":{"turnId":"current","conversationId":"","phase":"responding","revision":5,"elapsedMs":10300,"modelSpans":[{"startedAtMs":1700000000000i64,"endedAtMs":1700000002500i64,"durationMs":2500},{"startedAtMs":1700000004500i64,"endedAtMs":1700000005600i64,"durationMs":1100}],"replyTo":["next"],"replyText":"正在核对正文与代码块的对比度。","runtimeContextUsage":{"used":97580,"size":1048576}}})).unwrap();
         for (i, tool) in [
             "read_file",
             "search_files",

@@ -979,6 +979,57 @@ fn tray_attachment_matches_ordinary(stored: &Value, incoming: &Value) -> bool {
     true
 }
 
+// Only D09 for a proven scoped desktop original. User-upload normalization
+// spells sizeBytes as size and adds sourceKind. All ordered bytes and
+// identities must be present on both sides. Never infer from a path or hash.
+fn normalized_inline_image(message: &Value, tray: &Value) -> bool {
+    let (Some(m), Some(t)) = (message.as_object(), tray.as_object()) else {
+        return false;
+    };
+    m.len() == 7
+        && t.len() == 6
+        && message["sourceKind"] == "user_upload"
+        && tray["kind"] == "image"
+        && tray["sizeBytes"].as_u64().is_some_and(|n| n > 0)
+        && message["size"] == tray["sizeBytes"]
+        && ["id", "name", "kind", "mimeType", "dataUrl"].iter().all(|&key| {
+            tray[key].as_str().is_some_and(|v| !v.is_empty()) && tray[key] == message[key]
+        })
+        && tray["mimeType"].as_str().is_some_and(|mime| {
+            mime.starts_with("image/")
+                && tray["dataUrl"].as_str().is_some_and(|url| {
+                    url.strip_prefix(&format!("data:{mime};base64,")).is_some_and(|b| !b.is_empty())
+                })
+        })
+}
+
+#[test]
+fn normalized_inline_image_preserves_every_field() {
+    let tray = serde_json::json!({
+        "id":"a", "name":"same.png", "kind":"image", "mimeType":"image/png",
+        "sizeBytes":3, "dataUrl":"data:image/png;base64,AQID"
+    });
+    let mut message = tray.clone();
+    message["size"] = message.as_object_mut().unwrap().remove("sizeBytes").unwrap();
+    message["sourceKind"] = "user_upload".into();
+    assert!(!tray_attachment_matches_ordinary(&message, &tray));
+    assert!(normalized_inline_image(&message, &tray));
+    for (key, value) in [
+        ("id", "b"), ("name", "other.png"), ("mimeType", "image/jpeg"),
+        ("kind", "file"), ("dataUrl", "data:image/png;base64,AQIE"),
+        ("sourceKind", "project"), ("path", "/same.png"), ("blobDigest", "hash"),
+    ] {
+        let mut other = message.clone();
+        other[key] = value.into();
+        assert!(!normalized_inline_image(&other, &tray), "{key}");
+    }
+    let mut missing = tray.clone();
+    missing.as_object_mut().unwrap().remove("id");
+    assert!(!normalized_inline_image(&message, &missing));
+    message["size"] = 4.into();
+    assert!(!normalized_inline_image(&message, &tray));
+}
+
 fn validate_tray_cmd_inputs(
     cmd: &EnqueueDeliveryCmd,
     require_nonempty_content: bool,
@@ -1430,10 +1481,15 @@ pub(in crate::matter) fn decide_and_apply(
             None => stored.is_empty(),
             Some(Value::Array(items)) => {
                 items.len() == stored.len()
-                    && items
-                        .iter()
-                        .zip(stored)
-                        .all(|(item, tray)| tray_attachment_matches_ordinary(item, tray))
+                    && (items.iter().zip(stored).all(|(item, tray)| {
+                        tray_attachment_matches_ordinary(item, tray)
+                    }) || (message_opt.is_some_and(|m| m["surface"] == "desktop")
+                        && items.iter().zip(stored).all(|(item, tray)| {
+                            normalized_inline_image(item, tray)
+                        })
+                        && crate::matter::v10::actor::send_record::original_desktop_row(
+                            db, &bot_id, claim, slot.state_revision,
+                        )?))
             }
             Some(_) => false,
         };

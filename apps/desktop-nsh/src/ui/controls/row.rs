@@ -204,45 +204,48 @@ impl PeerSelectableRow {
                 }
             })
             .hover(move |s| {
-                let t = theme.get();
-                let is_sel = sel_hover();
-                let glass_chrome = surface == RowSurface::ChromeGlass
-                    && !inside_glass
-                    && SurfaceEffectPolicy::current(t).glass();
-                let p = if surface == RowSurface::ChromeGlass {
-                    sidebar(t)
-                } else {
-                    t.palette()
-                };
-                if is_sel {
-                    return match surface {
-                        RowSurface::OptionStrip => s.bg(p.control_active),
-                        RowSurface::ChromeGlass if glass_chrome => s,
-                        RowSurface::ChromeGlass => s.bg(p.chrome_glass_row_active),
-                        RowSurface::Chrome => s.bg(p.row_active_bg),
-                        RowSurface::Paper => s.bg(p.paper_hover),
+                s.style_with(move |s| {
+                    let t = theme.get();
+                    let is_sel = sel_hover();
+                    let glass_chrome = surface == RowSurface::ChromeGlass
+                        && !inside_glass
+                        && SurfaceEffectPolicy::current(t).glass();
+                    let p = if surface == RowSurface::ChromeGlass {
+                        sidebar(t)
+                    } else {
+                        t.palette()
                     };
-                }
-                match surface {
-                    RowSurface::Chrome | RowSurface::ChromeGlass => s.bg(p.chrome_glass_hover),
-                    RowSurface::Paper => s.bg(p.paper_hover),
-                    RowSurface::OptionStrip => s.bg(p.control_hover),
-                }
+                    if is_sel {
+                        return match surface {
+                            RowSurface::OptionStrip => s.bg(p.control_active),
+                            RowSurface::ChromeGlass if glass_chrome => s,
+                            RowSurface::ChromeGlass => s.bg(p.chrome_glass_row_active),
+                            RowSurface::Chrome => s.bg(p.row_active_bg),
+                            RowSurface::Paper => s.bg(p.paper_hover),
+                        };
+                    }
+                    match surface {
+                        RowSurface::Chrome | RowSurface::ChromeGlass => s.bg(p.chrome_glass_hover),
+                        RowSurface::Paper => s.bg(p.paper_hover),
+                        RowSurface::OptionStrip => s.bg(p.control_hover),
+                    }
+                })
             })
             .active(move |s| {
-                let p = theme.get().palette();
-                let active_bg = match surface {
-                    RowSurface::Chrome | RowSurface::ChromeGlass => p.chrome_active,
-                    RowSurface::Paper => p.paper_active,
-                    RowSurface::OptionStrip => p.control_active,
-                };
-                let s = s.bg(active_bg);
+                let s = s.bg(move || {
+                    let p = theme.get().palette();
+                    match surface {
+                        RowSurface::Chrome | RowSurface::ChromeGlass => p.chrome_active,
+                        RowSurface::Paper => p.paper_active,
+                        RowSurface::OptionStrip => p.control_active,
+                    }
+                });
                 if reduced() { s } else { s.scale(0.988) }
             })
             .focus_visible(move |s| {
                 s.outline(px(2.0))
                     .outline_offset(px(1.0))
-                    .outline_color(theme.get().palette().focus_ring)
+                    .outline_color(move || theme.get().palette().focus_ring)
             })
             .label(self.label);
 

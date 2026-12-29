@@ -1428,6 +1428,9 @@ async fn send_request_on_connection(
             | peer_contract::registry::PROJECT_ACCESS_READ
             | peer_contract::registry::READ_DELIVERY_RECEIPT
             | peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ
+            | peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ
+            | peer_contract::delivery_receipt::FOLLOWUP_PLAN
+            | peer_contract::delivery_receipt::QUEUE_CHANGE_READ
     )
     .then(|| tokio::time::Instant::now().checked_add(timeout))
     .flatten();
@@ -1459,23 +1462,18 @@ async fn send_request_on_connection(
                 .any(|d| d == domain))
     });
     let followup = peer_protocol::delivery_receipt::followup_method(method);
+    let read_domain = if followup {
+        peer_protocol::delivery_receipt::required_followup_read(method, &params, inner.instance, conn.generation)
+    } else { None };
     let selected = || {
-        cfg!(feature = "local-acceptance")
+        cfg!(any(feature = "local-acceptance", feature = "local-daily"))
             && inner.config.client_name == "peer-desktop"
             && negotiated(peer_contract::delivery_receipt::SCOPED_INPUT)
             && negotiated(peer_contract::delivery_receipt::ADMISSION_QUERY)
-            && negotiated(peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ)
+            && read_domain.is_some_and(negotiated)
             && negotiated(method)
     };
-    if followup && (!selected() || match method {
-        peer_contract::delivery_receipt::MATTER_FOLLOWUP =>
-            peer_protocol::delivery_receipt::followup_request(&params).is_none_or(|req| {
-                !matches!(req.origin.sender,
-                    peer_contract::delivery_receipt::FollowupSender::Desktop {client, connection, ..}
-                    if client == inner.instance.to_string() && connection == conn.generation.to_string())
-            }),
-        _ => peer_protocol::delivery_receipt::followup_query(&params).is_none(),
-    }) {
+    if followup && !selected() {
         return Err(LocalCoreError::Protocol { message: "UPGRADE_REQUIRED".into() });
     }
     let input = peer_protocol::delivery_receipt::desktop_input(method, &params);

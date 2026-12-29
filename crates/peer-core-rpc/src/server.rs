@@ -1,4 +1,10 @@
 mod directory;
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub use directory::isolated_model_edits;
+pub(crate) use directory::DedicatedEdit;
+#[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+pub(crate) use directory::ModelClient;
 use crate::{
     classic::ModelLoader,
     classic_conversations,
@@ -306,7 +312,7 @@ struct ClientSlot {
     initialized: bool,
     receipt_query: bool,
     scoped_input: bool,
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     followup: crate::delivery_receipt::FollowupOffer,
     client_info: Option<crate::protocol::ClientInfo>,
     external_capabilities: Vec<ExternalCapabilityManifest>,
@@ -350,7 +356,7 @@ impl PeerHub {
                     initialized: false,
                     receipt_query: false,
                     scoped_input: false,
-                    #[cfg(feature = "local-acceptance")]
+                    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
                     followup: Default::default(),
                     client_info: None,
                     external_capabilities: Vec::new(),
@@ -359,6 +365,32 @@ impl PeerHub {
             );
         }
         client_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scheduler_test_desktop(&self) {
+        // Private duplex test connection, after the normal initialize reply.
+        // The production negotiation always requires bundle authentication.
+        let mut clients = self.clients.lock().unwrap();
+        assert_eq!(clients.len(), 1);
+        let slot = clients.values_mut().next().unwrap();
+        assert_eq!(slot.client_info.as_ref().unwrap().name, "scheduler-fixture");
+        assert!(slot.initialized && !slot.receipt_query && !slot.scoped_input);
+        slot.receipt_query = true;
+        slot.scoped_input = true;
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        {
+            use peer_contract::delivery_receipt::{QUEUE_CHANGE_READ, QUEUE_CONTINUE};
+            slot.followup = crate::delivery_receipt::FollowupOffer::from_params(&json!({
+                "queueChangeRead":QUEUE_CHANGE_READ, "queueChanges":[QUEUE_CONTINUE]
+            }));
+        }
+    }
+
+    pub(crate) fn has_scoped_input(&self, client_id: u64) -> bool {
+        self.clients.lock().ok().is_some_and(|clients| {
+            clients.get(&client_id).is_some_and(|slot| slot.initialized && slot.scoped_input)
+        })
     }
 
     fn unregister_client(&self, client_id: u64) -> usize {
@@ -380,7 +412,7 @@ impl PeerHub {
         client_id: u64,
         receipt_query: bool,
         scoped_input: bool,
-        #[cfg(feature = "local-acceptance")] followup: crate::delivery_receipt::FollowupOffer,
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))] followup: crate::delivery_receipt::FollowupOffer,
         client_info: crate::protocol::ClientInfo,
         external_capabilities: Vec<ExternalCapabilityManifest>,
     ) -> Result<(), RpcError> {
@@ -397,7 +429,7 @@ impl PeerHub {
         slot.initialized = true;
         slot.receipt_query = receipt_query;
         slot.scoped_input = scoped_input;
-        #[cfg(feature = "local-acceptance")]
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
         { slot.followup = followup; }
         slot.client_info = Some(client_info);
         slot.external_capabilities = external_capabilities;
@@ -1426,7 +1458,7 @@ impl ServerContext {
     pub(crate) fn notifications(&self) -> &Arc<crate::notifications_rpc::NotificationService> {
         &self.engine.notifications
     }
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     pub(crate) fn hold_followup(&self, method: &str) -> Option<impl Drop + '_> {
         let clients = self.engine.hub.clients.try_lock().ok()?;
         let slot = clients.get(&self.client_id)?;
@@ -1434,10 +1466,12 @@ impl ServerContext {
             && slot.followup.includes(method) && !self.engine.is_draining()).then_some(clients)
     }
 
+    #[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+    pub(crate) fn desktop_submission_current(&self) -> bool {
+        self.input_negotiated() && self.receipt_negotiated() && !self.engine.is_draining()
+    }
     pub(crate) fn input_negotiated(&self) -> bool {
-        self.engine.hub.clients.lock().ok().is_some_and(|clients| {
-            clients.get(&self.client_id).is_some_and(|slot| slot.initialized && slot.scoped_input)
-        })
+        self.engine.hub.has_scoped_input(self.client_id)
     }
     pub(crate) fn receipt_negotiated(&self) -> bool {
         self.engine.hub.clients.lock().ok().is_some_and(|clients| {
@@ -1544,7 +1578,7 @@ impl ServerContext {
     }
 
     async fn initialize(&self, params_value: Value, pid: Option<u32>) -> Result<Value, RpcError> {
-        #[cfg(feature = "local-acceptance")]
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
         let followup = crate::delivery_receipt::FollowupOffer::from_params(&params_value);
         let input_offer = params_value["desktopInput"].as_str()
             == Some(peer_contract::delivery_receipt::SCOPED_INPUT);
@@ -1600,7 +1634,7 @@ impl ServerContext {
             self.client_id,
             receipt_query,
             receipt_query && input_offer,
-            #[cfg(feature = "local-acceptance")]
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
             followup,
             params.client,
             params.external_capabilities,
@@ -1629,7 +1663,7 @@ impl ServerContext {
                         domains.push(peer_contract::delivery_receipt::ADMISSION_QUERY.to_owned());
                         if input_offer {
                             domains.push(peer_contract::delivery_receipt::SCOPED_INPUT.to_owned());
-                            #[cfg(feature = "local-acceptance")]
+                            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
                             followup.extend(&mut domains);
                         }
                     }
@@ -1761,9 +1795,9 @@ impl ServerContext {
         // Neither legacy envelope carries an immutable original and a full
         // outcome. An admission *read* offer cannot authorize a write.
         if peer_protocol::delivery_receipt::followup_method(method) {
-            #[cfg(feature = "local-acceptance")]
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
             let allowed = self.hold_followup(method).is_some();
-            #[cfg(not(feature = "local-acceptance"))]
+            #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
             let allowed = false;
             if !allowed {
                 return ready_rpc(Err(RpcError::invalid_params("UPGRADE_REQUIRED")));
@@ -2835,6 +2869,9 @@ where
             || (method == "core.initialize" && (decoded["params"].get("deliveryReceipt").is_some()
                 || decoded["params"].get("desktopInput").is_some()
                 || decoded["params"].get("matterFollowupRead").is_some()
+                || decoded["params"].get("standaloneFollowupRead").is_some()
+                || decoded["params"].get("queueStandaloneFollowup").is_some()
+                || decoded["params"].get("followupPlan").is_some()
                 || decoded["params"].get("queueMatterFollowup").is_some()))
         {
             peer_protocol::decode_unique_json(&frame, raw_limits).is_err()
@@ -2992,7 +3029,7 @@ where
         }
     };
 
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     if let Ok(mut clients) = engine.hub.clients.lock()
         && let Some(slot) = clients.get_mut(&client_id)
     {
@@ -3013,6 +3050,7 @@ where
     engine.fs_service.remove_client(client_id);
     engine.resource_edit.remove_client(client_id);
     engine.interactive_results.remove_client(client_id);
+    engine.llm.disconnected(client_id);
     engine.hub.unregister_client(client_id);
     if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
         while tasks.join_next().await.is_some() {}

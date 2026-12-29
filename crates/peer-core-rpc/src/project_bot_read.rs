@@ -69,7 +69,9 @@ pub(crate) fn prepare_list(ctx: &ServerContext, params: Value) -> Result<Observa
             json!({"ok":true,"items":items,"initialRoster":true,"isolatedProjects":isolated}),
         ));
     }
-    let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
+    let sessions_by_ws = SessionSupervisor::new(data_home, None)
+        .checked_bot_sessions(None)
+        .map_err(|e| RpcError::internal_error(e.code))?;
     let (items, isolated) = ctx
         .project_host
         .host()
@@ -81,6 +83,11 @@ pub(crate) fn prepare_list(ctx: &ServerContext, params: Value) -> Result<Observa
         .then(|| items.iter().map(|i| i.workspace_id.clone()).collect());
     let attention = items
         .iter()
+        // An unavailable preview cannot clear an existing attention timer.
+        .filter(|item| {
+            item.state.agent_status.as_deref()
+                != Some(peer_contract::common::BotListItem::HISTORY_UNAVAILABLE)
+        })
         .map(|item| {
             (
                 item.workspace_id.clone(),
@@ -106,7 +113,9 @@ pub fn handle_bot_list_attention(ctx: &ServerContext, params: Value) -> Result<V
         }
     };
     let data_home = &ctx.config.data_home;
-    let sessions_by_ws = SessionSupervisor::new(data_home, None).list_all_bot_sessions();
+    let sessions_by_ws = SessionSupervisor::new(data_home, None)
+        .checked_bot_sessions(None)
+        .map_err(|e| RpcError::internal_error(e.code))?;
     match ctx
         .project_host
         .host()
@@ -148,8 +157,9 @@ pub(crate) fn prepare_get(ctx: &ServerContext, params: Value) -> Result<Observat
         .and_then(Value::as_str)
         .unwrap_or("");
     let data_home = &ctx.config.data_home;
-    let sessions = SessionSupervisor::new(data_home, None).list_bot_sessions(workspace_id);
-    let sessions_by_ws = std::collections::HashMap::from([(workspace_id.to_owned(), sessions)]);
+    let sessions_by_ws = SessionSupervisor::new(data_home, None)
+        .checked_bot_sessions(Some(workspace_id))
+        .map_err(|e| RpcError::internal_error(e.code))?;
     match ctx
         .project_host
         .host()

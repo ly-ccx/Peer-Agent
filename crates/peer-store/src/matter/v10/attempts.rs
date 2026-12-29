@@ -207,6 +207,20 @@ impl MatterKernelV10 {
         version: i64,
         authorize: impl FnOnce(&InputAdmission) -> bool,
     ) -> Result<String> {
+        self.retry_with(op, parent, version, |_, _, raw| {
+            Ok(raw
+                .and_then(|data| serde_json::from_str(data).ok())
+                .as_ref()
+                .is_some_and(authorize))
+        })
+    }
+    pub(super) fn retry_with(
+        &mut self,
+        op: Operation,
+        parent: &str,
+        version: i64,
+        authorize: impl FnOnce(&Connection, &Value, Option<&str>) -> Result<bool>,
+    ) -> Result<String> {
         self.write_tx(op, "retry_input", None, (parent, version), |db| {
             let attempt = id();
             let candidate:(String,Option<String>)=db.query_row("SELECT a.logical_conversation_id,i.binding_json FROM turn_attempts a
@@ -215,8 +229,8 @@ impl MatterKernelV10 {
                 WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND a.retryable=1 AND a.attempt_kind='foreground'
                 AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
             let (l,binding)=candidate;
-            retry_lineage::check(db, parent, true)?;
-            if binding.as_deref().is_none_or(|raw| serde_json::from_str(raw).map_or(true, |a| !authorize(&a))) {
+            let original = retry_lineage::check(db, parent, true)?.ok_or(Error::Fenced)?;
+            if !authorize(db, &original, binding.as_deref())? {
                 use peer_protocol::projection::{CauseCode,FailureFacts,FailureStage,FailureSubjectV1};
                 let diagnostic=json!(FailureFacts::new(FailureStage::Selection,CauseCode::BindingInvalid)
                     .bind(FailureSubjectV1::Attempt{attempt_id:attempt.clone()},None,false,true).map_err(|_|Error::Invalid)?);
@@ -378,14 +392,14 @@ impl MatterKernelV10 {
             None,
             (attempt, version, &next, &proof),
             |db| {
-                let (state, parent, l, key): (String, Option<String>, String, String) = db
+                let (state, parent, l, key, bot): (String, Option<String>, String, String, String) = db
                     .query_row(
-                        "SELECT state,parent_attempt_id,logical_conversation_id,idempotency_key FROM turn_attempts JOIN
+                        "SELECT state,parent_attempt_id,logical_conversation_id,idempotency_key,bot_id FROM turn_attempts JOIN
                           logical_conversations USING(logical_conversation_id) WHERE attempt_kind='foreground' AND attempt_id=? AND version=? AND
                           workspace_id=? AND (lease_until IS NULL OR state='effect_unknown' OR
                           (lease_owner=? AND lease_until>?))",
                         params![attempt, version, op.fence.workspace,op.fence.owner,op.fence.now],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                     )
                     .optional()?
                     .ok_or(Error::Conflict)?;
@@ -478,6 +492,9 @@ impl MatterKernelV10 {
                     ],
                 )?)?;
                 if state=="effect_unknown" && proof.is_some() && to!="effect_unknown" {
+                    if to=="answered" {
+                        autonomous::confirmed::link(db, op.fence, &bot, &l, Some(attempt))?;
+                    }
                     super::super::v11::scheduler::settle_attempt_blocker(db,op.fence.workspace,&l,attempt,op.fence.now)?;
                 }
                 if let Some(parent) = parent

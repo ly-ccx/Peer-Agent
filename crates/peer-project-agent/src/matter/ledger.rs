@@ -462,7 +462,7 @@ impl MatterService {
     ) -> Result<Activity> {
         doc["delivery"] = delivery.clone();
         let id = matter_id(doc)?;
-        tx.cancel_pending_notices(id)?;
+        tx.retire_delivery_notices(id)?;
         tx.cancel_blocked_preparations(id)?;
         let activity = op.record(tx, doc, "delivered", summary, delivery.clone())?;
         tx.publish_card(id, &activity.activity_id, "delivery", &delivery)?;

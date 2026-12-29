@@ -102,7 +102,7 @@ fn map_crud_error(err: String) -> RpcError {
     }
 }
 
-async fn notify_providers_changed(ctx: &ServerContext, reason: &str, id: Option<&str>) {
+pub(super) async fn notify_providers_changed(ctx: &ServerContext, reason: &str, id: Option<&str>) {
     let payload = peer_contract::events::ProvidersChanged {
         reason: reason.into(),
         id: id.map(str::to_owned),
@@ -143,9 +143,19 @@ pub fn handle_providers_groups(ctx: &ServerContext) -> Result<Value, RpcError> {
     Ok(Value::Array(groups))
 }
 
-pub fn handle_directory(ctx: &ServerContext) -> Result<Value, RpcError> {
+pub async fn handle_directory(ctx: &ServerContext) -> Result<Value, RpcError> {
     let (mut result, revision) =
         crud::edit_directory(&ctx.config.data_home, ctx.edit_scope).map_err(map_crud_error)?;
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    if let Some(client) = ctx.model_client() {
+        client
+            .project_accounts(&mut result, &revision, &ctx.peer.shutdown_child_token())
+            .await?;
+    }
     result["routingRevision"] = json!(crate::model_routing_rpc::edit_revision(ctx, &revision)?);
     Ok(result)
 }
@@ -162,8 +172,27 @@ pub async fn handle_providers_set_default(
         group_id: &params.group_id,
         expected: &params.expected,
     };
-    let (stored, changed) = ctx.dedicated_directory_edit(cancel, deadline, |snap| {
-        crud::plan_default(snap, &params.id, condition).map_err(map_crud_error)
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    let login = match ctx.model_client() {
+        Some(client) => {
+            client
+                .selection_login(&params, ctx.edit_scope, cancel)
+                .await?
+        }
+        None => None,
+    };
+    #[cfg(not(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    )))]
+    let login = None;
+    let (stored, changed) = ctx.dedicated_directory_edit(crate::server::DedicatedEdit::DefaultModel, cancel, deadline, |snap| {
+        crud::plan_selection(snap, &params.id, condition, login.as_ref()).map_err(map_crud_error)
     })?;
     let providers =
         crud::committed_providers(&ctx.config.data_home, stored.value).map_err(map_crud_error)?;
@@ -203,7 +232,19 @@ pub async fn handle_providers_test(
         RpcError::invalid_params(format!("Invalid llm.providers.test params: {err}"))
     })?;
     let cancel = ctx.peer.shutdown_child_token();
-    let result = connectivity::test_connection(&ctx.config.data_home, &params.id, &cancel)
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    let live = ctx.model_client().is_some_and(|c| c.current());
+    #[cfg(not(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    )))]
+    let live = false;
+    let result = connectivity::test_with_account(&ctx.config.data_home, &params.id, &cancel, live)
         .await
         .map_err(map_crud_error)?;
 
@@ -229,7 +270,7 @@ pub async fn handle_pricing_backfill(
     deadline: Instant,
 ) -> Result<Value, RpcError> {
     let mut updated = 0;
-    let (stored, changed) = ctx.dedicated_directory_edit(cancel, deadline, |snap| {
+    let (stored, changed) = ctx.dedicated_directory_edit(crate::server::DedicatedEdit::PriceBackfill, cancel, deadline, |snap| {
         let (doc, count) =
             models_catalog::plan_offline_backfill(&snap.value).map_err(map_crud_error)?;
         updated = count;
@@ -261,14 +302,7 @@ pub async fn handle_account_usage(
 }
 
 pub async fn handle_oauth_start(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
-    ctx.llm()
-        .start_oauth(
-            ctx.config.data_home.clone(),
-            ctx.hub().clone(),
-            ctx.shutdown_token(),
-            params,
-        )
-        .await
+    ctx.llm().start_oauth(ctx, params).await
 }
 
 pub async fn handle_oauth_cancel(
@@ -282,11 +316,14 @@ pub async fn handle_oauth_cancel(
             RpcError::invalid_params(format!("Invalid llm.oauth.cancel params: {err}"))
         })?
     };
-    Ok(ctx.llm().cancel_oauth(params.session_id.as_deref()).await)
+    Ok(ctx
+        .llm()
+        .cancel_oauth(ctx.client_id(), params.session_id.as_deref())
+        .await)
 }
 
 pub fn handle_oauth_pending(ctx: &ServerContext) -> Result<Value, RpcError> {
-    Ok(ctx.llm().pending_oauth())
+    Ok(ctx.llm().pending_for(ctx.client_id()))
 }
 
 pub async fn handle_infer(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcError> {

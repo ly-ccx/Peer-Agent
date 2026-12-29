@@ -192,8 +192,8 @@ impl WorkerFollowup {
                 "SELECT d.delivery_id FROM worker_deliveries d JOIN worker_scheduler_slots s
             USING(scope,target_kind,target_id)
             WHERE d.scope=? AND d.target_kind='matter_run' AND d.target_id=? AND d.seq=?-1
-              AND s.state_revision=? AND d.sender_ref=? AND d.delivery_status='queued'
-              AND d.version=1 AND d.claim_owner IS NULL AND d.acked_turn_id IS NULL",
+              AND s.state_revision=? AND d.sender_ref=? AND d.delivery_status IN ('queued','cancelled')
+              AND d.version>0 AND d.claim_owner IS NULL AND d.acked_turn_id IS NULL",
                 params![
                     read.scope,
                     self.session,
@@ -220,12 +220,18 @@ impl WorkerFollowup {
         let Some(answer) = read.followup_answer(&key, None).ok().flatten() else {
             return Ok(false);
         };
+        let history=crate::matter::v10::queue_control::History::at_boundary(
+            read.db,read.scope,MatterRun,&self.session,&key.registration_id,0
+        ).map_err(|_|Error::Conflict)?;
+        let turn=self.slot.active_turn_id.as_deref().ok_or(Error::Conflict)?;
         Ok(answer.origin.execution_generation == self.plan["execution"]
             && answer.origin.attempt_id == self.plan["initial"]
             && answer.origin.conversation_id == self.plan["conversation"]
             && matches!(answer.decision,FollowupDecision::QueuedForNextTurn{head_version,state_revision,seq,queued,..}
-                if head_version==head.version.to_string() && state_revision==self.slot.state_revision.to_string()
-                && seq==(head.next_seq-1).to_string() && i64::from(queued)==head.next_seq-1
-                && queued as usize==v11::count_queued_for_target(read.db,read.scope,MatterRun,&self.session)?))
+                if head_version==head.version.to_string()
+                && seq==(head.next_seq-1).to_string()
+                && state_revision.parse::<i64>().is_ok_and(|base|history.covers(base,self.slot.state_revision,head.version,0,turn)
+                    && v11::count_queued_for_target(read.db,read.scope,MatterRun,&self.session)
+                       .is_ok_and(|n|queued as usize==n+history.removed_after(base)))))
     }
 }

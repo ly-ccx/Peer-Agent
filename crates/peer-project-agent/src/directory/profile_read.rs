@@ -223,12 +223,16 @@ impl BotDirectory {
         (l, details): peer_store::matter::v10::actor::DirectoryEntry,
     ) -> Result<LogicalSummary, ProjectError> {
         let w = &profile.workspace_id;
-        let Some((page, head)) = details else {
+        let Some(details) = details else {
             return Ok(LogicalSummary {
                 logical: Some(l),
                 ..Default::default()
             });
         };
+        let peer_store::matter::v10::actor::DirectoryDetails::Verified(snapshot) = details else {
+            return Err(ProjectError::code("HistoricalSourceUnavailable"));
+        };
+        let (page, head) = *snapshot;
         #[cfg(test)]
         interleave_read();
         let mut messages = Vec::with_capacity(page.messages.len());
@@ -242,6 +246,7 @@ impl BotDirectory {
             }
         }
         Ok(LogicalSummary {
+            history_unavailable: false,
             logical: Some(l),
             runtime: head.runtime.map(|f| f.binding),
             messages,

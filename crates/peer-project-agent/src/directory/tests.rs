@@ -640,6 +640,61 @@ pub(super) fn append_digest(home: &std::path::Path, w: &str, bot: &str, l: &str)
 mod queries;
 
 #[test]
+fn initial_roster_rechecks_the_whole_snapshot_after_an_interleaved_profile_update() {
+    let home = tempdir().unwrap();
+    let directory = BotDirectory::new(home.path());
+    let ws = "ws-roster-change";
+    let (profile, _) = directory
+        .profiles
+        .create(&CreateBotProfile {
+            workspace_id: ws,
+            display_name: "Before",
+            managed: false,
+            agent_conversation_id: "22222222-2222-4222-8222-000000000000",
+            avatar_salt: "salt",
+        })
+        .unwrap();
+    let mut writer = peer_store::matter::v10::MatterKernelV10::open_live(home.path()).unwrap();
+    writer
+        .register_bot(ws, profile.registration_id.as_deref().unwrap())
+        .unwrap();
+    let path = directory.profiles.profile_file(ws);
+    let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    value["displayName"] = json!("After");
+    INTERACTION_READ_INTERLEAVE.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        }));
+    });
+    let (items, isolated) = directory
+        .initial_roster()
+        .expect("new profile must be revalidated");
+    assert_eq!((items.len(), isolated), (1, 0));
+    assert_eq!(items[0].workspace_id, ws);
+    assert_eq!(items[0].profile.display_name, "After");
+
+    // A previous success cannot substitute for an expired or invalid read.
+    {
+        let _deadline = peer_store::ReadDeadline::enter(Instant::now());
+        assert_eq!(
+            directory.initial_roster().unwrap_err().code,
+            "ROSTER_UNAVAILABLE"
+        );
+    }
+    assert_eq!(
+        directory.initial_roster().unwrap().0[0]
+            .profile
+            .display_name,
+        "After"
+    );
+    fs::write(directory.profiles.profile_file(ws), "{").unwrap();
+    assert_eq!(
+        directory.initial_roster().unwrap_err().code,
+        "ROSTER_UNAVAILABLE"
+    );
+}
+
+#[test]
 fn r43_initial_roster_16_bots_and_orphan_isolation_bench() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
@@ -778,4 +833,63 @@ fn roster_distinguishes_empty_unavailable_and_isolated_without_creating_matter()
             }
         }
     }
+}
+
+#[test]
+fn history_conflict_keeps_verified_roster_identity_without_exposing_the_page() {
+    use peer_store::matter::v10::MatterKernelV10;
+    let home = tempdir().unwrap();
+    let root = home.path();
+    let ws = "ws-history";
+    let profile = legacy_history(
+        root,
+        ws,
+        &[
+            json!({"id":"first","kind":"agent_reply","role":"assistant","content":"Older reply","createdAt":"2026-11-19T01:00:01.000Z"}),
+        ],
+    );
+    let id = profile.registration_id.as_deref().unwrap();
+    let kernel = MatterKernelV10::open_live(root).unwrap();
+    let logical = kernel.logical_for_bot(ws, id).unwrap().unwrap();
+    drop(kernel);
+    append_digest(root, ws, id, &logical);
+    let directory = BotDirectory::new(root);
+    let sessions = HashMap::new();
+    let list = || {
+        directory
+            .query_items_checked(&sessions, None, false)
+            .unwrap()
+    };
+    let (healthy, isolated) = list();
+    assert_eq!((healthy.len(), isolated), (1, 0));
+    let (file, original) = fs::read_dir(root.join("project-runtime"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .flat_map(|entry| fs::read_dir(entry.path()).unwrap().flatten())
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter_map(|p| fs::read_to_string(&p).ok().map(|s| (p, s)))
+        .find(|(_, s)| s.contains("Second reply"))
+        .unwrap();
+    let damaged = original.replace("Second reply", "Broken reply");
+    fs::write(&file, &damaged).unwrap();
+    let (initial, n) = directory.initial_roster().unwrap();
+    assert_eq!((initial.len(), n), (1, 0));
+    let (items, isolated) = list();
+    assert_eq!((items.len(), isolated), (1, 1));
+    let row = &items[0];
+    assert_eq!(row.workspace_id, ws);
+    assert_eq!(row.bot_id.as_deref(), Some(id));
+    assert_eq!(row.logical_conversation_id.as_ref(), Some(&logical));
+    assert_eq!(row.profile.active_conversation_id.as_ref(), Some(&logical));
+    assert_eq!(
+        row.state.agent_status.as_deref(),
+        Some("historical_source_unavailable")
+    );
+    assert!(row.preview.is_empty() && row.last_preview_card.is_none());
+    assert!(directory.get_bot(ws, &sessions).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+    fs::write(&file, original).unwrap();
+    assert_eq!(list(), (healthy, 0));
 }

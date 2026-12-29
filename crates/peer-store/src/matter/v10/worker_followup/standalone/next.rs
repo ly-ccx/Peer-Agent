@@ -70,8 +70,9 @@ impl MatterRead<'_> {
             .ok_or(E::Invalid)?;
         let source = self.checked_question(sid, &row)?;
         let blocked=self.db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=? AND target_kind='standalone_worker'
-            AND target_id=? AND delivery_id!=? AND delivery_status!='delivered' AND (delivery_status!='queued' OR seq<=? OR priority_rank>?)")?
-            .exists(params![self.scope,sid,op,epoch,row.priority_rank])?;
+            AND target_id=? AND delivery_id!=? AND delivery_status NOT IN ('delivered','cancelled')
+            AND (delivery_status!='queued' OR priority_rank>? OR (priority_rank=? AND seq<=?))")?
+            .exists(params![self.scope,sid,op,row.priority_rank,row.priority_rank,row.seq])?;
         if self.standalone_phase(op, NEXT)? != *p
             || p["delivery"] != op
             || p["head"] != head
@@ -79,9 +80,9 @@ impl MatterRead<'_> {
             || p["questionDigest"] != digest(&row)?
             || source["plan"] != p["originalPlan"]
             || source["writer"] != p["writer"]
-            || row.seq != epoch
+            || row.seq <= 0
             || row.target_epoch != epoch
-            || row.version != 2
+            || row.version < 2 || p["claimVersion"] != row.version
             || row.acked_turn_id.is_some()
             || row.claim_owner.as_deref() != Some(op)
             || row.delivery_status != DeliveryStatus::Claimed
@@ -175,33 +176,35 @@ impl MatterStore {
             }
             let turn = &stopped.identity.stream_id;
             let (head, revision) = tx.running_slot(sid, epoch, Some(turn))?;
+            let history=crate::matter::v10::queue_control::History::at_boundary(tx.db,scope,Target,sid,string(p,"bot")?,epoch)?;
             if epoch > 0 {
                 let row = v11::get_delivery_by_id(tx.db, op)
                     .map_err(|_| E::Unavailable)?
                     .ok_or(E::Invalid)?;
                 tx.checked_question(sid, &row)?;
                 if p["snapshot"] != snapshot(plan)?
-                    || row.version != 3
+                    || p["claimVersion"].as_i64().and_then(|v|v.checked_add(1))!=Some(row.version)
                     || row.delivery_status != DeliveryStatus::Delivered
                     || row.acked_turn_id.as_ref() != Some(turn)
                     || row.target_epoch != epoch
-                    || row.seq != epoch
+                    || row.seq <= 0
                     || p["questionDigest"] != digest(&row)?
                     || p["head"] != head - 1
-                    || p["revision"] != revision - 1
+                    || !p["revision"].as_i64().and_then(|v|v.checked_add(1)).is_some_and(|base|
+                        history.covers(base,revision,head,epoch,turn))
                 {
                     return Err(E::OperationConflict);
                 }
             }
-            if tx.db.prepare("SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='standalone_worker' AND target_id=?2 AND (delivery_status NOT IN ('queued','delivered') OR (delivery_status='delivered' AND (seq>?3 OR version!=3 OR acked_turn_id IS NULL)))
-                UNION ALL SELECT 1 FROM control_operations c WHERE c.scope=?1 AND c.subject_id=?2 AND c.method='standalone-followup' AND NOT EXISTS
-                (SELECT 1 FROM worker_deliveries d WHERE d.scope=c.scope AND d.target_id=c.subject_id AND d.delivery_id=c.operation_id)")?.exists(params![scope,sid,epoch])?{return Err(E::Invalid)}
+            if tx.db.prepare("SELECT 1 FROM control_operations c WHERE c.scope=?1 AND c.subject_id=?2 AND c.method='standalone-followup' AND NOT EXISTS
+                (SELECT 1 FROM worker_deliveries d WHERE d.scope=c.scope AND d.target_id=c.subject_id AND d.delivery_id=c.operation_id)")?.exists(params![scope,sid])?{return Err(E::Invalid)}
             // Only the initial live receiver admits this queue. Before its
             // first handoff the final admission must still name both versions.
             if epoch == 0 {
                 let last:String=tx.db.query_row("SELECT delivery_id FROM worker_deliveries WHERE scope=? AND target_kind='standalone_worker' AND target_id=? ORDER BY seq DESC LIMIT 1",[scope,sid],|r|r.get(0))?;
                 let answer = tx.question(sid, &last, None)?;
-                if !matches!(answer,Some(peer_protocol::delivery_receipt::FollowupDecision::QueuedForNextTurn{head_version,state_revision,..}) if head_version==head.to_string() && state_revision==revision.to_string())
+                if !matches!(answer,Some(peer_protocol::delivery_receipt::FollowupDecision::QueuedForNextTurn{head_version,state_revision,..}) if head_version==head.to_string()
+                    && state_revision.parse::<i64>().is_ok_and(|base| history.covers(base,revision,head,epoch,turn)))
                 {
                     return Err(E::OperationConflict);
                 }
@@ -235,8 +238,8 @@ impl MatterStore {
             } else {
                 string(p, "originalPlan")?.to_owned()
             };
-            if row.seq != epoch + 1
-                || row.version != 1
+            if row.seq <= 0
+                || history.version(&row)?!=row.version
                 || row.claim_owner.is_some()
                 || row.claim_lease_until.is_some()
                 || row.acked_turn_id.is_some()
@@ -259,7 +262,7 @@ impl MatterStore {
             origin["continueWorkerConversation"] = json!(true);
             origin["workerTurnsUsed"] = json!(budget.0);
             origin["workerTurnLimit"] = json!(budget.1);
-            let claimed=tx.db.execute("UPDATE worker_deliveries SET delivery_status='claimed',claim_owner=?1,claim_lease_until=?2,target_epoch=?3,version=2,updated_at=?4 WHERE delivery_id=?1 AND version=1 AND delivery_status='queued' AND claim_owner IS NULL",params![id,until,epoch+1,now])?;
+            let claimed=tx.db.execute("UPDATE worker_deliveries SET delivery_status='claimed',claim_owner=?1,claim_lease_until=?2,target_epoch=?3,version=version+1,updated_at=?4 WHERE delivery_id=?1 AND version=?5 AND delivery_status='queued' AND claim_owner IS NULL",params![id,until,epoch+1,now,row.version])?;
             let advanced=tx.db.execute("UPDATE worker_delivery_heads SET current_epoch=current_epoch+1 WHERE scope=? AND target_kind='standalone_worker' AND target_id=? AND version=? AND current_epoch=?",params![scope,sid,head,epoch])?;
             let released=tx.db.execute("UPDATE worker_scheduler_slots SET active_turn_id=NULL WHERE scope=? AND target_kind='standalone_worker' AND target_id=? AND state_revision=?",params![scope,sid,revision])?;
             if (claimed, advanced, released) != (1, 1, 1) {
@@ -283,7 +286,7 @@ impl MatterStore {
             .map_err(|_| E::Unavailable)?;
             let mut claim = member(&next)?;
             let fields = json!({"writer":p["writer"],"generation":p["generation"],"operation":id,"delivery":id,
-                "claimVersion":2,"epoch":epoch+1,"prior":op,"native":stopped.identity,"issued":hash(cmd.to_string().as_bytes()),
+                "claimVersion":row.version+1,"epoch":epoch+1,"prior":op,"native":stopped.identity,"issued":hash(cmd.to_string().as_bytes()),
                 "head":head+1,"revision":prepared.state_revision,"questionDigest":digest(&row)?,"until":until,
                 "originalPlan":original,"snapshot":snapshot(&next)?});
             claim

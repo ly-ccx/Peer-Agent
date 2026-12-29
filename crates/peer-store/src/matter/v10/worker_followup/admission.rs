@@ -98,46 +98,24 @@ impl MatterRead<'_> {
     }
 }
 
-impl MatterWrite<'_> {
-    fn confirm_receiver(
-        &self,
-        original: &WorkerFollowup,
-        req: &MatterFollowup,
-        endpoint: &PeerEndpoint,
-    ) -> Stored<Value> {
-        self.verify_worker_followup(original)?;
+impl MatterRead<'_> {
+    // Reading the plan and verifying it under the writer use the same
+    // source conditions. The writer additionally pins the live endpoint.
+    pub(super) fn active_opening(&self, original: &WorkerFollowup) -> Stored<OpeningRecord> {
         let p = &original.plan;
-        let o = &req.origin;
-        let k = &o.key;
         let op = p["operation"].as_str().ok_or(E::Invalid)?;
         let issued = self.opening(&original.matter, op)?.ok_or(E::SessionOwned)?;
         let cmd = &issued.command;
         if !p["turn"].is_null()
             || !issued.local
             || issued.decision.as_deref() != Some("consumed")
-            || matches!(&o.sender,peer_protocol::delivery_receipt::FollowupSender::LocalOwner{writer} if cmd["writer"]!=*writer)
-            || k.session_id != original.session
-            || k.matter_id != original.matter
-            || k.run_id != original.session
-            || p["run"] != k.run_id
-            || p["bot"] != k.registration_id
-            || p["logical"] != k.logical_conversation_id
-            || p["conversation"] != o.conversation_id
-            || p["plan"] != o.plan_id
-            || p["initial"] != o.attempt_id
-            || p["execution"] != o.execution_generation
-            || p["revision"].to_string() != o.matter_revision
-            || p["brief"].to_string() != o.brief_revision
-            || p["version"].to_string() != o.checkpoint_version
             || p["phase"] != "running"
             || p["attempt"] != 1
             || !p["approval"].is_null()
             || !p["gate"].is_null()
             || !(p["approvalRequired"].is_null() || p["approvalRequired"] == false)
-            || cmd["native"] != json!(endpoint.identity)
-            || cmd["owner"] != json!(endpoint.owner)
             || cmd["origin"] != p["selection"]["origin"]
-            || cmd["session"] != k.session_id
+            || cmd["session"] != original.session
             || cmd["checkpoint"] != p["version"]
             || cmd["version"] != p["runVersion"]
             || [
@@ -157,6 +135,43 @@ impl MatterWrite<'_> {
             || cmd["until"]
                 .as_i64()
                 .is_none_or(|v| v <= chrono::Utc::now().timestamp_millis())
+        {
+            return Err(E::SessionOwned);
+        }
+        Ok(issued)
+    }
+}
+
+impl MatterWrite<'_> {
+    fn confirm_receiver(
+        &self,
+        original: &WorkerFollowup,
+        req: &MatterFollowup,
+        endpoint: &PeerEndpoint,
+    ) -> Stored<Value> {
+        self.verify_worker_followup(original)?;
+        let p = &original.plan;
+        let o = &req.origin;
+        let k = &o.key;
+        let op = p["operation"].as_str().ok_or(E::Invalid)?;
+        let issued = self.active_opening(original)?;
+        let cmd = &issued.command;
+        if matches!(&o.sender,peer_protocol::delivery_receipt::FollowupSender::LocalOwner{writer} if cmd["writer"]!=*writer)
+            || k.session_id != original.session
+            || k.matter_id != original.matter
+            || k.run_id != original.session
+            || p["run"] != k.run_id
+            || p["bot"] != k.registration_id
+            || p["logical"] != k.logical_conversation_id
+            || p["conversation"] != o.conversation_id
+            || p["plan"] != o.plan_id
+            || p["initial"] != o.attempt_id
+            || p["execution"] != o.execution_generation
+            || p["revision"].to_string() != o.matter_revision
+            || p["brief"].to_string() != o.brief_revision
+            || p["version"].to_string() != o.checkpoint_version
+            || cmd["native"] != json!(endpoint.identity)
+            || cmd["owner"] != json!(endpoint.owner)
         {
             return Err(E::SessionOwned);
         }
@@ -367,7 +382,9 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
                 .exists(params![r.scope,head.matter_id,registration])? || !r.db.prepare("SELECT 1 FROM worker_scheduler_slots
                 WHERE scope=? AND target_kind='matter_run' AND target_id=? AND state_revision=? AND state_revision>0")?
                 .exists(params![r.scope,run,snap.slot.state_revision])? {return Err(E::SessionOwned)}
+            let changes = crate::matter::v10::queue_control::History::read(r.db,r.scope,MatterRun,&run,&registration)?;
             for row in &snap.items {
+                changes.version(row)?;
                 let raw:String=r.db.query_row("SELECT receipt_json FROM control_operations WHERE scope=? AND principal=? AND operation_id=? AND method=?",
                     params![r.scope,OWNER,row.delivery_id,MATTER_FOLLOWUP],|v|v.get(0))?;
                 let answer: FollowupReceipt =
@@ -401,7 +418,6 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
                 match row.delivery_status {
                     v11::DeliveryStatus::Queued
                         if row.target_epoch == 0
-                            && row.version == 1
                             && row.claim_owner.is_none() => {}
                     v11::DeliveryStatus::Claimed => {
                         r.check_projected_claim(row, head, &snap.slot, &registration)?

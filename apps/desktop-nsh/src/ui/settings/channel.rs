@@ -104,6 +104,7 @@ impl ChannelDraft {
                 this.pending.set(None);
             }
             let Some(sent) = this.pending.get() else {
+                this.observe_clean_form(source);
                 return;
             };
             if source != sent.source {
@@ -178,6 +179,80 @@ impl ChannelDraft {
             form.original.set(Some(baseline));
         });
         this
+    }
+
+    /// Selecting a default or saving a budget invalidates directory references.
+    /// Only an idle, unchanged form can accept the visible catalog for its next
+    /// gesture. Never renew the origin of a draft, queued action or rejection.
+    fn observe_clean_form(self, source: Source) {
+        let Some((shown, key)) = self.selected.get() else {
+            return;
+        };
+        if shown != source || self.adding.get_untracked().is_some() {
+            return;
+        }
+        let Some(form) = self.lookup(source, &key) else {
+            return;
+        };
+        if form.dirty.get_untracked()
+            || form.budget_changed()
+            || !form.new_model_draft.get_untracked().is_empty()
+            || !form.editing_key.get_untracked().is_empty()
+        {
+            return;
+        }
+        let Some(mut old) = form.original.get_untracked() else {
+            return;
+        };
+        let visible = self.live.with_untracked(|s| {
+            if !s.connected
+                || s.edits.uncertain
+                || s.edits.providers.blocked(&key.id)
+                || matches!(
+                    s.edits.providers.results.get(&key.id),
+                    Some((_, Outcome::Rejected))
+                )
+            {
+                return None;
+            }
+            let row = s.providers.iter().find(|p| identity(p) == key)?;
+            let catalog = s.edits.catalog.as_ref()?;
+            if row.name != old.name
+                || row.base_url != old.url
+                || catalog.unverified.contains(&old.group)
+            {
+                return None;
+            }
+            let after = catalog.group(&old.group)?;
+            let members = after.rows.iter().map(|r| (&r.id, &r.model));
+            let unchanged =
+                if let Some(prior) = old.catalog.as_ref() {
+                    catalog.scope == prior.scope
+                        && catalog != prior
+                        && prior
+                            .group(&old.group)?
+                            .rows
+                            .iter()
+                            .map(|r| (&r.id, &r.model))
+                            .eq(members)
+                } else {
+                    // Bootstrap may have shown the channel before its first verified
+                    // conditions arrived. Match every displayed sibling here too.
+                    form.shown.with_untracked(|before| {
+                        before.model_entries.len() == after.rows.len()
+                            && before.model_entries.iter().zip(&after.rows).all(
+                                |(shown, current)| {
+                                    shown.id == current.id && shown.model == current.model
+                                },
+                            )
+                    })
+                };
+            unchanged.then(|| catalog.clone())
+        });
+        if let Some(catalog) = visible {
+            old.catalog = Some(catalog);
+            form.original.set(Some(old));
+        }
     }
 
     pub fn dirty(self) -> bool {

@@ -124,6 +124,7 @@ pub fn build_settings_center_callbacks(
     provide_context(SettingsDispatch(Rc::new(move |cmd| {
         commands.send_worker_command(cmd)
     })));
+    let b_close = bridge.clone();
     let b_locale = bridge.clone();
     let b_save = bridge.clone();
     let b_def_rt = bridge.clone();
@@ -164,6 +165,7 @@ pub fn build_settings_center_callbacks(
 
     SettingsCenterCallbacks {
         on_close: Rc::new(move || {
+            b_close.update_snapshot(crate::state_wave4::edits::clear_abandoned_failures);
             view_mode.set(ShellViewMode::Main);
         }),
         on_open_archive: Rc::new(move || {
@@ -181,7 +183,7 @@ pub fn build_settings_center_callbacks(
         }),
         on_set_theme: Rc::new(move |mode| {
             if let Some(a) = appearance {
-                a.select(mode);
+                let _ = a.select(mode);
             } else {
                 theme.set(super::appearance::resolve(
                     mode,
@@ -198,8 +200,9 @@ pub fn build_settings_center_callbacks(
                 s.settings_state.locale = locale;
             });
         }),
-        on_save_settings: Rc::new(move |edit| {
+        on_save_settings: Rc::new(move |mut edit| {
             let seq = appearance.map_or(0, |a| a.seq());
+            b_save.update_snapshot(|s| crate::state_wave4::edits::register_intent(s, &mut edit));
             dispatch_wave4(
                 snapshot,
                 &b_save,
@@ -285,14 +288,15 @@ pub fn build_settings_center_callbacks(
                 },
             );
         }),
-        on_start_oauth: Rc::new(move |pid: String, flow: String| {
+        on_start_oauth: Rc::new(move |provider_id, group_id, expected, source| {
             dispatch_wave4(
                 snapshot,
                 &b_oauth_start,
-                AppCommand::StartOAuthFlow {
-                    domain: "llm".to_owned(),
-                    target_id: pid,
-                    flow,
+                AppCommand::ReloginSubscription {
+                    source,
+                    provider_id,
+                    group_id,
+                    expected,
                 },
             );
         }),

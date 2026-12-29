@@ -437,6 +437,18 @@ impl NativeProjectHost {
 
     /// Never use the currently selected runtime to repair a failed historical input.
     pub fn revalidate_input(&self, w: &str, a: &db::InputAdmission) -> Result<(), CauseCode> {
+        self.validate_attempt_account(w, a, "", None).map(|_| ())
+    }
+
+    /// Recompute both sides with the same role and binding. The persisted
+    /// admission is immutable. Only this live attempt may use the new digest.
+    pub fn validate_attempt_account(
+        &self,
+        w: &str,
+        a: &db::InputAdmission,
+        attempt: &str,
+        renewal: Option<&peer_runtime::model::AccountRenewal>,
+    ) -> Result<String, CauseCode> {
         let (profile, revision) = self.input_principal(w, &a.bot)?;
         if revision != a.policy_revision {
             return Err(CauseCode::AdmissionDenied);
@@ -453,10 +465,23 @@ impl NativeProjectHost {
         .map_err(|_| CauseCode::BindingInvalid)?;
         self.check_direct_target(&profile, &sel)
             .map_err(|_| CauseCode::AdmissionDenied)?;
+        if let Some(proof) = renewal {
+            let (before, after) = proof
+                .sources(self.data_home(), attempt)
+                .ok_or(CauseCode::ModelMismatch)?;
+            let role = catalog_role(self.data_home(), &profile, &a.binding)?;
+            if a.binding.kind != RuntimeKind::Peer
+                || catalog_digest(&a.binding, &role, before) != a.provider_digest
+                || proof.sources(self.data_home(), attempt).is_none()
+            {
+                return Err(CauseCode::ModelMismatch);
+            }
+            return Ok(catalog_digest(&a.binding, &role, after));
+        }
         if !identity_matches(self.data_home(), &profile, &a.binding, &a.provider_digest)? {
             return Err(CauseCode::ModelMismatch);
         }
-        Ok(())
+        Ok(a.provider_digest.clone())
     }
 }
 
@@ -517,6 +542,25 @@ fn catalog_identity(
     p: &BotProfile,
     binding: &RuntimeBinding,
 ) -> Result<String, CauseCode> {
+    let role = catalog_role(home, p, binding)?;
+    let accounts = peer_store::usage_accounts::UsageAccounts::source_revision(home)
+        .map_err(|_| CauseCode::BindingInvalid)?;
+    Ok(catalog_digest(binding, &role, &accounts))
+}
+
+fn catalog_digest(
+    binding: &RuntimeBinding,
+    role: &Option<serde_json::Value>,
+    source: &str,
+) -> String {
+    crate::sha256_json(&serde_json::json!([binding, role, source]))
+}
+
+fn catalog_role(
+    home: &std::path::Path,
+    p: &BotProfile,
+    binding: &RuntimeBinding,
+) -> Result<Option<serde_json::Value>, CauseCode> {
     let role = if binding.kind == RuntimeKind::Peer {
         let sel = peer_runtime::model_catalog::resolve_harness_model(
             home,
@@ -533,11 +577,7 @@ fn catalog_identity(
     } else {
         None
     };
-    let accounts = peer_store::usage_accounts::UsageAccounts::source_revision(home)
-        .map_err(|_| CauseCode::BindingInvalid)?;
-    Ok(crate::sha256_json(&serde_json::json!([
-        binding, role, accounts
-    ])))
+    Ok(role)
 }
 
 pub(crate) fn check_task_account(

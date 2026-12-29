@@ -12,6 +12,12 @@ mod due;
 mod foreground_slice;
 mod groups;
 mod logical_input;
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+mod manual_send;
 pub(crate) mod presence;
 mod routines;
 mod store_wake;
@@ -325,6 +331,12 @@ pub struct ProjectHostRuntime {
     pub(crate) orphan_changes: tokio::sync::broadcast::Sender<OrphanSignal>,
     delta_seq: std::sync::atomic::AtomicU64,
     observed_leases: Mutex<HashMap<String, peer_protocol::HostLeaseRecord>>,
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    manual_sends: manual_send::ManualSends,
     in_flight_retries: Mutex<HashSet<String>>,
     workspace_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     wakes: Mutex<WorkspaceWakes>,
@@ -440,6 +452,12 @@ impl ProjectHostRuntime {
             orphan_changes: tokio::sync::broadcast::channel(1024).0,
             delta_seq: std::sync::atomic::AtomicU64::new(0),
             observed_leases: Mutex::new(HashMap::new()),
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            manual_sends: Default::default(),
             in_flight_retries: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
             wakes: Mutex::new(WorkspaceWakes::default()),
@@ -1466,7 +1484,14 @@ impl ProjectHostRuntime {
             if due.contains(ws) {
                 continue;
             }
-            if self.host.holds_lease(ws)
+            // In a new isolated desktop the first message is admitted by
+            // the same fenced writer as subsequent queue actions. The global
+            // workspace is already open, even when its inbox is still empty.
+            // Run normal lease acquisition and recovery, never mark it ready here.
+            let open_global = cfg!(any(feature = "local-acceptance", feature = "local-daily"))
+                && profile.is_global()
+                && profile.registration_id.is_some();
+            if open_global || self.host.holds_lease(ws)
                 || self.has_pending_wake(ws)
                 || self.host.inbox().has_pending(ws)
                 || self.host.supervisor().has_queued_worker(ws)
@@ -1861,6 +1886,23 @@ impl ProjectHostRuntime {
         }
     }
 
+    /// An idle project may have no active obligations at startup. Acquire only
+    /// this input's writer through the normal owner. Acquiring a lease does not
+    /// declare workspace recovery complete or wake the scheduler.
+    #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+    pub(crate) fn desktop_input_writer(&self, workspace: &str) -> bool {
+        if !self.is_enabled() || self.is_yield_cooled_down(workspace) {
+            return false;
+        }
+        if !self.host.holds_lease(workspace)
+            && (!matches!(self.host.active_lease(workspace), Ok(None))
+                || !matches!(self.host.ensure_lease(workspace), Ok(LeaseStatus::Acquired { .. })))
+        {
+            return false;
+        }
+        self.host.holds_lease(workspace) && !self.host.takeover_requested(workspace)
+    }
+
     /// Synchronously commits pending foreground `timeline_outbox` rows for `workspace_id`
     /// right after `project.bot.submitInput` admits a message when this host owns (or can
     /// take) the active writer lease. Guarantees deterministic read-your-own-writes under
@@ -1999,7 +2041,8 @@ impl ProjectHostRuntime {
         {
             return true;
         }
-        self.host.has_pending_foreground_work(workspace_id)
+        self.host.supervisor().has_queued_worker(workspace_id)
+            || self.host.has_pending_wake_work(workspace_id)
     }
 
     pub fn resume_workspace(self: &Arc<Self>, workspace_id: &str) {
@@ -2215,14 +2258,17 @@ impl ProjectHostRuntime {
         self.host
             .settle_worker_matter_async(workspace_id, loop_cancel)
             .await;
-        if !self.host.has_pending_foreground_work(workspace_id)
-            && !self
-                .host
-                .supervisor()
-                .list_sessions(workspace_id)
-                .iter()
-                .any(|s| s.status == "queued")
-        {
+        if !self.host.has_pending_foreground_work(workspace_id) {
+            match self.host.advance_background_work(workspace_id, loop_cancel) {
+                Ok(starts) if !starts.is_empty() => {
+                    for session in starts {
+                        self.spawn_worker_session(workspace_id, &session);
+                    }
+                    self.emit_changed(vec![workspace_id.to_owned()]);
+                }
+                Ok(_) => {}
+                Err(error) => stderr_line(format_args!("worker promotion failed: {}", error.code)),
+            }
             crate::worker_delivery_rpc::clear_aborted_preparing_slot(
                 self,
                 workspace_id,

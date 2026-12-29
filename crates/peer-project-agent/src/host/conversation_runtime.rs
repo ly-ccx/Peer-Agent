@@ -196,7 +196,25 @@ impl NativeProjectHost {
         requested: Option<&RuntimeBinding>,
         probe_external: bool,
     ) -> Result<ProjectInput, ProjectError> {
-        self.submit_prepared_input(req, conversation, requested, probe_external, None)
+        self.submit_prepared_input(
+            req,
+            conversation,
+            requested,
+            probe_external,
+            None,
+            |_, _, _| {},
+        )
+    }
+
+    #[cfg(all(feature = "local-daily", target_os = "macos"))]
+    pub fn submit_desktop_input_observed(
+        &self,
+        req: &SubmitInputRequest<'_>,
+        conversation: &str,
+        requested: Option<&RuntimeBinding>,
+        on_direct: impl FnOnce(&str, &str, &db::InputAdmission),
+    ) -> Result<ProjectInput, ProjectError> {
+        self.submit_prepared_input(req, Some(conversation), requested, true, None, on_direct)
     }
 
     /// The scheduler is the only caller that can present a durable claim.
@@ -205,7 +223,14 @@ impl NativeProjectHost {
         req: &SubmitInputRequest<'_>,
         claim: &peer_store::matter::v11::WorkerDeliveryRow,
     ) -> Result<ProjectInput, ProjectError> {
-        self.submit_prepared_input(req, Some(&claim.target_id), None, true, Some(claim))
+        self.submit_prepared_input(
+            req,
+            Some(&claim.target_id),
+            None,
+            true,
+            Some(claim),
+            |_, _, _| {},
+        )
     }
 
     fn submit_prepared_input(
@@ -215,6 +240,7 @@ impl NativeProjectHost {
         requested: Option<&RuntimeBinding>,
         probe_external: bool,
         claim: Option<&peer_store::matter::v11::WorkerDeliveryRow>,
+        on_direct: impl FnOnce(&str, &str, &db::InputAdmission),
     ) -> Result<ProjectInput, ProjectError> {
         let w = req.workspace_id;
         let (profile, _, _) = self.direct_scope(w, conversation)?;
@@ -372,7 +398,9 @@ impl NativeProjectHost {
         db::actor_for(&self.data_home)
             .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
             .with_kernel(true, |kernel| {
-                kernel.admit_delivery(submission, Some(&message), claim)
+                kernel.admit_delivery_observed(submission, Some(&message), claim, |id| {
+                    on_direct(id, &fg.logical, &admission)
+                })
             })
             .map_err(|e| match e {
                 db::Error::Conflict if question.is_some() => ProjectError::code("QUESTION_CLOSED"),

@@ -43,6 +43,15 @@ pub struct UnconfirmedWorker {
     pub read_only: bool,
     pub isolation: String,
     pub binding: Option<String>,
+    // The original token, run version and checkpoint version must still match
+    // when the writer commits a released reader's recovery.
+    release: Option<(i64, i64, i64)>,
+}
+
+impl UnconfirmedWorker {
+    pub fn released_reader(&self) -> bool {
+        self.release.is_some()
+    }
 }
 
 /// Read-only authoritative fact about a Matter / Run referenced by an ObligationGrant.
@@ -189,12 +198,18 @@ impl MatterKernelV10 {
     ) -> Result<Vec<UnconfirmedWorker>> {
         let mut query = self.db.prepare(
             "SELECT m.matter_id,m.revision,r.run_id,r.session_id,r.epoch,
-            c.plan_id,c.resume_json,r.execution_mode='read_only',r.isolation,x.resource_json
+            c.plan_id,c.resume_json,r.execution_mode='read_only',r.isolation,x.resource_json,
+            r.state,lease.fencing_token,r.version,c.version
           FROM matters m JOIN authorized_run_slots r USING(scope,matter_id)
           JOIN worker_plan_heads h USING(run_id) JOIN worker_checkpoints c USING(run_id,plan_id)
           LEFT JOIN run_resources x USING(run_id)
+          LEFT JOIN matter_run_leases lease ON lease.run_id=r.run_id AND lease.matter_id=m.matter_id AND lease.follow_up_epoch=r.epoch
           WHERE m.scope=? AND m.owner_bot_id=? AND m.logical_conversation_id=? AND m.status='in_progress'
-          AND m.active_run_id=r.run_id AND r.state='effect_unknown' AND (r.started_at IS NOT NULL OR r.execution_mode='read_only') AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=r.run_id)
+          AND m.active_run_id=r.run_id AND (r.state='effect_unknown' OR
+              (r.state='running' AND r.execution_mode='read_only' AND r.started_at IS NOT NULL
+               AND r.ended_at IS NULL AND m.waiting_json IS NULL AND coalesce(m.cancel_json->>'settling',0)=0
+               AND r.brief_revision=m.brief_revision AND lease.state='released'))
+          AND (r.started_at IS NOT NULL OR r.execution_mode='read_only') AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=r.run_id)
           AND NOT EXISTS(SELECT 1 FROM matter_run_leases WHERE run_id=r.run_id AND state='active' AND heartbeat_at_ms+ttl_ms>?)",
         )?;
         let now = chrono::Utc::now().timestamp_millis();
@@ -210,6 +225,11 @@ impl MatterKernelV10 {
                 read_only: row.get(7)?,
                 isolation: row.get(8)?,
                 binding: row.get(9)?,
+                release: if row.get::<_, String>(10)? == "running" {
+                    Some((row.get(11)?, row.get(12)?, row.get(13)?))
+                } else {
+                    None
+                },
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -218,6 +238,10 @@ impl MatterKernelV10 {
 
 pub enum WorkerResolution<'a> {
     RecoveredReport(&'a crate::WrittenArtifact),
+    ReleasedReader {
+        candidate: &'a UnconfirmedWorker,
+        report: Option<&'a crate::WrittenArtifact>,
+    },
     InterruptedReader,
     CleanCheckout,
     OwnerAcknowledged,
@@ -234,7 +258,20 @@ impl MatterActor {
         resolution: WorkerResolution<'_>,
     ) -> Result<String> {
         let f = op.fence;
+        let released = if let WorkerResolution::ReleasedReader { candidate, .. } = &resolution {
+            Some(*candidate)
+        } else {
+            None
+        };
         let (reason, report) = match resolution {
+            WorkerResolution::ReleasedReader { report, .. } => (
+                if report.is_some() {
+                    "recovered_report"
+                } else {
+                    "worker_report_unconfirmed"
+                },
+                report,
+            ),
             WorkerResolution::RecoveredReport(artifact) => ("recovered_report", Some(artifact)),
             WorkerResolution::InterruptedReader => ("interrupted_reader", None),
             WorkerResolution::CleanCheckout => ("clean_checkout", None),
@@ -251,17 +288,38 @@ impl MatterActor {
                 return Err(Error::Fenced);
             }
             let confirmed = matches!(resolution, WorkerResolution::OwnerAcknowledged);
+            // A released lease cannot expire a second time. Only a reader with
+            // the original authorized slot can leave running via this path.
+            let state = if let Some(c) = released {
+                let (token, run_version, checkpoint_version) = c.release.ok_or(Error::Conflict)?;
+                if c.matter != matter || c.revision != revision || !db.prepare(
+                    "SELECT 1 FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
+                     JOIN worker_plan_heads h USING(run_id) JOIN worker_checkpoints ck USING(run_id,plan_id)
+                     JOIN matter_run_leases b USING(matter_id,run_id)
+                     WHERE r.scope=? AND r.matter_id=? AND r.run_id=? AND r.session_id=? AND r.epoch=?
+                       AND r.version=? AND ck.plan_id=? AND ck.version=? AND ck.resume_json=?
+                       AND b.follow_up_epoch=r.epoch AND b.fencing_token=? AND b.state='released'
+                       AND r.state='running' AND r.started_at IS NOT NULL AND r.ended_at IS NULL
+                       AND m.waiting_json IS NULL AND coalesce(m.cancel_json->>'settling',0)=0 AND r.execution_mode='read_only'
+                       AND m.active_run_id=r.run_id AND r.brief_revision=m.brief_revision"
+                )?.exists(params![f.workspace,matter,c.run,c.session,c.epoch,run_version,c.plan,checkpoint_version,c.resume,token])? {
+                    return Err(Error::Conflict);
+                }
+                "running"
+            } else {
+                "effect_unknown"
+            };
             let (run, epoch, version, session, reader, isolation): (String, i64, i64, String, bool, String) = db.query_row(
                     "SELECT r.run_id,r.epoch,r.version,r.session_id,r.execution_mode='read_only',r.isolation
                     FROM authorized_run_slots r JOIN matters m USING(scope,matter_id)
                     JOIN logical_conversations l ON l.logical_conversation_id=m.logical_conversation_id AND l.workspace_id=m.scope AND l.bot_id=m.owner_bot_id
                     WHERE m.scope=?1 AND m.owner_bot_id=?2 AND m.logical_conversation_id=?3 AND m.matter_id=?4 AND m.revision=?5
-                    AND m.status='in_progress' AND m.active_run_id=r.run_id AND r.state='effect_unknown' AND (r.started_at IS NOT NULL OR r.execution_mode='read_only')
+                    AND m.status='in_progress' AND m.active_run_id=r.run_id AND r.state=?8 AND (r.started_at IS NOT NULL OR r.execution_mode='read_only')
                     AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=r.run_id)
                     AND NOT EXISTS(SELECT 1 FROM matter_run_leases WHERE run_id=r.run_id AND state='active' AND heartbeat_at_ms+ttl_ms>?6 AND ?7=0)
                     AND NOT EXISTS(SELECT 1 FROM worker_mailbox WHERE run_id=r.run_id AND (kind='settled' OR state IN ('leased','unknown')))
                     AND NOT EXISTS(SELECT 1 FROM control_operations WHERE scope=?1 AND subject_id IN (?4,r.run_id,r.session_id) AND state IN ('pending','unknown'))",
-                    params![f.workspace,bot,logical,matter,revision,f.now,confirmed],
+                    params![f.workspace,bot,logical,matter,revision,f.now,confirmed,state],
                     |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)),
                 ).optional()?.ok_or(Error::Conflict)?;
             if (matches!(
@@ -313,8 +371,7 @@ impl MatterActor {
                 )
             };
             db.execute("UPDATE matter_run_leases SET state='expired',updated_at=? WHERE run_id=? AND state='active' AND (heartbeat_at_ms+ttl_ms<=? OR ?)",params![f.now,run,f.now,confirmed])?;
-            let result =
-                r.finish_released(db, op, &digest, outcome, "skipped", "effect_unknown")?;
+            let result = r.finish_released(db, op, &digest, outcome, "skipped", state)?;
             results::record_review(db, &result, 1, "skipped", &review)?;
             one(db.execute("UPDATE matters SET revision=revision+1,changed_at=? WHERE scope=? AND matter_id=? AND revision=?",params![f.now,f.workspace,matter,revision])?)?;
             Ok(result)

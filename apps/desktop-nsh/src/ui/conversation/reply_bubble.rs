@@ -448,7 +448,7 @@ fn user_footer(
         .flatten()
         .map(|actions| {
             let target = msg.input_id.clone().unwrap_or_else(|| msg.id.clone());
-            (target, Rc::clone(&actions.remove))
+            (target, actions.unsent, Rc::clone(&actions.remove))
         });
 
     let mut result = view().items_end().child(
@@ -495,13 +495,18 @@ fn user_footer(
                 ))
             })
             .child(actions::quote_button(theme, strings, quote_ref, quote_cb))
-            .when_some(failed_remove, |r, (target, remove_cb)| {
+            .when_some(failed_remove, |r, (target, unsent, remove_cb)| {
                 let tip = if strings.locale.is_zh() {
                     "移除失败消息"
                 } else {
                     "Remove failed message"
                 };
-                r.child(
+                r.child(dynamic(move || {
+                    if !unsent.with(|ids| ids.contains(&target)) {
+                        return view();
+                    }
+                    let target = target.clone();
+                    let remove_cb = remove_cb.clone();
                     crate::ui::controls::peer_pressable(theme, tip, move || {
                         remove_cb(target.clone())
                     })
@@ -517,8 +522,8 @@ fn user_footer(
                         PeerIconName::Trash,
                         12.0,
                         p.graphite_mute,
-                    )),
-                )
+                    ))
+                }))
             }),
     );
     if let Some(input) = msg.input_id.clone()
@@ -541,6 +546,7 @@ fn user_footer(
                 fail.clone(),
                 Rc::new(move |_| retry(id.clone())),
                 Some(msg.id.clone()),
+                msg.input_id.clone(),
             ));
             break;
         }

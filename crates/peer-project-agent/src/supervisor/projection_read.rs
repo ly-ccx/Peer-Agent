@@ -498,21 +498,45 @@ impl SessionSupervisor {
     }
 
     pub fn list_all_bot_sessions(&self) -> HashMap<String, Vec<BotListSession>> {
-        let summaries = self.projected_delegated_summaries();
+        self.checked_bot_sessions(None).unwrap_or_default()
+    }
+
+    /// Build each matter row from the very plan that yielded its summary.
+    /// Reading the plan again by id can race a worker checkpoint, or turn a
+    /// busy store into an apparently standalone session with no end time.
+    pub fn checked_bot_sessions(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<HashMap<String, Vec<BotListSession>>, ProjectError> {
+        let workers = checkpoint::worker_store(&self.data_home)
+            .worker_inventory(None)
+            .map_err(|_| ProjectError::code("ROSTER_UNAVAILABLE"))?;
+        let classic = self.projected_classic_summaries();
+        let (summaries, plans): (Vec<_>, Vec<_>) = classic
+            .iter()
+            .filter(|s| s.matter_id.is_none())
+            .map(|s| (s.clone(), None))
+            .chain(workers.into_iter().map(|record| {
+                let plan = Arc::new(checkpoint::project(record));
+                (self.summarize(&plan), Some(plan))
+            }))
+            .unzip();
         let mut parent_anchors = HashMap::new();
         let mut coord_cache = HashMap::new();
         let dependencies = SessionDependencies::new(&summaries);
         let mut grouped: HashMap<String, Vec<BotListSession>> = HashMap::new();
-        for s in summaries.iter() {
-            if s.workspace_id.is_empty() {
+        for (summary, plan) in summaries.iter().zip(plans) {
+            if summary.workspace_id.is_empty()
+                || workspace.is_some_and(|w| w != summary.workspace_id)
+            {
                 continue;
             }
-            let ws_id = s.workspace_id.clone();
             grouped
-                .entry(ws_id)
+                .entry(summary.workspace_id.clone())
                 .or_default()
                 .push(self.to_bot_list_session(
-                    s.clone(),
+                    summary.clone(),
+                    plan,
                     &dependencies,
                     &mut parent_anchors,
                     &mut coord_cache,
@@ -521,7 +545,7 @@ impl SessionSupervisor {
         for sessions in grouped.values_mut() {
             sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         }
-        grouped
+        Ok(grouped)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -632,19 +656,9 @@ impl SessionSupervisor {
     }
 
     pub fn list_bot_sessions(&self, workspace_id: &str) -> Vec<BotListSession> {
-        let all_summaries = self.projected_delegated_summaries();
-        let mut parent_anchors = HashMap::new();
-        let mut coord_cache = HashMap::new();
-        let dependencies = SessionDependencies::new(&all_summaries);
-        let mut items: Vec<BotListSession> = all_summaries
-            .iter()
-            .filter(|s| s.workspace_id == workspace_id)
-            .cloned()
-            .map(|s| {
-                self.to_bot_list_session(s, &dependencies, &mut parent_anchors, &mut coord_cache)
-            })
-            .collect();
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        items
+        self.checked_bot_sessions(Some(workspace_id))
+            .ok()
+            .and_then(|mut map| map.remove(workspace_id))
+            .unwrap_or_default()
     }
 }

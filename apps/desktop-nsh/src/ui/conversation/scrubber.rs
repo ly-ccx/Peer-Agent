@@ -43,6 +43,8 @@ pub(crate) const SCRUBBER_CLOSE_GRACE_MS: u64 = 110;
 #[derive(Clone, Copy)]
 pub(crate) struct ScrubberVisible(pub Memo<bool>);
 
+mod search;
+pub(super) use search::ChatSearch;
 pub(super) mod viewport;
 
 #[derive(Clone, Copy)]
@@ -425,14 +427,15 @@ fn tick_metrics(tier: TickTier) -> (f32, f32, f32) {
     }
 }
 
-pub fn scrubber_overlay(
+pub(super) fn scrubber_overlay(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     messages: Signal<History<ConversationMessage>>,
     list_ref: ElementRef,
     highlighted_id: Signal<Option<String>>,
-    search_open: Signal<bool>,
+    search: ChatSearch,
 ) -> View {
+    let search_open = search.open;
     let capture_lens = crate::ui::surface_effects::capture()
         && matches!(
             std::env::var("PEER_NSH_CAPTURE_SUITE").as_deref(),
@@ -582,6 +585,8 @@ pub fn scrubber_overlay(
         search_open.set(false);
     };
 
+    search.bind_field(lens, step_hit, close_search);
+
     // Floating inline search pill directly beneath the top-right header island.
     let search_pill = when(
         move || search_open.get(),
@@ -603,15 +608,12 @@ pub fn scrubber_overlay(
                 .pl(px(10.0))
                 .pr(px(6.0))
                 .gap(px(6.0))
-                .on_key_down(move |ev: &KeyEvent| match ev.key.as_str() {
-                    "Escape" => close_search(),
-                    "Enter" => step_hit(!ev.modifiers.shift),
-                    _ => {}
-                })
                 .child(peer_icon(PeerIconName::Search, 14.0, p.graphite_soft))
                 .child(
                     input()
                         .test_id("scrubber-search-input")
+                        .element_ref(&search.field)
+                        .auto_focus(!capture_search)
                         .flex_1()
                         .min_w_0()
                         .value(query.get_untracked())
@@ -863,14 +865,14 @@ pub fn scrubber_overlay(
                         move || search_open.get(),
                         move || {
                             lens.dismiss();
-                            let next = !search_open.get_untracked();
-                            search_open.set(next);
-                            if !next {
-                                query.set(String::new());
-                                active_hit.set(None);
+                            if search_open.get_untracked() {
+                                close_search();
+                            } else {
+                                search.show(false);
                             }
                         },
                     )
+                    .element_ref(&search.button)
                     .test_id("scrubber-search-button"),
                 )
                 .child(

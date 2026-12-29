@@ -70,8 +70,7 @@ pub fn updates_settings_view(
     server_version: String,
     callbacks: UpdatesCallbacks,
 ) -> View {
-    let cur_theme = theme.get();
-    let p = cur_theme.palette();
+    let updater_ready = updater.phase == UpdaterPhase::ReadyToRestart;
     let channel_sig = signal(match updates.channel {
         UpdateChannelPreference::Auto => 0usize,
         UpdateChannelPreference::Beta => 1usize,
@@ -187,7 +186,7 @@ pub fn updates_settings_view(
                     "Update through your package manager or download the latest installer."
                 })
                 .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_base),
+                .text_color(move || theme.get().palette().graphite_base),
             );
         }
         UpdaterPhase::ReadyToRestart => {
@@ -295,7 +294,7 @@ pub fn updates_settings_view(
             .w_full()
             .p(px(14.0))
             .rounded(px(RADIUS_ROW))
-            .bg(p.paper_sunken)
+            .bg(move || theme.get().palette().paper_sunken)
             .flex_col()
             .gap(px(10.0))
             .child(
@@ -311,12 +310,19 @@ pub fn updates_settings_view(
                             .items_center()
                             .flex_wrap()
                             .gap(px(8.0))
-                            .child(crate::ui::controls::status_dot(phase_tone,8.,None,p))
+                            .child(dynamic(move || {
+                                crate::ui::controls::status_dot(
+                                    phase_tone,
+                                    8.,
+                                    None,
+                                    theme.get().palette(),
+                                )
+                            }))
                             .child(
                                 text(format!("v{target_version} · {stage_text}"))
                                     .text_size(px(FONT_SIZE_BODY))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.graphite_base),
+                                    .text_color(move || theme.get().palette().graphite_base),
                             )
                             .child(neutral_badge(theme, verify_badge_text.to_owned()))
                             .child(neutral_badge(theme, transfer_mode_text.to_owned()))
@@ -326,12 +332,14 @@ pub fn updates_settings_view(
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(p.state_success_soft)
+                                        .bg(move || theme.get().palette().state_success_soft)
                                         .child(
                                             text(label)
                                                 .text_size(px(FONT_SIZE_MICRO))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.state_success),
+                                                .text_color(move || {
+                                                    theme.get().palette().state_success
+                                                }),
                                         ),
                                 )
                             }),
@@ -350,17 +358,20 @@ pub fn updates_settings_view(
                                 .w_full()
                                 .h(px(6.0))
                                 .rounded(px(RADIUS_PILL))
-                                .bg(p.slider_track)
+                                .bg(move || theme.get().palette().slider_track)
                                 .overflow_hidden()
                                 .child(
                                     view()
                                         .w(relative(fill_ratio))
                                         .h(px(6.0))
                                         .rounded(px(RADIUS_PILL))
-                                        .bg(if updater.phase == UpdaterPhase::ReadyToRestart {
-                                            p.state_success
-                                        } else {
-                                            p.slider_fill
+                                        .bg(move || {
+                                            let pal = theme.get().palette();
+                                            if updater_ready {
+                                                pal.state_success
+                                            } else {
+                                                pal.slider_fill
+                                            }
                                         }),
                                 ),
                         )
@@ -379,13 +390,15 @@ pub fn updates_settings_view(
                                         updater.speed_mb_s_label(),
                                     ))
                                     .text_size(px(FONT_SIZE_MICRO))
-                                    .text_color(p.graphite_soft),
+                                    .text_color(move || theme.get().palette().graphite_soft),
                                 )
                                 .when_some(sha_short.clone(), |r, digest| {
                                     r.child(
                                         text(digest)
                                             .text_size(px(FONT_SIZE_MICRO))
-                                            .text_color(p.graphite_soft),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_soft
+                                            }),
                                     )
                                 }),
                         ),
@@ -395,17 +408,13 @@ pub fn updates_settings_view(
                 box_v.child(
                     text(err_msg)
                         .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.state_danger),
+                        .text_color(move || theme.get().palette().state_danger),
                 )
             })
             .child(
-                text(
-                    updater
-                        .release_notes
-                        .unwrap_or(updates.release_notes),
-                )
-                .text_size(px(FONT_SIZE_META))
-                .text_color(p.graphite_soft),
+                text(updater.release_notes.unwrap_or(updates.release_notes))
+                    .text_size(px(FONT_SIZE_META))
+                    .text_color(move || theme.get().palette().graphite_soft),
             ),
     );
 
@@ -427,7 +436,7 @@ pub fn updates_settings_view(
                             text(if zh { "更新与关于" } else { "Updates & About" })
                                 .text_size(px(FONT_SIZE_DISPLAY))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
@@ -436,7 +445,7 @@ pub fn updates_settings_view(
                                 "Manage update channels, signed updates, and system permissions."
                             })
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
+                            .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 )
                 .child(primary_button(
@@ -491,13 +500,12 @@ pub fn updates_settings_view(
         )
         .child(updater_card)
         // Passive macOS Full Disk Access permission & drag-guide card
-        .child(fda_drag_guide_card(
-            &os_permissions,
-            cur_theme,
-            zh,
-            false,
-            move |act| fda_cb(act),
-        ))
+        .child(dynamic(move || {
+            let fda_cb = Rc::clone(&fda_cb);
+            fda_drag_guide_card(&os_permissions, theme.get(), zh, false, move |act| {
+                fda_cb(act)
+            })
+        }))
         // Redacted diagnostics JSON export card
         .child(
             settings_section_card(
@@ -539,7 +547,13 @@ pub fn updates_settings_view(
                             export_cb();
                         },
                     ))
-                    .when_some(export_path,|row,path|row.child(text(path).text_size(px(FONT_SIZE_MICRO)).text_color(p.graphite_base))),
+                    .when_some(export_path, |row, path| {
+                        row.child(
+                            text(path)
+                                .text_size(px(FONT_SIZE_MICRO))
+                                .text_color(move || theme.get().palette().graphite_base),
+                        )
+                    }),
             ))
             .when_some(exported_preview, |card, json_str| {
                 card.child(
@@ -547,11 +561,11 @@ pub fn updates_settings_view(
                         .w_full()
                         .p(px(12.0))
                         .rounded(px(RADIUS_ROW))
-                        .bg(p.paper_sunken)
+                        .bg(move || theme.get().palette().paper_sunken)
                         .child(
                             text(json_str)
                                 .text_size(px(FONT_SIZE_MICRO))
-                                .text_color(p.graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         ),
                 )
             }),

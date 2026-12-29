@@ -33,60 +33,55 @@ pub fn looks_like_uuid(raw: &str) -> bool {
     true
 }
 
-/// Canonical natural bucket for a reasoning effort wire token.
-/// Ensures `自动 -> 关闭 -> 低 -> 中 -> 高 -> 极高` ordering with zero duplicate UI labels.
-fn effort_canonical_bucket(raw: &str) -> Option<(u8, &'static str)> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" => None,
-        "auto" | "default" => Some((0, "auto")),
-        "off" | "none" | "minimal" => Some((1, "off")),
-        "low" => Some((2, "low")),
-        "medium" | "med" => Some((3, "medium")),
-        "high" => Some((4, "high")),
-        "xhigh" | "max" | "very_high" => Some((5, "xhigh")),
-        _ => None,
-    }
+/// Native values carry the exact wire choices. Older providers only sent the
+/// coarser levels. Match Core's order of preference in all directory views.
+pub(super) fn provider_efforts(p: &Provider) -> &[String] {
+    p.reasoning_effort_values
+        .as_deref()
+        .filter(|values| values.iter().any(|s| !s.trim().is_empty()))
+        .or(p.reasoning_effort_levels.as_deref())
+        .unwrap_or_default()
 }
 
-/// Deduplicates and canonically orders reasoning effort options in natural ascending order
-/// (`自动` -> `关闭` -> `低` -> `中` -> `高` -> `极高`) while preserving one valid wire token
-/// per semantic bucket so the UI NEVER renders duplicate labels like `关闭 | 关闭` or `极高 | 极高`.
+/// Keep one *declared* value for each synonym. In particular xhigh and max
+/// are independently selectable wire values, even on the same model.
 pub fn normalize_and_dedup_efforts(raw_efforts: &[String]) -> Vec<String> {
-    let mut bucket_best: [Option<String>; 6] = [None, None, None, None, None, None];
-    let mut custom: Vec<String> = Vec::new();
-    let mut seen_custom: HashSet<String> = HashSet::new();
-
-    for raw in raw_efforts {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        if let Some((rank, _)) = effort_canonical_bucket(&lower) {
-            let slot = &mut bucket_best[rank as usize];
-            match slot {
-                None => *slot = Some(trimmed.to_owned()),
-                Some(existing) => {
-                    // Prefer the cleaner wire token when both aliases exist (e.g. "default" over "auto",
-                    // "off" over "minimal", "xhigh" over "max").
-                    let existing_lower = existing.to_ascii_lowercase();
-                    let prefer_new =
-                        (rank == 0 && lower == "default" && existing_lower != "default")
-                            || (rank == 1 && lower == "off" && existing_lower == "minimal")
-                            || (rank == 5 && lower == "xhigh" && existing_lower == "max");
-                    if prefer_new {
-                        *slot = Some(trimmed.to_owned());
-                    }
-                }
+    const ORDER: &[&[&str]] = &[
+        &["default", "auto"],
+        &["off", "none", "minimal"],
+        &["low"],
+        &["medium", "med"],
+        &["high"],
+        &["xhigh", "very_high", "extra_high"],
+        &["max"],
+    ];
+    let mut buckets = [None; ORDER.len()];
+    let mut custom = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_efforts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let lower = raw.to_ascii_lowercase();
+        if let Some((rank, aliases)) = ORDER
+            .iter()
+            .enumerate()
+            .find(|(_, a)| a.contains(&lower.as_str()))
+        {
+            if buckets[rank].is_none() || aliases[0] == lower {
+                buckets[rank] = Some(raw);
             }
-        } else if seen_custom.insert(lower) {
-            custom.push(trimmed.to_owned());
+        } else if seen.insert(lower) {
+            custom.push(raw);
         }
     }
-
-    let mut out: Vec<String> = bucket_best.into_iter().flatten().collect();
-    out.extend(custom);
-    out
+    buckets
+        .into_iter()
+        .flatten()
+        .chain(custom)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Single dynamically discovered model option returned by Peer Core.
@@ -600,7 +595,22 @@ pub fn decode_runtime_catalog_with_llm(
     let providers = llm_providers_val.unwrap_or_default();
     let mut peer_models_from_catalog = Vec::new();
     for model in llm_catalog_val.unwrap_or_default() {
-        let Some(entry_id) = model.entry_id.as_ref().filter(|id| !id.trim().is_empty()) else {
+        // This build has one process-local model and no saved provider.
+        // Only a successful empty directory and a live, unique catalog can
+        // describe it. Never create an entry ID or persist an engine choice.
+        let temporary = cfg!(feature = "local-selftest")
+            && model.entry_id.is_none()
+            && model.available
+            && !model.provider_id.is_empty()
+            && !model.model_id.trim().is_empty()
+            && llm_catalog_val.is_some_and(|entries| entries.len() == 1)
+            && llm_providers_val.is_some_and(|entries| entries.is_empty());
+        let Some(entry_id) = model
+            .entry_id
+            .as_ref()
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| temporary.then_some(&model.provider_id))
+        else {
             continue;
         };
         // Independent catalog reads must never resurrect a deleted/replaced entry.
@@ -612,7 +622,7 @@ pub fn decode_runtime_catalog_with_llm(
                     .is_none_or(|group| group == model.provider_id)
                 && p.model.as_deref().is_none_or(|slug| slug == model.model_id)
         });
-        if llm_providers_val.is_some() && provider.is_none() {
+        if llm_providers_val.is_some() && provider.is_none() && !temporary {
             continue;
         }
         let model_slug = (!looks_like_uuid(&model.model_id) && !model.model_id.trim().is_empty())
@@ -640,9 +650,7 @@ pub fn decode_runtime_catalog_with_llm(
             .or(Some(channel).filter(visible))
             .map(str::to_owned);
         let efforts = if model.supported_reasoning_efforts.is_empty() {
-            provider
-                .and_then(|p| p.reasoning_effort_levels.as_deref())
-                .unwrap_or_default()
+            provider.map(provider_efforts).unwrap_or_default()
         } else {
             &model.supported_reasoning_efforts
         };
@@ -653,13 +661,13 @@ pub fn decode_runtime_catalog_with_llm(
         peer_models_from_catalog.push(RuntimeModelOption {
             supports_fast_mode: model.supports_fast_mode,
             id,
-            entry_id: Some(entry_id.clone()),
+            entry_id: model.entry_id.clone(),
             label,
             provider_label,
             model_slug,
             supported_efforts,
             default_effort,
-            is_default: provider.and_then(|p| p.is_default).unwrap_or_default(),
+            is_default: temporary || provider.and_then(|p| p.is_default).unwrap_or_default(),
         });
     }
     if peer_models_from_catalog.is_empty() {
@@ -674,9 +682,7 @@ pub fn decode_runtime_catalog_with_llm(
             else {
                 continue;
             };
-            let supported_efforts = normalize_and_dedup_efforts(
-                p.reasoning_effort_levels.as_deref().unwrap_or_default(),
-            );
+            let supported_efforts = normalize_and_dedup_efforts(provider_efforts(p));
             peer_models_from_catalog.push(RuntimeModelOption {
                 supports_fast_mode: false,
                 id: p
@@ -826,6 +832,14 @@ pub fn decode_runtime_catalog_with_llm(
                     supported_efforts: default_peer_efforts,
                 },
             );
+        }
+    } else if llm_providers_val.is_some_and(|entries| entries.is_empty()) {
+        // An empty model directory is not evidence that a runtime probe can
+        // supply a usable Peer model. Keep only the discovered engine.
+        for e in engines.iter_mut().filter(|e| e.kind == "peer") {
+            e.admitted = false;
+            e.models.clear();
+            e.supported_efforts.clear();
         }
     }
 
@@ -984,6 +998,32 @@ pub(crate) fn probe_current(instances: Option<&Instances>, revision: Option<u64>
 mod identity_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn empty_directory_keeps_the_builtin_engine_without_admitting_a_model() {
+        let instances = serde_json::from_value(json!({"instances":[{
+            "instanceId":"peer","manifestId":"peer","enabled":true
+        }]}))
+        .unwrap();
+        let manifests = serde_json::from_value(json!({"manifests":[{
+            "id":"peer","displayName":"Peer Core","transport":"peer_native"
+        }]}))
+        .unwrap();
+        let state = decode_runtime_catalog_with_llm(
+            None,
+            Some(&instances),
+            Some(&manifests),
+            &[],
+            Some(&[]),
+            Some(&[]),
+        );
+        assert_eq!(state.engines.len(), 1);
+        let engine = &state.engines[0];
+        assert_eq!(engine.kind, "peer");
+        assert!(!engine.admitted && engine.models.is_empty());
+        let missing = decode_runtime_catalog_with_llm(None, None, None, &[], Some(&[]), Some(&[]));
+        assert!(missing.engines.is_empty());
+    }
+
     #[test]
     fn a_probe_only_updates_its_matching_installation() {
         let instances=serde_json::from_value(json!({"instances":[{"instanceId":"a","manifestId":"vendor","enabled":true},{"instanceId":"b","manifestId":"vendor","enabled":true}]})).unwrap();

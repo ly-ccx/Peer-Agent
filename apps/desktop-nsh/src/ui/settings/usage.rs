@@ -179,254 +179,310 @@ pub(crate) fn quota_board(
         .child(dynamic(move || {
             let order = layout.get();
             if order.is_empty() {
-                return raised_section_card(theme).w_full().p(px(16.0)).child(
-                    text(if zh {
-                        "暂无可显示的额度。可在「模型提供商」中接入渠道或设置月度预算。"
-                    } else {
-                        "No quota channels match the current filter."
-                    })
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(theme.get().palette().graphite_soft),
-                );
+                return nsh_core::element::untracked(|| {
+                    raised_section_card(theme).w_full().p(px(16.0)).child(
+                        text(if zh {
+                            "暂无可显示的额度。可在「模型提供商」中接入渠道或设置月度预算。"
+                        } else {
+                            "No quota channels match the current filter."
+                        })
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(move || theme.get().palette().graphite_soft),
+                    )
+                });
             }
 
             let wide = order.len() > 1 && nsh_core::element::window().width.0 >= 1040.;
-            let col = || view().flex_1().min_w_0().flex_col().gap(px(12.));
-            let (mut left, mut right) = (col(), col());
-            for (id, on_left) in order {
-                let key = id.clone();
-                let row = computed(move || {
-                    channels.with(|rows| rows.iter().find(|c| c.id == key).cloned())
-                });
-                let collapsed = computed(move || expanded_ids.with(|ids| ids.contains(&id)));
-                let slot = dynamic(move || {
-                    let item = row.get()?;
-                    let ch = &item;
-                    let pal = theme.get().palette();
-                    let dark = theme.get().is_dark();
-                    let cid = ch.id.clone();
-                    let is_expanded = !collapsed.get();
-                    let cold = !ch.has_reading() && refreshing.get();
-                    let avail_text = ch
-                        .effective_availability_pct
-                        .map(|v| format!("{v}%"))
-                        .or_else(|| ch.balance_display.clone())
-                        .unwrap_or_else(|| "--".to_owned());
-                    let tone = if cold {
-                        crate::ui::theme::StatusTone::Running
-                    } else {
-                        ch.health.tone()
-                    };
-                    let cid_toggle = cid.clone();
-                    let hover_bg = pal.paper_hover;
+            nsh_core::element::untracked(|| {
+                let col = || view().flex_1().min_w_0().flex_col().gap(px(12.));
+                let (mut left, mut right) = (col(), col());
+                for (id, on_left) in order {
+                    let key = id.clone();
+                    let row = computed(move || {
+                        channels.with(|rows| rows.iter().find(|c| c.id == key).cloned())
+                    });
+                    let collapsed = computed(move || expanded_ids.with(|ids| ids.contains(&id)));
+                    let slot = dynamic(move || {
+                        let item = row.get()?;
+                        let is_expanded = !collapsed.get();
+                        let cold = !item.has_reading() && refreshing.get();
+                        Some(nsh_core::element::untracked(|| {
+                            let ch = &item;
+                            let cid = ch.id.clone();
+                            let brand_ch = ch.clone();
+                            let avail_text = ch
+                                .effective_availability_pct
+                                .map(|v| format!("{v}%"))
+                                .or_else(|| ch.balance_display.clone())
+                                .unwrap_or_else(|| "--".to_owned());
+                            let tone = if cold {
+                                crate::ui::theme::StatusTone::Running
+                            } else {
+                                ch.health.tone()
+                            };
+                            let cid_toggle = cid.clone();
 
-                    let mut card = raised_section_card(theme)
-                        .test_id(&format!("quota-card-{cid}"))
-                        .w_full()
-                        .p(px(10.0))
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child({
-                            let header_body = view()
+                            let mut card = raised_section_card(theme)
+                                .test_id(&format!("quota-card-{cid}"))
                                 .w_full()
-                                .h(px(40.))
-                                .flex_shrink_0()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
+                                .p(px(10.0))
+                                .flex_col()
                                 .gap(px(10.0))
-                                .child(
-                                    view()
+                                .child({
+                                    let header_body = view()
+                                        .w_full()
+                                        .h(px(40.))
+                                        .flex_shrink_0()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(9.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(channel_brand(ch, dark))
+                                        .justify_between()
+                                        .gap(px(10.0))
                                         .child(
                                             view()
-                                                .flex_col()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(9.0))
                                                 .min_w_0()
-                                                .gap(px(2.0))
+                                                .flex_1()
+                                                .child(dynamic(move || {
+                                                    channel_brand(&brand_ch, theme.get().is_dark())
+                                                }))
                                                 .child(
                                                     view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(6.0))
+                                                        .flex_col()
+                                                        .min_w_0()
+                                                        .gap(px(2.0))
                                                         .child(
-                                                            text(ch.name.clone())
-                                                                .text_size(px(FONT_SIZE_BODY))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .truncate()
-                                                                .text_color(pal.graphite_base),
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap(px(6.0))
+                                                                .child(
+                                                                    text(ch.name.clone())
+                                                                        .text_size(px(
+                                                                            FONT_SIZE_BODY,
+                                                                        ))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .truncate()
+                                                                        .text_color(move || {
+                                                                            theme
+                                                                                .get()
+                                                                                .palette()
+                                                                                .graphite_base
+                                                                        }),
+                                                                )
+                                                                .when_some(
+                                                                    ch.plan_tier.clone(),
+                                                                    |r, tier| {
+                                                                        r.child(neutral_badge(
+                                                                            theme, tier,
+                                                                        ))
+                                                                    },
+                                                                ),
                                                         )
-                                                        .when_some(
-                                                            ch.plan_tier.clone(),
-                                                            |r, tier| {
-                                                                r.child(neutral_badge(theme, tier))
-                                                            },
+                                                        .child(
+                                                            text(if cold {
+                                                                if zh {
+                                                                    "正在读取额度…"
+                                                                } else {
+                                                                    "Reading quota…"
+                                                                }
+                                                                .into()
+                                                            } else if ch
+                                                                .effective_availability_pct
+                                                                .is_some()
+                                                                && ch.summary_line.contains('%')
+                                                            {
+                                                                "剩余额度".into()
+                                                            } else {
+                                                                ch.summary_line.clone()
+                                                            })
+                                                            .text_size(px(FONT_SIZE_MICRO))
+                                                            .truncate()
+                                                            .text_color(move || {
+                                                                theme.get().palette().graphite_soft
+                                                            }),
                                                         ),
-                                                )
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .flex_shrink_0()
+                                                .child(dynamic(move || {
+                                                    status_dot(
+                                                        tone,
+                                                        7.0,
+                                                        None,
+                                                        theme.get().palette(),
+                                                    )
+                                                }))
                                                 .child(
                                                     text(if cold {
-                                                        if zh {
-                                                            "正在读取额度…"
-                                                        } else {
-                                                            "Reading quota…"
-                                                        }
-                                                        .into()
+                                                        String::new()
                                                     } else {
-                                                        if ch.effective_availability_pct.is_some()
-                                                            && ch.summary_line.contains('%')
-                                                        {
-                                                            "剩余额度".into()
-                                                        } else {
-                                                            ch.summary_line.clone()
-                                                        }
+                                                        avail_text
                                                     })
-                                                    .text_size(px(FONT_SIZE_MICRO))
-                                                    .truncate()
-                                                    .text_color(pal.graphite_soft),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .flex_shrink_0()
-                                        .child(status_dot(tone, 7.0, None, pal))
-                                        .child(
-                                            text(if cold { String::new() } else { avail_text })
-                                                .text_size(px(FONT_SIZE_TITLE))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .whitespace_nowrap()
-                                                .text_color(pal.graphite_base),
+                                                    .text_size(px(FONT_SIZE_TITLE))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .whitespace_nowrap()
+                                                    .text_color(move || {
+                                                        theme.get().palette().graphite_base
+                                                    }),
+                                                )
+                                                .when(!ch.windows.is_empty(), |v| {
+                                                    v.child(peer_icon(
+                                                        if is_expanded {
+                                                            PeerIconName::ChevronUp
+                                                        } else {
+                                                            PeerIconName::ChevronDown
+                                                        },
+                                                        13.0,
+                                                        move || theme.get().palette().graphite_mute,
+                                                    ))
+                                                }),
+                                        );
+                                    if ch.windows.is_empty() {
+                                        header_body
+                                    } else {
+                                        crate::ui::controls::peer_pressable(
+                                            theme,
+                                            ch.name.clone(),
+                                            move || {
+                                                expanded_ids.update(|set| {
+                                                    if !set.remove(&cid_toggle) {
+                                                        set.insert(cid_toggle.clone());
+                                                    }
+                                                });
+                                            },
                                         )
-                                        .when(!ch.windows.is_empty(), |v| {
-                                            v.child(peer_icon(
-                                                if is_expanded {
-                                                    PeerIconName::ChevronUp
-                                                } else {
-                                                    PeerIconName::ChevronDown
-                                                },
-                                                13.0,
-                                                pal.graphite_mute,
-                                            ))
-                                        }),
-                                );
-                            let _ = hover_bg;
-                            if ch.windows.is_empty() {
-                                header_body
-                            } else {
-                                crate::ui::controls::peer_pressable(
-                                    theme,
-                                    ch.name.clone(),
-                                    move || {
-                                        expanded_ids.update(|set| {
-                                            if !set.remove(&cid_toggle) {
-                                                set.insert(cid_toggle.clone());
-                                            }
-                                        });
-                                    },
-                                )
-                                .w_full()
-                                .rounded(px(RADIUS_CHIP))
-                                .test_id(&format!("quota-toggle-{cid}"))
-                                .child(header_body)
-                            }
-                        });
+                                        .w_full()
+                                        .rounded(px(RADIUS_CHIP))
+                                        .test_id(&format!("quota-toggle-{cid}"))
+                                        .child(header_body)
+                                    }
+                                });
 
-                    if is_expanded && !ch.windows.is_empty() {
-                        let mut win_col = view().w_full().flex_col().gap(px(8.0));
-                        for w in &ch.windows {
-                            let rem = w.remaining_pct.unwrap_or(0);
-                            let w_tone = w.health.tone();
-                            win_col = win_col.child(
-                                view()
-                                    .w_full()
-                                    .p(px(7.0))
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
+                            if is_expanded && !ch.windows.is_empty() {
+                                let mut win_col = view().w_full().flex_col().gap(px(8.0));
+                                for w in &ch.windows {
+                                    let rem = w.remaining_pct.unwrap_or(0);
+                                    let w_tone = w.health.tone();
+                                    win_col = win_col.child(
                                         view()
                                             .w_full()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
+                                            .p(px(7.0))
+                                            .flex_col()
+                                            .gap(px(6.0))
                                             .child(
                                                 view()
+                                                    .w_full()
                                                     .flex_row()
                                                     .items_center()
-                                                    .gap(px(6.0))
+                                                    .justify_between()
+                                                    .gap(px(8.0))
                                                     .child(
-                                                        text(crate::rpc::usage::window_label(
-                                                            &w.label, zh,
-                                                        ))
-                                                        .text_size(px(FONT_SIZE_META))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(pal.graphite_base),
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                text(
+                                                                    crate::rpc::usage::window_label(
+                                                                        &w.label, zh,
+                                                                    ),
+                                                                )
+                                                                .text_size(px(FONT_SIZE_META))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(move || {
+                                                                    theme
+                                                                        .get()
+                                                                        .palette()
+                                                                        .graphite_base
+                                                                }),
+                                                            )
+                                                            .when(w.is_bottleneck, |r| {
+                                                                r.child(neutral_badge(
+                                                                    theme,
+                                                                    if zh {
+                                                                        "剩余最少"
+                                                                    } else {
+                                                                        "Tightest"
+                                                                    },
+                                                                ))
+                                                            }),
                                                     )
-                                                    .when(w.is_bottleneck, |r| {
-                                                        r.child(neutral_badge(
-                                                            theme,
-                                                            if zh {
-                                                                "剩余最少"
-                                                            } else {
-                                                                "Tightest"
-                                                            },
-                                                        ))
-                                                    }),
-                                            )
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(10.0))
                                                     .child(
-                                                        text(w.reset_countdown.clone())
-                                                            .text_size(px(FONT_SIZE_MICRO))
-                                                            .whitespace_nowrap()
-                                                            .text_color(pal.graphite_fade),
-                                                    )
-                                                    .child(
-                                                        text(
-                                                            w.remaining_pct
-                                                                .map(|pct| format!("{pct}%"))
-                                                                .unwrap_or_else(|| "—".into()),
-                                                        )
-                                                        .text_size(px(FONT_SIZE_META))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .whitespace_nowrap()
-                                                        .text_color(pal.graphite_base),
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(10.0))
+                                                            .child(
+                                                                text(w.reset_countdown.clone())
+                                                                    .text_size(px(FONT_SIZE_MICRO))
+                                                                    .whitespace_nowrap()
+                                                                    .text_color(move || {
+                                                                        theme
+                                                                            .get()
+                                                                            .palette()
+                                                                            .graphite_fade
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                text(
+                                                                    w.remaining_pct
+                                                                        .map(|pct| {
+                                                                            format!("{pct}%")
+                                                                        })
+                                                                        .unwrap_or_else(|| {
+                                                                            "—".into()
+                                                                        }),
+                                                                )
+                                                                .text_size(px(FONT_SIZE_META))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .whitespace_nowrap()
+                                                                .text_color(move || {
+                                                                    theme
+                                                                        .get()
+                                                                        .palette()
+                                                                        .graphite_base
+                                                                }),
+                                                            ),
                                                     ),
-                                            ),
-                                    )
-                                    .when(w.remaining_pct.is_some(), |r| {
-                                        r.child(quota_meter_bar(theme, f32::from(rem), w_tone))
-                                    }),
-                            );
-                        }
-                        card = card.child(win_col);
-                    }
+                                            )
+                                            .when(w.remaining_pct.is_some(), |r| {
+                                                r.child(quota_meter_bar(
+                                                    theme,
+                                                    f32::from(rem),
+                                                    w_tone,
+                                                ))
+                                            }),
+                                    );
+                                }
+                                card = card.child(win_col);
+                            }
 
-                    Some(card)
-                });
-                if !wide || on_left {
-                    left = left.child(slot)
-                } else {
-                    right = right.child(slot)
+                            card
+                        }))
+                    });
+                    if !wide || on_left {
+                        left = left.child(slot)
+                    } else {
+                        right = right.child(slot)
+                    }
                 }
-            }
-            view()
-                .w_full()
-                .flex_row()
-                .items_start()
-                .gap(px(12.))
-                .child(left)
-                .when(wide, |row| row.child(right))
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(12.))
+                    .child(left)
+                    .when(wide, |row| row.child(right))
+            })
         }))
 }
 
@@ -454,7 +510,6 @@ pub fn daily_activity_chart_view(
         (false, false) => "Daily activity",
     };
     if matches!(note, "loading" | "unavailable") {
-        let p = theme.get().palette();
         let card = raised_section_card(theme)
             .w_full()
             .p(px(16.))
@@ -464,7 +519,7 @@ pub fn daily_activity_chart_view(
                 text(trend)
                     .text_size(px(FONT_SIZE_TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
+                    .text_color(move || theme.get().palette().graphite_base),
             );
         if note == "unavailable" {
             return card.child(
@@ -473,7 +528,7 @@ pub fn daily_activity_chart_view(
                 } else {
                     "Activity unavailable. Refresh to retry."
                 })
-                .text_color(p.graphite_soft),
+                .text_color(move || theme.get().palette().graphite_soft),
             );
         }
         let mut bars = view()
@@ -490,7 +545,7 @@ pub fn daily_activity_chart_view(
                     .flex_1()
                     .h(px(height))
                     .rounded(px(crate::ui::theme::RADIUS_DETAIL))
-                    .bg(p.chart_bar_muted),
+                    .bg(move || theme.get().palette().chart_bar_muted),
             );
         }
         return card
@@ -500,7 +555,7 @@ pub fn daily_activity_chart_view(
                 } else {
                     "Loading activity…"
                 })
-                .text_color(p.graphite_soft)
+                .text_color(move || theme.get().palette().graphite_soft)
                 .text_size(px(FONT_SIZE_META)),
             )
             .child(crate::ui::controls::loading_pulse(bars));
@@ -551,7 +606,7 @@ pub fn daily_activity_chart_view(
                             text(trend)
                                 .text_size(px(FONT_SIZE_TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.get().palette().graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
@@ -560,7 +615,7 @@ pub fn daily_activity_chart_view(
                                 "Select any day bar to inspect calls, tokens, and spend"
                             })
                             .text_size(px(FONT_SIZE_MICRO))
-                            .text_color(theme.get().palette().graphite_soft),
+                            .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 )
                 .when(!mixed, |v| {
@@ -590,187 +645,154 @@ pub fn daily_activity_chart_view(
                 }),
         )
         .child(dynamic(move || {
-            let pal = theme.get().palette();
             let cur_metric = metric.get();
             let sel = selected_idx.get().min(points.len().saturating_sub(1));
-            let max_val = points
-                .iter()
-                .map(|pt| match cur_metric {
-                    UsageChartMetric::Cost => pt.cost.single(),
-                    UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
-                    UsageChartMetric::Tokens => pt.total_tokens,
-                })
-                .max()
-                .unwrap_or(1)
-                .max(1);
-
-            let format_axis_val = |v: f64| -> String {
-                match cur_metric {
-                    UsageChartMetric::Cost => {
-                        let currency = points
-                            .iter()
-                            .flat_map(|pt| pt.cost.0.keys())
-                            .next()
-                            .map(String::as_str)
-                            .unwrap_or("USD");
-                        let sym = if currency == "CNY" { "¥" } else { "$" };
-                        if v <= 0.0 {
-                            format!("{sym}0")
-                        } else if v >= 10.0 {
-                            format!("{sym}{:.0}", v)
-                        } else if v >= 0.1 {
-                            format!("{sym}{:.2}", v)
-                        } else {
-                            format!("{sym}{:.3}", v)
-                        }
-                    }
-                    UsageChartMetric::Tokens if calls_only => format!("{:.0}", v),
-                    UsageChartMetric::Tokens => format_compact_tokens(v.round() as u64),
-                }
-            };
-            let sparse = !hourly && points.len() <= 7;
-            // On a partial weekly view (e.g. Mon 12-21 .. Thu 12-24), display all 7 Mon-Sun
-            // calendar slots: real days draw full bars, unelapsed days draw quiet baseline ticks.
-            let display_slots: Vec<(Option<usize>, String, Option<DailyActivityPoint>)> = if sparse
-                && let Some(first_date) = points
-                    .first()
-                    .and_then(|pt| chrono::NaiveDate::parse_from_str(&pt.date, "%Y-%m-%d").ok())
-            {
-                use chrono::Datelike;
-                let mon = first_date
-                    - chrono::Duration::days(i64::from(
-                        first_date.weekday().num_days_from_monday(),
-                    ));
-                (0..7)
-                    .map(|offset| {
-                        let day = mon + chrono::Duration::days(offset);
-                        let key = day.to_string();
-                        if let Some((orig_idx, pt)) =
-                            points.iter().enumerate().find(|(_, p)| p.date == key)
-                        {
-                            (Some(orig_idx), pt.short_label.clone(), Some(pt.clone()))
-                        } else {
-                            (None, key.get(5..).unwrap_or(&key).to_owned(), None)
-                        }
-                    })
-                    .collect()
-            } else {
-                points
+            nsh_core::element::untracked(|| {
+                let max_val = points
                     .iter()
-                    .enumerate()
-                    .map(|(i, pt)| (Some(i), pt.short_label.clone(), Some(pt.clone())))
-                    .collect()
-            };
-            let slot_count = display_slots.len();
-            let bar_max_w = if slot_count <= 7 { 44.0 } else { 26.0 };
-            let bar_gap = if slot_count <= 7 { 12.0 } else { 4.0 };
-            let label_stride = if slot_count <= 14 {
-                1
-            } else {
-                slot_count.div_ceil(6).max(1)
-            };
-
-            let mut bars_row = view()
-                .flex_1()
-                .min_w_0()
-                .h(px(124.0))
-                .relative()
-                .flex_row()
-                .items_end()
-                .gap(px(bar_gap));
-
-            // Subtle native horizontal reference rules (0% / 50% / 100%) across the plot area.
-            bars_row = bars_row
-                .child(
-                    view()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(110.0))
-                        .h(px(0.5))
-                        .bg(pal.hairline)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(66.0))
-                        .h(px(0.5))
-                        .bg(pal.hairline)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                )
-                .child(
-                    view()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(22.0))
-                        .h(px(0.5))
-                        .bg(pal.hairline)
-                        .pointer_events(nsh_core::PointerEvents::None),
-                );
-
-            for (slot_idx, (orig_idx, short_label, pt_opt)) in display_slots.into_iter().enumerate()
-            {
-                let date_lbl = if slot_idx % label_stride == 0 {
-                    short_label
-                } else {
-                    " ".to_owned()
-                };
-                if let (Some(idx), Some(pt)) = (orig_idx, pt_opt) {
-                    let raw = match cur_metric {
+                    .map(|pt| match cur_metric {
                         UsageChartMetric::Cost => pt.cost.single(),
                         UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
                         UsageChartMetric::Tokens => pt.total_tokens,
+                    })
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+
+                let format_axis_val = |v: f64| -> String {
+                    match cur_metric {
+                        UsageChartMetric::Cost => {
+                            let currency = points
+                                .iter()
+                                .flat_map(|pt| pt.cost.0.keys())
+                                .next()
+                                .map(String::as_str)
+                                .unwrap_or("USD");
+                            let sym = if currency == "CNY" { "¥" } else { "$" };
+                            if v <= 0.0 {
+                                format!("{sym}0")
+                            } else if v >= 10.0 {
+                                format!("{sym}{:.0}", v)
+                            } else if v >= 0.1 {
+                                format!("{sym}{:.2}", v)
+                            } else {
+                                format!("{sym}{:.3}", v)
+                            }
+                        }
+                        UsageChartMetric::Tokens if calls_only => format!("{:.0}", v),
+                        UsageChartMetric::Tokens => format_compact_tokens(v.round() as u64),
+                    }
+                };
+                let sparse = !hourly && points.len() <= 7;
+                // On a partial weekly view (e.g. Mon 12-21 .. Thu 12-24), display all 7 Mon-Sun
+                // calendar slots: real days draw full bars, unelapsed days draw quiet baseline ticks.
+                let display_slots: Vec<(Option<usize>, String, Option<DailyActivityPoint>)> =
+                    if sparse
+                        && let Some(first_date) = points.first().and_then(|pt| {
+                            chrono::NaiveDate::parse_from_str(&pt.date, "%Y-%m-%d").ok()
+                        })
+                    {
+                        use chrono::Datelike;
+                        let mon = first_date
+                            - chrono::Duration::days(i64::from(
+                                first_date.weekday().num_days_from_monday(),
+                            ));
+                        (0..7)
+                            .map(|offset| {
+                                let day = mon + chrono::Duration::days(offset);
+                                let key = day.to_string();
+                                if let Some((orig_idx, pt)) =
+                                    points.iter().enumerate().find(|(_, p)| p.date == key)
+                                {
+                                    (Some(orig_idx), pt.short_label.clone(), Some(pt.clone()))
+                                } else {
+                                    (None, key.get(5..).unwrap_or(&key).to_owned(), None)
+                                }
+                            })
+                            .collect()
+                    } else {
+                        points
+                            .iter()
+                            .enumerate()
+                            .map(|(i, pt)| (Some(i), pt.short_label.clone(), Some(pt.clone())))
+                            .collect()
                     };
-                    let bar_h = ((raw as f32 / max_val as f32) * 86.0).clamp(8.0, 86.0);
-                    let active = idx == sel;
-                    bars_row = bars_row.child(
-                        crate::ui::controls::peer_pressable(
-                            theme,
-                            format!("{} bar", pt.date),
-                            move || selected_idx.set(idx),
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .rounded(px(RADIUS_DETAIL))
-                        .flex_col()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(5.0))
-                        .child(
-                            view()
-                                .w_full()
-                                .max_w(px(bar_max_w))
-                                .h(px(if raw == 0 { 2. } else { bar_h }))
-                                .rounded(px(RADIUS_DETAIL))
-                                .bg(if active {
-                                    pal.chart_bar_active
-                                } else if raw == 0 {
-                                    pal.chart_bar_muted
-                                } else {
-                                    pal.chart_bar
-                                }),
-                        )
-                        .child(
-                            text(date_lbl)
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .whitespace_nowrap()
-                                .text_color(if active {
-                                    pal.graphite_base
-                                } else {
-                                    pal.graphite_fade
-                                }),
-                        ),
-                    );
+                let slot_count = display_slots.len();
+                let bar_max_w = if slot_count <= 7 { 44.0 } else { 26.0 };
+                let bar_gap = if slot_count <= 7 { 12.0 } else { 4.0 };
+                let label_stride = if slot_count <= 14 {
+                    1
                 } else {
-                    // Future / unelapsed slot of the current week: quiet baseline tick only.
-                    bars_row = bars_row.child(
+                    slot_count.div_ceil(6).max(1)
+                };
+
+                let mut bars_row = view()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(124.0))
+                    .relative()
+                    .flex_row()
+                    .items_end()
+                    .gap(px(bar_gap));
+
+                // Subtle native horizontal reference rules (0% / 50% / 100%) across the plot area.
+                bars_row = bars_row
+                    .child(
                         view()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(110.0))
+                            .h(px(0.5))
+                            .bg(move || theme.get().palette().hairline)
+                            .pointer_events(nsh_core::PointerEvents::None),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(66.0))
+                            .h(px(0.5))
+                            .bg(move || theme.get().palette().hairline)
+                            .pointer_events(nsh_core::PointerEvents::None),
+                    )
+                    .child(
+                        view()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(22.0))
+                            .h(px(0.5))
+                            .bg(move || theme.get().palette().hairline)
+                            .pointer_events(nsh_core::PointerEvents::None),
+                    );
+
+                for (slot_idx, (orig_idx, short_label, pt_opt)) in
+                    display_slots.into_iter().enumerate()
+                {
+                    let date_lbl = if slot_idx % label_stride == 0 {
+                        short_label
+                    } else {
+                        " ".to_owned()
+                    };
+                    if let (Some(idx), Some(pt)) = (orig_idx, pt_opt) {
+                        let raw = match cur_metric {
+                            UsageChartMetric::Cost => pt.cost.single(),
+                            UsageChartMetric::Tokens if calls_only => u64::from(pt.calls),
+                            UsageChartMetric::Tokens => pt.total_tokens,
+                        };
+                        let bar_h = ((raw as f32 / max_val as f32) * 86.0).clamp(8.0, 86.0);
+                        let active = idx == sel;
+                        bars_row = bars_row.child(
+                            crate::ui::controls::peer_pressable(
+                                theme,
+                                format!("{} bar", pt.date),
+                                move || selected_idx.set(idx),
+                            )
                             .flex_1()
                             .min_w_0()
+                            .rounded(px(RADIUS_DETAIL))
                             .flex_col()
                             .items_center()
                             .justify_end()
@@ -779,103 +801,148 @@ pub fn daily_activity_chart_view(
                                 view()
                                     .w_full()
                                     .max_w(px(bar_max_w))
-                                    .h(px(2.0))
+                                    .h(px(if raw == 0 { 2. } else { bar_h }))
                                     .rounded(px(RADIUS_DETAIL))
-                                    .bg(pal.chart_bar_muted.opacity(0.6)),
+                                    .bg(move || {
+                                        let pal = theme.get().palette();
+                                        if active {
+                                            pal.chart_bar_active
+                                        } else if raw == 0 {
+                                            pal.chart_bar_muted
+                                        } else {
+                                            pal.chart_bar
+                                        }
+                                    }),
                             )
                             .child(
                                 text(date_lbl)
                                     .text_size(px(FONT_SIZE_MICRO))
                                     .whitespace_nowrap()
-                                    .text_color(pal.graphite_mute),
+                                    .text_color(move || {
+                                        let pal = theme.get().palette();
+                                        if active {
+                                            pal.graphite_base
+                                        } else {
+                                            pal.graphite_fade
+                                        }
+                                    }),
                             ),
-                    );
+                        );
+                    } else {
+                        // Future / unelapsed slot of the current week: quiet baseline tick only.
+                        bars_row = bars_row.child(
+                            view()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(5.0))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .max_w(px(bar_max_w))
+                                        .h(px(2.0))
+                                        .rounded(px(RADIUS_DETAIL))
+                                        .bg(move || {
+                                            theme.get().palette().chart_bar_muted.opacity(0.6)
+                                        }),
+                                )
+                                .child(
+                                    text(date_lbl)
+                                        .text_size(px(FONT_SIZE_MICRO))
+                                        .whitespace_nowrap()
+                                        .text_color(move || theme.get().palette().graphite_mute),
+                                ),
+                        );
+                    }
                 }
-            }
 
-            let max_axis = match cur_metric {
-                UsageChartMetric::Cost => max_val as f64 / 100.0,
-                UsageChartMetric::Tokens => max_val as f64,
-            };
-            let y_axis = view()
-                .w(px(48.0))
-                .h(px(124.0))
-                .pb(px(22.0))
-                .flex_shrink_0()
-                .flex_col()
-                .justify_between()
-                .items_end()
-                .pr(px(8.0))
-                .child(
-                    text(format_axis_val(max_axis))
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .whitespace_nowrap()
-                        .text_color(pal.graphite_fade),
-                )
-                .child(
-                    text(format_axis_val(max_axis / 2.0))
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .whitespace_nowrap()
-                        .text_color(pal.graphite_fade),
-                )
-                .child(
-                    text(format_axis_val(0.0))
-                        .text_size(px(FONT_SIZE_MICRO))
-                        .whitespace_nowrap()
-                        .text_color(pal.graphite_fade),
-                );
+                let max_axis = match cur_metric {
+                    UsageChartMetric::Cost => max_val as f64 / 100.0,
+                    UsageChartMetric::Tokens => max_val as f64,
+                };
+                let y_axis = view()
+                    .w(px(48.0))
+                    .h(px(124.0))
+                    .pb(px(22.0))
+                    .flex_shrink_0()
+                    .flex_col()
+                    .justify_between()
+                    .items_end()
+                    .pr(px(8.0))
+                    .child(
+                        text(format_axis_val(max_axis))
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .whitespace_nowrap()
+                            .text_color(move || theme.get().palette().graphite_fade),
+                    )
+                    .child(
+                        text(format_axis_val(max_axis / 2.0))
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .whitespace_nowrap()
+                            .text_color(move || theme.get().palette().graphite_fade),
+                    )
+                    .child(
+                        text(format_axis_val(0.0))
+                            .text_size(px(FONT_SIZE_MICRO))
+                            .whitespace_nowrap()
+                            .text_color(move || theme.get().palette().graphite_fade),
+                    );
 
-            let plot_area = view()
-                .w_full()
-                .flex_row()
-                .items_end()
-                .child(y_axis)
-                .child(bars_row);
+                let plot_area = view()
+                    .w_full()
+                    .flex_row()
+                    .items_end()
+                    .child(y_axis)
+                    .child(bars_row);
 
-            let detail_strip = if let Some(pt) = points.get(sel) {
+                let detail_strip = if let Some(pt) = points.get(sel) {
+                    view()
+                        .test_id("usage-chart-detail-strip")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(9.0))
+                        .rounded(px(RADIUS_ROW))
+                        .bg(move || theme.get().palette().paper_sunken)
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            text(format!(
+                                "{} · {} 次调用",
+                                readable_activity_time(&pt.date),
+                                pt.calls
+                            ))
+                            .text_size(px(FONT_SIZE_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme.get().palette().graphite_base),
+                        )
+                        .child(
+                            text(format!(
+                                "{} Tokens · 缓存命中 {} · {}",
+                                format_compact_tokens(pt.total_tokens),
+                                format_compact_tokens(pt.cache_read_tokens),
+                                if !pt.priced {
+                                    "—".into()
+                                } else {
+                                    pt.cost.label()
+                                }
+                            ))
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(move || theme.get().palette().graphite_soft),
+                        )
+                } else {
+                    view()
+                };
+
                 view()
                     .w_full()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .rounded(px(RADIUS_ROW))
-                    .bg(pal.paper_sunken)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        text(format!(
-                            "{} · {} 次调用",
-                            readable_activity_time(&pt.date),
-                            pt.calls
-                        ))
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.graphite_base),
-                    )
-                    .child(
-                        text(format!(
-                            "{} Tokens · 缓存命中 {} · {}",
-                            format_compact_tokens(pt.total_tokens),
-                            format_compact_tokens(pt.cache_read_tokens),
-                            if !pt.priced {
-                                "—".into()
-                            } else {
-                                pt.cost.label()
-                            }
-                        ))
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(pal.graphite_soft),
-                    )
-            } else {
-                view()
-            };
-
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(10.0))
-                .child(plot_area)
-                .child(detail_strip)
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(plot_area)
+                    .child(detail_strip)
+            })
         }))
 }
 
@@ -933,8 +1000,15 @@ pub fn usage_settings_view(
     } else {
         ["5 hours", "Today", "Week", "Month", "All"]
     };
-    let p = theme.get().palette();
     let sync_sig = signal(sync_runtime_quotas);
+    if let Some(fields) = runtime {
+        effect(move || {
+            let next = fields.live.with(|s| s.settings_state.sync_runtime_quotas);
+            if sync_sig.get_untracked() != next {
+                sync_sig.set(next);
+            }
+        });
+    }
     let sync_cb = Rc::clone(&on_toggle_sync_quotas);
     view()
         .w_full()
@@ -955,7 +1029,7 @@ pub fn usage_settings_view(
                     .flex_1()
                     .text_size(px(FONT_SIZE_DISPLAY))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
+                    .text_color(move || theme.get().palette().graphite_base),
                 )
                 .child(usage_filters::sources(theme, zh, logs))
                 .child(secondary_button(
@@ -1042,12 +1116,15 @@ pub fn usage_settings_view(
                             }
                         });
                     }
-                    usage_filters::selection(
-                        theme,
-                        options.into_iter().collect(),
-                        engine,
-                        if zh { "全部引擎" } else { "Engines" },
-                    )
+                    let entries: Vec<(String, String)> = options.into_iter().collect();
+                    nsh_core::element::untracked(|| {
+                        usage_filters::selection(
+                            theme,
+                            entries,
+                            engine,
+                            if zh { "全部引擎" } else { "Engines" },
+                        )
+                    })
                 }))
                 .child(usage_filters::selection(
                     theme,
@@ -1059,22 +1136,28 @@ pub fn usage_settings_view(
                     if !peer_scope.get() {
                         return view();
                     }
-                    usage_filters::selection(
-                        theme,
-                        usage.with(|u| {
-                            u.channels
-                                .iter()
-                                .filter(|c| c.runtime_kind == "peer")
-                                .map(|c| (c.id.clone(), c.name.clone()))
-                                .collect()
-                        }),
-                        group,
-                        if zh { "全部渠道" } else { "Channels" },
-                    )
+                    let entries: Vec<(String, String)> = usage.with(|u| {
+                        u.channels
+                            .iter()
+                            .filter(|c| c.runtime_kind == "peer")
+                            .map(|c| (c.id.clone(), c.name.clone()))
+                            .collect()
+                    });
+                    nsh_core::element::untracked(|| {
+                        usage_filters::selection(
+                            theme,
+                            entries,
+                            group,
+                            if zh { "全部渠道" } else { "Channels" },
+                        )
+                    })
                 })),
         )
         .child(dynamic(move || {
-            usage_details(theme, zh, shown.get(), heat_16w.get(), facet)
+            let data = shown.get();
+            let heat = heat_16w.get();
+            let facet_idx = facet.get();
+            nsh_core::element::untracked(|| usage_details(theme, zh, data, heat, facet, facet_idx))
         }))
 }
 
@@ -1141,13 +1224,17 @@ fn activity_heatmap_view(
         .unwrap_or_else(|| end_date.to_string());
     let selected_date = signal(default_selected);
 
-    let p = theme.get().palette();
-    let level_bg = |lvl: u8| match lvl {
-        0 => p.heat_0,
-        1 => p.heat_1,
-        2 => p.heat_2,
-        3 => p.heat_3,
-        _ => p.heat_4,
+    let level_bg = move |lvl: u8| {
+        move || {
+            let p = theme.get().palette();
+            match lvl {
+                0 => p.heat_0,
+                1 => p.heat_1,
+                2 => p.heat_2,
+                3 => p.heat_3,
+                _ => p.heat_4,
+            }
+        }
     };
 
     let legend = view()
@@ -1161,7 +1248,7 @@ fn activity_heatmap_view(
                 format!("16w · {active_days} active days")
             })
             .text_size(px(FONT_SIZE_MICRO))
-            .text_color(p.graphite_fade),
+            .text_color(move || theme.get().palette().graphite_fade),
         )
         .child(
             view()
@@ -1171,47 +1258,47 @@ fn activity_heatmap_view(
                 .child(
                     text(if zh { "少" } else { "Less" })
                         .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_fade),
+                        .text_color(move || theme.get().palette().graphite_fade),
                 )
                 .child(
                     view()
                         .w(px(13.0))
                         .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
-                        .bg(p.heat_0),
+                        .bg(move || theme.get().palette().heat_0),
                 )
                 .child(
                     view()
                         .w(px(13.0))
                         .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
-                        .bg(p.heat_1),
+                        .bg(move || theme.get().palette().heat_1),
                 )
                 .child(
                     view()
                         .w(px(13.0))
                         .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
-                        .bg(p.heat_2),
+                        .bg(move || theme.get().palette().heat_2),
                 )
                 .child(
                     view()
                         .w(px(13.0))
                         .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
-                        .bg(p.heat_3),
+                        .bg(move || theme.get().palette().heat_3),
                 )
                 .child(
                     view()
                         .w(px(13.0))
                         .h(px(13.0))
                         .rounded(px(RADIUS_DETAIL))
-                        .bg(p.heat_4),
+                        .bg(move || theme.get().palette().heat_4),
                 )
                 .child(
                     text(if zh { "多" } else { "More" })
                         .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_fade),
+                        .text_color(move || theme.get().palette().graphite_fade),
                 ),
         );
 
@@ -1257,7 +1344,7 @@ fn activity_heatmap_view(
                             text(lbl)
                                 .text_size(px(10.0))
                                 .whitespace_nowrap()
-                                .text_color(p.graphite_fade),
+                                .text_color(move || theme.get().palette().graphite_fade),
                         ),
                 );
             }
@@ -1306,14 +1393,18 @@ fn activity_heatmap_view(
                 .h(px(cell_size))
                 .items_center()
                 .justify_center()
-                .child(text(lbl).text_size(px(10.0)).text_color(p.graphite_fade))
+                .child(
+                    text(lbl)
+                        .text_size(px(10.0))
+                        .text_color(move || theme.get().palette().graphite_fade),
+                )
         }));
 
     let mut grid_cols = view().flex_row().gap(px(cell_gap));
     for col in weeks {
         let mut week_col = view().flex_col().gap(px(cell_gap));
         for cell in col {
-            let bg = level_bg(cell.level);
+            let lvl = cell.level;
             let date_key = cell.date.clone();
             let date_for_cmp = date_key.clone();
             let a11y_label = format!("{} · {} calls", cell.date, cell.calls);
@@ -1324,11 +1415,12 @@ fn activity_heatmap_view(
                 .w(px(cell_size))
                 .h(px(cell_size))
                 .rounded(px(RADIUS_DETAIL))
-                .bg(bg)
+                .bg(level_bg(lvl))
                 .hover(|s| s.opacity(0.78))
                 .style_with(move |s| {
                     if selected_date.get() == date_for_cmp {
-                        s.outline(px(1.5)).outline_color(p.focus_ring)
+                        s.outline(px(1.5))
+                            .outline_color(theme.get().palette().focus_ring)
                     } else {
                         s
                     }
@@ -1365,26 +1457,29 @@ fn activity_heatmap_view(
                 },
             ),
         };
-        view()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(RADIUS_ROW))
-            .bg(p.paper_sunken)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .child(
-                text(left_text)
-                    .text_size(px(FONT_SIZE_META))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.graphite_base),
-            )
-            .child(
-                text(right_text)
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
-            )
+        nsh_core::element::untracked(|| {
+            view()
+                .test_id("usage-heatmap-detail-strip")
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(RADIUS_ROW))
+                .bg(move || theme.get().palette().paper_sunken)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(left_text)
+                        .text_size(px(FONT_SIZE_META))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme.get().palette().graphite_base),
+                )
+                .child(
+                    text(right_text)
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(move || theme.get().palette().graphite_soft),
+                )
+        })
     });
 
     raised_section_card(theme)
@@ -1407,7 +1502,7 @@ fn activity_heatmap_view(
                     })
                     .text_size(px(FONT_SIZE_TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
+                    .text_color(move || theme.get().palette().graphite_base),
                 )
                 .child(legend),
         )
@@ -1432,7 +1527,12 @@ fn activity_heatmap_view(
                                 .child(grid_cols),
                         ),
                 )
-                .child(view().w(px(0.5)).h(px(106.0)).bg(p.hairline))
+                .child(
+                    view()
+                        .w(px(0.5))
+                        .h(px(106.0))
+                        .bg(move || theme.get().palette().hairline),
+                )
                 .child(
                     view()
                         .flex_1()
@@ -1452,18 +1552,24 @@ fn activity_heatmap_view(
                                         .child(
                                             text(if zh { "活跃天数" } else { "Active days" })
                                                 .text_size(px(FONT_SIZE_MICRO))
-                                                .text_color(p.graphite_fade),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_fade
+                                                }),
                                         )
                                         .child(
                                             text(format!("{active_days}"))
                                                 .text_size(px(18.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.graphite_base),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_base
+                                                }),
                                         )
                                         .child(
                                             text(if zh { "近 112 天" } else { "Past 112 days" })
                                                 .text_size(px(FONT_SIZE_MICRO))
-                                                .text_color(p.graphite_mute),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_mute
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -1479,7 +1585,9 @@ fn activity_heatmap_view(
                                                 "Longest streak"
                                             })
                                             .text_size(px(FONT_SIZE_MICRO))
-                                            .text_color(p.graphite_fade),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_fade
+                                            }),
                                         )
                                         .child(
                                             text(if zh {
@@ -1489,7 +1597,9 @@ fn activity_heatmap_view(
                                             })
                                             .text_size(px(18.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.graphite_base),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_base
+                                            }),
                                         )
                                         .child(
                                             text(if zh {
@@ -1498,7 +1608,9 @@ fn activity_heatmap_view(
                                                 "Consecutive"
                                             })
                                             .text_size(px(FONT_SIZE_MICRO))
-                                            .text_color(p.graphite_mute),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_mute
+                                            }),
                                         ),
                                 ),
                         )
@@ -1515,13 +1627,17 @@ fn activity_heatmap_view(
                                         .child(
                                             text(if zh { "累计调用" } else { "Total calls" })
                                                 .text_size(px(FONT_SIZE_MICRO))
-                                                .text_color(p.graphite_fade),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_fade
+                                                }),
                                         )
                                         .child(
                                             text(format!("{total_heat_calls}"))
                                                 .text_size(px(18.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.graphite_base),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_base
+                                                }),
                                         )
                                         .child(
                                             text(if zh {
@@ -1530,7 +1646,9 @@ fn activity_heatmap_view(
                                                 "All engines"
                                             })
                                             .text_size(px(FONT_SIZE_MICRO))
-                                            .text_color(p.graphite_mute),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_mute
+                                            }),
                                         ),
                                 )
                                 .child(
@@ -1542,18 +1660,24 @@ fn activity_heatmap_view(
                                         .child(
                                             text(if zh { "峰值日" } else { "Peak day" })
                                                 .text_size(px(FONT_SIZE_MICRO))
-                                                .text_color(p.graphite_fade),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_fade
+                                                }),
                                         )
                                         .child(
                                             text(peak_label)
                                                 .text_size(px(18.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.graphite_base),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_base
+                                                }),
                                         )
                                         .child(
                                             text(format!("{peak_sub} Tokens"))
                                                 .text_size(px(FONT_SIZE_MICRO))
-                                                .text_color(p.graphite_mute),
+                                                .text_color(move || {
+                                                    theme.get().palette().graphite_mute
+                                                }),
                                         ),
                                 ),
                         ),
@@ -1568,17 +1692,17 @@ fn usage_details(
     usage: UnifiedUsageState,
     heatmap_cells: Vec<crate::rpc::UsageHeatmapCell>,
     facet: Signal<usize>,
+    facet_idx: usize,
 ) -> View {
-    let p = theme.get().palette();
     let metric = signal(UsageChartMetric::Cost);
 
     // Attribution rows
     let mut attr_card = settings_section_card(
         theme,
         if zh {
-            ["模型归因", "渠道归因", "引擎归因", "角色归因"][facet.get()]
+            ["模型归因", "渠道归因", "引擎归因", "角色归因"][facet_idx]
         } else {
-            ["By model", "By channel", "By engine", "By role"][facet.get()]
+            ["By model", "By channel", "By engine", "By role"][facet_idx]
         },
         None,
     );
@@ -1603,12 +1727,12 @@ fn usage_details(
                                     text(row.label.clone())
                                         .text_size(px(FONT_SIZE_BODY))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.graphite_base),
+                                        .text_color(move || theme.get().palette().graphite_base),
                                 )
                                 .child(
                                     text(row.sub_label.clone())
                                         .text_size(px(FONT_SIZE_MICRO))
-                                        .text_color(p.graphite_fade),
+                                        .text_color(move || theme.get().palette().graphite_fade),
                                 ),
                         )
                         .child(
@@ -1619,7 +1743,7 @@ fn usage_details(
                                 row.share_pct
                             ))
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
+                            .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 )
                 .child(quota_meter_bar(
@@ -1650,7 +1774,7 @@ fn usage_details(
                 };
                 view()
                     .py(px(12.))
-                    .child(text(label).text_color(p.graphite_soft))
+                    .child(text(label).text_color(move || theme.get().palette().graphite_soft))
             } else {
                 usage_summary(theme, zh, &usage)
             },
@@ -1669,7 +1793,7 @@ fn usage_details(
                     })
                     .text_size(px(FONT_SIZE_TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
+                    .text_color(move || theme.get().palette().graphite_base),
                 )
                 .child(quota_channel_cards_view(
                     theme,
@@ -1808,3 +1932,6 @@ pub(crate) fn grouped_board(
     }
     board
 }
+
+#[cfg(test)]
+mod theme_tests;

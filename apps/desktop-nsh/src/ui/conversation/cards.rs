@@ -94,6 +94,7 @@ pub(super) fn anchored_cards(
                 fail.clone(),
                 Rc::clone(&callbacks.on_retry_turn),
                 anchor.clone(),
+                None,
             ),
         };
         stack = stack.child(el);
@@ -1074,13 +1075,23 @@ pub fn failure_card(
     fail: FailureCardModel,
     on_retry: Rc<dyn Fn(String)>,
     anchor: Option<String>,
+    input: Option<String>,
 ) -> View {
     let zh = strings.locale.is_zh();
     let explanation =
         crate::state::failure::present(&fail.cause_code, &fail.diagnostic_id, false, zh);
-    let local =
-        fail.cause_code == "SUBMIT_BACKPRESSURE" && fail.retryable && fail.stage_label == "submit";
+    let local = fail.cause_code == "SUBMIT_BACKPRESSURE"
+        && fail.retryable
+        && fail.stage_label == "submit"
+        && fail.turn_id.is_empty();
+    let unsent = use_context::<super::recovery::FailedInputActions>().map(|a| a.unsent);
     let frozen = fail.cause_code == "MODEL_MISMATCH" && fail.stage_label == "frozen";
+    let recorded = input.is_some() && !local && !frozen;
+    let offer = if recorded && fail.retryable && !explanation.unknown {
+        super::recovery::Retry::capture(input.as_deref(), anchor.as_deref(), &fail.diagnostic_id)
+    } else {
+        None
+    };
     let recover = anchor
         .filter(|id| !id.is_empty() && (local || frozen))
         .zip(use_context::<super::recovery::Restore>());
@@ -1141,7 +1152,9 @@ pub fn failure_card(
                 .flex_col()
                 .gap(px(4.))
                 .child(row);
-            if let Some((id, restore)) = recover.clone() {
+            if let Some((id, restore)) = recover.clone()
+                && (!local || unsent.is_some_and(|ids| ids.with(|rows| rows.contains(&id))))
+            {
                 let notice = restore.1;
                 let mut actions = view().flex_row().items_center().gap(px(7.)).child(
                     secondary_button(
@@ -1176,10 +1189,30 @@ pub fn failure_card(
                     notice.get().map(|s| text(s).text_color(p.graphite_soft))
                 }));
             }
-            let expl = explanation.clone();
+            let mut expl = explanation.clone();
+            let offer = offer.clone();
+            if offer.is_some() {
+                expl.detail = if zh {
+                    "原请求尚未发出。重试会用原文和附件发起一次新请求，可能产生费用。"
+                } else {
+                    "The request was not sent. Retrying sends the original message and attachments once and may incur charges."
+                };
+            } else if recorded && !expl.unknown {
+                expl.detail = if zh {
+                    "无法确认可以安全重试。请先核对原消息和执行记录，避免重复操作。"
+                } else {
+                    "A safe retry could not be verified. Review the message and activity to avoid repeating an action."
+                };
+            }
             col.child(peer_collapse(
                 move || diag_open.get(),
-                move || failure_details(theme, strings, &expl),
+                move || {
+                    let details = failure_details(theme, strings, &expl);
+                    match offer.clone() {
+                        Some(retry) => details.child(retry.control(theme, zh)),
+                        None => details,
+                    }
+                },
             ))
         }))
 }

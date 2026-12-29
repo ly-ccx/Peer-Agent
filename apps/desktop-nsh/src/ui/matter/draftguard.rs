@@ -105,7 +105,11 @@ fn rejected<T>(reply: Result<T, LocalCoreError>) -> bool {
     matches!(reply, Err(LocalCoreError::Protocol { message }) if message == "UPGRADE_REQUIRED")
 }
 
-fn worker_source(bridge: &RuntimeBridge, standalone: bool) -> crate::state::matter_input::Target {
+fn worker_source(
+    bridge: &RuntimeBridge,
+    standalone: bool,
+    core: Option<&crate::ui::queue_fixture::QueueCore>,
+) -> crate::state::matter_input::Target {
     let target = crate::state::matter_input::Target {
         workspace: "ws".into(),
         session: if standalone { "direct" } else { "task-session" }.into(),
@@ -119,7 +123,15 @@ fn worker_source(bridge: &RuntimeBridge, standalone: bool) -> crate::state::matt
             workspace_id: "ws".into(),
             ..Default::default()
         };
-        bot.profile.registration_id = Some("registration".into());
+        // A row from an earlier bot registration is deliberately evicted.
+        // Load this run with the same identity whose refusal is under test.
+        if let Some(core) = core {
+            bot.bot_id = core.registration.clone();
+            bot.profile.registration_id = Some(core.registration.clone());
+            bot.logical_conversation_id = core.logical.clone();
+        } else {
+            bot.profile.registration_id = Some("registration".into());
+        }
         if standalone {
             bot.active_workers
                 .push(peer_contract::common::ActiveWorkerRow {
@@ -169,7 +181,7 @@ fn exercise(standalone: bool) {
         .worker_threads(2).enable_all().build().unwrap();
     let bridge = RuntimeBridge::new_isolated();
     let (key, editor, send) = parts(standalone);
-    let source = worker_source(&bridge, standalone);
+    let source = worker_source(&bridge, standalone, None);
     // Only the desktop read model is seeded. No corresponding Core record.
     let files = pieces();
     let row = QueuedMessageItem {
@@ -261,18 +273,44 @@ fn exercise(standalone: bool) {
     let ui = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut app = mount(&bridge, standalone);
         app.wait_for("id:queued-messages-tray").unwrap();
+        // A scoped client must not read this queue again without a bound
+        // registration. A legacy mount does read it and must mark the gap.
+        let zh = standalone || bridge.snapshot().locale.starts_with("zh");
+        let scoped = cfg!(any(feature = "local-acceptance", feature = "local-daily"));
+        let mut expected = before.clone();
+        if scoped {
+            app.wait_for(if zh {
+                "当前版本仅支持查看"
+            } else {
+                "View only in this version"
+            })
+            .unwrap();
+        } else {
+            app.wait_for(if zh {
+                "正在等待完整队列"
+            } else {
+                "Waiting for the full queue"
+            })
+            .unwrap();
+            expected.needs_refresh = true;
+            expected.refresh_floor = before.state_revision;
+        }
+        let before = bridge.worker_queues.get(&key);
+        assert_eq!(before, expected);
+        assert_eq!(before.queued_count(), scoped.then_some(1));
         assert!(app.shows("原队列"));
         assert!(!app.screen().matches("id:queued-row-0-edit").unwrap());
         let text = "独立的草稿";
         app.type_text(editor, text).unwrap();
         app.wait_for(send).unwrap();
-        let zh = standalone || bridge.snapshot().locale.starts_with("zh");
         let label = crate::state::send_check::unsupported(zh);
         assert!(!app.shows(label));
         assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
         app.press(send).unwrap();
         app.wait_for(label).unwrap();
         assert_eq!(app.screen().input_text(editor).unwrap(), Some(text));
+        assert!(app.shows("原队列"));
+        assert!(!app.screen().matches("id:queued-row-0-edit").unwrap());
         assert_eq!(bridge.worker_queues.get(&key), before);
     }));
     let methods = rt.block_on(async {
@@ -292,7 +330,12 @@ fn exercise(standalone: bool) {
     assert!(body && only && withdraw, "expected local Protocol/UPGRADE_REQUIRED");
     assert_eq!(methods.iter().filter(|m| *m == "core.initialize").count(), 1);
     assert_eq!(methods.iter().filter(|m| *m == "core.ping").count(), 2);
-    assert!(methods.iter().any(|m| m == "worker.queue.list"));
+    let reads = methods.iter().filter(|m| *m == "worker.queue.list").count();
+    if cfg!(any(feature = "local-acceptance", feature = "local-daily")) {
+        assert_eq!(reads, 1, "only the explicit read may reach Core");
+    } else {
+        assert!(reads >= 2, "legacy mount must also fetch the queue");
+    }
     assert_eq!(methods.last().map(String::as_str), Some("core.shutdown"));
     if let Err(cause) = ui {
         std::panic::resume_unwind(cause);
@@ -340,6 +383,8 @@ fn local_case(standalone: bool, body: &str, files: Vec<QueuedAttachmentMeta>, cu
     assert!(!bridge.has_rpc_client());
     let mut app = mount(&bridge, standalone);
     app.wait_for("id:queued-row-0-edit").unwrap();
+    assert!(app.shows("排队消息"));
+    assert!(app.shows("智能体完成工作后发送"));
     if !current.is_empty() {
         app.type_text(editor, current).unwrap();
     }
@@ -351,6 +396,14 @@ fn local_case(standalone: bool, body: &str, files: Vec<QueuedAttachmentMeta>, cu
         assert_eq!(bridge.worker_queues.get(&target), before);
         assert_eq!(app.screen().input_text(editor).unwrap(), Some(current));
     } else {
+        assert!(bridge.worker_queues.get(&target).items.is_empty());
+        assert_eq!(app.screen().input_text(editor).unwrap(), Some(body));
+        // Delete another local unsent item. Keep the restored editor intact.
+        bridge.seed_unsent_draft(&target, &owner.to_string(), "下一条", vec![]);
+        app.wait_for("id:queued-row-0-delete").unwrap();
+        app.press("id:queued-row-0-delete").unwrap();
+        app.wait_for_gone("id:queued-messages-tray", Duration::from_secs(5))
+            .unwrap();
         assert!(bridge.worker_queues.get(&target).items.is_empty());
         assert_eq!(app.screen().input_text(editor).unwrap(), Some(body));
     }
@@ -401,7 +454,7 @@ fn missing_worker_reader(standalone: bool) {
     let _lock = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let bridge = RuntimeBridge::new_isolated();
     let (target, editor, send) = parts(standalone);
-    let source = worker_source(&bridge, standalone);
+    let source = worker_source(&bridge, standalone, None);
     assert!(!bridge.has_rpc_client());
     assert!(!source.ready(&bridge.snapshot(), &bridge));
     let before = bridge.worker_queues.get(&target);
@@ -445,11 +498,8 @@ fn refused_feedback(standalone: bool, enter: bool) {
     assert_eq!(level, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
     core.forward(None);
     let bridge = RuntimeBridge::new_isolated();
-    let target = worker_source(&bridge, standalone);
+    let target = worker_source(&bridge, standalone, Some(&core));
     bridge.update_snapshot(|s| {
-        s.bots[0].bot_id = core.registration.clone();
-        s.bots[0].profile.registration_id = Some(core.registration.clone());
-        s.bots[0].logical_conversation_id = core.logical.clone();
         s.access_policies.insert("ws".into(), level);
         s.access_revisions.insert("ws".into(), revision);
     });
@@ -520,6 +570,19 @@ fn refused_feedback(standalone: bool, enter: bool) {
 }
 
 #[test]
+fn replacing_registration_drops_the_previous_task_before_a_followup() {
+    let bridge = RuntimeBridge::new_isolated();
+    let target = worker_source(&bridge, false, None);
+    assert!(bridge.snapshot().matter_details.contains_key("matter"));
+    bridge.update_snapshot(|s| {
+        s.bots[0].profile.registration_id = Some("another-registration".into());
+    });
+    let current = bridge.snapshot();
+    assert!(!current.matter_details.contains_key("matter"));
+    assert!(!target.ready(&current, &bridge));
+}
+
+#[test]
 fn refused_task_button() {
     refused_feedback(false, false);
 }
@@ -546,7 +609,7 @@ fn worker_image_only_uses_send_and_keeps_the_whole_unbound_edit() {
     for standalone in [false, true] {
         let bridge = RuntimeBridge::new_isolated();
         let (target, editor, send) = parts(standalone);
-        worker_source(&bridge, standalone);
+        worker_source(&bridge, standalone, None);
         let before = bridge.worker_queues.get(&target);
         let (tx, rx) = std::sync::mpsc::channel();
         *OBSERVE.lock().unwrap() = Some(tx);

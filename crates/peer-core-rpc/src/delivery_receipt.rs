@@ -57,7 +57,11 @@ pub(crate) fn read(ctx: &ServerContext, params: Value) -> Result<Value, RpcError
         .map_err(|_| RpcError::internal_error("RECEIPT_UNAVAILABLE"))
 }
 
-#[cfg(feature = "local-acceptance")]
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 mod followup;
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub(crate) use followup::FollowupOffer;
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub(crate) mod tray;
 #[cfg(feature = "local-acceptance")]
-pub(crate) use followup::{FollowupOffer, queue_followup, read_followup};
+pub(crate) use followup::{queue_followup, read_followup, read_plan, read_standalone, queue_standalone};

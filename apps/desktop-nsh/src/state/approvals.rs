@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pending {
+    pub(crate) mounted: u64,
+    pub(crate) offered_scope: Option<Arc<peer_contract::vault::VaultScopeConstraint>>,
+    pub(crate) submission: Submission,
     pub created_at: String,
     pub id: String,
     pub session: String,
@@ -92,6 +95,9 @@ pub(crate) fn decode_obligation_grant(v: &Value, ws: &str, conversation: &str) -
         .or_else(|| obligation_titles.first().cloned())
         .unwrap_or_default();
     Some(Pending {
+        mounted: 0,
+        offered_scope: None,
+        submission: Submission::Ready,
         created_at: v["createdAt"].as_str().unwrap_or_default().into(),
         id: id.into(),
         session: String::new(),
@@ -192,7 +198,20 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
     } else if actions.iter().any(|a| a == "allow_always") {
         rule_scope_label = format_rule_scope_label(&v["suggestedRuleScope"]);
     }
+    // List DTOs can omit parts of the offered scope. The label alone cannot
+    // establish a persistent rule, even when the response has all three fields.
+    let offered_scope = if actions.iter().any(|action| action == "allow_always") {
+        match serde_json::from_value(v["suggestedRuleScope"].clone()) {
+            Ok(scope) => Some(Arc::new(scope)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     Some(Pending {
+        mounted: 0,
+        offered_scope,
+        submission: Submission::Ready,
         created_at: v["createdAt"].as_str().unwrap_or_default().into(),
         id,
         session,
@@ -207,17 +226,253 @@ fn decode(v: &Value, ws: &str, conversation: &str) -> Option<Pending> {
     })
 }
 
+// Only the resident row owns the local command. Tickets come from the existing
+// bridge publication sequence, never from a Core policy or state revision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Submission {
+    #[default]
+    Ready,
+    Queued(u64),
+    Sending(u64),
+    Detached,
+    Unconfirmed,
+    Denied,
+    Rejected(String),
+}
+
+impl Submission {
+    pub(crate) fn busy(&self) -> bool {
+        matches!(self, Self::Queued(_) | Self::Sending(_))
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        matches!(self, Self::Ready | Self::Rejected(_))
+    }
+}
+
+impl Pending {
+    fn same_card(&self, other: &Self) -> bool {
+        self.id == other.id && self.obligation == other.obligation
+    }
+}
+
+pub(super) fn detach(c: &mut ConversationThreadState) {
+    for row in Arc::make_mut(&mut c.pending) {
+        row.submission = match row.submission {
+            Submission::Sending(_) | Submission::Unconfirmed => Submission::Unconfirmed,
+            Submission::Denied => Submission::Denied,
+            _ => Submission::Detached,
+        };
+    }
+}
+
+fn connected(rpc: &PeerRpcClient, b: &RuntimeBridge, s: &RuntimeSnapshot) -> bool {
+    s.connected
+        && b.current_reader(rpc)
+        && matches!(rpc.state(), ConnectionState::Connected { generation, .. } if generation == s.generation)
+}
+
+pub(super) fn enqueue(
+    b: &RuntimeBridge,
+    tx: &tokio::sync::mpsc::UnboundedSender<AppCommand>,
+    id: String,
+    mut row: Pending,
+    action: String,
+    path: Option<String>,
+) {
+    if !row.submission.enabled()
+        || !row.actions.contains(&action)
+        || (row.upload && action == "allow_once" && path.is_none())
+    {
+        return;
+    }
+    b.update_snapshot(|s| {
+        if !s.connected {
+            return;
+        }
+        let ticket = s.revision + 1;
+        let Some(c) = s.conversations.get_mut(&id) else {
+            return;
+        };
+        let Some(current) = Arc::make_mut(&mut c.pending)
+            .iter_mut()
+            .find(|v| **v == row)
+        else {
+            return;
+        };
+        row.submission = Submission::Queued(ticket);
+        if tx
+            .send(AppCommand::ResolveApproval {
+                id,
+                row,
+                action,
+                path,
+            })
+            .is_ok()
+        {
+            current.submission = Submission::Queued(ticket);
+            c.read.approvals = None;
+        }
+    });
+}
+
+// An open-list refresh has no operation receipt. While the same card is
+// continuously resident, an empty list cannot settle an unanswered command.
+fn publish(c: &mut ConversationThreadState, ticket: u64, mut rows: Vec<Pending>) {
+    if c.read.approvals != Some(ticket) {
+        return;
+    }
+    c.read.approvals = None;
+    for fresh in &mut rows {
+        if let Some(old) = c.pending.iter().find(|old| old.same_card(fresh)) {
+            fresh.mounted = old.mounted;
+            fresh.submission = old.submission.clone();
+            if fresh == old && old.submission != Submission::Detached {
+                continue;
+            }
+            fresh.submission = Submission::Ready;
+        }
+        fresh.mounted = ticket;
+    }
+    for (index, old) in c.pending.iter().enumerate() {
+        if matches!(
+            old.submission,
+            Submission::Sending(_) | Submission::Unconfirmed
+        ) && !rows.iter().any(|r| r.same_card(old))
+        {
+            rows.insert(index.min(rows.len()), old.clone());
+        }
+    }
+    if *c.pending != rows {
+        c.pending = Arc::new(rows);
+    }
+}
+
+enum Outcome {
+    Remove,
+    Keep(Submission),
+}
+
+fn classify(
+    ws: &str,
+    row: &Pending,
+    conversation: &str,
+    action: &str,
+    reply: peer_contract::responses::ApprovalDecision,
+    facts: crate::rpc::ApprovalFacts,
+    zh: bool,
+) -> Outcome {
+    let unknown = Outcome::Keep(Submission::Unconfirmed);
+    if reply.decision_pending == Some(true)
+        || reply.code.as_deref() == Some("APPROVAL_COMMIT_PENDING")
+    {
+        return unknown;
+    }
+    if !reply.ok {
+        if reply.code.as_deref().is_none_or(str::is_empty) {
+            return unknown;
+        }
+        return Outcome::Keep(Submission::Rejected(delivery::rejection(
+            &json!({"code":reply.code}),
+            zh,
+        )));
+    }
+    let (Some(original), Some(decision)) = (reply.approval, facts.approval) else {
+        return unknown;
+    };
+    if original.approval_id.as_deref() != Some(row.id.as_str())
+        || original.workspace_id.as_deref() != Some(ws)
+        || original.capability_id.as_deref() != Some(row.title.as_str())
+        || original.session_id.as_deref().unwrap_or_default() != row.session
+        || decision
+            .conversation_id
+            .as_deref()
+            .is_some_and(|id| row.session.is_empty() && id != conversation)
+        || decision
+            .policy_revision
+            .as_ref()
+            .is_some_and(|rev| json!(rev) != row.policy)
+        || original.decided_at.as_deref().is_none_or(str::is_empty)
+        || decision.decided_by.as_deref().is_none_or(str::is_empty)
+        || reply.code.is_some()
+    {
+        return unknown;
+    }
+    match decision.state.as_deref() {
+        Some("denied")
+            if decision.decided_by.as_deref() == Some("local_ui")
+                && decision.decision_reason.as_deref() == Some("local_user_denied") =>
+        {
+            Outcome::Keep(Submission::Denied)
+        }
+        Some("approved") if decision.decided_by.as_deref() == Some("local_ui") => match action {
+            "allow_once"
+                if decision.decision_reason.is_none()
+                    && facts.rule_id.is_none()
+                    && facts.revision.is_none()
+                    && facts.scope_constraint.is_none() =>
+            {
+                Outcome::Remove
+            }
+            "allow_always"
+                if decision.decision_reason.as_deref() == Some("local_user_allowed_always")
+                    && facts.rule_id.as_deref().is_some_and(looks_like_uuid)
+                    && facts.revision == Some(1)
+                    && facts.scope_constraint.is_some()
+                    && facts.scope_constraint == decision.suggested_rule_scope
+                    && facts.scope_constraint.as_ref() == row.offered_scope.as_deref() =>
+            {
+                Outcome::Remove
+            }
+            _ => unknown,
+        },
+        _ => unknown,
+    }
+}
+
+fn adopt(s: &mut RuntimeSnapshot, ws: &str, row: &Pending, outcome: Outcome) -> bool {
+    let owner = delivery::Scope::bot(s, ws);
+    let Some(c) = s.conversations.get_mut(ws) else {
+        return false;
+    };
+    let Some(i) = c.pending.iter().position(|r| r == row) else {
+        return false;
+    };
+    if !matches!(row.submission, Submission::Sending(_)) {
+        return false;
+    }
+    c.read.approvals = None;
+    let rows = Arc::make_mut(&mut c.pending);
+    match outcome {
+        Outcome::Remove => {
+            rows.remove(i);
+            true
+        }
+        Outcome::Keep(state) => {
+            if let Submission::Rejected(reason) = &state {
+                s.chat_error.get_or_insert_with(|| (owner, reason.clone()));
+            }
+            rows[i].submission = state;
+            false
+        }
+    }
+}
+
 pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
-    let conversation = b
-        .snapshot
-        .lock()
-        .ok()
-        .and_then(|s| {
-            s.conversations
-                .get(ws)
-                .map(|c| c.logical_conversation_id.clone())
-        })
-        .unwrap_or_default();
+    let mut read = None;
+    b.update_snapshot(|s| {
+        if !connected(rpc, b, s) {
+            return;
+        }
+        let ticket = s.revision + 1;
+        if let Some(c) = s.conversations.get_mut(ws) {
+            c.read.approvals = Some(ticket);
+            read = Some((ticket, c.logical_conversation_id.clone()));
+        }
+    });
+    let Some((ticket, conversation)) = read else {
+        return;
+    };
     let direct_req = peer_contract::responses::ListApprovalsParams {
         workspace_id: Some(ws.to_owned()),
         conversation_id: Some(conversation.clone()),
@@ -241,15 +496,27 @@ pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
         rpc.call::<peer_contract::registry::ProjectBotListApprovals>(&worker_req),
         rpc.call::<peer_contract::registry::ProjectBotListObligationGrants>(&grant_req)
     );
-    let (Ok(d_raw), Ok(w_raw), Ok(g_raw)) = (direct, workers, grants) else {
+    let lists = match (direct, workers, grants) {
+        (Ok(d), Ok(w), Ok(g))
+            if d.ok && w.ok && g.ok && d.direct_cards.is_some() && w.approvals.is_some() =>
+        {
+            Some((d, w, g))
+        }
+        _ => None,
+    };
+    let Some((d, w, g)) = lists else {
+        b.update_snapshot(|s| {
+            if let Some(c) = s.conversations.get_mut(ws)
+                && c.read.approvals == Some(ticket)
+            {
+                c.read.approvals = None;
+            }
+        });
         return;
     };
-    if !d_raw.ok || !w_raw.ok || !g_raw.ok {
-        return;
-    }
-    let d = serde_json::to_value(d_raw).unwrap_or_default();
-    let w = serde_json::to_value(w_raw).unwrap_or_default();
-    let g = serde_json::to_value(g_raw).unwrap_or_default();
+    let d = json!(d);
+    let w = json!(w);
+    let g = json!(g);
     let mut rows = Vec::<Pending>::new();
     for v in [&d["directCards"], &w["approvals"]]
         .into_iter()
@@ -268,10 +535,11 @@ pub(super) async fn refresh(rpc: &PeerRpcClient, b: &RuntimeBridge, ws: &str) {
         }
     }
     b.update_snapshot(|s| {
-        if let Some(c) = s.conversations.get_mut(ws)
+        if connected(rpc, b, s)
+            && let Some(c) = s.conversations.get_mut(ws)
             && c.logical_conversation_id == conversation
         {
-            c.pending = Arc::new(rows);
+            publish(c, ticket, rows);
         }
     });
 }
@@ -279,19 +547,42 @@ pub(super) async fn decide(
     rpc: &PeerRpcClient,
     b: &RuntimeBridge,
     ws: &str,
-    row: Pending,
+    mut row: Pending,
     action: String,
     path: Option<String>,
 ) {
-    if !row.actions.contains(&action)
-        || !b.snapshot.lock().ok().is_some_and(|s| {
-            s.conversations
-                .get(ws)
-                .is_some_and(|c| c.pending.contains(&row))
-        })
-    {
+    let Submission::Queued(ticket) = row.submission else {
+        return;
+    };
+    if !row.actions.contains(&action) {
         return;
     }
+    let mut claimed = None;
+    b.update_snapshot(|s| {
+        let active = connected(rpc, b, s);
+        let Some(c) = s.conversations.get_mut(ws) else {
+            return;
+        };
+        let Some(current) = Arc::make_mut(&mut c.pending)
+            .iter_mut()
+            .find(|v| **v == row)
+        else {
+            return;
+        };
+        if !active {
+            current.submission = Submission::Detached;
+            return;
+        }
+        row.submission = Submission::Sending(ticket);
+        current.submission = row.submission.clone();
+        claimed = Some((
+            c.logical_conversation_id.clone(),
+            s.locale.starts_with("zh"),
+        ));
+    });
+    let Some((conversation, zh)) = claimed else {
+        return;
+    };
     let mut data = if row.obligation {
         json!({"workspaceId":ws,"grantId":row.id,"decision":action})
     } else {
@@ -311,42 +602,64 @@ pub(super) async fn decide(
         data["selectedUploadPath"] = json!(path);
     }
     data["operationId"] = json!(format!("nsh-{:x}", Sha256::digest(data.to_string())));
+    #[cfg(test)]
+    approval_pairs::observe_original(&data).await;
     let response = if row.obligation {
-        match serde_json::from_value::<peer_contract::conversation::DecideObligationRequest>(data) {
-            Ok(req) => rpc
-                .call::<peer_contract::registry::ProjectBotDecideObligation>(&req)
-                .await
-                .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        match serde_json::from_value::<DecideObligationRequest>(data) {
+            Ok(req) => rpc.decide_obligation(&req).await.map(|v| {
+                if v.ok {
+                    Outcome::Remove
+                } else {
+                    Outcome::Keep(Submission::Rejected(delivery::rejection(
+                        &json!({"code":v.code}),
+                        zh,
+                    )))
+                }
+            }),
             Err(_) => Err(peer_core_rpc::LocalCoreError::Protocol {
                 message: "invalid decideObligation".into(),
             }),
         }
     } else {
-        match serde_json::from_value::<peer_contract::conversation::DecideApprovalRequest>(data) {
+        match serde_json::from_value::<DecideApprovalRequest>(data) {
             Ok(req) => rpc
-                .call::<peer_contract::registry::ProjectBotDecideApproval>(&req)
+                .approval_reply(&req)
                 .await
-                .map(|v| serde_json::to_value(v).unwrap_or_default()),
+                .map(|(reply, facts)| classify(ws, &row, &conversation, &action, reply, facts, zh)),
             Err(_) => Err(peer_core_rpc::LocalCoreError::Protocol {
                 message: "invalid decideApproval".into(),
             }),
         }
-    }
-    .map(|v| {
-        if v["ok"] == true {
-            v
+    };
+    let response = response.unwrap_or_else(|error| {
+        if row.obligation {
+            return Outcome::Keep(Submission::Rejected(delivery::error(&error, zh)));
+        }
+        // A lost/undecodable response cannot prove that the decision failed.
+        // Keep the diagnostic bounded and the card unavailable for a replay.
+        tracing::warn!(
+            "{}",
+            crate::rpc::diagnostic(peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL, &error)
+        );
+        Outcome::Keep(Submission::Unconfirmed)
+    });
+    let mut removed = false;
+    b.update_snapshot(|s| {
+        let outcome = if connected(rpc, b, s) {
+            response
         } else {
-            json!({"ok":false,"code":v["code"]})
+            Outcome::Keep(Submission::Unconfirmed)
+        };
+        if s.conversations
+            .get(ws)
+            .is_some_and(|c| c.logical_conversation_id == conversation)
+        {
+            removed = adopt(s, ws, &row, outcome);
         }
     });
-    if delivery::Scope::bot(&b.snapshot(), ws).check(b, response) {
-        b.update_snapshot(|s| {
-            if let Some(c) = s.conversations.get_mut(ws) {
-                Arc::make_mut(&mut c.pending).retain(|r| r != &row);
-            }
-        });
+    if removed {
+        refresh(rpc, b, ws).await;
     }
-    refresh(rpc, b, ws).await;
 }
 
 #[test]
@@ -380,3 +693,6 @@ fn allow_always_rule_scope_stays_structured_instead_of_appending_raw_json() {
         "review must remain valid JSON rather than concatenated with raw scope JSON"
     );
 }
+
+#[cfg(test)]
+pub(crate) mod approval_pairs;

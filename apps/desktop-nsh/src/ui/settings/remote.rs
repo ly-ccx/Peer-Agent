@@ -45,7 +45,6 @@ pub fn remote_settings_view(
     dirty: Signal<bool>,
     callbacks: RemoteAccessCallbacks,
 ) -> View {
-    let p = theme.get().palette();
     if remote.unavailable {
         let dispatch = use_context::<crate::ui::shell_wave4::SettingsDispatch>();
         return settings_section_card(
@@ -153,7 +152,7 @@ pub fn remote_settings_view(
                 .w_full()
                 .p(px(12.0))
                 .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
+                .bg(move || theme.get().palette().paper_sunken)
                 .child(
                     text(if zh {
                         "尚无已配对设备。"
@@ -161,7 +160,7 @@ pub fn remote_settings_view(
                         "No paired devices yet."
                     })
                     .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
+                    .text_color(move || theme.get().palette().graphite_soft),
                 ),
         );
     } else {
@@ -198,7 +197,7 @@ pub fn remote_settings_view(
                     })
                     .text_size(px(FONT_SIZE_DISPLAY))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.graphite_base),
+                    .text_color(move || theme.get().palette().graphite_base),
                 )
                 .child(
                     text(if zh {
@@ -207,7 +206,7 @@ pub fn remote_settings_view(
                         "Native mobile QR pairing, LAN direct, and zero-trust encrypted relay."
                     })
                     .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
+                    .text_color(move || theme.get().palette().graphite_soft),
                 ),
         )
         // 3-column summary grid
@@ -274,17 +273,22 @@ pub fn remote_settings_view(
                     .flex_row()
                     .items_center()
                     .gap(px(10.0))
-                    .child(status_dot(
-                        if remote.unavailable{StatusTone::Error}else if remote.listening {
-                            StatusTone::Success
-                        }else if remote.enabled{StatusTone::Warning
-                        } else {
-                            StatusTone::Idle
-                        },
-                        7.0,
-                        None,
-                        p,
-                    ))
+                    .child(dynamic(move || {
+                        status_dot(
+                            if remote.unavailable {
+                                StatusTone::Error
+                            } else if remote.listening {
+                                StatusTone::Success
+                            } else if remote.enabled {
+                                StatusTone::Warning
+                            } else {
+                                StatusTone::Idle
+                            },
+                            7.0,
+                            None,
+                            theme.get().palette(),
+                        )
+                    }))
                     .child(frost_switch_on_change(
                         theme,
                         enabled_sig,
@@ -385,7 +389,13 @@ pub fn remote_settings_view(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(peer_icon(PeerIconName::ShieldCheck, 14.0, p.graphite_soft))
+                .child(dynamic(move || {
+                    peer_icon(
+                        PeerIconName::ShieldCheck,
+                        14.0,
+                        theme.get().palette().graphite_soft,
+                    )
+                }))
                 .child(
                     text(if zh {
                         "所有移动配对请求均经本地 Peer Core 鉴权并写入可追溯审计记录。"
@@ -393,7 +403,7 @@ pub fn remote_settings_view(
                         "All mobile pairing grants are verified locally by Peer Core with auditable receipts."
                     })
                     .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_fade),
+                    .text_color(move || theme.get().palette().graphite_fade),
                 ),
         )
 }

@@ -1,5 +1,5 @@
 use super::*;
-use peer_store::matter::v10::actor::DirectoryReader;
+use peer_store::matter::v10::actor::{DirectoryDetails, DirectoryReader};
 
 type Candidates = Vec<(BotProfile, Option<LogicalSummary>)>;
 
@@ -64,6 +64,10 @@ impl BotDirectory {
                 .map_err(|_| unavailable())?
         }
         .into_iter();
+        #[cfg(test)]
+        if !details {
+            interleave_read();
+        }
         let mut valid = Vec::with_capacity(snapshots.len());
         for snapshot in snapshots {
             let facts = if snapshot.profile.registration_id.is_some() {
@@ -71,12 +75,24 @@ impl BotDirectory {
                     isolated += 1;
                     continue;
                 };
-                match Self::decode_entry(&snapshot.profile, entry) {
-                    Ok(facts) => Some(facts),
-                    Err(_) => {
+                match entry {
+                    // Only the roster may retain this verified identity. Detail,
+                    // history and send paths must still fail closed.
+                    (logical, Some(DirectoryDetails::HistoryUnavailable)) => {
                         isolated += 1;
-                        continue;
+                        Some(LogicalSummary {
+                            logical: Some(logical),
+                            history_unavailable: true,
+                            ..Default::default()
+                        })
                     }
+                    entry => match Self::decode_entry(&snapshot.profile, entry) {
+                        Ok(facts) => Some(facts),
+                        Err(_) => {
+                            isolated += 1;
+                            continue;
+                        }
+                    },
                 }
             } else {
                 None
@@ -99,12 +115,34 @@ impl BotDirectory {
     }
 
     pub fn initial_roster(&self) -> Result<(Vec<BotListItem>, usize), ProjectError> {
-        let (profiles, isolated) = self
-            .candidates(false)
-            .map_err(|_| ProjectError::code("ROSTER_UNAVAILABLE"))?;
-        if profiles.is_empty() {
-            return Err(ProjectError::code("ROSTER_UNAVAILABLE"));
+        // A profile or its binding can change between enumeration and
+        // validation. Discard the entire observation and give the read one
+        // more chance within the original deadline. Never repeat bootstrap.
+        let unavailable = || ProjectError::code("ROSTER_UNAVAILABLE");
+        let read = || {
+            let batch = self.candidates(false)?;
+            if batch.0.is_empty() {
+                return Err(unavailable());
+            }
+            Ok(batch)
+        };
+        let (profiles, isolated) = match read() {
+            Err(error) if error.code == "ROSTER_UNAVAILABLE" => {
+                let until = peer_store::ReadDeadline::after(REBUILD_WAIT);
+                let pause = Duration::from_millis(VERSION_BACKOFF_MS[0]);
+                if Instant::now() + pause >= until {
+                    return Err(error);
+                }
+                std::thread::sleep(pause);
+                let _limit = peer_store::ReadDeadline::enter(until);
+                if peer_store::ReadDeadline::expired() {
+                    return Err(error);
+                }
+                read()
+            }
+            result => result,
         }
+        .map_err(|_| unavailable())?;
         let items = profiles
             .into_iter()
             .map(|(mut profile, facts)| {
@@ -224,13 +262,16 @@ impl BotDirectory {
         for (profile, facts) in profiles {
             let workspace_id = profile.workspace_id.clone();
             if let Some(facts) = facts {
+                let verified = !facts.history_unavailable;
                 let Ok((row, messages)) =
                     self.summary_row(profile, facts, sessions_by_workspace, now_ms)
                 else {
                     continue;
                 };
                 out.push(row);
-                observe(&workspace_id, messages);
+                if verified {
+                    observe(&workspace_id, messages);
+                }
                 continue;
             }
             let messages = self.summary_messages(&profile, &reader);

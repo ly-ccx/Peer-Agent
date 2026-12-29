@@ -673,7 +673,7 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
         .expect("approval resolved");
     assert_eq!(APPROVED.load(Ordering::SeqCst), 1);
 
-    // 3. In-Place Failure Card redacted diagnostics disclosure + Retry.
+    // 3. A timeout is ambiguous. Expose diagnostics but never dispatch a retry.
     assert!(!app.shows("diag-7788"), "diagnostics collapsed by default");
     app.press("查看详情").expect("expand diagnostics");
     app.wait_for("复制诊断信息").expect("safe details shown");
@@ -683,8 +683,9 @@ fn structured_cards_decision_gate_approval_failure_and_needs_you_bar() {
         app.screen().clipboard(),
         Some("causeCode=upstream_timeout\ndiagnosticId=diag-7788")
     );
-    app.press("重试").expect("click retry");
-    assert_eq!(RETRIED.load(Ordering::SeqCst), 1);
+    assert!(!app.shows("重试"));
+    assert!(app.press("重试").is_err());
+    assert_eq!(RETRIED.load(Ordering::SeqCst), 0);
 
     // The reminder locates the exact rendered decision row.
     app.press("去拍板").expect("locate decision");
@@ -1318,16 +1319,14 @@ async fn real_peer_native_stdio_wave2_rpc_and_priority_control_e2e() {
         return;
     };
 
-    let isolated_home = std::env::temp_dir().join(format!(
-        "peer-nsh-wave2-e2e-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&isolated_home).expect("create isolated TempDir");
-
+    let isolated = tempfile::tempdir().unwrap();
+    let isolated_home = isolated.path().to_owned();
+    // Directory reads must not manufacture a missing model configuration.
+    std::fs::write(
+        isolated_home.join("llm-providers.json"),
+        r#"{"version":2,"channels":[],"models":[]}"#,
+    )
+    .unwrap();
     let handler = build_nsh_reverse_host_handler(|_| Ok(()), |_| {});
     let mut cfg = build_client_config(isolated_home.clone(), handler);
     cfg.binary_path = Some(binary_path);
@@ -1336,6 +1335,10 @@ async fn real_peer_native_stdio_wave2_rpc_and_priority_control_e2e() {
         .await
         .expect("connect to real isolated peer-native --stdio");
 
+    client
+        .ensure_global_bot()
+        .await
+        .expect("initialize isolated roster before bootstrap");
     let boot = client
         .bootstrap()
         .await
@@ -1375,6 +1378,6 @@ async fn real_peer_native_stdio_wave2_rpc_and_priority_control_e2e() {
         let _stop_res = client.stop_response(&ws).await;
     }
 
-    let _ = client.shutdown(true).await;
-    let _ = std::fs::remove_dir_all(&isolated_home);
+    client.shutdown(true).await.unwrap();
+    isolated.close().expect("remove test home");
 }

@@ -11,7 +11,7 @@ pub(in crate::state::drafts) struct QueueVersion {
     seq: u64,
 }
 
-fn complete_image(file: &ComposerAttachmentPayload, part: &QueuedAttachmentMeta) -> bool {
+pub(crate) fn complete_image(file: &ComposerAttachmentPayload, part: &QueuedAttachmentMeta) -> bool {
     // Files and staged references have no durable byte source on the list
     // wire. Only a self-contained image can prove the entire original here.
     // Compare with the exact submitInput material, not a reconstructed

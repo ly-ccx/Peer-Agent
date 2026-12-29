@@ -132,6 +132,12 @@ pub fn resolve_desktop_model(
         .map(trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&chosen.default_reasoning_effort);
+    if row.is_some_and(|item| crate::model_config::unsupported_client_mode(item, desired_effort)) {
+        return Err(error(
+            "model_effort_unsupported",
+            "select a supported reasoning effort",
+        ));
+    }
     let final_effort = if chosen
         .supported_reasoning_efforts
         .iter()
@@ -480,6 +486,12 @@ pub fn resolve_role_model(
             .or(explicit_effort)
             .unwrap_or(chosen.default_reasoning_effort.as_str())
     };
+    if row.is_some_and(|item| crate::model_config::unsupported_client_mode(item, desired_effort)) {
+        return Err(error(
+            "model_effort_unsupported",
+            "select a supported reasoning effort",
+        ));
+    }
     let final_effort = if chosen
         .supported_reasoning_efforts
         .iter()

@@ -494,6 +494,14 @@ pub(super) async fn handshake_initialize(
         {
             params_val["matterFollowupRead"] = json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ);
             params_val["queueMatterFollowup"] = json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP);
+            params_val["followupPlan"] = json!(peer_contract::delivery_receipt::FOLLOWUP_PLAN);
+            params_val["standaloneFollowupRead"] = json!(peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ);
+            params_val["queueStandaloneFollowup"] = json!(peer_contract::delivery_receipt::STANDALONE_FOLLOWUP);
+        }
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        {
+            params_val["queueChangeRead"] = json!(peer_contract::delivery_receipt::QUEUE_CHANGE_READ);
+            params_val["queueChanges"] = json!(peer_contract::delivery_receipt::QUEUE_CHANGES);
         }
     }
     let req_id: u64 = 0;
@@ -1928,7 +1936,11 @@ pub(crate) mod unix_handoff {
         #[cfg(not(target_os = "linux"))]
         {
             let pid_str = pid.to_string();
+            // The endpoint is a path, not display text. Without a locale
+            // lsof emits hex escapes for non-ASCII names. Do not unescape
+            // untrusted output or change the desktop process's locale.
             let mut child = match Command::new("/usr/sbin/lsof")
+                .env("LC_ALL", "en_US.UTF-8")
                 .args(["-nP", "-a", "-p", &pid_str, "-U", "-Fn"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1963,11 +1975,25 @@ pub(crate) mod unix_handoff {
             }
             let target = format!("n{endpoint}");
             let target_typed = format!("{target} type=");
-            let stdout = String::from_utf8_lossy(&buf);
-            stdout
-                .lines()
-                .any(|line| line == target || line.starts_with(&target_typed))
+            buf.split(|b| *b == b'\n')
+                .any(|line| line == target.as_bytes() || line.starts_with(target_typed.as_bytes()))
         }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[test]
+    fn matches_only_owned_unicode_socket() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().canonicalize().unwrap().join("本地 服务.sock");
+        let pid = std::process::id();
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let path = endpoint.to_str().unwrap();
+        assert!(owns_unix_endpoint_sync(pid, path));
+        assert!(!owns_unix_endpoint_sync(pid, &format!("{path}.other")));
+        assert!(!owns_unix_endpoint_sync(0, path));
+        drop(listener);
+        assert!(!owns_unix_endpoint_sync(pid, path));
     }
 
     struct ClaimFileGuard(PathBuf);

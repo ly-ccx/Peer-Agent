@@ -277,7 +277,21 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                         .retain(|c| !matches!(c, ConversationCard::Failure(_)));
                     let diag = a.failure.as_ref().map(|f| f.fields());
                     let zh = s.locale.starts_with("zh");
-                    let code = diag.map(|d| d.cause_code.as_str()).unwrap_or("UNKNOWN");
+                    let code = match diag {
+                        Some(d)
+                            if d.cause_code
+                                == peer_contract::projection::CauseCode::ModelMismatch
+                                && d.failure_stage
+                                    == peer_contract::projection::FailureStage::ModelLoad
+                                && !d.retryable
+                                && !a.retryable
+                                && matches!(&d.subject, peer_contract::projection::FailureSubjectV1::Attempt {attempt_id} if attempt_id == &a.attempt_id) =>
+                        {
+                            "model_effort_rejected"
+                        }
+                        Some(d) => d.cause_code.as_str(),
+                        None => "UNKNOWN",
+                    };
                     let message = diag
                         .map(|d| d.user_safe_message.as_str())
                         .filter(|_| code != "UNKNOWN")
@@ -376,60 +390,66 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
     }
 }
 
-pub(super) async fn retry_input(
-    bridge: &RuntimeBridge,
-    rpc: &PeerRpcClient,
-    s: &RuntimeSnapshot,
-    ws: &str,
-    id: &str,
-) -> bool {
-    let Some(bot) = s.bots.iter().find(|b| b.workspace_id == ws) else {
-        return false;
-    };
-    let Some(p) = s
-        .projections
-        .get(ws)
-        .filter(|p| p.logical_conversation_id == bot.logical_conversation_id)
-    else {
-        return false;
-    };
-    let Some(a) = p.attempts.iter().find(|a| {
-        a.input_id == id
-            && a.state == AttemptState::Failed
-            && a.retryable
-            && a.superseded_by_attempt_id.is_none()
-    }) else {
-        return false;
-    };
-    let Some(action) = retry(p, a) else {
-        return false;
-    };
-    let req = peer_contract::responses::ProjectionActionParams {
-        workspace_id: ws.to_owned(),
-        bot_id: bot.effective_bot_id().to_owned(),
-        logical_conversation_id: p.logical_conversation_id.clone(),
-        action_id: action.action_id.clone(),
-        operation_id: format!("retry-{}-{}", a.attempt_id, a.version),
-        expected_version: action.version,
-        attempt_id: None,
-        confirmed: None,
-        retry_input: None,
-        answers: None,
-    };
-    rpc.call::<peer_contract::registry::ProjectBotRetryAttempt>(&req)
-        .await
-        .inspect_err(|e| {
-            if matches!(e, peer_core_rpc::LocalCoreError::Protocol { .. }) {
-                bridge.invalidate_actions(ws, p);
-            }
-        })
-        .is_ok_and(|v| v.status.as_deref() == Some("committed"))
-}
+mod recorded;
+pub use recorded::RecordedRetry;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn effort_rejection_is_specific_to_model_load_and_never_offers_direct_retry() {
+        for (stage, expected) in [
+            ("model_load", "model_effort_rejected"),
+            ("frozen", "MODEL_MISMATCH"),
+        ] {
+            let mut s = RuntimeSnapshot::default();
+            let c = s.conversations.entry("ws".into()).or_default();
+            c.logical_conversation_id = "logical".into();
+            c.messages = vec![ConversationMessage {
+                id: "input".into(),
+                role: ConversationRole::User,
+                delivery_state: DeliveryReceiptState::Responding,
+                ..Default::default()
+            }]
+            .into();
+            s.projections.insert("ws".into(), serde_json::from_value(json!({
+                "schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":"logical",
+                "segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[{
+                    "inputId":"input","attemptId":"a","state":"failed","version":2,
+                    "retryable":false,"actionIds":[],
+                    "failure":{"subject":{"kind":"attempt","attemptId":"a"},
+                    "causeCode":"MODEL_MISMATCH","failureStage":stage,
+                    "helperLookupSource":"none","helperExists":null,"helperExitKind":null,
+                    "retryable":false,"diagnosticId":"diag-7","userSafeMessage":"模型与绑定不匹配"}
+                }],"rail":[],"actions":[],"tombstones":[],"resetRequired":false
+            })).unwrap());
+            present(&mut s);
+            let row = &s.conversations["ws"].messages[0];
+            let [ConversationCard::Failure(f)] = row.cards.as_slice() else {
+                panic!("failure card missing")
+            };
+            assert_eq!(f.cause_code, expected);
+            assert!(!f.retryable);
+            if stage == "model_load" {
+                for zh in [true, false] {
+                    let card =
+                        crate::state::failure::present(&f.cause_code, &f.diagnostic_id, false, zh);
+                    assert!(!card.unknown);
+                    assert!(card.title.contains(if zh {
+                        "思考档位"
+                    } else {
+                        "reasoning level"
+                    }));
+                    assert_eq!(
+                        card.copy,
+                        "causeCode=model_effort_rejected\ndiagnosticId=diag-7"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn r46_stop_needs_this_inputs_current_attempt_and_honors_committed_replies() {
         use DeliveryReceiptState::*;

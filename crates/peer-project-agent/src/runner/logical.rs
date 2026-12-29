@@ -707,6 +707,7 @@ impl crate::NativeProjectHost {
     pub async fn run_logical_input(
         &self,
         t: LogicalInputTurn<'_>,
+        renewal: Option<&peer_runtime::model::AccountRenewal>,
         model: Option<&NativeModel>,
         verifier: Option<&NativeModel>,
         cancel: &CancellationToken,
@@ -739,7 +740,9 @@ impl crate::NativeProjectHost {
         let wake_surface = checked.surface.clone();
         let source_result_id = checked.source_result_id.clone();
         let a = &checked.admission;
-        self.revalidate_input(w, a).map_err(|_| denied())?;
+        let effective_account = self
+            .validate_attempt_account(w, a, &t.claim.attempt_id, renewal)
+            .map_err(|_| denied())?;
         let row: ProjectInput = serde_json::from_value(if checked.matter.is_some() {
             json!({"workspaceId":w,"inputId":t.claim.input_id,"createdAt":checked.created_at,
             "surface":checked.surface,"text":checked.text,"lockedRuntime":a.locked,"runtimeOverride":a.binding})
@@ -807,7 +810,7 @@ impl crate::NativeProjectHost {
         }
         ctx.task_account = Some((
             a.policy_revision,
-            a.provider_digest.clone(),
+            effective_account,
             a.binding.clone(),
         ));
         if let Some(id) = checked.matter {

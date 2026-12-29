@@ -355,6 +355,9 @@ pub fn virtualized_message_list(
         },
     )
     .test_id("conversation-list")
+    .when_some(dock, |feed, h| {
+        crate::ui::surface_effects::dock_fade(feed, move || h.0.get() + BOTTOM_MARGIN)
+    })
     .scrollbar(false)
     .key_at(move |idx| {
         messages.with(|rows| {

@@ -2005,3 +2005,97 @@ fn r07e_7_v10_schema_sql_zero_byte_change_guard() {
         "v10/schema.sql content changed!"
     );
 }
+
+/// Failure between the harness terminal and report publication must not
+/// erase the assistant or make the same reader eligible to launch again.
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_codex_reader_retains_output_when_publication_breaks() {
+    use peer_store::matter::v10::MatterKernelV10;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let ws = temp.path().join("read-only");
+    fs::create_dir_all(&ws).unwrap();
+    let host = crate::NativeProjectHost::new(&home, "reader", Some(2)).unwrap();
+    let (entry, profile) = host.bind_workspace(&ws, None).unwrap();
+    let scope = &entry.workspace_id;
+    let logical = host.logical_main(&profile).unwrap();
+    let bot = profile.registration_id.as_deref().unwrap();
+    set_access(&home, scope, LocalAccessLevel::FullLocal);
+    host.ensure_lease(scope).unwrap();
+    let script = codex_evidence_fixture_script();
+    let (prefix, _) = script
+        .split_once("        # Emit real commandExecution")
+        .unwrap();
+    let (_, tail) = script.split_once("        body = ").unwrap();
+    let tail = tail.split_once('\n').unwrap().1;
+    let script = format!(
+        "{}        body = 'Final report for this exact worker.'\n{}",
+        prefix.replace(r#"== "workspace-write""#, r#"== "read-only""#),
+        tail
+    );
+    let bin = install_executable(&temp.path().join("bin"), "codex", &script);
+    register_runtime(&home, "codex-reader", "codex", "Codex reader", &bin);
+    let service = MatterService::new(&home);
+    let sup = host.supervisor();
+    let opened = service.dispatch_supervised(sup, &LiveDispatch {
+        scope,workspace:&ws,conversation_id:&logical,
+        anchors:&["in-review".into()],holds_lease:true
+    }, &json!({
+        "operationId":"reader-publication", "title":"Review", "goal":"Review the work",
+        "doneMeans":"Report collected","deliveryContract":"research_report",
+        "specBody":"Read the current facts.", "workspaceMode":"read_only", "isolation":"none",
+        "runtimeSpec":{"instanceId":"codex-reader"}
+    })).unwrap();
+    let run = opened["runId"].as_str().unwrap();
+    sup.promote_queued(scope, true).unwrap();
+    let cancel = CancellationToken::new();
+    let mut perm = SequencePermission::new([]);
+    crate::supervisor::external_worker::BREAK_PUBLICATION.set(true);
+    let result = host
+        .run_promoted_external_worker(scope, run, None, &mut perm, &cancel)
+        .await;
+    assert_eq!(
+        result.as_ref().err().map(|e| e.code),
+        Some("test_failure_before_publication"),
+        "unexpected outcome {:?}",
+        result.as_ref().ok().map(|o| (o.status, &o.stop))
+    );
+    let plan = sup.find_plan_by_session(scope, run).unwrap();
+    let id = format!(
+        "external-worker-{}",
+        plan["delegationOrigin"]["initialAttemptId"]
+            .as_str()
+            .unwrap()
+    );
+    let history = host
+        .conversations()
+        .read_committed_message(run, &id)
+        .unwrap();
+    assert_eq!(
+        history
+            .history
+            .messages
+            .iter()
+            .filter(|m| m["id"] == id && m["content"] == "Final report for this exact worker.")
+            .count(),
+        1
+    );
+    let snapshot = || {
+        MatterKernelV10::open_live(&home)
+            .unwrap()
+            .read_bot_projection_snapshot(scope, bot, &logical, None, 32)
+            .unwrap()
+    };
+    let after = snapshot();
+    assert_eq!(after.runs[0].state, "settled");
+    assert_eq!(after.results.len(), 1);
+    assert_eq!(after.results[0].execution_outcome, "completed");
+    assert_eq!(after.results[0].verification_status, "skipped");
+    assert!(sup.pending_external_worker_launches(scope).is_empty());
+    host.recover_workspace_barrier(scope, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(snapshot().results[0].result_id, after.results[0].result_id);
+    assert_eq!(snapshot().mailbox.len(), 1);
+}

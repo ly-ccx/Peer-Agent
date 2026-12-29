@@ -2221,3 +2221,35 @@ async fn r43_host_configure_16_empty_bots_lazy_and_fast() {
     );
     engine.shutdown_and_drain().await;
 }
+
+#[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+#[tokio::test]
+async fn daily_first_input_only_obtains_the_requested_idle_project_writer() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let engine = start_engine(home.path(), None);
+    let rt = &engine.project_host;
+    let (p, _) = rt.host.bind_workspace(work.path(), Some("First")).unwrap();
+    let (other, _) = rt.host.bind_workspace(second.path(), Some("Second")).unwrap();
+    let ws = &p.workspace_id;
+    register_scoped(rt, ws);
+    assert!(!rt.host.holds_lease(ws));
+    assert!(!rt.host.holds_lease(&other.workspace_id));
+    rt.mark_yielded(ws);
+    assert!(!rt.desktop_input_writer(ws));
+    assert!(!rt.host.holds_lease(ws));
+    rt.clear_yield_cooldown(ws);
+    rt.enabled.store(false, Ordering::SeqCst);
+    assert!(!rt.desktop_input_writer(ws));
+    rt.enabled.store(true, Ordering::SeqCst);
+    assert!(rt.desktop_input_writer(ws));
+    let epoch = rt.host.lease_epoch(ws).unwrap();
+    assert!(rt.desktop_input_writer(ws));
+    assert_eq!(rt.host.lease_epoch(ws).as_ref(), Some(&epoch));
+    assert!(rt.host.holds_lease(ws));
+    assert!(!rt.is_workspace_ready(ws));
+    assert!(!rt.host.holds_lease(&other.workspace_id));
+    rt.host.release_lease(ws).unwrap();
+    engine.shutdown.cancel();
+}

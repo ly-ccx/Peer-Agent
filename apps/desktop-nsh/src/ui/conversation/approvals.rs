@@ -1,5 +1,5 @@
 use crate::{
-    state::{AppCommand, RuntimeBridge},
+    state::{AppCommand, RuntimeBridge, approvals::Submission, delivery::APPROVAL_UNCONFIRMED},
     ui::{
         controls::{
             PeerButton, delayed_spinner, ghost_button, peer_collapse_with_header, secondary_button,
@@ -20,13 +20,18 @@ pub(crate) fn pending(
 ) -> impl IntoElement {
     let fields = use_context::<RuntimeFields>();
     let bridge = use_context::<Arc<RuntimeBridge>>();
+    // Busy/feedback changes stay inside the mounted controls. Rebuilding the
+    // scroll container would also reset disclosure, selection and focus.
     let rows = computed(move || {
         fields.and_then(|f| {
             f.live.with(|s| {
                 s.conversations.get(&ws).map(|c| {
                     (
                         ws.clone(),
-                        c.pending.clone(),
+                        c.pending
+                            .iter()
+                            .map(|r| (r.id.clone(), r.obligation, r.mounted))
+                            .collect::<Vec<_>>(),
                         s.groups
                             .iter()
                             .find(|g| g.receipt_for(&ws))
@@ -38,7 +43,10 @@ pub(crate) fn pending(
     });
     dynamic(move || {
         let b = bridge.clone()?;
-        let (ws, rows, group) = rows.get()?;
+        let (ws, _, group) = rows.get()?;
+        let rows = fields?
+            .live
+            .with_untracked(|s| s.conversations.get(&ws).map(|c| c.pending.clone()))?;
         let mut list = view().w_full().flex_col().gap(px(6.));
         let mut any = false;
         if session.is_none()
@@ -364,11 +372,23 @@ pub(crate) fn approval_card(
             format!("Remembered scope: {scope}")
         });
     }
-    let key = (ws.to_owned(), row.id.clone());
+    // A timeline may still hold a cloned card. Only the currently mounted
+    // row drives controls and feedback, including while a picker is open.
+    let key = (ws.to_owned(), row.id.clone(), row.obligation, row.mounted);
     let fields = use_context::<RuntimeFields>();
-    let busy = computed(move || {
-        fields.is_some_and(|f| f.live.with(|s| s.submitting_approvals.contains(&key)))
+    let submission = computed(move || {
+        fields.and_then(|f| {
+            f.live.with(|s| {
+                let c = s.conversations.get(&key.0)?;
+                c.pending
+                    .iter()
+                    .find(|r| r.id == key.1 && r.obligation == key.2 && r.mounted == key.3)
+                    .map(|r| r.submission.clone())
+            })
+        })
     });
+    let busy = computed(move || submission.get().is_some_and(|state| state.busy()));
+    let disabled = computed(move || !submission.get().is_some_and(|state| state.enabled()));
     for decision in &row.actions {
         if can_remember && decision == "allow_always" {
             continue;
@@ -391,7 +411,10 @@ pub(crate) fn approval_card(
         };
         let (b, row, action, id) = (b.clone(), row.clone(), decision.clone(), ws.to_owned());
         let click = move || {
-            if busy.get_untracked() {
+            let Some(state) = submission.get_untracked() else {
+                return;
+            };
+            if !state.enabled() {
                 return;
             }
             let action = if can_remember && action == "allow_once" && remember.get_untracked() {
@@ -399,7 +422,8 @@ pub(crate) fn approval_card(
             } else {
                 action.clone()
             };
-            let (b, row, action, id) = (b.clone(), row.clone(), action.clone(), id.clone());
+            let (b, mut row, action, id) = (b.clone(), row.clone(), action.clone(), id.clone());
+            row.submission = state;
             spawn(async move {
                 let path = if row.upload && action == "allow_once" {
                     let Ok(Some(path)) = file_dialog().open_file().await else {
@@ -430,7 +454,7 @@ pub(crate) fn approval_card(
             } else {
                 PeerButton::secondary(theme, label)
             }
-            .disabled_when(move || busy.get())
+            .disabled_when(move || disabled.get())
             .busy_when(move || busy.get())
             .on_press(click)
             .build()
@@ -504,6 +528,24 @@ pub(crate) fn approval_card(
                     },
                 ))
             })
+            .child(dynamic(move || {
+                let message = match submission.get()? {
+                    Submission::Unconfirmed | Submission::Detached => if zh {
+                        APPROVAL_UNCONFIRMED.0
+                    } else {
+                        APPROVAL_UNCONFIRMED.1
+                    }
+                    .to_owned(),
+                    Submission::Denied => strings.denied_label.to_owned(),
+                    Submission::Rejected(reason) => reason,
+                    _ => return None,
+                };
+                Some(
+                    text(message)
+                        .text_size(px(FONT_SIZE_META))
+                        .text_color(p.graphite_base),
+                )
+            }))
             .child(actions),
     )
 }

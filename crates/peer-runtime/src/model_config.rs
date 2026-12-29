@@ -16,6 +16,7 @@ mod binding;
 pub mod catalog_data;
 mod channel;
 pub use channel::supports_fast_channel;
+pub(crate) use channel::{project_native_efforts, unsupported_client_mode};
 pub mod connectivity;
 pub mod crud;
 pub mod directory;
@@ -438,6 +439,14 @@ async fn load_prepared(
             if resolved.generation.effort == "default"
                 && let Some(default) = entry.reasoning_default_effort
             {
+                if matches!(resolved.model.as_str(), "gpt-6.3-astra" | "gpt-6.2-sol")
+                    && channel::client_mode(
+                        &default,
+                        resolved.generation.reasoning_effort_map.as_ref(),
+                    )
+                {
+                    return Err(ModelError::new("model_effort_unsupported"));
+                }
                 resolved.generation.effort = default;
             }
         }

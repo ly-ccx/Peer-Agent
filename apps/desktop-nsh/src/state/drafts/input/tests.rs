@@ -1,5 +1,6 @@
 //! The real shell and channel, stopping at the same claim as the worker loop.
-//! No Core, no simulated permission grant and no inference of delivery.
+//! The editor guard tests do not infer delivery. Separate transport and owner
+//! fixtures below exercise the confirmed handoff.
 use super::*;
 use crate::ui::shell::{ShellProps, peer_shell_with_bridge};
 use nsh_core::{
@@ -221,7 +222,7 @@ fn bind744_shell_focus_only_then_remount_cannot_clear() {
     let mut next = shell(&b);
     let mut book = b.drafts.lock().unwrap();
     assert!(!book.owns(&binding.editor));
-    assert_eq!(book.receipt(source, id, false), Some(false));
+    assert_eq!(book.receipt(source, id, Some(&[])), Some(false));
     assert!(!book.clear(&binding.editor, &body("unchanged"), source));
     assert_eq!(next.screen().input_text(EDIT).unwrap(), Some("unchanged"));
     let active = book.active.clone().unwrap();
@@ -271,7 +272,7 @@ fn bind744_no_edit_preflight_then_fresh_success_is_single_use() {
     assert!(send_check::claim(&b, &fresh));
     let (id, src, _) = parts(&fresh);
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(src, id, false), Some(true));
+    assert_eq!(book.receipt(src, id, Some(&[])), Some(true));
     assert_eq!(book.read(&e.key), Some(body(" raw ")));
     assert!(!book.clear(&e, &body("raw"), src));
     assert!(book.clear(&e, &body(" raw "), src));
@@ -297,7 +298,7 @@ fn bind744_edit_back_ime_and_stale_point_are_not_current() {
         }
         let (id, src, _) = parts(&cmd);
         assert_eq!(
-            b.drafts.lock().unwrap().receipt(src, id, false),
+            b.drafts.lock().unwrap().receipt(src, id, Some(&[])),
             Some(false)
         );
         assert!(!b.submit_editor(stale, "stale".into(), body("same")));
@@ -363,8 +364,8 @@ fn bind744_unknown_and_queued_do_not_supply_clearance() {
     };
     assert_eq!(send_check::accepted(&reply, id), Some(true));
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(src, id, true), Some(false));
-    assert_eq!(book.receipt(src, id, false), None);
+    assert_eq!(book.receipt(src, id, None), Some(false));
+    assert_eq!(book.receipt(src, id, Some(&[])), None);
     assert!(book.blocked(&e.key, &body("third")));
     assert!(!book.clear(&e, &body("next"), src));
     assert_eq!(book.submissions["unknown"].draft, body("first"));
@@ -424,7 +425,10 @@ fn bind744_consumer_checks_order_bytes_quote_and_command_identity() {
     d.files.swap(0, 1);
     edit(&b, &e, d.clone());
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(parts(&actual).1, "quoted", false), Some(false));
+    assert_eq!(
+        book.receipt(parts(&actual).1, "quoted", Some(&[])),
+        Some(false)
+    );
     assert_eq!(book.read(&e.key), Some(d));
 }
 
@@ -509,7 +513,10 @@ fn bind744_missing_sender_replay_cannot_withdraw_submitted_command() {
     assert!(!book.settle("original", false));
     assert!(book.awaiting_bot("w", "original"));
     assert_eq!(book.read(&e.key), Some(body("kept")));
-    assert_eq!(book.receipt(parts(&cmd).1, "original", false), Some(true));
+    assert_eq!(
+        book.receipt(parts(&cmd).1, "original", Some(&[])),
+        Some(true)
+    );
 }
 
 #[test]
@@ -577,7 +584,7 @@ fn proof744_receipt_before_remount_does_not_rearm_unchanged_row() {
     assert!(send_check::claim(&b, &cmd));
     let (id, src, _) = parts(&cmd);
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(src, id, false), Some(true));
+    assert_eq!(book.receipt(src, id, Some(&[])), Some(true));
     assert!(book.blocked(&e.key, &body(" same ")));
     book.unmount(&e);
     let next = book.mount(&e.key);
@@ -704,7 +711,7 @@ fn proof744_edited_after_receipt_can_start_new_intent() {
     assert!(send_check::claim(&b, &command));
     let (id, source, _) = parts(&command);
     let mut book = b.drafts.lock().unwrap();
-    assert_eq!(book.receipt(source, id, false), Some(true));
+    assert_eq!(book.receipt(source, id, Some(&[])), Some(true));
     book.composition(&e, true);
     assert!(!book.clear(&e, &body(" raw "), source));
     book.composition(&e, false);
@@ -749,10 +756,13 @@ fn proof744_partial_positive_retains_each_original() {
         assert!(send_check::claim(&b, &cmd));
         let (id, source, _) = parts(&cmd);
         let mut book = b.drafts.lock().unwrap();
-        assert_eq!(book.receipt(source, id, kind == "unread"), Some(false));
+        assert_eq!(
+            book.receipt(source, id, (kind != "unread").then_some(&[][..])),
+            Some(false)
+        );
         assert!(book.submissions[id].handoff.as_ref().unwrap().phase == Phase::Retained);
         assert!(!book.clear(&e, &d, source));
-        assert_eq!(book.receipt(source, id, false), None);
+        assert_eq!(book.receipt(source, id, Some(&[])), None);
         assert!(book.blocked(&e.key, &d));
         assert_eq!(book.read(&e.key), Some(d));
     }
@@ -799,3 +809,135 @@ fn proof744_revoked_shell_masks_then_rebinds_without_replay() {
 }
 
 mod queue_custody;
+
+#[cfg(any(feature = "local-daily", feature = "local-acceptance"))]
+#[tokio::test]
+async fn direct_image_receipt_clears_only_the_complete_submitted_version() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
+    let bytes = vec![0xa5u8; 309_141];
+    let url = format!("data:image/png;base64,{}", STANDARD.encode(&bytes));
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let file = ComposerAttachmentPayload {
+        id: "upload".into(),
+        kind: AttachmentKind::Image,
+        mime_type: "image/png".into(),
+        data_url: Some(url.clone()),
+        name: "image.png".into(),
+        size_bytes: peer_contract::AttachmentByteSize(Some(bytes.len() as u64)),
+        ..Default::default()
+    };
+    for mode in [
+        "blob",
+        "inline",
+        "not-found",
+        "changed",
+        "bad-size",
+        "wrong-digest",
+        "new-text",
+        "new-image",
+        "ime",
+        "reordered",
+        "other-target",
+        "quote",
+        "duplicate",
+        "missing",
+    ] {
+        let b = bridge();
+        let e = mounted(&b);
+        let mut d = body(" 这些消息你看得到吗 ");
+        d.files = vec![
+            file.clone(),
+            ComposerAttachmentPayload {
+                id: "other".into(),
+                ..file.clone()
+            },
+        ];
+        edit(&b, &e, d.clone());
+        let mut rx = b.test_worker();
+        assert!(b.submit_editor(point(&b, &e), "input".into(), d.clone()));
+        let cmd = one(&mut rx);
+        assert!(send_check::claim(&b, &cmd));
+        let (id, src, _) = parts(&cmd);
+        let input = SubmitInputRequest {
+            input_id: id.into(),
+            workspace_id: "w".into(),
+            text: d.text.clone(),
+            surface: "desktop".into(),
+            attachments: d.files.clone(),
+            quote_refs: vec![],
+            runtime_override: None,
+            answer_to: None,
+        };
+        let mut row = ConversationMessage {
+            id: "evt".into(),
+            input_id: Some(id.into()),
+            content: d.text.clone(),
+            role: ConversationRole::User,
+            attachments: d.files.clone(),
+            ..Default::default()
+        };
+        let first = &mut row.attachments[0];
+        if mode != "inline" {
+            first.data_url = None;
+            first.blob_digest = Some(digest.clone());
+        }
+        let mut live = d.clone();
+        match mode {
+            "bad-size" => first.size_bytes = peer_contract::AttachmentByteSize(Some(123)),
+            "wrong-digest" => first.blob_digest = Some("f".repeat(64)),
+            "quote" => row.quote = Some(Default::default()),
+            "new-text" => live.text.push('!'),
+            "new-image" => live.files[0].id = "replacement".into(),
+            "reordered" => row.attachments.reverse(),
+            "missing" => row.attachments.clear(),
+            _ => {}
+        }
+        let mut page = ReadConversationResponse {
+            ok: true,
+            logical_conversation_id: Some(if mode == "other-target" { "L2" } else { "L" }.into()),
+            messages: vec![row],
+            ..Default::default()
+        };
+        if mode == "duplicate" {
+            page.messages.push(page.messages[0].clone());
+        }
+        if live != d {
+            edit(&b, &e, live.clone())
+        }
+        let ok = send_check::original::verified(&page, "L", &input, |_, _| async {
+            match mode {
+                "not-found" => None,
+                "changed" => Some(format!(
+                    "data:image/png;base64,{}",
+                    STANDARD.encode(vec![0x5au8; bytes.len()])
+                )),
+                _ => Some(url.clone()),
+            }
+        })
+        .await;
+        assert_eq!(
+            ok,
+            matches!(mode, "inline" | "blob" | "new-text" | "new-image" | "ime"),
+            "{mode}"
+        );
+        let mut book = b.drafts.lock().unwrap();
+        if mode == "ime" {
+            book.composition(&e, true)
+        }
+        let accepted = book
+            .receipt(src, id, ok.then_some(&input.attachments))
+            .unwrap();
+        let clear = accepted && book.clear(&e, &live, src);
+        assert_eq!(clear, matches!(mode, "inline" | "blob"), "{mode}");
+        assert_eq!(
+            book.read(&e.key).unwrap_or_default(),
+            if clear { Draft::default() } else { live },
+            "{mode}"
+        );
+        assert!(!book.clear(&e, &d, src));
+        assert!(drain(&mut rx).is_empty());
+    }
+}
+
+mod accepted_image;

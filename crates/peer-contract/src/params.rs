@@ -898,6 +898,10 @@ pub struct VaultRulesRevokeParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ClassicLlmOauthStartParams {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

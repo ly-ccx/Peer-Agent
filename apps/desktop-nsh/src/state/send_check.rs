@@ -26,6 +26,18 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    pub(super) fn followup_sender(&self) -> peer_contract::delivery_receipt::FollowupSender {
+        peer_contract::delivery_receipt::FollowupSender::Desktop {
+            client: self.mount.client.to_string(),
+            connection: self.mount.connection.to_string(),
+            generation: self.mount.generation.to_string(),
+            attachment: self.mount.attachment.to_string(),
+            access_revision: self.access_revision.to_string(),
+            incarnation: self.incarnation.to_string(),
+        }
+    }
+
     pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
         let mut bots = s.bots.iter().filter(|b| b.workspace_id == ws);
         let bot = bots.next()?;
@@ -87,6 +99,7 @@ pub(super) fn invalidate(old: &RuntimeSnapshot, now: &mut RuntimeSnapshot) {
                 && directory.get(ws).copied().flatten().is_none_or(|b| {
                     bot.profile.registration_id != b.profile.registration_id
                         || bot.logical_conversation_id != b.logical_conversation_id
+                        || bot.history_unavailable() != b.history_unavailable()
                         || bot.effective_bot_id() != b.effective_bot_id()
                 }))
         {
@@ -105,6 +118,12 @@ impl RuntimeSnapshot {
 impl ClickSource {
     pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
         let logical = s.main_runtime_conversation_id(ws)?;
+        if s.bots
+            .iter()
+            .any(|b| b.workspace_id == ws && b.history_unavailable())
+        {
+            return None;
+        }
         if s.conversations.get(ws).is_some_and(|c| {
             !c.logical_conversation_id.is_empty() && c.logical_conversation_id != logical
         }) {
@@ -370,27 +389,7 @@ pub(super) fn accepted(reply: &crate::rpc::SubmitInputResponse, id: &str) -> Opt
     }
 }
 
-// This must be a fresh Core read, never the merged timeline: that timeline
-// also contains the optimistic echo of the very command being checked.
-fn received_text(
-    page: &ReadConversationResponse,
-    source: &ClickSource,
-    id: &str,
-    text: &str,
-) -> bool {
-    if !page.ok || page.logical_conversation_id.as_ref() != Some(&source.logical) {
-        return false;
-    }
-    let mut rows = page.messages.iter().filter(|m| {
-        m.role == ConversationRole::User && (m.input_id.as_deref() == Some(id) || m.id == id)
-    });
-    rows.next().is_some_and(|m| {
-        m.input_id.as_deref() == Some(id)
-            && m.content == text
-            && m.quote.is_none()
-            && m.attachments.is_empty()
-    }) && rows.next().is_none()
-}
+pub(super) mod original;
 
 // Called only after the original command has a queue decision. A tray
 // projection does not itself acknowledge a pending conversation message.
@@ -411,20 +410,16 @@ pub(super) async fn publish(
     let id = input.input_id.as_str();
     let queued = accepted(reply, id)?;
     let ws = &source.origin.workspace;
-    // The scoped response has an operation id but no copy of the original.
-    // Only plain text can be compared in full through this existing read.
-    let received = if !queued
-        && source.binding.is_some()
-        && input.quote_refs.is_empty()
-        && input.attachments.is_empty()
-        && admissible(bridge, rpc, &bridge.snapshot(), source, ws, id)
-    {
-        let mut request = conversation_request(ws, None);
-        request.conversation_id = Some(source.logical.clone());
-        matches!(tokio::time::timeout(
+    let current = || bridge.snapshot.lock().is_ok_and(|s| admissible(bridge, rpc, &s, source, ws, id));
+    // The queue and the conversation hold different originals. An optimistic
+    // echo, an acknowledgement, or a thumbnail cannot transfer a draft.
+    let received = if !queued && source.binding.is_some() && input.quote_refs.is_empty() && current() {
+        tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            rpc.read_conversation(&request),
-        ).await, Ok(Ok(page)) if received_text(&page, source, id, &input.text))
+            original::readback(rpc, ws, &source.logical, input, current),
+        )
+        .await
+        .unwrap_or(false)
     } else {
         false
     };
@@ -437,7 +432,7 @@ pub(super) async fn publish(
             .drafts
             .lock()
             .ok()
-            .and_then(|mut book| book.receipt(source, id, !received))
+            .and_then(|mut book| book.receipt(source, id, received.then_some(input.attachments.as_slice())))
         else {
             return;
         };
@@ -721,7 +716,7 @@ pub(super) async fn reconcile(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
         // A lost answer may have left the complete message in the tray,
         // with no foreground attempt. Request the current authorized list
         // separately, once per target. This never supplies a clearing token.
-        if cfg!(feature = "local-acceptance") && rpc.supports_scoped_input() {
+        if cfg!(any(feature = "local-acceptance", feature = "local-daily")) && rpc.supports_scoped_input() {
             let key = worker_queue::QueueTargetKey::main_chat(&q.workspace_id, &q.target_id);
             if refreshed.insert(key.clone()) {
                 bridge.hydrate_worker_queue(key);
@@ -1011,6 +1006,9 @@ fn proof744_readback_requires_one_exact_plain_user_input() {
             ..Default::default()
         }],
         ..Default::default()
+    };
+    let received_text = |page: &ReadConversationResponse, src: &ClickSource, id: &str, text: &str| {
+        original::matching_files(page, &src.logical, id, text).is_some_and(|parts| parts.is_empty())
     };
     let exact = |p: &ReadConversationResponse| received_text(p, &source, "input", " raw ");
     assert!(exact(&page));

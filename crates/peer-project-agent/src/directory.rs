@@ -430,6 +430,7 @@ type DirectoryHistories =
 
 #[derive(Default)]
 struct LogicalSummary {
+    history_unavailable: bool,
     logical: Option<String>,
     runtime: Option<RuntimeBinding>,
     messages: Vec<Value>,

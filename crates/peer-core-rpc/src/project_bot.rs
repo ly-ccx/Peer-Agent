@@ -623,6 +623,33 @@ fn ensure_policy_db_exists(data_home: &Path) -> Result<(), &'static str> {
         .map_err(|_| "POLICY_UNAVAILABLE")
 }
 
+/// Only the creation command may register a newly bound folder bot.
+/// A bare host without an initialized authority stays unprivileged. In
+/// particular, never initialize a missing database from the bot roster.
+pub(crate) fn register_new_folder_bot(
+    home: &Path,
+    workspace: &str,
+    conversation: &str,
+) -> Result<(), &'static str> {
+    if conversation.trim().is_empty() || !is_valid_workspace_id(workspace) {
+        return Err("OUT_OF_SCOPE");
+    }
+    let present = home
+        .join("project-runtime/bot-access.sqlite")
+        .try_exists()
+        .map_err(|_| "POLICY_UNAVAILABLE")?;
+    if !present {
+        return Ok(());
+    }
+    let policy = PolicyStore::new(home)
+        .read_or_register(workspace, &now_iso())
+        .map_err(|_| "POLICY_UNAVAILABLE")?;
+    if policy.conversation_id != conversation {
+        return Err("OUT_OF_SCOPE");
+    }
+    Ok(())
+}
+
 pub(crate) fn read_workspace_access_policy(data_home: &Path, workspace_id: &str) -> Value {
     if !is_valid_workspace_id(workspace_id) {
         return ok_fail("NOT_FOUND");
@@ -1551,6 +1578,18 @@ mod tests {
         let saved = store.read_existing(ws).unwrap();
         assert_eq!(read()["policy"], json!(saved));
         assert_eq!(read()["policy"], json!(saved));
+    }
+
+    #[test]
+    fn folder_creation_never_bootstraps_missing_authority_or_accepts_an_empty_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let ws = "test-workspace";
+        assert_eq!(register_new_folder_bot(home, ws, ""), Err("OUT_OF_SCOPE"));
+        assert_eq!(register_new_folder_bot(home, ws, "conversation"), Ok(()));
+        assert!(!home.join("project-runtime/bot-access.sqlite").exists());
+        let store = PolicyStore::new(home);
+        assert!(store.read_existing(ws).is_err());
     }
 
     #[test]

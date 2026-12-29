@@ -178,8 +178,16 @@ impl Token {
         let expires = now
             .checked_add((seconds * 1000.).floor() as u64)
             .ok_or(ModelError::new("model_oauth_expiry_invalid"))?;
-        if let Some(account) = response.text("account_id") {
-            if self.text("accountId").is_some_and(|old| old != account) {
+        let supplied = response.text("account_id");
+        let hint = if auth == "oauth_chatgpt" || (supplied.is_none() && self.account().is_none()) {
+            response.account_hint()?
+        } else {
+            None
+        };
+        if let Some(account) = supplied.or(hint.as_deref()) {
+            if self.text("accountId").is_some_and(|old| old != account)
+                || hint.as_deref().is_some_and(|claim| claim != account)
+            {
                 return Err(ModelError::new("model_oauth_account_changed"));
             }
             self.replace("accountId", json!(account));
@@ -234,35 +242,38 @@ impl Token {
         }
         Ok(bytes)
     }
-    pub(crate) fn login(response: &Token, auth: &str, now: u64) -> Result<Self, ModelError> {
+    // Login and rotation consume the same response from the account service.
+    // A contradictory account hint must stop either path before any commit.
+    fn account_hint(&self) -> Result<Option<String>, ModelError> {
         use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let Some(payload) = self.text("id_token").and_then(|s| s.split('.').nth(1)) else {
+            return Ok(None);
+        };
+        if payload.len() > 22000 {
+            return Err(ModelError::new("model_oauth_identity_limit"));
+        }
+        if let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload) {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            if let Ok(raw) = std::str::from_utf8(&bytes)
+                && let Ok(claims) = Token::parse(raw)
+            {
+                let auth = &claims.0["https://api.openai.com/auth"];
+                return Ok(auth["chatgpt_account_id"]
+                    .as_str()
+                    .or_else(|| auth["organization_id"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn login(response: &Token, auth: &str, now: u64) -> Result<Self, ModelError> {
         let mut token = Self(json!({}));
         if auth == "oauth_grok" && response.0.get("scope").is_none() {
             token.replace("scope", provider(auth).unwrap()["login"]["scope"].clone());
         }
         token.updated(response, auth, now)?;
-        if token.account().is_none()
-            && let Some(payload) = response.text("id_token").and_then(|s| s.split('.').nth(1))
-        {
-            if payload.len() > 22000 {
-                return Err(ModelError::new("model_oauth_identity_limit"));
-            }
-            if let Ok(bytes) = URL_SAFE_NO_PAD.decode(payload) {
-                let bytes = zeroize::Zeroizing::new(bytes);
-                if let Ok(raw) = std::str::from_utf8(&bytes)
-                    && let Ok(claims) = Token::parse(raw)
-                {
-                    let account = claims.0["https://api.openai.com/auth"]["chatgpt_account_id"]
-                        .as_str()
-                        .or_else(|| {
-                            claims.0["https://api.openai.com/auth"]["organization_id"].as_str()
-                        });
-                    if let Some(account) = account.filter(|s| !s.is_empty()) {
-                        token.replace("accountId", json!(account));
-                    }
-                }
-            }
-        }
         if auth == "oauth_chatgpt" && token.account().is_none() {
             return Err(ModelError::new("model_oauth_account_required"));
         }
@@ -278,6 +289,35 @@ impl Token {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn account_hints_must_agree_for_rotation_and_relogin() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let other = URL_SAFE_NO_PAD.encode(
+            json!({
+                "https://api.openai.com/auth": {"chatgpt_account_id":"other"}
+            })
+            .to_string(),
+        );
+        for direct in [false, true] {
+            let mut response = Token(json!({
+                "access_token":"test", "expires_in":3600, "id_token":format!("test.{other}.fixture")
+            }));
+            if direct {
+                response.replace("account_id", json!("original"));
+                assert!(Token::login(&response, "oauth_chatgpt", 1).is_err());
+            }
+            let mut prior = Token(json!({"accountId":"original", "access":"original-access"}));
+            assert_eq!(
+                prior
+                    .updated(&response, "oauth_chatgpt", 1)
+                    .unwrap_err()
+                    .code,
+                "model_oauth_account_changed"
+            );
+            assert_eq!(prior.text("access"), Some("original-access"));
+        }
+    }
+
     #[test]
     fn malformed_explicit_token_type_or_header_value_cannot_be_committed_as_login() {
         for token_type in [

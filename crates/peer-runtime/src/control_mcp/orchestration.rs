@@ -547,8 +547,12 @@ async fn managed_transport(
                 &mut error["details"],
             );
         }
-        if let Some(code @ ("PROFILE_NOT_READY" | "PROFILE_NOT_FOUND" | "ROSTER_EDIT_DISABLED")) =
-            details["causeCode"].as_str()
+        if let Some(
+            code @ ("PROFILE_SELECTION_REQUIRED"
+            | "PROFILE_NOT_READY"
+            | "PROFILE_NOT_FOUND"
+            | "ROSTER_EDIT_DISABLED"),
+        ) = details["causeCode"].as_str()
         {
             error = failure(code);
             error["details"] = details.clone();

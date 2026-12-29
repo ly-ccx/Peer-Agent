@@ -16,6 +16,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+mod bound;
+
 use std::{rc::Rc, sync::Arc};
 
 use nsh_core::{
@@ -63,6 +66,14 @@ impl EditorGuard {
         self.revision.update(|v| *v = v.wrapping_add(1));
     }
 
+    // NSH does not emit a selection event when the controlled value is
+    // cleared by a receipt. Retire that caret only with the exact draft.
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    pub(super) fn cleared_after_receipt(self) {
+        self.selected.set(false);
+        self.changed();
+    }
+
     pub(crate) fn selection(self, sel: &nsh_core::element::Selection) {
         self.selected.set(sel.start != 0 || sel.end != 0);
         self.changed();
@@ -79,7 +90,36 @@ impl EditorGuard {
 pub(crate) struct QueueStripCallbacks {
     pub editor: String,
     pub guard: EditorGuard,
-    pub accept_text: Rc<dyn Fn(&str) -> bool>,
+    pub accept: Rc<dyn Fn(TrayDraft<'_>) -> bool>,
+}
+
+pub(crate) struct TrayDraft<'a> {
+    pub text: &'a str,
+    // None for a never-submitted local text row. A delivery transfer
+    // checks and applies the entire ordered draft, including image-only.
+    pub files: Option<Vec<crate::rpc::ComposerAttachmentPayload>>,
+    pub apply: bool,
+}
+
+impl TrayDraft<'_> {
+    pub(super) fn install(self, text: Signal<String>, attachments: Signal<Vec<crate::rpc::ComposerAttachmentPayload>>) -> bool {
+        let Some(files) = self.files else {
+            return self.apply && text.try_set(self.text.to_owned());
+        };
+        if text.try_get().is_none_or(|v| !v.is_empty())
+            || attachments.try_get().is_none_or(|v| !v.is_empty())
+            || crate::state::drafts::needs_staging(&files)
+        {
+            return false;
+        }
+        if self.apply {
+            batch(|| {
+                attachments.set(files);
+                text.set(self.text.to_owned());
+            });
+        }
+        true
+    }
 }
 
 impl QueueStripCallbacks {
@@ -96,10 +136,11 @@ impl QueueStripCallbacks {
         {
             return false;
         }
+        let restore = |text: &str| (self.accept)(TrayDraft { text, files: None, apply: true });
         let action = if delete {
             LocalAction::Delete
         } else {
-            LocalAction::Withdraw(self.accept_text.as_ref())
+            LocalAction::Withdraw(&restore)
         };
         let mut done = false;
         batch(|| {
@@ -126,8 +167,27 @@ pub(crate) fn queue_strip_slot(
     let collapsed = signal(false);
     let blocked = signal(false);
     let interrupt_confirm_id: Signal<Option<String>> = signal(None);
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    let controls = bound::Controls::mount(&bridge, &target_key, &callbacks, blocked, strings.locale.is_zh());
 
-    // Hydrate once on mount from Core persistent queue so switches/restarts retain queued items.
+    // Main-chat refresh follows the main subscription. A worker editor can
+    // stay mounted across a reconnect or access refresh. Re-read once per
+    // current source, without polling on every streamed message or redraw.
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    let worker = use_context::<crate::ui::runtime_fields::RuntimeFields>().filter(|_| {
+        target_key.target_kind != peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat
+    });
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    if let Some(fields) = worker {
+        let runtime = bridge.clone();
+        let key = target_key.clone();
+        watch_worker_source(fields.live, key.workspace_id.clone(), move || {
+            runtime.hydrate_worker_queue(key.clone());
+        });
+    } else {
+        bridge.hydrate_worker_queue(target_key.clone());
+    }
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
     bridge.hydrate_worker_queue(target_key.clone());
 
     let bridge_read = Arc::clone(&bridge);
@@ -143,7 +203,16 @@ pub(crate) fn queue_strip_slot(
         .test_id("queued-messages-slot")
         .child(dynamic(move || {
             let st = state.get();
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+            let bound = controls.as_ref().and_then(|c| {
+                let _ = tick.get();
+                bridge.has_rpc_client().then(|| c.render(&st))
+            });
             if st.items.is_empty() {
+                #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                if let Some(line) = bound.as_ref().and_then(|b| b.status(theme)) {
+                    return line;
+                }
                 return view();
             }
             let p = theme.get().palette();
@@ -185,9 +254,12 @@ pub(crate) fn queue_strip_slot(
                 (None, true) => "数量待核对".into(),
                 (None, false) => "Count unknown".into(),
             };
+            let view_only = bridge.has_rpc_client();
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+            let view_only = view_only && bound.as_ref().is_none_or(|b| !b.enabled());
             let header_subtitle = if st.needs_refresh {
                 if zh { "正在等待完整队列" } else { "Waiting for the full queue" }
-            } else if bridge.has_rpc_client() {
+            } else if view_only {
                 if zh { "当前版本仅支持查看" } else { "View only in this version" }
             } else { header_subtitle };
 
@@ -328,6 +400,10 @@ pub(crate) fn queue_strip_slot(
                 );
             }
 
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+            if let Some(button) = bound.as_ref().and_then(|b| b.resume(theme,st.items.first()?)) {
+                header = header.child(button);
+            }
             let mut card = crate::ui::surface_effects::island(theme.get(), RADIUS_PANEL)
                 .test_id("queued-messages-tray")
                 .w_full()
@@ -338,6 +414,10 @@ pub(crate) fn queue_strip_slot(
                 .gap(px(2.0))
                 .child(header);
 
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+            if let Some(line) = bound.as_ref().and_then(|b| b.status(theme)) {
+                card = card.child(line);
+            }
             if blocked.get() {
                 card = card.child(
                     text(if zh {
@@ -364,6 +444,8 @@ pub(crate) fn queue_strip_slot(
                         interrupt_confirm_id,
                         callbacks.clone(),
                         blocked,
+                        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                        bound.as_ref(),
                     ));
                 }
                 card = card.child(list);
@@ -372,6 +454,23 @@ pub(crate) fn queue_strip_slot(
             card
         }))
 }
+
+#[cfg(any(test, any(feature = "local-acceptance", feature = "local-daily")))]
+fn watch_worker_source(
+    live: Signal<crate::state::RuntimeSnapshot>,
+    workspace: String,
+    read: impl Fn() + 'static,
+) {
+    let source = computed(move || live.with(|s| s.capture_input_source(&workspace)));
+    effect(move || {
+        if source.get().is_some() {
+            read();
+        }
+    });
+}
+
+#[cfg(test)]
+mod reconnect;
 
 #[allow(clippy::too_many_arguments)]
 fn queued_message_row(
@@ -385,6 +484,8 @@ fn queued_message_row(
     interrupt_confirm_id: Signal<Option<String>>,
     callbacks: QueueStripCallbacks,
     blocked: Signal<bool>,
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    bound: Option<&bound::Rendered>,
 ) -> View {
     let p = theme.get().palette();
     let preview = if item.preview_text.trim().is_empty() {
@@ -429,7 +530,11 @@ fn queued_message_row(
                 .text_color(p.graphite_mute),
         );
     }
-    // The available wire cannot identify a frozen batch or a durable
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    if let Some(bound) = bound {
+        return bound.row(theme, idx, &item, left);
+    }
+    // The legacy wire cannot identify a frozen batch or a durable
     // withdraw hand-off. Keep the original row without exposing those actions.
     if bridge.has_rpc_client() || item.version != 0 || item.status != "queued" {
         return view().w_full().flex_row().items_center().child(left);
@@ -768,9 +873,11 @@ mod draftguard {
                 theme, true, 0, row, &key, bridge, None, signal(None),
                 QueueStripCallbacks {
                     editor: "L".into(), guard,
-                    accept_text: Rc::new(|_| panic!("old editor was used")),
+                    accept: Rc::new(|_| panic!("old editor was used")),
                 },
                 blocked,
+                #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                None,
             ))
             .child(text(move || {
                 if blocked.get() && guard.revision.get() != first {

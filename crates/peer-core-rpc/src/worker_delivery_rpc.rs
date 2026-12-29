@@ -230,7 +230,22 @@ pub(crate) fn emit_queue_delta(
         target_kind,
         target_id,
     ) {
+        // A broadcast has no per-connection registration or access revision.
+        // Scoped readers must fetch the original from their own list call.
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        let delta = queue_hint(delta);
         host.emit_worker_queue_delta(delta);
+    }
+}
+
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub(crate) fn queue_hint(delta: QueueDeltaNotification) -> QueueDeltaNotification {
+    QueueDeltaNotification {
+        workspace_id: delta.workspace_id,
+        target_kind: delta.target_kind,
+        target_id: delta.target_id,
+        state_revision: delta.state_revision,
+        ..Default::default()
     }
 }
 

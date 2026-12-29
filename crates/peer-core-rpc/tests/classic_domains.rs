@@ -1413,321 +1413,58 @@ async fn classic_llm_concurrent_providers_list_never_hits_lock_busy_with_expired
     server_handle.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn classic_llm_oauth_pkce_loopback_end_to_end_and_cancel_frees_port() {
+// ADR 183 retired draft OAuth writes. The successful loopback, credential,
+// prompt and cancel/port assertions use existing, negotiated subscriptions in
+// server/directory/tests/existing.rs and existing/device.rs.
+async fn reject_unbound_login(channel: &str, auth: &str) {
     let home = init_wave1a_home();
-
-    // Start mock OAuth token server on loopback.
-    let token_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let token_addr = token_listener.local_addr().unwrap();
-    let token_secret = "pkce_live_access_token_secret_98765";
-    let refresh_secret = "pkce_live_refresh_token_secret_54321";
-    let token_task = tokio::spawn(async move {
-        let (mut socket, _) = token_listener.accept().await.unwrap();
-        let req = read_http_request(&mut socket).await;
-        assert!(req.contains("grant_type=authorization_code"), "{req}");
-        assert!(req.contains("code=test_pkce_code_42"), "{req}");
-        let body = json!({
-            "access_token": token_secret,
-            "refresh_token": refresh_secret,
-            "token_type": "Bearer",
-            "expires_in": 3600,
-            "account_id": "acct_pkce_e2e_1"
-        })
-        .to_string();
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        socket.write_all(resp.as_bytes()).await.unwrap();
-    });
-
-    // Reserve an ephemeral callback port and release it for oauth_callback::listen.
-    let callback_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    fs::write(
-        home.path().join(".native-model-login-fixture.json"),
-        json!({
-            "authorizationUrl": format!("http://{token_addr}/oauth/authorize"),
-            "tokenUrl": format!("http://{token_addr}/oauth/token"),
-            "callbackPort": callback_port,
-            "waitMs": 15000
-        })
-        .to_string(),
-    )
-    .unwrap();
-
+    let directory = home.path().join("llm-providers.json");
+    let vault = home.path().join("credentials.vault.json");
     let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
-
-    let started = client
+    let before = (fs::read(&directory).ok(), fs::read(&vault).ok());
+    let r = client
         .call(
             "classic.llm.oauth.start",
-            json!({
-                "draft": {
-                    "name": "ChatGPT E2E",
-                    "channelId": "openai",
-                    "authMethod": "oauth_chatgpt"
-                }
-            }),
+            json!({"draft":{
+                "name":"Unbound","channelId":channel,"authMethod":auth
+            }}),
         )
         .await;
-    assert!(started["error"].is_null(), "oauth.start failed: {started}");
-    let session_id = started["result"]["sessionId"].as_str().unwrap().to_owned();
-    assert_eq!(started["result"]["flow"], "pkce");
-
-    let prompt_notif = client
-        .wait_notification("llm.oauth.prompt", Duration::from_secs(5))
-        .await;
-    assert_eq!(prompt_notif["params"]["sessionId"], session_id);
-    assert_eq!(prompt_notif["params"]["flow"], "pkce");
-    let auth_url = prompt_notif["params"]["authorizationUrl"].as_str().unwrap();
-    let parsed_auth = url::Url::parse(auth_url).unwrap();
-    let state = parsed_auth
-        .query_pairs()
-        .find(|(k, _)| k == "state")
-        .map(|(_, v)| v.into_owned())
-        .expect("PKCE state param");
-
-    // Simulate browser callback hitting loopback localhost:<callback_port>/auth/callback
-    let mut cb_stream = tokio::net::TcpStream::connect(("127.0.0.1", callback_port))
-        .await
-        .expect("connect to loopback callback listener");
-    let cb_req = format!(
-        "GET /auth/callback?code=test_pkce_code_42&state={state} HTTP/1.1\r\nHost: localhost:{callback_port}\r\nConnection: close\r\n\r\n"
-    );
-    cb_stream.write_all(cb_req.as_bytes()).await.unwrap();
-    let mut cb_resp = String::new();
-    cb_stream.read_to_string(&mut cb_resp).await.unwrap();
-    assert!(cb_resp.contains("HTTP/1.1 200 OK"), "{cb_resp}");
-    assert!(cb_resp.contains("text/html; charset=utf-8"), "{cb_resp}");
-    assert!(cb_resp.contains("<!doctype html>"), "{cb_resp}");
-    assert!(cb_resp.contains("Authorization Complete"), "{cb_resp}");
-
-    let completed = client
-        .wait_notification("llm.oauth.completed", Duration::from_secs(10))
-        .await;
-    assert_eq!(completed["params"]["sessionId"], session_id);
-    assert_eq!(completed["params"]["provider"]["apiKeyConfigured"], true);
-    assert_eq!(
-        completed["params"]["provider"]["oauthStatus"]["status"],
-        "connected"
-    );
-    assert_eq!(
-        completed["params"]["provider"]["oauthStatus"]["accountId"],
-        "acct_pkce_e2e_1"
-    );
-    let _changed = client
-        .wait_notification("llm.providers.changed", Duration::from_secs(5))
-        .await;
-    token_task.await.unwrap();
-
-    // Ensure ZERO OAuth tokens appear anywhere in llm-providers.json or notifications.
-    let raw_disk = fs::read_to_string(home.path().join("llm-providers.json")).unwrap();
-    assert!(!raw_disk.contains(token_secret));
-    assert!(!raw_disk.contains(refresh_secret));
-    let notif_str = completed.to_string();
-    assert!(!notif_str.contains(token_secret));
-    assert!(!notif_str.contains(refresh_secret));
-
-    // Verify classic.llm.oauth.cancel immediately frees the loopback listener port!
-    let started2 = client
-        .call(
-            "classic.llm.oauth.start",
-            json!({
-                "draft": {
-                    "name": "ChatGPT Cancel Test",
-                    "channelId": "openai",
-                    "authMethod": "oauth_chatgpt"
-                }
-            }),
+    let reason = if cfg!(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    )) {
+        "MODEL_TARGET_CHANGED"
+    } else {
+        "model_directory_isolation_required"
+    };
+    assert_eq!(r["error"]["message"], reason);
+    assert!(r.get("result").is_none());
+    let pending = client.call("classic.llm.oauth.pending", json!({})).await;
+    assert!(pending.get("error").is_none() && pending["result"].is_null());
+    assert!(client.buffered_notifications.iter().all(|e| !matches!(
+        e["method"].as_str(),
+        Some(
+            "llm.oauth.prompt"
+                | "llm.oauth.authorized"
+                | "llm.oauth.completed"
+                | "llm.providers.changed"
         )
-        .await;
-    assert!(started2["error"].is_null(), "{started2}");
-    let session_id2 = started2["result"]["sessionId"].as_str().unwrap().to_owned();
-    assert!(
-        std::net::TcpListener::bind(("127.0.0.1", callback_port)).is_err(),
-        "callback port should be actively bound while PKCE session is pending"
-    );
-
-    let cancelled = client
-        .call(
-            "classic.llm.oauth.cancel",
-            json!({ "sessionId": session_id2 }),
-        )
-        .await;
-    assert_eq!(cancelled["result"]["success"], true);
-
-    // Port MUST be immediately bindable after cancel returns!
-    let rebound = std::net::TcpListener::bind(("127.0.0.1", callback_port));
-    assert!(
-        rebound.is_ok(),
-        "callback port must be released immediately on cancel: {:?}",
-        rebound.err()
-    );
-    drop(rebound);
-
-    let failed = client
-        .wait_notification("llm.oauth.failed", Duration::from_secs(5))
-        .await;
-    assert_eq!(failed["params"]["sessionId"], session_id2);
-    assert_eq!(failed["params"]["code"], "CANCELLED");
-
+    )));
     shutdown.cancel();
     handle.await.unwrap().unwrap();
+    assert_eq!((fs::read(directory).ok(), fs::read(vault).ok()), before);
 }
 
 #[tokio::test]
-async fn classic_llm_oauth_grok_device_flow_loopback_end_to_end() {
-    let home = init_wave1a_home();
+async fn classic_llm_oauth_pkce_loopback_rejects_unbound_draft_before_prompt() {
+    reject_unbound_login("openai", "oauth_chatgpt").await;
+}
 
-    let server_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let server_addr = server_listener.local_addr().unwrap();
-    let base = format!("http://{server_addr}");
-    let base_for_server = base.clone();
-    let grok_access = "grok_device_access_token_secret_7777";
-    let grok_refresh = "grok_device_refresh_token_secret_8888";
-
-    let server_task = tokio::spawn(async move {
-        let mut poll_count = 0usize;
-        for _ in 0..5 {
-            let Ok(Ok((mut socket, _))) =
-                tokio::time::timeout(Duration::from_secs(10), server_listener.accept()).await
-            else {
-                break;
-            };
-            let req = read_http_request(&mut socket).await;
-            let first_line = req.lines().next().unwrap_or("");
-            let (status, body) = if first_line.starts_with("POST /device ") {
-                (
-                    "200 OK",
-                    json!({
-                        "device_code": "dev_code_opaque_123",
-                        "user_code": "GRK-9421",
-                        "verification_uri": format!("{base_for_server}/verify"),
-                        "verification_uri_complete": format!("{base_for_server}/verify?code=GRK-9421"),
-                        "expires_in": 300,
-                        "interval": 1
-                    })
-                    .to_string(),
-                )
-            } else if first_line.starts_with("POST /token ") {
-                poll_count += 1;
-                if poll_count == 1 {
-                    (
-                        "400 Bad Request",
-                        json!({ "error": "authorization_pending" }).to_string(),
-                    )
-                } else {
-                    (
-                        "200 OK",
-                        json!({
-                            "access_token": grok_access,
-                            "refresh_token": grok_refresh,
-                            "token_type": "Bearer",
-                            "expires_in": 3600,
-                            "scope": "api:access offline_access"
-                        })
-                        .to_string(),
-                    )
-                }
-            } else if first_line.starts_with("GET /userinfo ") {
-                (
-                    "200 OK",
-                    json!({ "sub": "grok_user_42", "email": "grok@example.test" }).to_string(),
-                )
-            } else if first_line.starts_with("GET /v1/models ") {
-                (
-                    "200 OK",
-                    json!({
-                        "data": [
-                            {
-                                "id": "grok-4.5",
-                                "display_name": "Grok 4.5 Dynamic",
-                                "context_window": 500000,
-                                "supports_vision": true,
-                                "supports_reasoning": true
-                            }
-                        ]
-                    })
-                    .to_string(),
-                )
-            } else {
-                ("404 Not Found", json!({ "error": "not_found" }).to_string())
-            };
-            let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(resp.as_bytes()).await.unwrap();
-        }
-    });
-
-    fs::write(
-        home.path().join(".native-model-login-fixture.json"),
-        json!({
-            "deviceUrl": format!("{base}/device"),
-            "tokenUrl": format!("{base}/token"),
-            "userinfoUrl": format!("{base}/userinfo"),
-            "waitMs": 20000
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let (mut client, shutdown, handle) = Wave1aClient::connect(home.path()).await;
-
-    let started = client
-        .call(
-            "classic.llm.oauth.start",
-            json!({
-                "draft": {
-                    "name": "Grok E2E",
-                    "channelId": "grok",
-                    "authMethod": "oauth_grok",
-                    "baseUrl": format!("{base}/v1")
-                }
-            }),
-        )
-        .await;
-    assert!(
-        started["error"].is_null(),
-        "grok oauth.start failed: {started}"
-    );
-    assert_eq!(started["result"]["flow"], "device");
-    assert_eq!(started["result"]["userCode"], "GRK-9421");
-    assert!(started["result"]["expiresAt"].as_str().is_some());
-
-    let prompt = client
-        .wait_notification("llm.oauth.prompt", Duration::from_secs(5))
-        .await;
-    assert_eq!(prompt["params"]["userCode"], "GRK-9421");
-
-    let completed = client
-        .wait_notification("llm.oauth.completed", Duration::from_secs(15))
-        .await;
-    assert_eq!(completed["params"]["provider"]["apiKeyConfigured"], true);
-    assert_eq!(
-        completed["params"]["provider"]["oauthStatus"]["status"],
-        "connected"
-    );
-    assert_eq!(completed["params"]["provider"]["model"], "grok-4.5");
-    assert_eq!(
-        completed["params"]["models"].as_array().unwrap()[0]["label"],
-        "Grok 4.5 Dynamic"
-    );
-
-    let raw_disk = fs::read_to_string(home.path().join("llm-providers.json")).unwrap();
-    assert!(!raw_disk.contains(grok_access));
-    assert!(!raw_disk.contains(grok_refresh));
-    assert!(!completed.to_string().contains(grok_access));
-
-    shutdown.cancel();
-    handle.await.unwrap().unwrap();
-    let _ = server_task.await;
+#[tokio::test]
+async fn classic_llm_oauth_grok_device_flow_rejects_unbound_draft_before_prompt() {
+    reject_unbound_login("grok", "oauth_grok").await;
 }
 
 #[tokio::test]
@@ -2530,7 +2267,10 @@ async fn wave1b_t3_mcp_oauth2_shell_agnostic_prompt_callback_cancel_and_manual_f
     assert!(
         cb_resp.contains("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'")
     );
-    assert!(cb_resp.contains("Authorization Complete"));
+    assert!(cb_resp.contains("Response received"));
+    assert!(cb_resp.contains("请返回 Peer Agent"));
+    assert!(!cb_resp.contains("Authorization Complete"));
+    assert!(!cb_resp.contains("授权已完成"));
 
     let completed_2 = client
         .wait_notification("mcp.oauth.completed", Duration::from_secs(10))

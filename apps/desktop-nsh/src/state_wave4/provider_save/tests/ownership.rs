@@ -507,12 +507,15 @@ fn model_and_budget_receipts_preserve_the_other_inputs_and_next_edit() {
     reply.added = vec!["new".into()];
     peer.committed(reply);
     issue(&mut g, "fresh", None, true);
+    peer.read(vec![g.clone()], 2);
+    issue(&mut g, "after-budget", None, true);
     peer.read(vec![g], 2);
     let view = |r: &str, amount: &str| json!({"revision":r,"periodKey":"p","config":{"enabled":true,"monthlyLimitUsd":amount}});
     peer.budgets.extend([
         view("r1", "10"),
         view("r1", "10"),
         json!({"revision":"r2"}),
+        view("r2", "42"),
         view("r2", "42"),
     ]);
     let mut f = rt.block_on(Fixture::start(peer));
@@ -559,6 +562,14 @@ fn model_and_budget_receipts_preserve_the_other_inputs_and_next_edit() {
     rt.block_on(handle_wave4_worker_command(&f.rpc, &b, cmd));
     app.wait(Duration::from_millis(110)).unwrap();
     assert_eq!(app.screen().input_text("budget-limit").unwrap(), Some("88"));
+    assert_eq!(
+        app.screen().input_text("add-channel-model").unwrap(),
+        Some("later-model")
+    );
+    assert_eq!(
+        app.screen().input_text("provider-key").unwrap(),
+        Some("synthetic")
+    );
     assert_eq!(b.snapshot().providers[0].budget_revision, "r2");
     assert_eq!(f.count(CLASSIC_USAGE_SAVE_CHANNEL_BUDGET), 1);
     assert!(!f.check(1, 1)[0].to_string().contains("synthetic"));

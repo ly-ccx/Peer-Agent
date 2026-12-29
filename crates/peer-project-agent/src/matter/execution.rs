@@ -646,6 +646,20 @@ impl MatterService {
                 .map_err(MatterError::RuntimeRejected)?;
             request.runtime_spec = Some(spec);
             roster = Some((id.clone(), revision));
+        } else if registered_spec.is_none()
+            && roster.is_none()
+            && request.session_id.is_none()
+            && request.expected_epoch.is_none()
+            && request.handoff.is_none()
+            && !request.require_independent_verifier
+            && request.execution_mode != ExecutionMode::ReadOnlyReview
+        {
+            roster = crate::subagent_roster::select_unnamed(
+                &self.home,
+                op.scope,
+                &mut request.runtime_spec,
+            )
+            .map_err(MatterError::RuntimeRejected)?;
         }
         if request.session_id.is_some() && request.runtime_spec.is_some() {
             return Err(MatterError::Rejected("USE_RUNTIME_HANDOFF"));

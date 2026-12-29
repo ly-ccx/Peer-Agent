@@ -19,7 +19,7 @@ impl ServerContext {
                     classic_llm::handle_providers_set_default(self, params, &cancel, deadline).await
                 }
                 peer_contract::registry::CLASSIC_USAGE_SAVE_CHANNEL_BUDGET => {
-                    classic_usage::handle_save_channel_budget(self, params, &cancel, deadline)
+                    classic_usage::handle_save_channel_budget(self, params, &cancel, deadline).await
                 }
                 "classic.llm.pricing.backfill" => {
                     if !params.as_object().is_some_and(|o| o.is_empty()) {
@@ -365,7 +365,7 @@ impl ServerContext {
                 ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))
             }
             peer_contract::registry::PROVIDER_DIRECTORY_READ => {
-                ready_rpc(classic_llm::handle_directory(self))
+                Box::pin(classic_llm::handle_directory(self))
             }
             peer_contract::registry::CLASSIC_LLM_PROVIDERS_SET_DEFAULT => {
                 ready_rpc(Err(RpcError::invalid_request("CONDITIONAL_EDIT_REQUIRED")))

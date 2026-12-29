@@ -130,13 +130,14 @@ fn declared_effort_levels(value: &Value) -> Option<Vec<String>> {
 
 pub(crate) fn project(value: &Value) -> Result<Vec<ModelCatalogEntry>, ModelError> {
     let mut out = vec![];
-    for row in rows(value)? {
+    for mut row in rows(value)? {
         if !row.is_object() {
             return Err(ModelError::new("model_config_invalid"));
         }
         if crate::model_config::check_retired_model(&row).is_err() {
             continue;
         }
+        model_config::project_native_efforts(&mut row);
         let Some(model) = text(&row, "model") else {
             continue;
         };

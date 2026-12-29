@@ -206,7 +206,7 @@ fn scenario_with_locator(mode: &str, locator: bool) {
         mode,
         now,
     );
-    assert_eq!(b.drafts.lock().unwrap().receipt(src, id, true), Some(false));
+    assert_eq!(b.drafts.lock().unwrap().receipt(src, id, None), Some(false));
     if mode == "next_version" {
         actor
             .apply_queue_action(QueueActionCmd {
@@ -245,6 +245,16 @@ fn scenario_with_locator(mode: &str, locator: bool) {
     .unwrap();
     assert_eq!(verified.items.len(), 1);
     assert_eq!(verified.items[0].delivery_id, id);
+    if mode == "next_version" {
+        // A legacy in-place edit remains readable. It is not proof of a
+        // desktop tray action and must not authorize a hand-off.
+        assert!(peer_store::matter::v10::actor::send_record::read_controlled_desktop_queue(
+            root,
+            "w".into(),
+            core.registration.clone(),
+            core.logical.clone(),
+        ).is_err());
+    }
     let key = QueueTargetKey::main_chat("w", &core.logical);
     let request = QueueListRequest {
         workspace_id: "w".into(),
@@ -372,7 +382,9 @@ fn commit(
 
     actor
         .with_kernel(true, |k| {
-            k.acquire_or_renew_workspace_lease(ws, "writer", Some(1), now, 120000)
+            let lease = k.workspace_writer_state(ws)?.expect("fixture registration");
+            assert!(lease.generation == 1 || lease.owner == "writer");
+            k.acquire_or_renew_workspace_lease(ws, "writer", Some(lease.generation), now, 120000)
         })
         .unwrap();
     let kind = DeliveryTargetKind::MainChat;
@@ -448,10 +460,10 @@ fn commit(
     answer
 }
 
-#[cfg(feature = "local-acceptance")]
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 impl crate::ui::queue_fixture::owner::QueueOwner {
-    // Drive the internal boundaries with the actual command. Do not install
-    // a client, publish an invented success or clear the mounted editor here.
+    // Admission is driven by the real command and the private Actor. Only the
+    // current editor can take custody after the corresponding list and receipt.
     pub(crate) fn project_command(
         &self,
         b: &RuntimeBridge,
@@ -483,7 +495,7 @@ impl crate::ui::queue_fixture::owner::QueueOwner {
             "complete",
             chrono::Utc::now().timestamp_millis(),
         );
-        assert_eq!(b.drafts.lock().unwrap().receipt(src, id, true), Some(false));
+        assert_eq!(b.drafts.lock().unwrap().receipt(src, id, None), Some(false));
         let key = QueueTargetKey::main_chat(ws, &self.logical);
         let read = || {
             read_queue_answer(
@@ -535,12 +547,13 @@ impl crate::ui::queue_fixture::owner::QueueOwner {
         b.worker_queues.apply_list_response(list);
         let state = b.worker_queues.get(&key);
         assert!(state.has_authoritative_projection());
-        assert!(!b.has_rpc_client());
+        let (reader, _) = b.read_client.get().expect("scoped UI fixture attached");
+        assert!(b.current_reader(reader) && src.origin.current(&snapshot, reader));
         b.update_snapshot(|s|{
             assert!(src.matches(s,ws));
             let mut book=b.drafts.lock().unwrap();
             let took=book.queued_receipt(src,id,&state,revision);
-            eprintln!("internal operation={id} answer={answer:?} active={} files={} holder={took} rpc=false",live.turn_id,attachments.len());
+            eprintln!("internal operation={id} answer={answer:?} active={} files={} holder={took} actor=true",live.turn_id,attachments.len());
             assert!(!book.queued_receipt(src,id,&state,revision));
             if took { s.draft_epoch=s.draft_epoch.wrapping_add(1); }
         });

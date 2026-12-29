@@ -651,6 +651,15 @@ pub async fn test_connection(
     id: &str,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    test_with_account(home, id, cancel, false).await
+}
+
+pub async fn test_with_account(
+    home: &Path,
+    id: &str,
+    cancel: &CancellationToken,
+    live: bool,
+) -> Result<Value, String> {
     let normalized = read_normalized_items(home)?;
     let item = normalized
         .items
@@ -695,7 +704,12 @@ pub async fn test_connection(
     let gid = group_key(&item);
 
     let result = if is_oauth_auth_method(auth_method) {
-        let status = derive_oauth_status(&item, now_ms());
+        let status = if live && auth_method == "oauth_chatgpt" {
+            let s = crate::model_auth::status(home, &gid, cancel).await.ok();
+            Some(json!({"status":crate::model_auth::subscription_state(s.as_ref())}))
+        } else {
+            derive_oauth_status(&item, now_ms())
+        };
         resolve_subscription_test_result(status.as_ref(), model, id, config_version)
     } else {
         let inferred_channel = super::catalog_data::infer_channel_id(&item);

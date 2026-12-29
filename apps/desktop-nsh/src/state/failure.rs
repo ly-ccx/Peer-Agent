@@ -126,13 +126,29 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "等待回复超时，请先核对记录。",
             "The reply timed out. Check the record first.",
         ),
+        "engine_error" => (
+            "执行引擎出错，回复未完成。",
+            "The engine stopped before completing the reply.",
+        ),
+        "invalid_frame" => (
+            "收到的回复格式异常，无法完整显示。",
+            "The reply could not be read in full.",
+        ),
         "model_transport_failed" | "model_stream_interrupted" => (
             "连接中断，请检查网络。",
             "The connection was interrupted. Check your network.",
         ),
-        "model_auth_rejected" | "oauth_failed" => (
+        "oauth_failed" => (
+            "订阅登录未就绪。请在设置的「模型提供商」中核对原账号。原消息已保留，未自动重发。",
+            "Check the original account under Model Providers in Settings. Your message was kept and was not resent.",
+        ),
+        "model_auth_rejected" => (
             "登录未通过，请检查账号设置。",
             "Check your sign-in settings.",
+        ),
+        "model_effort_rejected" => (
+            "模型不接受这个思考档位，请重新选择。",
+            "This model rejected the reasoning level. Choose another.",
         ),
         "model_mismatch" => (
             "当前模型已变化，请核对模型设置。",
@@ -253,6 +269,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "执行已结束，但未提交可验收的交付报告。请核对过程记录后决定是否补交或重跑。"
         } else {
             "Execution ended without a delivery report. Check the trace before retrying."
+        }
+    } else if key == "model_effort_rejected" {
+        if zh {
+            "请求已到达模型服务，未生成回复。请在输入框下方更换思考档位，再手动发送原文。"
+        } else {
+            "The provider received the request but generated no reply. Change the reasoning level below the editor, then send the original message manually."
         }
     } else if key == "submit_backpressure" {
         if zh {

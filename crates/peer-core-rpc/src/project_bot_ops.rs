@@ -752,7 +752,7 @@ pub fn handle_bot_read_input_draft(
     };
     // A matching attachment ID does not authenticate the old bytes. A
     // damaged occurrence must withhold the entire desktop snapshot.
-    let verify = cfg!(feature = "local-acceptance") && surface == "desktop";
+    let verify = cfg!(any(feature = "local-acceptance", feature = "local-daily")) && surface == "desktop";
     match input_draft_store(ctx, &params_val, ws)
         .and_then(|store| store.read_hydrated(ws, surface, verify))
     {
@@ -2316,5 +2316,5 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "local-acceptance", target_os = "macos"))]
+#[cfg(all(test, any(feature = "local-acceptance", feature = "local-daily"), target_os = "macos"))]
 mod draft_integrity;

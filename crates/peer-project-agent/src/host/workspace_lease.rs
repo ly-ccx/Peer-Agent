@@ -333,13 +333,11 @@ impl NativeProjectHost {
             || self.has_due_delivery(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
     }
 
-    /// Pending work that must run on the serialized foreground workspace pump
-    /// (excluding independent `matter_id` candidate review wakes handled concurrently).
+    /// Only an inbox or delivery wake needs foreground preparation. Worker
+    /// promotion and Matter reconciliation run under the same workspace lock
+    /// but never take ownership of the MainChat slot.
     pub fn has_pending_foreground_work(&self, workspace_id: &str) -> bool {
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        self.supervisor.has_queued_worker(workspace_id)
-            || self.has_delivery_work(workspace_id, now_ms)
-            || MatterService::new(&self.data_home).has_work_at(workspace_id, now_ms)
+        self.has_delivery_work(workspace_id, parse_iso_ms(&now_iso()).unwrap_or(0))
     }
 
     fn has_delivery_work(&self, workspace_id: &str, now_ms: i64) -> bool {

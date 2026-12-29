@@ -131,6 +131,18 @@ impl MatterKernelV10 {
         message: Option<&Value>,
         claim: Option<&WorkerDeliveryRow>,
     ) -> Result<String> {
+        self.admit_delivery_observed(request, message, claim, |_| {})
+    }
+
+    /// Observe a *new* direct commit inside the actor loan, before another
+    /// claim can run. Replays and queue handoffs never signal a fresh send.
+    pub fn admit_delivery_observed(
+        &mut self,
+        request: ForegroundSubmission<'_>,
+        message: Option<&Value>,
+        claim: Option<&WorkerDeliveryRow>,
+        on_direct: impl FnOnce(&str),
+    ) -> Result<String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -150,8 +162,11 @@ impl MatterKernelV10 {
             tx.commit()?;
         }
         match outcome {
-            MainChatAdmissionOutcome::AdmittedDirect { attempt_id, .. }
-            | MainChatAdmissionOutcome::HandedOffClaim { attempt_id, .. } => Ok(attempt_id),
+            MainChatAdmissionOutcome::AdmittedDirect { attempt_id, .. } => {
+                on_direct(&attempt_id);
+                Ok(attempt_id)
+            }
+            MainChatAdmissionOutcome::HandedOffClaim { attempt_id, .. } => Ok(attempt_id),
             MainChatAdmissionOutcome::ReplayedOrdinary(receipt) => Ok(receipt.attempt_id),
             MainChatAdmissionOutcome::Blocked { .. } => Err(Error::Conflict),
             MainChatAdmissionOutcome::Conflict(
@@ -392,6 +407,7 @@ impl MatterKernelV10 {
             head.supports_mid_turn_steer,
             now,
         )?;
+        super::queue_control::record_return(&tx, row, slot.state_revision, now)?;
         tx.commit()?;
         Ok(())
     }

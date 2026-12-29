@@ -394,3 +394,43 @@ async fn desktop_daemon_surfaces() {
     assert!(decode_routines_list(&rpc.routines_list().await.unwrap()).is_empty());
     rpc.shutdown_daemon().await.unwrap();
 }
+
+// Project creation is the command that registers a new folder bot. A policy
+// read or re-opening the same folder may not grant or reset permissions.
+#[tokio::test]
+async fn folder_bot_is_ready_on_first_open_and_keeps_its_revoked_access() {
+    use peer_desktop_nsh::rpc::WorkspaceAccessLevel::{AskBeforeLocal, ReadOnly};
+    let Some(binary) = locate_peer_native_binary() else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let path = project.path().to_str().unwrap();
+    let rpc = connect(home.path(), &binary).await;
+    rpc.ensure_global_bot().await.unwrap();
+    let create = || {
+        rpc.inner().request(
+            "project.bot.create",
+            json!({"path":path, "startFamiliarize": false}),
+        )
+    };
+    let first = create().await.unwrap();
+    assert_eq!(first["ok"], true, "{first}");
+    let ws = first["workspaceId"].as_str().unwrap();
+    let initial = rpc.access_revision(ws).await;
+    if initial.is_err() {
+        rpc.shutdown_daemon().await.unwrap();
+    }
+    assert_eq!(initial.unwrap(), (AskBeforeLocal, 1));
+    assert!(rpc.update_access_policy(ws, ReadOnly, 1).await.unwrap().ok);
+    let revoked = rpc.access_revision(ws).await.unwrap();
+    assert_eq!(revoked.0, ReadOnly);
+    assert!(revoked.1 > 1);
+    let again = create().await.unwrap();
+    assert_eq!(again["workspaceId"], ws);
+    assert_eq!(rpc.access_revision(ws).await.unwrap(), revoked);
+    rpc.shutdown_daemon().await.unwrap();
+    let rpc = connect(home.path(), &binary).await;
+    assert_eq!(rpc.access_revision(ws).await.unwrap(), revoked);
+    rpc.shutdown_daemon().await.unwrap();
+}

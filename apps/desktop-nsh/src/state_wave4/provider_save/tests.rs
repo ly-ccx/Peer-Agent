@@ -1089,6 +1089,10 @@ async fn budget_cas_verifies_amount_and_discards_an_older_ticket() {
             if case == "revision" { "r3" } else { "r2" },
             if case == "amount" { "999.00" } else { "102.00" },
         ));
+        if case == "ok" {
+            peer.read(vec![group()], 1);
+            peer.budgets.push_back(budget("r2", "102.00"));
+        }
         let mut f = Fixture::start(peer).await;
         f.bridge.update_snapshot(|s| {
             s.providers[0].budget_revision = "r1".into();
@@ -1131,6 +1135,7 @@ async fn budget_cas_verifies_amount_and_discards_an_older_ticket() {
             match case {
                 "stale" => 1,
                 "readonly" => 0,
+                "ok" => 3, // Original, exact CAS readback, refreshed catalog.
                 _ => 2,
             }
         );

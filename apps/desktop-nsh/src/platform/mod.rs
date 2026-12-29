@@ -11,6 +11,7 @@ pub(crate) mod login;
 pub mod menu;
 pub mod notifications;
 pub mod permissions;
+pub(crate) mod subscription;
 
 #[cfg(target_os = "macos")]
 mod macos;

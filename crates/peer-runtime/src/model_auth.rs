@@ -23,6 +23,19 @@ fn credential_error(error: CredentialError) -> ModelError {
     })
 }
 mod config;
+pub mod subscription;
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+mod relogin;
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+pub use relogin::reauthorize_subscription;
 mod device;
 use config::LoginConfig;
 struct Account {
@@ -118,6 +131,18 @@ impl Account {
             .map_err(credential_error)
     }
 }
+/// Only the account service can establish a current subscription state.
+/// The directory fields are intentionally not rewritten after a renewal.
+pub fn subscription_state(status: Option<&ModelAccountStatus>) -> &'static str {
+    match status.map(|s| &s.status) {
+        Some(ModelAccountState::Authenticated) => "connected",
+        Some(ModelAccountState::RefreshRequired) => "expired",
+        Some(ModelAccountState::NotLoggedIn) => "disconnected",
+        Some(ModelAccountState::RecoveryRequired) => "recovery_required",
+        None => "unavailable",
+    }
+}
+
 pub async fn status(
     home: &Path,
     id: &str,
@@ -157,7 +182,12 @@ pub async fn status(
                     && token.ensure_ready().is_ok() =>
             {
                 expires = token.expires();
-                if account.auth == "oauth_chatgpt" && token.text("accountId").is_none() {
+                if account.auth == "oauth_chatgpt"
+                    && (token.text("accountId").is_none()
+                        || account.channel["oauthAccountId"]
+                            .as_str()
+                            .is_some_and(|id| Some(id) != token.text("accountId")))
+                {
                     ModelAccountState::RecoveryRequired
                 } else if token.current(now_ms()?) {
                     ModelAccountState::Authenticated
@@ -552,14 +582,30 @@ impl Account {
         token: Token,
         cancel: &CancellationToken,
     ) -> Result<ModelMetadataState, ModelError> {
-        let tokens = token.serialize()?;
         let guard = self.transaction(cancel).await?;
-        if !self
+        self.replace_credential(before, &token, cancel).await?;
+        crate::subscription_catalog::clear(&self.home, &self.id);
+        if self.validate().is_err() {
+            return Ok(ModelMetadataState::CommitUnknown);
+        }
+        crate::model_oauth::projection::persist(guard, &self.id, &self.auth, Some(&token), cancel)
+    }
+
+    // Both callers hold the original configuration transaction and use only
+    // the revision read before the browser interaction.
+    async fn replace_credential(
+        &self,
+        before: &CredentialSnapshot,
+        token: &Token,
+        cancel: &CancellationToken,
+    ) -> Result<(), ModelError> {
+        let tokens = token.serialize()?;
+        let (applied, receipt) = self
             .helper
-            .compare_set(&self.key, before.revision.as_deref(), Some(&tokens), cancel)
+            .compare_set_versioned(&self.key, before.revision.as_deref(), Some(&tokens), cancel)
             .await
-            .map_err(|_| ModelError::new("model_oauth_commit_unknown"))?
-        {
+            .map_err(|_| ModelError::new("model_oauth_commit_unknown"))?;
+        if !applied {
             return Err(ModelError::new("model_credential_changed"));
         }
         let current = self
@@ -571,13 +617,13 @@ impl Account {
         }) {
             return Err(ModelError::new("model_oauth_commit_unknown"));
         }
-        crate::subscription_catalog::clear(&self.home, &self.id);
-        // The Vault readback already proved the credential update. A later config
-        // incident cannot turn that fact into a claim that login did not commit.
-        if self.validate().is_err() {
-            return Ok(ModelMetadataState::CommitUnknown);
+        if current.revision.is_none()
+            || current.revision != receipt
+            || current.revision == before.revision
+        {
+            return Err(ModelError::new("model_oauth_commit_unknown"));
         }
-        crate::model_oauth::projection::persist(guard, &self.id, &self.auth, Some(&token), cancel)
+        Ok(())
     }
 }
 

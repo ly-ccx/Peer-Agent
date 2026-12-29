@@ -1,9 +1,6 @@
 //! Recovery is scoped to the mounted conversation. No prior attempt or file grant is replayed.
 use crate::{
-    rpc::{
-        AttachmentKind, ComposerAttachmentPayload, ConversationCard, ConversationMessage,
-        ConversationRole,
-    },
+    rpc::{AttachmentKind, ComposerAttachmentPayload, ConversationMessage, ConversationRole},
     state::RuntimeBridge,
     ui::composer::attachments::{attachment_id, inline_key},
 };
@@ -90,53 +87,7 @@ pub(super) fn inline_check(
 pub(super) struct FailedInputActions {
     pub remove: Rc<dyn Fn(String)>,
     pub clear_all: Rc<dyn Fn()>,
-    pub failed_count: Memo<usize>,
-}
-
-fn count_failed_messages(rows: &crate::state::History<ConversationMessage>) -> usize {
-    rows.iter()
-        .filter(|m| crate::state::safely_dismissible(m))
-        .count()
-}
-
-fn remove_from_local_signal(
-    messages: Signal<crate::state::History<ConversationMessage>>,
-    target_id: &str,
-) {
-    messages.update(|rows| {
-        if !rows.iter().any(|m| {
-            crate::state::safely_dismissible(m)
-                && (m.id == target_id || m.input_id.as_deref() == Some(target_id))
-        }) {
-            return;
-        }
-        let mut targets = std::collections::HashSet::new();
-        targets.insert(target_id.to_owned());
-        for m in rows.iter() {
-            if m.id == target_id || m.input_id.as_deref() == Some(target_id) {
-                targets.insert(m.id.clone());
-                if let Some(id) = &m.input_id {
-                    targets.insert(id.clone());
-                }
-            }
-        }
-        rows.retain(|m| {
-            if targets.contains(&m.id) || m.input_id.as_ref().is_some_and(|id| targets.contains(id))
-            {
-                return false;
-            }
-            if m.role == ConversationRole::Assistant
-                && m.cards
-                    .iter()
-                    .any(|c| matches!(c, ConversationCard::Failure(_)))
-                && !m.reply_to.is_empty()
-                && m.reply_to.iter().all(|id| targets.contains(id))
-            {
-                return false;
-            }
-            true
-        });
-    });
+    pub unsent: Memo<std::collections::HashSet<String>>,
 }
 
 pub(super) fn install(
@@ -152,31 +103,43 @@ pub(super) fn install(
     let zh = use_context::<crate::ui::runtime_fields::RuntimeFields>()
         .is_none_or(|f| f.live.with_untracked(|s| s.locale.starts_with("zh")));
 
+    let live = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+    let queues = use_context::<crate::state::worker_queue::WorkerQueueTick>();
+    let ws_check = ws.clone();
+    let check = bridge.clone();
+    let unsent = computed(move || {
+        if !messages.with(|rows| rows.iter().any(crate::state::safely_dismissible)) {
+            return Default::default();
+        }
+        let Some(b) = &check else {
+            return Default::default();
+        };
+        if let Some(tick) = queues {
+            let _ = tick.0.get();
+        }
+        let ids = |s: &crate::state::RuntimeSnapshot| {
+            crate::state::local_failure::unsent(s, &ws_check, &b.worker_queues)
+        };
+        live.map_or_else(|| ids(&b.snapshot()), |fields| fields.live.with(ids))
+    });
     let ws_rm = ws.clone();
     let bridge_rm = bridge.clone();
-    let remove_one: Rc<dyn Fn(String)> = Rc::new(move |id: String| {
-        if let Some(b) = &bridge_rm {
-            b.remove_failed_input(&ws_rm, &id);
-        }
-        remove_from_local_signal(messages, &id);
-    });
-
     let ws_clear = ws.clone();
     let bridge_clear = bridge.clone();
-    let clear_all: Rc<dyn Fn()> = Rc::new(move || {
-        if let Some(b) = &bridge_clear {
-            b.clear_all_failed_inputs(&ws_clear);
-        }
-        messages.update(|rows| {
-            rows.retain(|m| !crate::state::safely_dismissible(m));
-        });
-    });
-
-    let failed_count = computed(move || messages.with(count_failed_messages));
+    // The bridge publishes the resulting history. Never optimistically erase
+    // a copy after a stale or rejected request.
     provide_context(FailedInputActions {
-        remove: Rc::clone(&remove_one),
-        clear_all,
-        failed_count,
+        remove: Rc::new(move |id| {
+            if let Some(b) = &bridge_rm {
+                b.remove_failed_input(&ws_rm, &id);
+            }
+        }),
+        clear_all: Rc::new(move || {
+            if let Some(b) = &bridge_clear {
+                b.clear_all_failed_inputs(&ws_clear);
+            }
+        }),
+        unsent,
     });
 
     let resident = crate::ui::drafts::Resident::current(&ws);
@@ -210,8 +173,21 @@ pub(super) fn install(
                 notice.set(Some(crate::state::send_check::unsupported(zh).into()));
                 return;
             };
+            let local = crate::state::is_local_submit_failure(&input);
             let ws = ws.clone();
             let bridge = bridge.clone();
+            let still_local = move |runtime: &RuntimeBridge, ws: &str| {
+                !local
+                    || crate::state::local_failure::unsent(
+                        &runtime.snapshot(),
+                        ws,
+                        &runtime.worker_queues,
+                    )
+                    .contains(&id)
+            };
+            if !still_local(&owner.bridge, &ws) {
+                return;
+            }
             pending.set(true);
             notice.set(None);
             let _task = spawn(async move {
@@ -272,6 +248,9 @@ pub(super) fn install(
                     ));
                     return;
                 }
+                if !still_local(&owner.bridge, &ws) {
+                    return;
+                }
                 if ready.len() != count {
                     notice.set(Some(
                         if zh {
@@ -301,7 +280,7 @@ pub(super) fn batch_entry(
     dynamic(move || {
         let actions = actions.as_ref()?;
         let clear = actions.clear_all.clone();
-        (actions.failed_count.get() >= 2).then(|| {
+        (actions.unsent.with(|ids| ids.len() >= 2)).then(|| {
             crate::ui::controls::secondary_button(
                 theme,
                 if zh {
@@ -315,4 +294,73 @@ pub(super) fn batch_entry(
             .test_id("clear-all-failed-inputs")
         })
     })
+}
+
+/// Only a hydrated main-chat user row may present the projected retry.
+/// The callback keeps that exact action even when a later projection arrives.
+#[derive(Clone)]
+pub(super) struct Retry {
+    bridge: Arc<RuntimeBridge>,
+    click: crate::state::RecordedRetry,
+    submitted: Signal<Option<bool>>,
+}
+
+impl Retry {
+    pub(super) fn capture(
+        input: Option<&str>,
+        anchor: Option<&str>,
+        diagnostic: &str,
+    ) -> Option<Self> {
+        let check = use_context::<InlineCheck>()?;
+        let bridge = use_context::<Arc<RuntimeBridge>>()?;
+        let click = bridge.recorded_retry(&check.ws, input?, anchor?, diagnostic)?;
+        Some(Self {
+            bridge,
+            click,
+            submitted: signal(None),
+        })
+    }
+
+    pub(super) fn control(
+        self,
+        theme: Signal<crate::ui::theme::FrostTheme>,
+        zh: bool,
+    ) -> impl IntoElement {
+        use crate::ui::{controls::secondary_button, icons::PeerIconName, theme::FONT_SIZE_META};
+        dynamic(move || {
+            let submitted = self.submitted;
+            if let Some(sent) = submitted.get() {
+                let status = match (sent, zh) {
+                    (true, true) => "已请求重试，请查看消息状态。",
+                    (false, true) => "状态已变化，未提交重试。请重新查看这条消息。",
+                    (true, false) => "Retry requested. Check the message status.",
+                    (false, false) => "The state changed. Review this message again.",
+                };
+                return view().child(
+                    text(status)
+                        .text_color(theme.get().palette().graphite_soft)
+                        .text_size(px(FONT_SIZE_META)),
+                );
+            }
+            let bridge = self.bridge.clone();
+            let click = self.click.clone();
+            view().child(
+                secondary_button(
+                    theme,
+                    if zh {
+                        "重试这条消息"
+                    } else {
+                        "Retry this message"
+                    },
+                    Some(PeerIconName::Refresh),
+                    move || {
+                        if submitted.get_untracked().is_none() {
+                            submitted.set(Some(bridge.submit_recorded_retry(click.clone())));
+                        }
+                    },
+                )
+                .test_id("retry-recorded-input"),
+            )
+        })
+    }
 }

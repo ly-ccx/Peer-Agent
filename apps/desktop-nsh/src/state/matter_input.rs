@@ -7,9 +7,10 @@ use super::{AppCommand, RuntimeBridge};
 use std::sync::Arc;
 mod worker;
 use peer_contract::worker_delivery::{
-    WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryOutcomeKind,
-    WorkerDeliveryTargetKind, WorkerSendRequest, WorkerSendResponse,
+    WorkerDeliveryEngineKind, WorkerDeliveryIntent, WorkerDeliveryTargetKind, WorkerSendRequest,
 };
+#[cfg(not(feature = "local-acceptance"))]
+use peer_contract::worker_delivery::{WorkerDeliveryOutcomeKind, WorkerSendResponse};
 use serde_json::{Value, json};
 pub(crate) use worker::{Target, WorkerInput};
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -49,6 +50,8 @@ pub(crate) fn engine_delivery_hint(engine: WorkerDeliveryEngineKind, zh: bool) -
 }
 #[derive(Clone, PartialEq, Default)]
 pub(crate) struct Draft {
+    #[cfg(feature = "local-acceptance")]
+    pub observed: Option<Arc<worker::bound::Observed>>,
     pub instance: u64,
     pub revision: u64,
     pub originals: Vec<Arc<WorkerInput>>,
@@ -115,11 +118,15 @@ pub(crate) enum WorkerReply {
     Unsupported,
     Unknown,
     Queued(u32),
+    #[cfg(feature = "local-acceptance")]
+    Acquired(u32),
 }
 
 impl WorkerReply {
     pub(crate) fn label(&self, zh: bool) -> String {
         match self {
+            #[cfg(feature = "local-acceptance")]
+            Self::Acquired(n) => Self::Queued(*n).label(zh),
             Self::Unsupported => super::send_check::unsupported(zh).into(),
             Self::Unknown => super::send_check::unknown(zh).into(),
             Self::Queued(n) if zh => format!("当时有 {n} 条在排队。"),
@@ -134,6 +141,7 @@ impl RuntimeBridge {
         self.read_client.get().is_some_and(|(rpc, _)| rpc.supports_scoped_input())
     }
 
+    #[cfg(not(feature = "local-acceptance"))]
     pub(crate) async fn worker_direct_submit(
         self: &Arc<Self>,
         original: Arc<WorkerInput>,

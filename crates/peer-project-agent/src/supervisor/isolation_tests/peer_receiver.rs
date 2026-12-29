@@ -28,6 +28,8 @@ enum Stop {
 }
 
 struct Observe<'a> {
+    desktop_input: bool,
+    tray_actions: bool,
     stop: Stop,
     supervisor: &'a SessionSupervisor,
     plan: String,
@@ -55,6 +57,13 @@ impl ConversationOutput for Observe<'_> {
             let ConversationEvent::Started { conversation_id } = event else {
                 return Ok(());
             };
+            if self.tray_actions && self.seen>0 {
+                assert!(self.seen<=2);
+                let current=self.supervisor.read_plan(&self.plan).unwrap();
+                assert_eq!(current["delegationOrigin"]["workerConversationId"],conversation_id);
+                self.seen+=1;
+                return Ok(());
+            }
             if self.seen > 0 && matches!(self.stop, Stop::SoloFinish | Stop::SoloSeries) {
                 assert!(self.seen == 1 || (self.stop == Stop::SoloSeries && self.seen == 2));
                 let plan = self.supervisor.read_plan(&self.plan).unwrap();
@@ -260,7 +269,7 @@ impl ConversationOutput for Observe<'_> {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap();
-                let attachments = if matches!(self.stop, Stop::RotateReply | Stop::MatterPair) {
+                let attachments = if self.desktop_input || matches!(self.stop, Stop::RotateReply | Stop::MatterPair) {
                     ordered_images().to_vec()
                 } else {
                     Vec::new()
@@ -339,7 +348,18 @@ impl ConversationOutput for Observe<'_> {
                     assert!(self.supervisor.submit_matter_followup(&stale.1).is_err());
                     assert_eq!(snapshot(), before);
                 }
-                drop(self.supervisor.submit_matter_followup(&req).unwrap());
+                let req = if self.desktop_input {
+                    desktop::bind_matter(self.supervisor, req)
+                } else { req };
+                let read = || self.supervisor.read_matter_followup(&req.origin.key).unwrap();
+                let submit = |r: &MatterFollowup| {
+                    if self.desktop_input {
+                        self.supervisor.submit_bound_matter_followup(r, || self.supervisor.worker_episodes.try_lock().ok())
+                    } else {
+                        self.supervisor.submit_matter_followup(r)
+                    }
+                };
+                drop(submit(&req).unwrap());
                 let receipt = read().unwrap();
                 assert!(peer_protocol::delivery_receipt::followup_matches(
                     MATTER_FOLLOWUP_READ,
@@ -380,13 +400,13 @@ impl ConversationOutput for Observe<'_> {
                     receipt.decision, after.2
                 );
                 assert_eq!(
-                    self.supervisor.submit_matter_followup(&req).unwrap(),
+                    submit(&req).unwrap(),
                     receipt
                 );
                 let mut changed = req.clone();
                 changed.text.push(' ');
                 assert!(matches!(
-                    self.supervisor.submit_matter_followup(&changed),
+                    submit(&changed),
                     Err(peer_store::matter::MatterStoreError::OperationConflict)
                 ));
                 assert_eq!(snapshot(), after);
@@ -412,7 +432,9 @@ impl ConversationOutput for Observe<'_> {
                     eprintln!(
                         "active read-only run with original plan, native attempt and conversation, no second preflight"
                     );
-                    if self.stop == Stop::Series {
+                    if self.tray_actions {
+                        desktop::matter_actions(self.supervisor,&req);
+                    } else if self.stop == Stop::Series {
                         images(self.supervisor, &db, &req);
                     } else if self.stop == Stop::MatterPair {
                         cold_queue::enqueue_c(self.supervisor, &db, &req);
@@ -504,7 +526,11 @@ impl ConversationOutput for Observe<'_> {
                 self.stop,
                 Stop::SoloQuestion | Stop::SoloFinish | Stop::SoloSeries
             ) {
-                standalone::question(self.supervisor, &plan, &db, self.stop);
+                if self.desktop_input {
+                    desktop::standalone(self.supervisor, &plan,self.tray_actions);
+                } else {
+                    standalone::question(self.supervisor, &plan, &db, self.stop);
+                }
             }
             let frozen = &origin["runtimeAdmission"]["identity"];
             assert_eq!(frozen["attemptId"], origin["initialAttemptId"]);
@@ -590,6 +616,7 @@ async fn cancelled_before_launch_never_opens_either_conversation() {
 }
 
 mod cold_queue;
+mod desktop;
 mod next_turn;
 mod target;
 
@@ -598,6 +625,14 @@ async fn run_original(matter: bool, stop: Stop) {
 }
 
 async fn run_sample(matter: bool, stop: Stop, cold: Option<bool>) {
+    run_input(matter, stop, cold, false).await;
+}
+
+async fn run_input(matter: bool, stop: Stop, cold: Option<bool>, desktop_input: bool) {
+    run_case(matter,stop,cold,desktop_input,false).await;
+}
+
+async fn run_case(matter:bool,stop:Stop,cold:Option<bool>,desktop_input:bool,tray_actions:bool) {
     let advancing = matches!(
         stop,
         Stop::Next | Stop::Series | Stop::Finish | Stop::MatterPair
@@ -654,6 +689,8 @@ async fn run_sample(matter: bool, stop: Stop, cold: Option<bool>) {
         cancel.cancel();
     }
     let mut output = Observe {
+        tray_actions,
+        desktop_input,
         stop,
         supervisor,
         plan,
@@ -704,6 +741,14 @@ async fn run_sample(matter: bool, stop: Stop, cold: Option<bool>) {
         )
         .await;
     assert!(supervisor.followup_episode(&session, 0).is_none());
+    if tray_actions {
+        assert_eq!(result.unwrap().status,"completed");
+        desktop::check_actions(&output,&requests.lock().unwrap(),&session,&f.scope,matter);
+        assert!(f.host.run_promoted_session_with_output(&f.scope,&session,&model,None,
+            &mut AutoAllowPermission,Some(&mut output),8,&cancel).await.is_err());
+        assert_eq!(requests.lock().unwrap().len(),3);
+        return;
+    }
     if let Some(confirmed) = cold {
         eprintln!(
             "exit={:?} requests={} started_events={}",

@@ -108,8 +108,6 @@ pub fn runtimes_settings_view(
     if selected_id.get_untracked().is_empty() {
         selected_id.set(directory.entries[0].instance_id.clone());
     }
-    let p = theme.get().palette();
-    let dark = theme.get().is_dark();
 
     let entries = directory.entries.clone();
     let pool_idle = directory.idle_pool_processes;
@@ -141,10 +139,10 @@ pub fn runtimes_settings_view(
         let acp_id = entry.acp_product_id.clone();
         let is_default = entry.is_default;
         let tone = entry_tone(entry);
-        let _hover_bg = p.paper_hover;
 
         master_list = master_list.child(dynamic(move || {
             let pal = theme.get().palette();
+            let dark = theme.get().is_dark();
             let is_sel = selected_id.get() == eid;
             let press_id = eid_press.clone();
 
@@ -281,7 +279,7 @@ pub fn runtimes_settings_view(
                             })
                             .text_size(px(FONT_SIZE_META))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.graphite_base),
+                            .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(neutral_badge(
                             theme,
@@ -324,9 +322,6 @@ pub fn runtimes_settings_view(
         .gap(px(18.0))
         .child(catalog::progress(theme, zh))
         .child(dynamic(move || {
-            let pal = theme.get().palette();
-            let is_dark = theme.get().is_dark();
-
             let revision = directory.revision;
             let Some(entry) = detail_entries
                 .iter()
@@ -347,8 +342,12 @@ pub fn runtimes_settings_view(
                 args,
             };
             if wizard_open.get() || editor.get().is_some() {
-                return controls.form(&directory, &detail_cbs, dispatch.clone());
+                return nsh_core::element::untracked(|| {
+                    controls.form(&directory, &detail_cbs, dispatch.clone())
+                });
             }
+            let pal = theme.get().palette();
+            let is_dark = theme.get().is_dark();
             let recovery = controls.recovery(&directory, entry, dispatch.clone());
             render_runtime_detail(
                 theme,
@@ -379,7 +378,7 @@ pub fn runtimes_settings_view(
             })
             .text_size(px(FONT_SIZE_TITLE))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.graphite_base),
+            .text_color(move || theme.get().palette().graphite_base),
         )
         .child(
             view()
@@ -1147,7 +1146,7 @@ impl EngineEditor {
                 },
                 None,
             )
-            .child(text(if zh {"环境变量与 API Key 请在引擎自己的登录或配置界面设置。请勿将密钥填入路径或启动参数。"}else{"Set environment variables and API keys in the engine’s own settings. Keep secrets out of paths and launch arguments."}).text_size(px(FONT_SIZE_META)).text_color(theme.get().palette().graphite_soft))
+            .child(text(if zh {"环境变量与 API Key 请在引擎自己的登录或配置界面设置。请勿将密钥填入路径或启动参数。"}else{"Set environment variables and API keys in the engine’s own settings. Keep secrets out of paths and launch arguments."}).text_size(px(FONT_SIZE_META)).text_color(move || theme.get().palette().graphite_soft))
             .child(recessed_input(
                 theme,
                 move || custom_name.get(),

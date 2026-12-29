@@ -147,6 +147,22 @@ pub(crate) async fn read_usage_access_with_helper(
     })
 }
 
+/// A same-account version transition within one foreground attempt. Never
+/// serialized, cloned, committed to the input queue, or reusable as authority.
+pub struct AccountRenewal {
+    attempt: String,
+    original: String,
+    observed: String,
+}
+impl AccountRenewal {
+    pub fn sources(&self, home: &Path, attempt: &str) -> Option<(&str, &str)> {
+        (attempt == self.attempt
+            && peer_store::usage_accounts::UsageAccounts::source_revision(home).ok()?
+                == self.observed)
+            .then_some((&self.original, &self.observed))
+    }
+}
+type CheckRenewal<'a> = &'a (dyn Fn(&AccountRenewal) -> bool + Sync);
 pub(crate) struct ModelOAuth {
     helper: HelperClient,
     key: String,
@@ -155,6 +171,7 @@ pub(crate) struct ModelOAuth {
     network: crate::network::Network,
     token_url: reqwest::Url,
     state: tokio::sync::Mutex<String>,
+    source_revision: String,
     cas: bool,
     account: Option<String>,
 }
@@ -205,6 +222,7 @@ impl ModelOAuth {
         token.ensure_ready()?;
         let network = crate::network::Network::new().map_err(|e| ModelError::new(e.0))?;
         let (_, token_url) = endpoints(home, auth, provider["baseUrl"].as_str().unwrap())?;
+        let source_revision = guard.snapshot().source_revision.clone();
         guard
             .finish()
             .map_err(|_| ModelError::new("model_configuration_changed"))?;
@@ -215,6 +233,7 @@ impl ModelOAuth {
             binding,
             network,
             token_url,
+            source_revision,
             state: tokio::sync::Mutex::new(stamp(&secret, revision.as_deref())),
             cas,
             account: token.account(),
@@ -223,11 +242,45 @@ impl ModelOAuth {
     pub(crate) async fn access(&self, cancel: &CancellationToken) -> Result<Access, ModelError> {
         self.access_inner(cancel, false).await
     }
+    /// No token or refresh authority is attached to a model clone. The ordinary
+    /// request, all catalog probes and all later calls stay read-only.
+    #[cfg(any(
+        test,
+        all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        )
+    ))]
+    pub(crate) async fn prepare_manual_chat(
+        &self,
+        cancel: &CancellationToken,
+        attempt: &str,
+        current: CheckRenewal<'_>,
+    ) -> Result<Option<AccountRenewal>, ModelError> {
+        if self.auth != "oauth_chatgpt" {
+            return Ok(None);
+        }
+        self.checked_access(cancel, false, Some((attempt, current)))
+            .await
+            .map(|(_, r)| r)
+    }
     async fn access_inner(
         &self,
         cancel: &CancellationToken,
         force: bool,
     ) -> Result<Access, ModelError> {
+        self.checked_access(cancel, force, None)
+            .await
+            .map(|(a, _)| a)
+    }
+    async fn checked_access(
+        &self,
+        cancel: &CancellationToken,
+        force: bool,
+        manual: Option<(&str, CheckRenewal<'_>)>,
+    ) -> Result<(Access, Option<AccountRenewal>), ModelError> {
+        let mut receipt = None;
         let mut expected = tokio::select! { biased; _=cancel.cancelled()=>return Err(ModelError::new("CANCELLED")), state=self.state.lock()=>state };
         let guard = self.binding.transaction(cancel).await?;
         let (secret, revision) = if self.cas {
@@ -254,8 +307,22 @@ impl ModelOAuth {
         token.validate_provider(&self.auth)?;
         token.ensure_ready()?;
         if force || !token.current(now_ms()?) {
-            crate::model_config::require_direct_writer()?;
+            // ADR 183 §6 permits just a conditional Helper renewal, never
+            // a model directory write. An ordinary or forced read has no grant.
+            let Some((attempt, current)) =
+                manual.filter(|_| !force && self.auth == "oauth_chatgpt")
+            else {
+                return Err(ModelError::new("model_directory_isolation_required"));
+            };
+            if self.key != format!("model/{}/oauth-tokens", self.binding.channel_id())
+                || !self.binding.selected_subscription(self.account.as_deref())
+                || token.account() != self.account
+                || guard.snapshot().source_revision != self.source_revision
+            {
+                return Err(ModelError::new("model_oauth_binding_changed"));
+            }
             if !self.cas
+                || revision.is_none()
                 || !self
                     .helper
                     .supports_model_oauth_cas(cancel)
@@ -267,14 +334,24 @@ impl ModelOAuth {
             let form = token.refresh_form(provider(&self.auth).unwrap())?;
             self.binding.validate()?;
             let pending = token.reservation(&self.auth, now_ms()?)?;
-            if !self
+            let original = self.binding.account_source()?;
+            let mut renewal = AccountRenewal {
+                attempt: attempt.to_owned(),
+                observed: original.clone(),
+                original,
+            };
+            if cancel.is_cancelled() || !current(&renewal) {
+                return Err(ModelError::new("model_oauth_admission_changed"));
+            }
+            let (reserved, reservation) = self
                 .helper
-                .compare_set(&self.key, revision.as_deref(), Some(&pending), cancel)
+                .compare_set_versioned(&self.key, revision.as_deref(), Some(&pending), cancel)
                 .await
-                .map_err(|_| ModelError::new("model_oauth_reservation_unknown"))?
-            {
+                .map_err(|_| ModelError::new("model_oauth_reservation_unknown"))?;
+            if !reserved {
                 return Err(ModelError::new("model_credential_changed"));
             }
+            renewal.observed = self.binding.account_source()?;
             let claim = self
                 .helper
                 .get_snapshot(&self.key, cancel)
@@ -286,6 +363,12 @@ impl ModelOAuth {
                 return Err(ModelError::new("model_credential_changed"));
             }
             let claim_revision = claim.revision;
+            if claim_revision.is_none()
+                || claim_revision == revision
+                || claim_revision != reservation
+            {
+                return Err(ModelError::new("model_oauth_reservation_unknown"));
+            }
             self.binding.validate()?;
             guard
                 .finish()
@@ -297,7 +380,9 @@ impl ModelOAuth {
                     cancel,
                     &self.token_url,
                     &form,
-                    Some(&started),
+                    Some((&started, &|| {
+                        current(&renewal) && self.binding.current_source(&self.source_revision)
+                    })),
                 )
                 .await
             };
@@ -321,20 +406,35 @@ impl ModelOAuth {
             token.updated(&response, &self.auth, now_ms()?)?;
             let updated = token.serialize()?;
             let write_guard = self.binding.transaction(cancel).await?;
-            let applied = self
+            if cancel.is_cancelled()
+                || !current(&renewal)
+                || write_guard.snapshot().source_revision != self.source_revision
+                || token.account() != self.account
+                || !token.current(now_ms()?)
+            {
+                return Err(ModelError::new("model_oauth_admission_changed"));
+            }
+            let (applied, written) = self
                 .helper
-                .compare_set(&self.key, claim_revision.as_deref(), Some(&updated), cancel)
+                .compare_set_versioned(&self.key, claim_revision.as_deref(), Some(&updated), cancel)
                 .await
                 .map_err(|_| ModelError::new("model_oauth_commit_unknown"))?;
             if !applied {
                 return Err(ModelError::new("model_credential_changed"));
             }
-            let current = self
+            renewal.observed = self.binding.account_source()?;
+            let committed = self
                 .helper
                 .get_snapshot(&self.key, cancel)
                 .await
                 .map_err(|_| ModelError::new("model_oauth_commit_unknown"))?;
-            let current_secret = current
+            if committed.revision.is_none()
+                || committed.revision == claim_revision
+                || committed.revision != written
+            {
+                return Err(ModelError::new("model_oauth_commit_unknown"));
+            }
+            let current_secret = committed
                 .secret
                 .ok_or(ModelError::new("model_credential_changed"))?;
             if Sha256::digest(current_secret.expose().as_bytes())
@@ -342,16 +442,11 @@ impl ModelOAuth {
             {
                 return Err(ModelError::new("model_credential_changed"));
             }
-            *expected = stamp(&current_secret, current.revision.as_deref());
-            let _metadata = projection::persist(
-                write_guard,
-                self.binding.channel_id(),
-                &self.auth,
-                Some(&token),
-                cancel,
-            );
-            // A failed hint cannot invalidate a proven credential. Re-admit
-            // only against the actual operational config and Vault generation.
+            let next = stamp(&current_secret, committed.revision.as_deref());
+            // The directory and its display hints remain read-only.
+            write_guard
+                .finish()
+                .map_err(|_| ModelError::new("model_oauth_commit_unknown"))?;
             let verify_guard = self.binding.transaction(cancel).await?;
             let actual = self
                 .helper
@@ -361,13 +456,19 @@ impl ModelOAuth {
             if actual
                 .secret
                 .as_ref()
-                .is_none_or(|s| stamp(s, actual.revision.as_deref()) != *expected)
+                .is_none_or(|s| stamp(s, actual.revision.as_deref()) != next)
+                || verify_guard.snapshot().source_revision != self.source_revision
             {
                 return Err(ModelError::new("model_credential_changed"));
             }
             verify_guard
                 .finish()
                 .map_err(|_| ModelError::new("model_oauth_commit_unknown"))?;
+            if cancel.is_cancelled() || !current(&renewal) {
+                return Err(ModelError::new("model_oauth_admission_changed"));
+            }
+            receipt = Some(renewal);
+            *expected = next;
         } else {
             guard
                 .finish()
@@ -381,13 +482,13 @@ impl ModelOAuth {
         if self.auth == "oauth_chatgpt" && account.is_none() {
             return Err(ModelError::new("model_oauth_account_required"));
         }
-        Ok(Access {
+        Ok((Access {
             secret: token.access()?,
             account,
             account_header: provider(&self.auth)
                 .and_then(|v| v["accountHeader"].as_str())
                 .map(str::to_owned),
-        })
+        }, receipt))
     }
 }
 

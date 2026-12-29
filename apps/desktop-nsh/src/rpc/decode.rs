@@ -51,6 +51,28 @@ pub(super) fn response<E: peer_contract::RpcEndpoint>(
     })
 }
 
+// The registered ApprovalDecision omits these fields returned by the original
+// writer. Read them only for this RPC, before serde discards unknown fields.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ApprovalFacts {
+    pub approval: Option<DecisionFacts>,
+    pub rule_id: Option<String>,
+    pub revision: Option<u64>,
+    pub scope_constraint: Option<peer_contract::vault::VaultScopeConstraint>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DecisionFacts {
+    pub state: Option<String>,
+    pub conversation_id: Option<String>,
+    pub policy_revision: Option<peer_contract::events::WireRevision>,
+    pub decided_by: Option<String>,
+    pub decision_reason: Option<String>,
+    pub suggested_rule_scope: Option<peer_contract::vault::VaultScopeConstraint>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +101,25 @@ mod tests {
         assert!(message.contains("project.bot.list"));
         assert!(message.contains("invalid type"));
         assert!(!message.contains("untrusted-value"));
+    }
+}
+
+#[cfg(test)]
+mod approval_pairs {
+    use super::response;
+    use peer_contract::registry::ProjectBotDecideApproval;
+    use serde_json::json;
+
+    fn round_trip(input: impl serde::Serialize) {
+        let input = json!(input);
+        let typed = response::<ProjectBotDecideApproval>(input.clone()).unwrap();
+        let output = json!(typed);
+        assert_eq!(output, input);
+    }
+
+    #[test]
+    fn pending_is_not_a_decision() {
+        round_trip(json!({"ok":false,"code":"APPROVAL_COMMIT_PENDING"}));
+        round_trip(json!({"ok":true,"decisionPending":true}));
     }
 }

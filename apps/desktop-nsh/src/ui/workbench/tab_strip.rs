@@ -182,16 +182,18 @@ pub(super) fn compact(
         } else {
             "More"
         };
-        menu_button(theme, label.into(), move || {
-            WorkbenchTabId::ALL
-                .iter()
-                .filter(|t| !main.contains(t))
-                .map(|&t| {
-                    let mut item = Item::new(t.label(strings), move || tab.set(t));
-                    item.checked = t == current;
-                    Some(item)
-                })
-                .collect()
+        nsh_core::element::untracked(|| {
+            menu_button(theme, label.into(), move || {
+                WorkbenchTabId::ALL
+                    .iter()
+                    .filter(|t| !main.contains(t))
+                    .map(|&t| {
+                        let mut item = Item::new(t.label(strings), move || tab.set(t));
+                        item.checked = t == current;
+                        Some(item)
+                    })
+                    .collect()
+            })
         })
     }))
 }

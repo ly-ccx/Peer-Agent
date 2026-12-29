@@ -73,7 +73,8 @@ impl OpeningBody {
             }),
         )?;
         if row.claim_owner.as_deref() != claim["operation"].as_str()
-            || row.version != 2
+            || claim.get("claimVersion").unwrap_or(&claim["claim"]).as_i64() != Some(row.version)
+            || row.version < 2
             || row.delivery_status != v11::DeliveryStatus::Claimed
             || claim.get("questionDigest").unwrap_or(&claim["content"])
                 != &hash(
@@ -261,7 +262,7 @@ impl MatterWrite<'_> {
         if p["turn"].is_object() {
             let c = &p["turn"];
             let row =
-                self.checked_member(original, c["delivery"].as_str().ok_or(E::Invalid)?, 2)?;
+                self.checked_member(original, c["delivery"].as_str().ok_or(E::Invalid)?, c["claim"].as_i64().ok_or(E::Invalid)?)?;
             if row.claim_owner.as_deref() != Some(op)
                 || row.target_epoch != c["epoch"]
                 || row.delivery_status != v11::DeliveryStatus::Claimed
@@ -584,7 +585,8 @@ impl OpeningTransfer {
                 if c["delivery"].is_string(){
                     let now=chrono::Utc::now().timestamp_millis();
                     let stream=&token.identity().stream_id;
-                    if tx.db.execute("UPDATE worker_deliveries SET delivery_status='delivered',acked_turn_id=?,claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE delivery_id=? AND version=2 AND claim_owner=? AND delivery_status='claimed'",params![stream,now,c["delivery"].as_str(),c["operation"].as_str()])?!=1{return Err(E::OperationConflict)}
+                    let claim_version=c.get("claimVersion").unwrap_or(&c["claim"]).as_i64().filter(|v| *v>=2).ok_or(E::Invalid)?;
+                    if tx.db.execute("UPDATE worker_deliveries SET delivery_status='delivered',acked_turn_id=?,claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=? WHERE delivery_id=? AND version=? AND claim_owner=? AND delivery_status='claimed'",params![stream,now,c["delivery"].as_str(),claim_version,c["operation"].as_str()])?!=1{return Err(E::OperationConflict)}
                     v11::set_slot_phase(tx.db,scope,target,self.0.original.session(),v11::ExecutionSlotPhase::StreamingOrTools,Some(stream),Some(false),None,None,None,v11::DeliveryEngineKind::Peer,false,now).map_err(|_|E::Unavailable)?;
                 }
                 Ok(())

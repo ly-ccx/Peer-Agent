@@ -1041,14 +1041,27 @@ pub fn peer_core_quick_connect_drawer(
             }
             QuickChannelKind::SubscriptionOAuth => {
                 let mut col = view().w_full().flex_col().gap(px(9.0));
-                if let Some(ref sess) = oauth_session {
+                if let Some(sess) = oauth_session.as_ref().filter(|s| s.domain == "llm") {
                     let flow_label = oauth_flow_display_label(&sess.flow, zh);
                     let phase_text = match sess.status {
                         OAuthSessionPhase::AwaitingAuthorization => {
                             tr("等待浏览器完成授权", "Awaiting browser sign-in")
                         }
                         OAuthSessionPhase::SubmittingCode => tr("提交授权中…", "Submitting…"),
-                        OAuthSessionPhase::Completed => tr("授权已完成", "Authorized"),
+                        OAuthSessionPhase::Confirming => {
+                            tr("正在确认登录结果…", "Checking sign-in…")
+                        }
+                        OAuthSessionPhase::CheckRequired => tr("登录结果待核对", "Check sign-in"),
+                        OAuthSessionPhase::Completed => {
+                            if providers_for_oauth.iter().any(|p| {
+                                sess.for_channel(p)
+                                    && p.oauth_status.as_deref() == Some("connected")
+                            }) {
+                                tr("登录成功", "Signed in")
+                            } else {
+                                tr("登录结果待核对", "Check sign-in")
+                            }
+                        }
                         OAuthSessionPhase::Cancelled => tr("已取消", "Cancelled"),
                         OAuthSessionPhase::Failed => tr("授权失败", "Sign-in failed"),
                     };
@@ -1071,54 +1084,61 @@ pub fn peer_core_quick_connect_drawer(
                                 )
                                 .child(neutral_badge(theme, phase_text)),
                         )
-                        .when_some(sess.user_code.clone(), |c, code| {
-                            c.child(
-                                view()
-                                    .w_full()
-                                    .px(px(10.0))
-                                    .py(px(8.0))
-                                    .rounded(px(RADIUS_ROW))
-                                    .border_curve(CURVE)
-                                    .bg(p.paper_raised)
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        text(tr("设备授权码", "Device code"))
-                                            .text_size(px(FONT_SIZE_META))
-                                            .text_color(p.graphite_soft),
+                        .when(
+                            sess.status == OAuthSessionPhase::AwaitingAuthorization,
+                            |c| {
+                                c.when_some(sess.user_code.clone(), |c, code| {
+                                    c.child(
+                                        view()
+                                            .w_full()
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded(px(RADIUS_ROW))
+                                            .border_curve(CURVE)
+                                            .bg(p.paper_raised)
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                text(tr("设备授权码", "Device code"))
+                                                    .text_size(px(FONT_SIZE_META))
+                                                    .text_color(p.graphite_soft),
+                                            )
+                                            .child(
+                                                text(code)
+                                                    .text_size(px(FONT_SIZE_TITLE))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.graphite_base),
+                                            ),
                                     )
-                                    .child(
-                                        text(code)
-                                            .text_size(px(FONT_SIZE_TITLE))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.graphite_base),
-                                    ),
-                            )
-                        })
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(primary_button(
-                                    theme,
-                                    tr("在浏览器中继续登录", "Continue in browser"),
-                                    Some(PeerIconName::ExternalLink),
-                                    move || {
-                                        if reqwest::Url::parse(&auth_url).is_ok_and(|u| {
-                                            u.scheme() == "https" && u.host_str().is_some()
-                                        }) {
-                                            drop(nsh_core::element::open_url(auth_url.clone()));
-                                        }
-                                    },
-                                ))
-                                .child(secondary_button(
-                                    theme,
-                                    tr("取消授权", "Cancel"),
-                                    Some(PeerIconName::Close),
-                                    move || cancel_cb(Some(sid.clone())),
-                                )),
+                                })
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(primary_button(
+                                            theme,
+                                            tr("在浏览器中继续登录", "Continue in browser"),
+                                            Some(PeerIconName::ExternalLink),
+                                            move || {
+                                                if reqwest::Url::parse(&auth_url).is_ok_and(|u| {
+                                                    u.scheme() == "https" && u.host_str().is_some()
+                                                }) {
+                                                    drop(nsh_core::element::open_url(
+                                                        auth_url.clone(),
+                                                    ));
+                                                }
+                                            },
+                                        ))
+                                        .child(secondary_button(
+                                            theme,
+                                            tr("取消授权", "Cancel"),
+                                            Some(PeerIconName::Close),
+                                            move || cancel_cb(Some(sid.clone())),
+                                        )),
+                                )
+                            },
                         );
                 } else {
                     let existing_chatgpt = providers_for_oauth

@@ -44,27 +44,8 @@ impl ConversationThreadState {
         // virtualized timeline; the single footer slot renders `正在处理…` exclusively.
         rows.retain(|m| !m.id.starts_with("processing:"));
         if !self.dismissed_failed_inputs.is_empty() {
-            rows.retain(|m| {
-                if self.dismissed_failed_inputs.contains(&m.id)
-                    || m.input_id
-                        .as_ref()
-                        .is_some_and(|id| self.dismissed_failed_inputs.contains(id))
-                {
-                    return false;
-                }
-                if m.role == ConversationRole::Assistant
-                    && m.cards
-                        .iter()
-                        .any(|c| matches!(c, ConversationCard::Failure(_)))
-                    && !m.reply_to.is_empty()
-                    && m.reply_to
-                        .iter()
-                        .all(|id| self.dismissed_failed_inputs.contains(id))
-                {
-                    return false;
-                }
-                true
-            });
+            let hidden = crate::state::local_failure::hidden_echoes(self);
+            rows.retain(|m| !hidden.contains(&m.id));
         }
         let mut placements = Vec::new();
         for g in &self.decisions {
@@ -245,10 +226,10 @@ pub(in crate::state) fn publish(s: &mut RuntimeSnapshot, ws: &str) {
     conv.decisions = all;
 }
 
-pub(crate) fn accept(s: &mut RuntimeSnapshot, mut d: MatterDetailSnapshot) {
+pub(crate) fn accept(s: &mut RuntimeSnapshot, mut d: MatterDetailSnapshot) -> bool {
     let ws = d.workspace_id.clone();
     let Some(bot) = s.bots.iter().find(|b| b.workspace_id == ws) else {
-        return;
+        return false;
     };
     let id = identity(&ws, bot, &d, &d.decision_source);
     if d.is_terminal() || d.cancel_settling {
@@ -267,7 +248,7 @@ pub(crate) fn accept(s: &mut RuntimeSnapshot, mut d: MatterDetailSnapshot) {
         .filter(|x| x.workspace_id == ws)
     {
         if old.revision > d.revision || (d.decision_only && !old.decision_only) {
-            return;
+            return false;
         }
         if d.open_gate.is_none()
             && d.last_answered_gate.is_none()
@@ -296,6 +277,7 @@ pub(crate) fn accept(s: &mut RuntimeSnapshot, mut d: MatterDetailSnapshot) {
     }
     s.matter_details.insert(d.matter_id.clone(), d);
     publish(s, &ws);
+    true
 }
 
 fn gate_signature(p: &crate::rpc::ProjectionSnapshot) -> u64 {
@@ -475,7 +457,7 @@ pub(in crate::state) async fn reconcile(
             return;
         }
         for d in details {
-            accept(s, d)
+            let _ = accept(s, d);
         }
         if complete
             && changed.is_none()

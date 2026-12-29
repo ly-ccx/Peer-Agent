@@ -541,7 +541,9 @@ pub(crate) fn streaming_segments_view(
         .flex_col()
         .gap(px(8.0))
         .min_w_0()
-        .child(view().flex_col().gap(px(8.0)).min_w_0().child(each(
+        // Put keyed blocks beside the live tail. An empty prefix must
+        // contribute no flex item and no gap above the first paragraph.
+        .child(each(
             move || prefix.get(),
             |item| item.key.clone(),
             move |item, _idx| {
@@ -563,7 +565,7 @@ pub(crate) fn streaming_segments_view(
                     expand.clone(),
                 )
             },
-        )))
+        ))
         .child(markdown_content(
             strings,
             move || tail_source.get().unwrap_or_default(),

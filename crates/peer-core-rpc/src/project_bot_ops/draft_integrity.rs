@@ -1,8 +1,9 @@
 //! Exercise the existing owner and handler, without attaching a desktop or
 //! treating a draft snapshot as a send receipt.
 use super::*;
-use crate::daemon::acceptance::tests::Serving;
+use crate::daemon::test_host::Serving;
 use std::fs;
+mod tray;
 
 const RED: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
@@ -285,8 +286,23 @@ async fn cold_records_never_reopen_the_desktop_origin() {
         .unwrap();
     assert!(profile.is_active() && profile.registration_id.as_ref() == Some(&bot));
     let s = peer_project_agent::supervisor::SessionSupervisor::new(&root, Some(1));
-    let denied = s.list_worker_queue(&req, Some(&bot)).unwrap_err();
-    assert_eq!(denied.code, "RUNTIME_INSTANCE_CONTINUITY_UNKNOWN");
+    #[cfg(feature = "local-acceptance")]
+    {
+        let denied = s.list_worker_queue(&req, Some(&bot)).unwrap_err();
+        assert_eq!(denied.code, "RUNTIME_INSTANCE_CONTINUITY_UNKNOWN");
+    }
+    #[cfg(not(feature = "local-acceptance"))]
+    {
+        let list = s.list_worker_queue(&req, Some(&bot)).unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].queue_id, ID);
+        assert_eq!(list.items[0].full_text, BODY);
+        assert_eq!(list.items[0].attachments, pictures());
+        assert!(s.list_worker_queue(&req, Some("other")).is_err());
+        use peer_contract::worker_delivery::WorkerDeliveryTargetKind as Target;
+        assert!(!s.uses_scoped_queue(Target::StandaloneWorker).unwrap());
+        assert!(!s.uses_scoped_queue(Target::MatterRun).unwrap());
+    }
     // Independent observation of synthetic records only. Never start the
     // daemon, acquire the lease, issue a new command or fill an editor here.
     let draft = InputDraftStore::new(&root)
@@ -333,8 +349,7 @@ async fn cold_records_never_reopen_the_desktop_origin() {
         );
     }
     eprintln!(
-        "observer {} {ID} {answer:?}, a,b intact, C a,c intact, scoped list {}",
-        std::process::id(),
-        denied.code
+        "observer {} {ID} {answer:?}, a,b intact, C a,c intact, scoped list checked",
+        std::process::id()
     );
 }

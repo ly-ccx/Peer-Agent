@@ -6,6 +6,26 @@ pub(super) enum Access {
     Key(Secret),
     OAuth(Box<crate::model_oauth::ModelOAuth>),
 }
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+impl super::NativeModel {
+    /// One synchronous authority check at each boundary of this one preflight.
+    /// A subsequent model request must still use its ordinary read-only access.
+    pub async fn prepare_manual_chat_login(
+        &self,
+        cancel: &CancellationToken,
+        attempt: &str,
+        current: &(dyn Fn(&AccountRenewal) -> bool + Sync),
+    ) -> Result<Option<AccountRenewal>, ModelError> {
+        match self.authentication.as_ref() {
+            Access::OAuth(oauth) => oauth.prepare_manual_chat(cancel, attempt, current).await,
+            _ => Ok(None),
+        }
+    }
+}
 impl Access {
     pub fn from_key(key: Option<Secret>) -> Self {
         key.map(Self::Key).unwrap_or(Self::Anonymous)

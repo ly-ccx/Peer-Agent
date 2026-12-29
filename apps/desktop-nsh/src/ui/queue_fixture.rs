@@ -1,4 +1,5 @@
-//! Isolated queue reader. Only Core answers requests, including initialization.
+//! Isolated Core reader. Its real, unbound handshake is asserted on every use.
+//! The separate in-memory UI fixture only observes fresh reads and private Actor results.
 use crate::{rpc::PeerRpcClient, state::RuntimeBridge};
 use peer_core_rpc::{CoreEngine, CoreServerConfig, LocalCoreClientConfig};
 use peer_project_agent::profile::{BotProfileStore, CreateBotProfile};
@@ -279,5 +280,7 @@ pub(super) fn prepare_list(core: &QueueCore, workspace: &str) {
     assert_eq!(phase(QueueDrainPolicy::Auto, at + 1), 11);
 }
 
-#[cfg(feature = "local-acceptance")]
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 pub(crate) mod owner;
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+mod scoped;

@@ -46,6 +46,7 @@ impl ControlExit {
 }
 pub fn normalize(cause: &str) -> &str {
     match cause {
+        "PROFILE_SELECTION_REQUIRED" => "INVALID_INPUT",
         "PROFILE_UNAVAILABLE" | "PROFILE_NOT_READY" => "SOURCE_UNAVAILABLE",
         "PROFILE_NOT_FOUND" => "NOT_FOUND",
         "ROSTER_REVISION_CONFLICT" | "REGISTRATION_CONFLICT" => "VERSION_CONFLICT",
@@ -122,6 +123,9 @@ pub fn normalize(cause: &str) -> &str {
 pub fn failure(cause: &str) -> Value {
     let code = normalize(cause);
     let message = match code {
+        _ if cause == "PROFILE_SELECTION_REQUIRED" => {
+            "有多名可派成员，请主 Bot 根据任务指定一名。尚未派发。"
+        }
         _ if cause == "PROFILE_NOT_READY" => "指定档位的引擎或模型未就绪，请检查登录和配置。",
         _ if cause == "PROFILE_NOT_FOUND" => "此 Bot 的点名册中没有该档位。",
         _ if cause == "ROSTER_EDIT_DISABLED" => crate::subagent_roster::EDIT_DISABLED,
@@ -206,7 +210,10 @@ pub fn envelope(result: Result<Value, Value>, operation: Option<&str>) -> (Value
                 }
             }
             if let Some(
-                code @ ("PROFILE_NOT_FOUND" | "PROFILE_NOT_READY" | "ROSTER_EDIT_DISABLED"),
+                code @ ("PROFILE_SELECTION_REQUIRED"
+                | "PROFILE_NOT_FOUND"
+                | "PROFILE_NOT_READY"
+                | "ROSTER_EDIT_DISABLED"),
             ) = v["details"]["causeCode"].as_str()
             {
                 let base = failure(code);
@@ -254,4 +261,29 @@ fn control_preconditions_preserve_causes_and_exit_codes() {
         assert_eq!(v["details"]["causeCode"], cause);
         assert_eq!(status as u8, exit);
     }
+}
+
+#[test]
+fn unnamed_dispatch_returns_eligible_ids_without_an_automatic_retry() {
+    let (error, _) = envelope(
+        Err(json!({
+            "code": "PROFILE_UNAVAILABLE",
+            "details": {
+                "causeCode":"PROFILE_SELECTION_REQUIRED",
+                "availableProfileIds":["one", "two"],
+                "retryable":false, "effect":"not_dispatched",
+                "internal":"do not forward"
+            }
+        })),
+        Some("dispatch"),
+    );
+    assert_eq!(error["code"], "INVALID_INPUT");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["details"]["causeCode"], "PROFILE_SELECTION_REQUIRED");
+    assert_eq!(
+        error["details"]["availableProfileIds"],
+        json!(["one", "two"])
+    );
+    assert_eq!(error["details"]["effect"], "not_dispatched");
+    assert!(error["details"].get("internal").is_none());
 }

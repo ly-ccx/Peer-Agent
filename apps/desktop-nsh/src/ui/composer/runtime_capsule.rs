@@ -122,7 +122,21 @@ pub fn resolve_capsule_summary(
         .and_then(|b| b.effort.as_deref())
         .filter(|e| *e != "default" && effort_segments.iter().any(|(wire, _)| wire == e))
         .unwrap_or("");
-    let effort_label = if effort_raw.is_empty() {
+    let unavailable = catalog.loaded
+        && kind == "peer"
+        && effort_raw.is_empty()
+        && binding
+            .and_then(|b| b.effort.as_deref())
+            .is_some_and(|s| !matches!(s, "" | "default" | "off" | "auto"))
+        && active_model_id
+            .is_some_and(|id| engine.is_some_and(|e| e.models.iter().any(|m| m.matches_key(id))));
+    let effort_label = if unavailable {
+        if strings.locale.is_zh() {
+            "请重选档位".into()
+        } else {
+            "Reselect effort".into()
+        }
+    } else if effort_raw.is_empty() {
         String::new()
     } else {
         strings.effort_display_label(effort_raw)
@@ -844,9 +858,27 @@ pub fn unified_runtime_popover_overlay(
                 .find(|m| Some(&m.id) == effective_model_for_engine.as_ref())
         });
         let supports_fast = model.is_some_and(|m| m.supports_fast_mode);
+        // Browsing another engine can expose the same model key. Carry a
+        // paid option only for the binding that the user actually selected.
+        let current = choice.get().filter(|b| {
+            active_ref.is_some_and(|eng| {
+                b.kind == eng.kind
+                    && b.instance_id
+                        .as_ref()
+                        .is_none_or(|id| Some(id) == eng.instance_id.as_ref())
+                    && b.acp_product_id
+                        .as_ref()
+                        .is_none_or(|id| Some(id) == eng.acp_product_id.as_ref())
+            }) && model.is_some_and(|m| b.model.as_deref().is_some_and(|id| m.matches_key(id)))
+        });
+        let current_fast = current
+            .as_ref()
+            .and_then(|b| b.fast_mode)
+            .filter(|_| supports_fast);
         let mut footer = view()
             .test_id("runtime-effort-bar")
             .w_full()
+            .flex_wrap()
             .px(px(12.))
             .py(px(10.))
             .bg(p.control_fill.opacity(0.45))
@@ -861,7 +893,13 @@ pub fn unified_runtime_popover_overlay(
             let pos = segments
                 .iter()
                 .position(|(wire, lbl)| wire == &value || (!value.is_empty() && lbl == &label))
-                .unwrap_or(if roster { usize::MAX } else { 0 });
+                .unwrap_or(
+                    if roster || !matches!(value.as_str(), "" | "default" | "auto") {
+                        usize::MAX
+                    } else {
+                        0
+                    },
+                );
             selected_effort_idx.set(pos);
         });
 
@@ -894,10 +932,7 @@ pub fn unified_runtime_popover_overlay(
                 Rc::new(move |idx: usize| {
                     if let Some(eff) = wires.get(idx) {
                         let binding = RuntimeBinding {
-                            fast_mode: choice
-                                .get_untracked()
-                                .and_then(|b| b.fast_mode)
-                                .filter(|_| supports_fast),
+                            fast_mode: current_fast,
                             kind: eng_clone.kind.clone(),
                             instance_id: eng_clone.instance_id.clone(),
                             model: model_for_commit.clone().or_else(|| {
@@ -917,6 +952,8 @@ pub fn unified_runtime_popover_overlay(
                     }
                 }),
             )
+            .flex_shrink_0()
+            .flex_wrap()
             .test_id("runtime-effort-segmented");
 
             if effort_segments.len() < 5 {
@@ -933,14 +970,7 @@ pub fn unified_runtime_popover_overlay(
         if !roster
             && let (Some(eng), Some(model)) = (active_ref, model.filter(|m| m.supports_fast_mode))
         {
-            let current = choice.get().filter(|b| {
-                b.kind == eng.kind
-                    && b.instance_id
-                        .as_ref()
-                        .is_none_or(|id| Some(id) == eng.instance_id.as_ref())
-                    && b.model.as_deref().is_some_and(|id| model.matches_key(id))
-            });
-            let enabled = current.as_ref().is_some_and(|b| b.fast_mode == Some(true));
+            let enabled = current_fast == Some(true);
             let next = RuntimeBinding {
                 kind: eng.kind.clone(),
                 instance_id: eng.instance_id.clone(),
@@ -958,22 +988,35 @@ pub fn unified_runtime_popover_overlay(
             } else {
                 "Fast"
             };
-            footer = footer.child(view().flex_1()).child(
-                if enabled {
-                    crate::ui::controls::PeerButton::primary(theme, label)
-                } else {
-                    crate::ui::controls::PeerButton::secondary(theme, label)
-                }
-                .height(28.0)
-                .padding_x(10.0)
-                .radius(RADIUS_PILL)
-                .icon_leading(PeerIconName::Bolt, 14.0)
-                .selected_when(move || enabled)
-                .on_press(move || commit(next.clone()))
-                .build()
-                .cursor_pointer()
-                .test_id("fast-mode")
-                .project_checked(enabled),
+            footer = footer.child(
+                view()
+                    .flex_1()
+                    .min_w(px(74.))
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        if enabled {
+                            crate::ui::controls::PeerButton::primary(theme, label)
+                        } else {
+                            crate::ui::controls::PeerButton::secondary(theme, label)
+                        }
+                        .height(28.0)
+                        .padding_x(10.0)
+                        .radius(RADIUS_PILL)
+                        .icon_leading(PeerIconName::Bolt, 14.0)
+                        .tooltip(match (strings.locale.is_zh(), enabled) {
+                            (true, false) => "开启快速模式，可能增加费用或额度消耗",
+                            (true, true) => "关闭快速模式",
+                            (false, false) => "Enable Fast mode. Extra charges or usage may apply.",
+                            (false, true) => "Turn off Fast mode",
+                        })
+                        .selected_when(move || enabled)
+                        .on_press(move || commit(next.clone()))
+                        .build()
+                        .cursor_pointer()
+                        .test_id("fast-mode")
+                        .project_checked(enabled),
+                    ),
             );
         }
         if supports_fast || !effort_segments.is_empty() {
@@ -1158,7 +1201,19 @@ mod tests {
     #[test]
     fn unique_effort_segments_deduplicates_aliases_and_orders_canonically() {
         let raw: Vec<String> = [
-            "off", "none", "minimal", "low", "medium", "default", "auto", "high", "xhigh", "max",
+            "off",
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "default",
+            "auto",
+            "high",
+            "max",
+            "very_high",
+            "extra_high",
+            "xhigh",
+            "max",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1167,6 +1222,12 @@ mod tests {
             let strings = UiStrings::for_locale(locale);
             let segs = unique_effort_segments(&raw, strings);
             let labels: Vec<&str> = segs.iter().map(|(_, l)| l.as_str()).collect();
+            assert_eq!(
+                segs.iter()
+                    .map(|(wire, _)| wire.as_str())
+                    .collect::<Vec<_>>(),
+                ["default", "off", "low", "medium", "high", "xhigh", "max"]
+            );
             let unique: HashSet<&str> = labels.iter().copied().collect();
             assert_eq!(
                 labels.len(),
@@ -1174,9 +1235,15 @@ mod tests {
                 "effort labels must have zero duplicates for {locale:?}: {labels:?}"
             );
             if locale.is_zh() {
-                assert_eq!(labels, vec!["自动", "关闭", "低", "中", "高", "极高"]);
+                assert_eq!(
+                    labels,
+                    vec!["自动", "关闭", "低", "中", "高", "极高", "最高"]
+                );
             } else {
-                assert_eq!(labels, vec!["Auto", "Off", "Low", "Medium", "High", "Max"]);
+                assert_eq!(
+                    labels,
+                    vec!["Auto", "Off", "Low", "Medium", "High", "XHigh", "Max"]
+                );
             }
         }
     }
@@ -1223,6 +1290,18 @@ mod tests {
         assert_eq!(label, "deepseek-chat");
         assert!(!looks_like_uuid(&label));
         assert_eq!(effort, "高");
+        let mut retired = binding.clone();
+        retired.effort = Some("persistent".into());
+        for (locale, expected) in [
+            (Locale::ZhCn, "请重选档位"),
+            (Locale::En, "Reselect effort"),
+        ] {
+            assert_eq!(
+                resolve_capsule_summary(&catalog, Some(&retired), UiStrings::for_locale(locale)).3,
+                expected
+            );
+            assert_eq!(retired.effort.as_deref(), Some("persistent"));
+        }
 
         // Even with an empty/unhydrated catalog, an unknown UUID must never leak onto the pill!
         let empty_cat = RuntimeCatalogState::default();
@@ -1236,12 +1315,6 @@ mod tests {
     }
     #[component]
     fn FastPicker() -> impl IntoElement {
-        let theme = signal(FrostTheme::Paper);
-        let strings = UiStrings::for_locale(Locale::En);
-        let open = signal(true);
-        let presence = crate::ui::motion::Presence::popover(move || open.get());
-        let airspace = OverlayAirspaceCoordinator::new();
-        let anchor = signal(nsh_core::element::element_ref());
         let engines = ["peer", "codex", "acp"]
             .into_iter()
             .map(|name| RuntimeEngineOption {
@@ -1258,20 +1331,36 @@ mod tests {
                         label: id.into(),
                         supports_fast_mode: id == "supported",
                         is_default: id == "supported",
+                        supported_efforts: vec!["medium".into(), "high".into()],
                         ..Default::default()
                     })
                     .collect(),
                 ..Default::default()
             })
             .collect();
+        picker_fixture(Locale::En, engines, "ordinary")
+    }
+
+    fn picker_fixture(
+        locale: Locale,
+        engines: Vec<RuntimeEngineOption>,
+        initial: &str,
+    ) -> impl IntoElement {
+        let theme = signal(FrostTheme::Paper);
+        let strings = UiStrings::for_locale(locale);
+        let open = signal(true);
+        let presence = crate::ui::motion::Presence::popover(move || open.get());
+        let airspace = OverlayAirspaceCoordinator::new();
+        let anchor = signal(nsh_core::element::element_ref());
         let catalog = RuntimeCatalogState {
             roster_instances: None,
             loaded: true,
             engines,
         };
+        let initial_is_ordinary = initial == "ordinary";
         let picked = signal(Some(RuntimeBinding {
             kind: "peer".into(),
-            model: Some("ordinary".into()),
+            model: Some(initial.into()),
             ..Default::default()
         }));
         let binding = computed(move || picked.get());
@@ -1292,7 +1381,16 @@ mod tests {
             .child(text(move || {
                 picked.with(|p| {
                     let b = p.as_ref().unwrap();
-                    format!("{} mode {}", b.kind, b.fast_mode.unwrap_or(false))
+                    if initial_is_ordinary {
+                        return format!("{} mode {}", b.kind, b.fast_mode.unwrap_or(false));
+                    }
+                    format!(
+                        "{} mode {} / {} / {}",
+                        b.kind,
+                        b.fast_mode.unwrap_or(false),
+                        b.model.as_deref().unwrap_or_default(),
+                        b.effort.as_deref().unwrap_or_default()
+                    )
                 })
             }))
             .child(unified_runtime_popover_overlay(
@@ -1306,6 +1404,136 @@ mod tests {
                 airspace,
                 Rc::new(move |b| picked.set(Some(b))),
             ))
+    }
+
+    fn same_slug_picker(locale: Locale) -> impl IntoElement {
+        let api = vec!["low", "medium", "high", "xhigh", "max"];
+        let mut subscription = api.clone();
+        subscription.extend(["ultra", "persistent"]);
+        let models = [
+            ("api", "OpenAI", api),
+            ("subscription", "Custom", subscription),
+        ]
+        .into_iter()
+        .map(|(key, label, values)| RuntimeModelOption {
+            id: format!("{key}::shared"),
+            label: "Shared".into(),
+            provider_label: Some(label.into()),
+            model_slug: Some("shared".into()),
+            supports_fast_mode: true,
+            is_default: key == "api",
+            supported_efforts: values.into_iter().map(str::to_owned).collect(),
+            default_effort: Some("medium".into()),
+            ..Default::default()
+        })
+        .collect();
+        picker_fixture(
+            locale,
+            vec![RuntimeEngineOption {
+                id: "peer".into(),
+                kind: "peer".into(),
+                display_name: "Peer Core".into(),
+                admitted: true,
+                models,
+                ..Default::default()
+            }],
+            "api::shared",
+        )
+    }
+
+    #[component]
+    fn ApiPickerZh() -> impl IntoElement {
+        same_slug_picker(Locale::ZhCn)
+    }
+
+    #[component]
+    fn ApiPickerEn() -> impl IntoElement {
+        same_slug_picker(Locale::En)
+    }
+
+    #[test]
+    fn same_slug_picker_preserves_wires_and_keeps_fast_opt_in_per_channel() {
+        for locale in [Locale::ZhCn, Locale::En] {
+            let root = if locale.is_zh() {
+                nsh_testing::windowed_root::<ApiPickerZh>()
+            } else {
+                nsh_testing::windowed_root::<ApiPickerEn>()
+            };
+            let mut config = nsh_engine::EngineConfig::new(root);
+            config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+            let mut app = nsh_testing::Headless::start(config).unwrap();
+            let fast = if locale.is_zh() { "快速" } else { "Fast" };
+            let label = |wire| UiStrings::for_locale(locale).effort_display_label(wire);
+            app.wait_for(fast).unwrap();
+            for channel in ["api", "subscription", "api"] {
+                app.press(&format!("id:runtime-model-{channel}::shared"))
+                    .unwrap();
+                app.wait_for(fast).unwrap();
+                let sub = channel == "subscription";
+                for wire in [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max",
+                    "ultra",
+                    "persistent",
+                ] {
+                    assert_eq!(
+                        app.shows(&label(wire)),
+                        sub || !matches!(wire, "ultra" | "persistent"),
+                        "{locale:?} {channel} {wire}"
+                    );
+                }
+                let nodes = app.screen().layout_nodes();
+                let rect = |id| {
+                    nodes
+                        .iter()
+                        .find(|n| n.test_id.as_deref() == Some(id))
+                        .unwrap()
+                        .bounds
+                };
+                let bar = rect("runtime-effort-bar");
+                let segments = rect("runtime-effort-segmented");
+                let toggle = rect("fast-mode");
+                assert!(
+                    toggle.right().0 <= bar.right().0 + 0.5
+                        && toggle.bottom().0 <= bar.bottom().0 + 0.5
+                        && segments.right().0 <= bar.right().0 + 0.5
+                        && (segments.right().0 <= toggle.left().0 + 0.5
+                            || segments.bottom().0 <= toggle.top().0 + 0.5),
+                    "{locale:?} {channel} bar={bar:?} track={segments:?} fast={toggle:?}"
+                );
+                app.press(&label("xhigh")).unwrap();
+                app.wait_for(&format!("peer mode false / {channel}::shared / xhigh"))
+                    .unwrap();
+                app.press(fast).unwrap();
+                app.wait_for(&format!("peer mode true / {channel}::shared / xhigh"))
+                    .unwrap();
+                app.press(&label("max")).unwrap();
+                app.wait_for(&format!("peer mode true / {channel}::shared / max"))
+                    .unwrap();
+                if sub {
+                    app.press(&label("persistent")).unwrap();
+                    app.wait_for("peer mode true / subscription::shared / persistent")
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effort_on_another_engine_does_not_inherit_fast() {
+        let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<FastPicker>());
+        config.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("engine-peer").unwrap();
+        app.press("supported").unwrap();
+        app.press("Fast").unwrap();
+        app.wait_for("peer mode true").unwrap();
+        app.press("engine-codex").unwrap();
+        app.press("High").unwrap();
+        app.wait_for("codex mode false").unwrap();
     }
 
     #[test]

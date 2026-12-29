@@ -16,8 +16,8 @@ pub(crate) fn start(
     tokio::task::JoinHandle<()>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    if cfg!(feature = "local-acceptance") {
-        // No automatic checks, manual downloads or installs in the isolated shell.
+    if cfg!(any(feature = "local-acceptance", feature = "local-daily")) {
+        // No automatic checks, manual downloads or installs in a local-only candidate.
         drop(rx);
         return (tx, tokio::spawn(async {}));
     }

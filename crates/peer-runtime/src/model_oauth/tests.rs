@@ -45,7 +45,7 @@ async fn separate_native_owners_reserve_once_before_sending_the_same_refresh_tok
     let home = root.path();
     std::fs::write(home.join(".native-cli-fixture"), "isolated").unwrap();
     std::fs::write(home.join(".synthetic-vault-key"), [17u8; 32]).unwrap();
-    let config = json!({"version":2,"channels":[{"id":"group","authMethod":"oauth_chatgpt","oauthConfigured":true}],"models":[{"id":"group::model","groupId":"group","model":"gpt-5.6-luna"}]});
+    let config = json!({"version":2,"channels":[{"id":"group","authMethod":"oauth_chatgpt","oauthAccountId":"account","oauthConfigured":true}],"models":[{"id":"group::model","groupId":"group","model":"gpt-5.6-luna"}]});
     std::fs::write(home.join("llm-providers.json"), config.to_string()).unwrap();
     let selected = json!({"modelProviderId":"group::model"});
     let helper_path = vault_fixture();
@@ -132,10 +132,49 @@ async fn separate_native_owners_reserve_once_before_sending_the_same_refresh_tok
     )
     .await
     .unwrap();
-    let (a, b) = tokio::join!(left.access(&cancel), right.access(&cancel));
+    let original = make_helper()
+        .get_snapshot(key, &cancel)
+        .await
+        .unwrap()
+        .revision;
+    for force in [false, true] {
+        assert_eq!(
+            left.access_inner(&cancel, force).await.err().unwrap().code,
+            "model_directory_isolation_required"
+        );
+    }
+    assert_eq!(
+        left.prepare_manual_chat(&cancel, "trial", &|_| false)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "model_oauth_admission_changed"
+    );
+    assert_eq!(
+        make_helper()
+            .get_snapshot(key, &cancel)
+            .await
+            .unwrap()
+            .revision,
+        original
+    );
+    assert_eq!(count.load(Ordering::Acquire), 0);
+    // Two distinct fresh foreground grants may race, but the original token
+    // can only reach the pinned service once.
+    let (a, b) = tokio::join!(
+        left.prepare_manual_chat(&cancel, "left", &|_| true),
+        right.prepare_manual_chat(&cancel, "right", &|_| true)
+    );
     drop(guard);
     assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
     assert_eq!(count.load(Ordering::Acquire), 1);
+    let winner = if a.is_ok() { &left } else { &right };
+    assert!(winner.access(&cancel).await.is_ok());
+    assert_eq!(
+        std::fs::read_to_string(home.join("llm-providers.json")).unwrap(),
+        config.to_string()
+    );
     let stored = make_helper().get_snapshot(key, &cancel).await.unwrap();
     let value: Value = serde_json::from_str(stored.secret.unwrap().expose()).unwrap();
     assert_eq!(value["access"], "new");

@@ -114,3 +114,5 @@ impl crate::RpcEndpoint for ScopedInput {
 
 mod followup;
 pub use followup::*;
+mod queue_control;
+pub use queue_control::*;

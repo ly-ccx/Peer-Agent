@@ -153,6 +153,28 @@ impl ExternalTranscriptBuilder {
         }
     }
 
+    /// A transcript is a record of the worker's output. It does not grant
+    /// delivery, verification or acceptance. Keep the exact message (including
+    /// its timestamp) across an interrupted local index publication.
+    pub(super) fn persist(
+        &self,
+        store: &ConversationStore,
+        session: &str,
+        identity: &RuntimeFrozenIdentity,
+        interrupted_note: Option<&str>,
+        failure_code: Option<&str>,
+    ) -> Result<bool, ProjectError> {
+        let Some(msg) = self.to_assistant_message(identity, interrupted_note, failure_code) else {
+            return Ok(false);
+        };
+        let at = msg["createdAt"].as_str().unwrap_or_default();
+        let append = || store.append_message_idempotent(session, &msg, at, None);
+        append()
+            .or_else(|_| append())
+            .map(|_| true)
+            .map_err(|_| ProjectError::code("worker_transcript_unconfirmed"))
+    }
+
     pub(super) fn to_assistant_message(
         &self,
         frozen: &RuntimeFrozenIdentity,

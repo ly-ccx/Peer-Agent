@@ -4,6 +4,8 @@ use super::*;
 use send_check::ClickSource;
 
 mod custody;
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub(crate) use custody::complete_image;
 use custody::QueueVersion;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,11 @@ pub(in crate::state) enum Phase {
 }
 
 impl Book {
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    pub(crate) fn can_take_back(&self, editor: &Editor) -> bool {
+        self.owns(editor) && !self.composing && self.staging.is_empty() && !self.occupied(&editor.key)
+    }
+
     pub(crate) fn mount(&mut self, key: &Key) -> Editor {
         self.sequence += 1;
         self.revisions.entry(key.clone()).or_default();
@@ -217,7 +224,7 @@ impl Book {
         &mut self,
         source: &ClickSource,
         id: &str,
-        retain: bool,
+        received: Option<&[ComposerAttachmentPayload]>,
     ) -> Option<bool> {
         if source.binding.is_none() {
             return (!self.has_binding(id)).then_some(false);
@@ -227,7 +234,11 @@ impl Book {
         if item.refused || h.source != *source || h.phase != Phase::Consuming {
             return None;
         }
-        if retain || item.draft.quote.is_some() || !item.draft.files.is_empty() {
+        if item.draft.quote.is_some() || !item.draft.mentions.is_empty() || !item.draft.images.is_empty()
+            || !received.is_some_and(|parts| {
+                parts.len() == item.draft.files.len() && item.draft.files.iter().zip(parts)
+                    .all(|(draft, sent)| send_check::submit_attachment(draft.clone()) == *sent)
+            }) {
             // A queue entry, preview or partial read cannot take custody.
             h.phase = Phase::Retained;
             return Some(false);
@@ -621,6 +632,49 @@ impl RuntimeBridge {
                     .get()
                     .is_some_and(|(rpc, _)| src.origin.current(&s, rpc))
                 && self.drafts.lock().is_ok_and(|book| book.pending(stage))
+        })
+    }
+
+    // A file URL from Finder normally stays managed. Only the isolated host
+    // may turn a small staged PNG into the same complete input as a paste.
+    // Read it from Core by digest, never by reopening the selected path.
+    #[cfg(feature = "local-selftest")]
+    pub(crate) async fn sample_upload(
+        &self,
+        stage: &Stage,
+        file: &ComposerAttachmentPayload,
+    ) -> Option<ComposerAttachmentPayload> {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        if file.kind != AttachmentKind::Image
+            || file.mime_type != "image/png"
+            || !matches!(file.size_bytes.0, Some(1..=32768))
+            || file.local_path.is_some()
+            || file.data_url.is_some()
+            || file.text.is_some()
+            || !digest(file.blob_digest.as_deref())
+            || !digest(file.draft_blob_digest.as_deref())
+            || !self.stage_current(stage)
+        {
+            return None;
+        }
+        let ws = stage.point.source.origin.workspace.clone();
+        let (_, url) = self
+            .input_image(ws, file.blob_digest.clone(), None, file.mime_type.clone())
+            .await?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(url.strip_prefix("data:image/png;base64,")?)
+            .ok()?;
+        if Some(bytes.len() as u64) != file.size_bytes.0
+            || &format!("{:x}", Sha256::digest(&bytes)) != file.blob_digest.as_ref()?
+        {
+            return None;
+        }
+        Some(ComposerAttachmentPayload {
+            data_url: Some(url),
+            blob_digest: None,
+            draft_blob_digest: None,
+            ..file.clone()
         })
     }
 

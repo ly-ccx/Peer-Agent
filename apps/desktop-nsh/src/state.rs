@@ -80,6 +80,7 @@ pub(crate) mod decisions;
 pub mod delivery;
 pub(crate) mod drafts;
 pub(crate) mod failure;
+pub(crate) mod local_failure;
 mod groups;
 mod history;
 mod shard;
@@ -87,7 +88,9 @@ pub use shard::Shard;
 pub(crate) mod layout;
 mod pages;
 mod receipts;
+pub use receipts::RecordedRetry;
 pub(crate) mod send_check;
+pub(crate) mod subscription;
 pub use history::History;
 mod first_paint;
 pub(crate) mod onboarding_gate;
@@ -282,16 +285,28 @@ pub struct RuntimeSnapshot {
     pub group_threads: Shard<GroupThreadState>,
     pub runtime_catalog: RuntimeCatalogState,
     pub remembered_directories: HashMap<String, Vec<crate::rpc::VaultApprovalRuleItem>>,
-    pub submitting_approvals: std::collections::HashSet<(String, String)>,
     pub access_revisions: HashMap<String, u64>,
     pub access_policies: HashMap<String, WorkspaceAccessLevel>,
     pub git_overviews: HashMap<String, GitOverviewState>,
     pub input_predictions: HashMap<String, InputPredictionCandidate>,
     pub custom_avatars: Shard<String>,
     pub matter_details: Shard<MatterDetailSnapshot>,
-    /// Per-matter user-open load errors scoped strictly to right-panel `MatterDetailView`
-    /// (never leaks into MainChat's global `command_error`, ADR 176 Domain 3).
+    /// Per-matter user-open load errors scoped strictly to right-panel `MatterDetailView` /
+    /// `MatterRun` under workspace-scoped keys (never leaks into MainChat's global
+    /// `command_error`, ADR 176 Domain 3).
     pub matter_detail_errors: HashMap<String, String>,
+    /// Monotonic per-target request sequence fencing stale same-generation and
+    /// cross-generation MatterDetail completions across `UserOpen`, `BackgroundSync`,
+    /// and `workspace_link` (R1).
+    pub matter_detail_reads: HashMap<String, reads::MatterReadFence>,
+    /// Monotonic connection lifecycle epoch incremented by `reads::changed` on
+    /// connection or generation transitions so pre-disconnect tickets and caches
+    /// never revive on same-generation reconnects (F1 / F6).
+    pub read_connection_epoch: u64,
+    /// Monotonic per-workspace identity epoch incremented by `reads::changed` on
+    /// workspace removal or bot rebind (retained across removal) so same-ID ABA
+    /// never revives old tickets or caches without affecting unrelated workspaces (F1 / F6).
+    pub workspace_read_epochs: HashMap<String, u64>,
     pub workbench_workspaces: Shard<WorkbenchWorkspaceState>,
     pub resource_windows: ResourceWindowManager,
     // ── Wave 4 domain states ──
@@ -339,6 +354,13 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    pub(crate) fn workspace_read_epoch(&self, workspace_id: &str) -> u64 {
+        self.workspace_read_epochs
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     // A detached Matter panel shares the complete main-panel contract. Without
     // one the menu, tray, Dock, hotkeys and file windows need only these domains.
     fn window_projection(&self) -> Self {
@@ -438,7 +460,6 @@ impl Default for RuntimeSnapshot {
             group_threads: Default::default(),
             runtime_catalog: RuntimeCatalogState::default(),
             remembered_directories: Default::default(),
-            submitting_approvals: Default::default(),
             access_revisions: HashMap::new(),
             access_policies: HashMap::new(),
             git_overviews: HashMap::new(),
@@ -446,6 +467,9 @@ impl Default for RuntimeSnapshot {
             custom_avatars: Default::default(),
             matter_details: Default::default(),
             matter_detail_errors: HashMap::new(),
+            matter_detail_reads: HashMap::new(),
+            read_connection_epoch: 0,
+            workspace_read_epochs: HashMap::new(),
             workbench_workspaces: Default::default(),
             resource_windows: ResourceWindowManager::default(),
             settings_state: FullSettingsState::default(),
@@ -557,6 +581,7 @@ pub enum AppCommand {
     RetryDelivery(String),
     Recover(String, delivery::Recovery),
     RetryInput(String, String),
+    RetryRecorded(Box<RecordedRetry>),
     RemoveFailedInput {
         workspace_id: String,
         input_id: String,
@@ -843,6 +868,12 @@ pub enum AppCommand {
         group_id: String,
     },
     FetchProviderModels {
+        provider_id: String,
+        group_id: String,
+    },
+    ReloginSubscription {
+        source: crate::state_wave4::edits::Source,
+        expected: String,
         provider_id: String,
         group_id: String,
     },
@@ -1151,6 +1182,7 @@ impl RuntimeBridge {
     }
 
     pub fn update_snapshot(&self, f: impl FnOnce(&mut RuntimeSnapshot)) {
+        let mut notify_worker_streams = false;
         if let Ok(mut guard) = self.snapshot.lock() {
             let before = guard.clone();
             f(&mut guard);
@@ -1165,9 +1197,22 @@ impl RuntimeBridge {
             if *guard == before {
                 return;
             }
+            notify_worker_streams = before.generation != guard.generation
+                || before.connected != guard.connected
+                || before.reconnecting != guard.reconnecting
+                || before.ready != guard.ready
+                || before.bots.len() != guard.bots.len()
+                || before.bots.iter().zip(guard.bots.iter()).any(|(a, b)| {
+                    a.workspace_id != b.workspace_id
+                        || a.effective_bot_id() != b.effective_bot_id()
+                        || reads::registration(a) != reads::registration(b)
+                });
             guard.revision = before.revision.saturating_add(1);
         }
         self.snapshot_version.fetch_add(1, Ordering::Release);
+        if notify_worker_streams {
+            let _ = self.stream_updates.send(String::new());
+        }
         self.ui_wake.notify_waiters();
     }
 
@@ -1525,116 +1570,6 @@ impl RuntimeBridge {
         }
     }
 
-    /// Frame-0 removes a single failed user message and any linked failure card,
-    /// persisting its dismissal so switches, refreshes, and restarts never resurrect it.
-    pub fn remove_failed_input(&self, workspace_id: &str, input_id: &str) {
-        let mut newly_dismissed = Vec::new();
-        self.update_snapshot(|s| {
-            if let Some(conv) = s.conversations.get_mut(workspace_id) {
-                let mut targets = std::collections::HashSet::new();
-                if !conv.messages.iter().any(|m| {
-                    safely_dismissible(m)
-                        && (m.id == input_id || m.input_id.as_deref() == Some(input_id))
-                }) {
-                    return;
-                }
-                targets.insert(input_id.to_owned());
-                for m in &conv.messages {
-                    if m.id == input_id || m.input_id.as_deref() == Some(input_id) {
-                        targets.insert(m.id.clone());
-                        if let Some(id) = &m.input_id {
-                            targets.insert(id.clone());
-                        }
-                    }
-                }
-                conv.messages.retain(|m| {
-                    if targets.contains(&m.id)
-                        || m.input_id.as_ref().is_some_and(|id| targets.contains(id))
-                    {
-                        return false;
-                    }
-                    if m.role == ConversationRole::Assistant
-                        && m.cards
-                            .iter()
-                            .any(|c| matches!(c, ConversationCard::Failure(_)))
-                        && !m.reply_to.is_empty()
-                        && m.reply_to.iter().all(|id| targets.contains(id))
-                    {
-                        return false;
-                    }
-                    true
-                });
-                for id in &targets {
-                    conv.local_failed_anchors.remove(id);
-                }
-                for id in targets {
-                    if conv.dismissed_failed_inputs.insert(id.clone()) {
-                        newly_dismissed.push(id);
-                    }
-                }
-            }
-        });
-        if !newly_dismissed.is_empty() {
-            if let Ok(mut map) = self.persisted_dismissals.lock() {
-                map.entry(workspace_id.to_owned())
-                    .or_default()
-                    .extend(newly_dismissed);
-            }
-            self.persist_dismissals();
-        }
-    }
-
-    /// Hide only locally rejected sends. Unknown and server-side attempts remain visible.
-    pub fn clear_all_failed_inputs(&self, workspace_id: &str) {
-        let mut newly_dismissed = Vec::new();
-        self.update_snapshot(|s| {
-            if let Some(conv) = s.conversations.get_mut(workspace_id) {
-                let mut targets = std::collections::HashSet::new();
-                for m in &conv.messages {
-                    if safely_dismissible(m) {
-                        targets.insert(m.id.clone());
-                        if let Some(id) = &m.input_id {
-                            targets.insert(id.clone());
-                        }
-                    }
-                }
-                conv.messages.retain(|m| {
-                    if targets.contains(&m.id)
-                        || m.input_id.as_ref().is_some_and(|id| targets.contains(id))
-                    {
-                        return false;
-                    }
-                    if m.role == ConversationRole::Assistant
-                        && m.cards
-                            .iter()
-                            .any(|c| matches!(c, ConversationCard::Failure(_)))
-                        && !m.reply_to.is_empty()
-                        && m.reply_to.iter().all(|id| targets.contains(id))
-                    {
-                        return false;
-                    }
-                    true
-                });
-                for id in &targets {
-                    conv.local_failed_anchors.remove(id);
-                }
-                for id in targets {
-                    if conv.dismissed_failed_inputs.insert(id.clone()) {
-                        newly_dismissed.push(id);
-                    }
-                }
-            }
-        });
-        if !newly_dismissed.is_empty() {
-            if let Ok(mut map) = self.persisted_dismissals.lock() {
-                map.entry(workspace_id.to_owned())
-                    .or_default()
-                    .extend(newly_dismissed);
-            }
-            self.persist_dismissals();
-        }
-    }
-
     pub fn send_worker_command(&self, cmd: AppCommand) {
         if let AppCommand::RemoveFailedInput {
             workspace_id,
@@ -1676,7 +1611,7 @@ impl RuntimeBridge {
                     || msg.input_id.as_ref().is_some_and(|key| s.send_checks.contains_key(key)) {
                     return None;
                 }
-                if safely_dismissible(msg) {
+                if local_failure::unsent(&s, workspace_id, &self.worker_queues).contains(&msg.id) {
                     Some((
                         send_check::ClickSource::capture(&s, workspace_id),
                         msg.input_id.clone().unwrap_or_else(|| msg.id.clone()),
@@ -1735,15 +1670,14 @@ impl RuntimeBridge {
         if let Ok(guard) = self.worker_tx.lock()
             && let Some(tx) = guard.as_ref()
         {
-            if let AppCommand::ResolveApproval { id, row, .. } = &cmd {
-                let key = (id.clone(), row.id.clone());
-                let mut new = false;
-                self.update_snapshot(|s| new = s.submitting_approvals.insert(key.clone()));
-                if new && tx.send(cmd.clone()).is_err() {
-                    self.update_snapshot(|s| {
-                        s.submitting_approvals.remove(&key);
-                    });
-                }
+            if let AppCommand::ResolveApproval {
+                id,
+                row,
+                action,
+                path,
+            } = cmd
+            {
+                approvals::enqueue(self, tx, id, row, action, path);
                 return;
             }
             if let AppCommand::AnswerDecisionGate {
@@ -2117,7 +2051,13 @@ impl RuntimeBridge {
                                 let mut pick=cmd.as_ref().is_some_and(runtime_picks::previews);
                                 let pick_id=if pick{bridge.claim_pick()}else{0};
                                 if pick {
-                                    bridge.update_snapshot(|s| s.command_error = None);
+                                    bridge.update_snapshot(|s| {
+                                        if !s.edits.has_unresolved_preference_error(
+                                            s.command_error.as_deref(),
+                                        ) {
+                                            s.command_error = None;
+                                        }
+                                    });
                                 }
                                 match cmd {
                                     Some(AppCommand::Refresh) => {
@@ -2268,15 +2208,17 @@ impl RuntimeBridge {
                                             hydrate_conversation_window(&rpc_c, &bridge_c, &workspace_id, None).await;
                                         });
                                     }
-                                    Some(AppCommand::RetryInput(ws,id))=>{
+                                    Some(AppCommand::RetryInput(..))=>{} // Local-only recovery is admitted before enqueue.
+                                    Some(AppCommand::RetryRecorded(click))=>{
                                         let rpc_c = rpc.clone();
                                         let bridge_c = Arc::clone(&bridge);
                                         let host_c = Arc::clone(&host);
                                         tokio::spawn(async move {
+                                            let ws=click.workspace().to_owned();
                                             let current=bridge_c.snapshot();
                                             let ensured = host_c.lock().await.ensure(&rpc_c,&bridge_c,&ws).await;
-                                            if !ensured || !receipts::retry_input(&bridge_c,&rpc_c,&current,&ws,&id).await{
-                                                bridge_c.update_snapshot(|s|s.chat_error=Some((delivery::Scope::bot(&current,&ws),if s.locale.starts_with("zh"){"重试状态已变更，正在刷新对话。"}else{"Retry state changed. Refreshing the conversation."}.into())));
+                                            if !ensured || !click.submit(&bridge_c,&rpc_c).await{
+                                                bridge_c.update_snapshot(|s|s.chat_error=Some((delivery::Scope::bot(&current,&ws),if s.locale.starts_with("zh"){"未能确认重试结果，请先核对记录。"}else{"Check the conversation before trying again. The retry result is unconfirmed."}.into())));
                                             }
                                             hydrate_conversation_window(&rpc_c,&bridge_c,&ws,None).await;
                                             hydrate_single_projection(&rpc_c,&bridge_c,&ws).await;
@@ -2327,9 +2269,7 @@ impl RuntimeBridge {
                                         bridge.decision_requests.lock().unwrap_or_else(|e|e.into_inner()).remove(&(binding,question_id));
                                     }
                                     Some(AppCommand::ResolveApproval{id,row,action,path})=>{
-                                        let key=(id.clone(),row.id.clone());
                                         approvals::decide(&rpc,&bridge,&id,row,action,path).await;
-                                        bridge.update_snapshot(|s|{s.submitting_approvals.remove(&key);});
                                     }
                                     Some(AppCommand::DecideToolApproval {
                                         workspace_id,
@@ -3112,10 +3052,19 @@ impl RuntimeBridge {
                                     }
                                     Some(cmd @ (AppCommand::SavePreferencesAt{..}|AppCommand::SetLocale{..}|AppCommand::SetEmergencyStopHotkey(_)|AppCommand::SetSyncRuntimeQuotas(_)))=>{let _=preference_tx.send(cmd);}
                                     Some(AppCommand::SetTheme(mode)) => {
-                                        let s=bridge.snapshot();
-                                        let mut edit=crate::state_wave4::edits::Intent::new(s.edits.source);
-                                        edit.push(&s.edits.revisions,"appearance.mode",serde_json::json!(if mode==FrostTheme::Paper{"light"}else{"dark"}));
-                                        let _=preference_tx.send(AppCommand::SavePreferencesAt{seq:s.appearance_seq,edit});
+                                        let pref_mode = if mode == FrostTheme::Paper {
+                                            crate::rpc::SettingsAppearanceMode::Light
+                                        } else {
+                                            crate::rpc::SettingsAppearanceMode::Dark
+                                        };
+                                        let mut queued = None;
+                                        bridge.update_snapshot(|s| {
+                                            let edit = crate::state_wave4::edits::theme_intent(s, pref_mode);
+                                            queued = Some((s.appearance_seq, edit));
+                                        });
+                                        if let Some((seq, edit)) = queued {
+                                            let _ = preference_tx.send(AppCommand::SavePreferencesAt { seq, edit });
+                                        }
                                     }
                                     Some(AppCommand::Shutdown { shutdown_if_last }) => {
                                         let _ = if shutdown_if_last {rpc.shutdown(true).await}else{rpc.shutdown_if_idle().await};
@@ -3220,7 +3169,8 @@ impl RuntimeBridge {
                                             host.lock().await.reset();
                                             bridge.drop_subscriptions();
                                             bridge.update_snapshot(|s| {
-                                                s.connected = false;
+                                                subscription::interrupted(s);
+                                            s.connected = false;
                                                 s.reconnecting = true;
                                                 s.connection_label = format!("reconnecting:{attempt}");
                                             });
@@ -3228,7 +3178,8 @@ impl RuntimeBridge {
                                         ConnectionState::Disconnected { reason } => {
                                             bridge.drop_subscriptions();
                                             bridge.update_snapshot(|s| {
-                                                s.connected = false;
+                                                subscription::interrupted(s);
+                                            s.connected = false;
                                                 s.reconnecting = false;
                                                 s.last_error = Some(reason);
                                             });
@@ -3316,6 +3267,11 @@ impl RuntimeBridge {
                                             peer_contract::registry::PROJECT_BOT_ACTIVITY
                                                 | peer_contract::registry::PROJECT_BOT_PROJECTION_DELTA
                                                 | peer_contract::registry::PROJECT_BOT_CONVERSATION_CHANGED
+                                                // Preserve Core order. These reducers never wait on I/O.
+                                                | peer_contract::registry::LLM_OAUTH_PROMPT
+                                                | peer_contract::registry::LLM_OAUTH_AUTHORIZED
+                                                | peer_contract::registry::LLM_OAUTH_COMPLETED
+                                                | peer_contract::registry::LLM_OAUTH_FAILED
                                         ) {
                                             if let Err(err)=notifications::dispatch(&rpc,&bridge,&method,params).await {
                                                 tracing::warn!(method=%method,error=%err,"invalid Core notification");
@@ -3410,6 +3366,9 @@ async fn hydrate_bootstrap_and_sidecars(
     bridge: &RuntimeBridge,
     snap: BootstrapSnapshot,
 ) {
+    if !bridge.current_reader(rpc) {
+        return;
+    }
     let bots_snapshot = snap.bots.clone();
     apply_bootstrap(bridge, snap);
     hydrate_sidecars(rpc, bridge, bots_snapshot).await;
@@ -3488,8 +3447,13 @@ fn conversation_request(workspace_id: &str, before: Option<String>) -> ReadConve
 /// Local writer admission failed before enqueuing. A missing receipt is never this proof.
 pub(crate) fn safely_dismissible(msg: &ConversationMessage) -> bool {
     is_local_submit_failure(msg)
-        && !msg.id.is_empty()
-        && matches!(msg.cards.as_slice(), [ConversationCard::Failure(f)] if f.cause_code=="SUBMIT_BACKPRESSURE" && f.retryable)
+        && !msg.id.trim().is_empty()
+        && msg.input_id.as_deref() == Some(&msg.id)
+        && msg.turn_id.is_none()
+        && (!msg.content.trim().is_empty() || !msg.attachments.is_empty())
+        && matches!(msg.cards.as_slice(), [ConversationCard::Failure(f)]
+            if f.stage_label == "submit" && f.cause_code == "SUBMIT_BACKPRESSURE"
+                && f.turn_id.is_empty() && f.retryable)
 }
 
 pub(crate) fn is_local_submit_failure(msg: &ConversationMessage) -> bool {
@@ -3632,6 +3596,25 @@ impl GroupThreadState {
     }
 }
 
+fn validate_group_window(
+    gid: &str,
+    prepend: bool,
+    current_latest_seq: u64,
+    win: crate::rpc::GroupWindowResponse,
+) -> Result<crate::rpc::GroupWindowResponse, reads::ReadFailureReason> {
+    if !win
+        .events
+        .iter()
+        .all(|e| e.group_id.is_empty() || e.group_id == gid)
+    {
+        return Err(reads::ReadFailureReason::IdentityMismatch);
+    }
+    if !prepend && win.latest_seq < current_latest_seq {
+        return Err(reads::ReadFailureReason::OutOfOrder);
+    }
+    Ok(win)
+}
+
 async fn hydrate_group_window(
     rpc: &PeerRpcClient,
     bridge: &RuntimeBridge,
@@ -3654,29 +3637,48 @@ async fn hydrate_group_window(
         }
     });
     let Some(ticket) = start else { return };
-    let win = rpc
+    let outcome = match rpc
         .read_group_window(group_chat_id, before_cursor, None, 60)
         .await
-        .ok();
+    {
+        Ok(w) if w.ok => Ok(w),
+        Ok(_) => Err(reads::ReadFailureReason::RpcRejected),
+        Err(err) => Err(reads::classify_rpc_error(&err)),
+    };
+    let mut recorded_failure = None;
     bridge.update_snapshot(|s| {
         let Some(thread) = s.group_threads.get_mut(&gid) else {
             return;
         };
-        let win = win.filter(|w| {
-            w.ok && (prepend || w.latest_seq >= thread.latest_seq)
-                && w.events
-                    .iter()
-                    .all(|e| e.group_id.is_empty() || e.group_id == gid)
-        });
-        if !thread.read.finish(
+        let validated = match outcome {
+            Ok(w) => validate_group_window(&gid, prepend, thread.latest_seq, w),
+            Err(reason) => Err(reason),
+        };
+        let ok = validated.is_ok();
+        let fail_reason = validated.as_ref().err().copied();
+        let was_pending = if prepend {
+            thread.read.older == reads::Read::Pending(ticket)
+        } else {
+            thread.read.head == reads::Read::Pending(ticket)
+        };
+        if !thread.read.finish_with_reason(
             ticket,
             before_cursor,
             thread.next_before_cursor.as_deref(),
-            win.is_some(),
+            ok,
+            fail_reason,
         ) {
+            let slot_failed = if prepend {
+                thread.read.older == reads::Read::Failed
+            } else {
+                thread.read.head == reads::Read::Failed
+            };
+            if !ok && was_pending && slot_failed {
+                recorded_failure = fail_reason;
+            }
             return;
         }
-        if let Some(win) = win {
+        if let Ok(win) = validated {
             if !prepend && win.events.is_empty() && !thread.events.is_empty() {
                 return;
             }
@@ -3718,6 +3720,9 @@ async fn hydrate_group_window(
             thread.has_older = thread.next_before_cursor.is_some();
         }
     });
+    if let Some(reason) = recorded_failure {
+        reads::trace_failure(reason);
+    }
 }
 
 fn current_hhmm() -> String {
@@ -4045,6 +4050,7 @@ pub fn merge_conversation_page(
                 return;
             }
             conv.pending = Arc::default();
+            conv.read.approvals = None;
             conv.messages.clear();
             conv.local_failed_anchors.clear();
             conv.decisions.clear();
@@ -4197,8 +4203,9 @@ pub fn merge_conversation_page(
             }
             if row.role == ConversationRole::User
                 && row.input_id.as_ref().is_some_and(|id| {
-                    !conv.dismissed_failed_inputs.contains(id)
-                        && !conv.dismissed_failed_inputs.contains(&row.id)
+                    !(conv.dismissed_failed_inputs.contains(id)
+                        && local_failure::is_local_echo(&row)
+                        && !page.pending_input_ids.contains(id))
                         && (page.pending_input_ids.contains(id)
                             || matches!(
                                 row.delivery_state,
@@ -4436,7 +4443,7 @@ async fn refresh_access(
             let changed = s.access_revisions.get(ws) != Some(&rev)
                 || s.access_policies.get(ws) != Some(&level);
             check = changed && !s.send_checks.is_empty();
-            if cfg!(feature = "local-acceptance") && changed {
+            if cfg!(any(feature = "local-acceptance", feature = "local-daily")) && changed {
                 tray = s.main_runtime_conversation_id(ws);
             }
             s.access_policies.insert(ws.into(), level);
@@ -5627,7 +5634,18 @@ async fn hydrate_matter_detail(
     if trimmed_ref.is_empty() {
         return;
     }
-    let generation = bridge.snapshot().generation;
+    let mut ticket = None;
+    bridge.update_snapshot(|s| {
+        ticket = reads::begin_matter_detail_read(
+            s,
+            workspace_id,
+            trimmed_ref,
+            origin == HydrationOrigin::UserOpen,
+        );
+    });
+    let Some(ticket) = ticket else {
+        return;
+    };
     refresh_checkouts(rpc, bridge, workspace_id).await;
     let req = MatterGetRequest {
         workspace_id: workspace_id.to_owned(),
@@ -5636,7 +5654,15 @@ async fn hydrate_matter_detail(
         activity_limit: 50,
         run_limit: 100,
     };
-    if let Ok(Some(mut detail)) = rpc.matter_get(&req).await {
+    let fetched = match rpc.matter_get(&req).await {
+        Ok(Some(detail))
+            if reads::matter_detail_matches_ref(workspace_id, trimmed_ref, &detail) =>
+        {
+            Some(detail)
+        }
+        _ => None,
+    };
+    if let Some(mut detail) = fetched {
         let canonical_id = detail.matter_id.clone();
         if let Some(ref spec_art) = detail.spec_artifact
             && let Ok(spec_text) = rpc
@@ -5673,31 +5699,23 @@ async fn hydrate_matter_detail(
             detail.close_preview_verified = true;
             detail.closing_blockers = preview.closing_blockers;
         }
-        let matches_ref = canonical_id == trimmed_ref
-            || format!("#{}", detail.number) == trimmed_ref
-            || detail.number.to_string() == trimmed_ref;
+        let mut accepted = false;
         bridge.update_snapshot(|s| {
-            if s.generation != generation || !matches_ref {
-                return;
-            }
-            s.matter_detail_errors.remove(trimmed_ref);
-            s.matter_detail_errors.remove(&canonical_id);
-            detail.finalization_retryable =
-                decisions::finalization(s, workspace_id, &canonical_id, "check").is_some();
-            decisions::index::accept(s, detail);
+            accepted = reads::accept_matter_detail(s, &ticket, detail);
         });
-        approvals::refresh(rpc, bridge, workspace_id).await;
+        if accepted {
+            approvals::refresh(rpc, bridge, workspace_id).await;
+        }
     } else if origin == HydrationOrigin::UserOpen {
-        // Scope user-initiated matter read errors strictly to right-panel `MatterDetailView`
-        // so MainChat's top banner never shows an unrelated error (ADR 176 Domain 3).
-        let target_key = trimmed_ref.to_owned();
+        // Scope user-initiated matter read errors strictly to right-panel `MatterDetailView` /
+        // `MatterRun` under the verified workspace & read ticket (ADR 176 Domain 3).
         bridge.update_snapshot(|s| {
             let msg = if s.locale.starts_with("zh") {
                 "无法读取该任务书，请点击重试或返回列表。"
             } else {
                 "Could not read this matter. Retry or return to the list."
             };
-            s.matter_detail_errors.insert(target_key, msg.into());
+            reads::fail_matter_detail(s, &ticket, msg.into());
         });
     }
 }
@@ -6669,92 +6687,9 @@ pub fn resolve_data_home() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_history_follows_global_identity_beyond_prefetch_window() {
-        let mut bots = vec![BotListItem::default(); 8];
-        bots[7].profile.kind = crate::rpc::BotKind::Global;
-        bots[7].workspace_id = "peer-workspace".into();
-        assert_eq!(default_bot(&bots), Some(&bots[7]));
-        assert_eq!(default_bot(&bots[..7]), Some(&bots[0]));
-        assert!(default_bot(&[]).is_none());
-    }
-
-    #[tokio::test]
-    async fn ui_wake_enable_before_drain_prevents_lost_notify_waiters() {
-        let bridge = RuntimeBridge::new_isolated();
-        let wake = bridge.ui_wake();
-
-        let notified = wake.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        assert!(bridge.drain_ui_commands().is_empty());
-        assert_eq!(bridge.snapshot().generation, 0);
-
-        bridge.update_snapshot(|s| {
-            s.connected = true;
-            s.generation = 7;
-            s.ready = true;
-        });
-        bridge.send_ui_command(AppCommand::SetTheme(FrostTheme::Obsidian));
-
-        tokio::time::timeout(Duration::from_millis(500), notified)
-            .await
-            .expect("enabled waiter must wake immediately without losing notify_waiters()");
-
-        assert_eq!(bridge.snapshot().generation, 7);
-        assert_eq!(
-            bridge.drain_ui_commands(),
-            vec![AppCommand::SetTheme(FrostTheme::Obsidian)]
-        );
-    }
-
-    #[tokio::test]
-    async fn ui_wake_enable_loop_delivers_all_concurrent_updates_from_worker_thread() {
-        const TOTAL_UPDATES: u64 = 200;
-        let bridge = RuntimeBridge::new_isolated();
-        let wake = bridge.ui_wake();
-
-        let producer_bridge = Arc::clone(&bridge);
-        let producer = std::thread::spawn(move || {
-            for seq in 1..=TOTAL_UPDATES {
-                producer_bridge.update_snapshot(|s| {
-                    s.generation = seq;
-                    s.connected = true;
-                    s.ready = true;
-                });
-                producer_bridge.send_ui_command(AppCommand::SelectBot(seq as usize));
-                if seq % 7 == 0 {
-                    std::thread::yield_now();
-                }
-            }
-        });
-
-        let received_commands = tokio::time::timeout(Duration::from_secs(3), async move {
-            let mut count = 0usize;
-            loop {
-                let notified = wake.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-
-                count += bridge.drain_ui_commands().len();
-                let snap = bridge.snapshot();
-                if snap.generation == TOTAL_UPDATES && count == TOTAL_UPDATES as usize {
-                    return count;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .expect("consumer loop must observe final update without stalling on lost wakeup");
-
-        producer.join().expect("producer thread must exit cleanly");
-        assert_eq!(received_commands, TOTAL_UPDATES as usize);
-    }
-}
+mod tests;
 pub(crate) mod matter_input;
 pub(crate) mod worker_transcript;
 pub(crate) mod workspace_link;
+#[cfg(test)]
+mod test_daemon;

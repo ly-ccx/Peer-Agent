@@ -7,6 +7,8 @@
 
 #[cfg(unix)]
 mod settings_recovery;
+#[cfg(all(test, target_os = "macos", any(feature = "local-acceptance", feature = "local-daily")))]
+pub(crate) mod test_host;
 #[cfg(feature = "local-acceptance")]
 pub(crate) mod acceptance;
 #[cfg(feature = "local-acceptance")]
@@ -52,7 +54,7 @@ pub struct DaemonOptions {
     pub socket_override: Option<PathBuf>,
     // Observe only the engine actually built by serve_daemon. No client slot,
     // initialization result or lifetime extension is supplied by the observer.
-    #[cfg(all(test, feature = "local-acceptance"))]
+    #[cfg(all(test, any(feature = "local-acceptance", feature = "local-daily")))]
     handler_ready: Option<tokio::sync::mpsc::UnboundedSender<std::sync::Weak<CoreEngine>>>,
 }
 
@@ -547,7 +549,7 @@ pub async fn serve_daemon(
         callback(&descriptor);
     }
 
-    #[cfg(all(test, feature = "local-acceptance"))]
+    #[cfg(all(test, any(feature = "local-acceptance", feature = "local-daily")))]
     if let Some(ready) = options.handler_ready {
         let _ = ready.send(Arc::downgrade(&engine));
     }

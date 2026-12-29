@@ -158,21 +158,20 @@ pub mod mac {
             .join("Resources/bin"))
     }
     fn image(pid: u32, suffix: &str) -> Result<PathBuf> {
-        let output = run(
-            "/usr/sbin/lsof",
-            &["-a", "-p", &pid.to_string(), "-d", "txt"],
-            Path::new("-Fn"),
-        )?;
-        let mut paths = output
-            .lines()
-            .filter_map(|line| line.strip_prefix('n'))
-            .map(Path::new)
-            .filter(|path| path.is_absolute() && path.ends_with(suffix));
-        let path = paths.next().ok_or(Denied)?;
-        if paths.next().is_some() {
+        // Finder may start us without a UTF-8 locale. Ask the kernel for
+        // the executable, never parse a locale-escaped list of mapped files.
+        let pid = i32::try_from(pid).map_err(|_| Denied)?;
+        if pid == 0 {
             return Err(Denied);
         }
-        fs::canonicalize(path).map_err(|_| Denied)
+        let path = PathBuf::from(libproc::proc_pid::pidpath(pid).map_err(|_| Denied)?);
+        if !path.is_absolute()
+            || !path.ends_with(suffix)
+            || fs::canonicalize(&path).map_err(|_| Denied)? != path
+        {
+            return Err(Denied);
+        }
+        Ok(path)
     }
 
     #[test]
@@ -194,6 +193,11 @@ pub mod mac {
         const HOLD_ENV: &str = "PEER_TEST_SIBLING_HOLD";
         const READY_MARKER: &str = "PEER_SIBLING_READY";
         if std::env::var_os(HOLD_ENV).is_some() {
+            // Exercise the Core's lookup even on a UTF-8 developer machine.
+            assert_eq!(
+                image(std::process::id(), "Contents/Resources/bin/peer-native").unwrap(),
+                std::env::current_exe().unwrap().canonicalize().unwrap()
+            );
             // Under RUST_TEST_THREADS=1 libtest writes `test <name> ... ` without a
             // trailing newline before running the test body. Emit a leading newline so
             // the marker always lands on its own line regardless of test-thread mode.
@@ -207,8 +211,8 @@ pub mod mac {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let old = root.join("old/Peer Agent.app");
-        let moved = root.join("moved/Renamed App.app");
+        let old = root.join("old/Peer 真实数据.app");
+        let moved = root.join("已移动/Renamed App.app");
         let suffix = "Contents/Resources/bin/peer-native";
         let native = old.join(suffix);
         fs::create_dir_all(native.parent().unwrap()).unwrap();
@@ -237,6 +241,8 @@ pub mod mac {
                     "--nocapture",
                 ])
                 .env(HOLD_ENV, "1")
+                .env_remove("LANG")
+                .env("LC_ALL", "C")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -265,6 +271,12 @@ pub mod mac {
         assert!(
             ready,
             "relocated helper child exited before signaling ready"
+        );
+        assert_eq!(image(0, suffix), Err(Denied));
+        assert_eq!(image(u32::MAX, suffix), Err(Denied));
+        assert_eq!(
+            image(guard.0.id(), "Contents/MacOS/Peer Agent"),
+            Err(Denied)
         );
         let first = image(guard.0.id(), suffix);
         fs::rename(&old, &moved).unwrap();
@@ -304,7 +316,7 @@ pub mod mac {
         }
         let contents = dir.parent().and_then(Path::parent).ok_or(Denied)?;
         let app = contents.parent().ok_or(Denied)?;
-        let h = hash(host, "com.peeragent.desktop")?;
+        let h = hash(host, crate::credentials::DESKTOP_BUNDLE_ID)?;
         loaded(pid, &h)?;
         run("/usr/bin/codesign", &["--verify", "--strict"], app)?;
         if run(

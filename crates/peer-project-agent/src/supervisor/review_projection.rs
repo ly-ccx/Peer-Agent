@@ -349,6 +349,7 @@ impl SessionSupervisor {
     pub(super) fn to_bot_list_session(
         &self,
         summary: WorkSessionSummary,
+        inventory_plan: Option<Arc<Value>>,
         dependencies: &SessionDependencies<'_>,
         parent_anchors: &mut HashMap<String, HashMap<String, String>>,
         coord_cache: &mut HashMap<String, Option<crate::obligation::CoordinationBuckets>>,
@@ -374,8 +375,8 @@ impl SessionSupervisor {
             })
             .as_ref();
 
-        let plan = self
-            .read_settled_plan_projection(&summary)
+        let plan = inventory_plan
+            .or_else(|| self.read_settled_plan_projection(&summary))
             .or_else(|| self.read_projection_plan(&summary.plan_id).ok());
         let matter_owner = self.project_matter_owner(&summary, plan.as_deref());
         let matter_owned = matter_owner.is_some()

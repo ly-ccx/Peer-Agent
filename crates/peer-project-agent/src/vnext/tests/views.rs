@@ -1093,6 +1093,43 @@ fn vnext_projection_surfaces_worktree_fact_reasons_from_verification_v2() {
 }
 
 #[test]
+fn settled_reader_without_exit_receipt_keeps_the_interruption_and_explains_what_to_check() {
+    use peer_protocol::projection::{
+        FinalizationState, MatterPresentationPhase as Phase, ProjectionOutcome as O,
+        ProjectionStatus as V,
+    };
+    use projection::{MatterPresentationInput, build_matter_presentation};
+
+    let mut input = MatterPresentationInput {
+        is_read_only: true,
+        execution_outcome: Some(O::Interrupted),
+        verification_status: V::Skipped,
+        finalization_status: FinalizationState::NoReply,
+        failure_code: Some("worker_exit_unconfirmed".into()),
+        ..Default::default()
+    };
+    let shown = build_matter_presentation(&input);
+    assert_eq!(shown.phase, Phase::Failed);
+    assert_eq!(shown.badge_label.zh, "执行中断");
+    let detail = shown.detail_line.unwrap();
+    assert!(detail.zh.contains("子线程和过程记录"));
+    assert!(detail.en.contains("unconfirmed"));
+    // Never project an old reason over a later outcome or a write run.
+    for (outcome, read_only, status) in [
+        (O::Completed, true, "delivered"),
+        (O::Cancelled, true, "cancelled"),
+        (O::Failed, true, "in_progress"),
+        (O::Interrupted, false, "in_progress"),
+    ] {
+        input.execution_outcome = Some(outcome);
+        input.is_read_only = read_only;
+        input.matter_status = status.into();
+        let after = build_matter_presentation(&input);
+        assert!(!after.detail_line.is_some_and(|d| d.zh == detail.zh));
+    }
+}
+
+#[test]
 fn adr164_wave_b_presentation_all_key_states_and_duration_invariants() {
     use peer_protocol::projection::{
         AttentionFlag, ExecutionEvidenceFact, FinalizationState, GateState,
@@ -1718,5 +1755,122 @@ fn item578_honest_unstarted_state_and_no_stale_duration_on_queued_or_pending() {
         assert_eq!(queued.badge_label.en, "Queued", "{state}");
         assert_eq!(queued.detail_line, None, "{state}");
         assert_eq!(queued.duration_ms, None, "{state}");
+    }
+}
+
+#[test]
+fn projection_explains_only_matching_effort_rejections_and_keeps_the_diagnostic() {
+    for (status, param, empty, expected) in [
+        (400, "reasoning.effort", true, CauseCode::ModelMismatch),
+        (400, "reasoning.summary", true, CauseCode::Unknown),
+        (429, "reasoning.effort", true, CauseCode::Unknown),
+        (400, "reasoning.effort", false, CauseCode::Unknown),
+    ] {
+        let (_dir, mut k, l) = fixture("peer");
+        use peer_protocol::runtime_harness::{
+            LockedConversationRuntime, RuntimeBinding, RuntimeKind,
+        };
+        let admission = db::InputAdmission {
+            memory_epoch: None,
+            memory_admission: serde_json::Value::Null,
+            bot: "bot".into(),
+            generation: 0,
+            policy_revision: 7,
+            provider_digest: "provider".into(),
+            binding: RuntimeBinding::default(),
+            locked: LockedConversationRuntime {
+                kind: RuntimeKind::Peer,
+                instance_id: "original".into(),
+                manifest_id: "peer".into(),
+                account_scope_fingerprint: "old-account".into(),
+                locked_at: "2026-01-01T00:00:00.000Z".into(),
+                handoff_origin: None,
+            },
+        };
+        k.enqueue_admitted_input(op("i"), &l, "user", "question", None, Some(&admission))
+            .unwrap();
+        let a = k
+            .claim_next_due_input(op("c"), &l, 900_000)
+            .unwrap()
+            .unwrap();
+        k.transition_attempt(
+            op("r"),
+            &a.attempt_id,
+            a.version,
+            db::Transition::Running("mt"),
+        )
+        .unwrap();
+        let exec = db::ForegroundExecution {
+            fence: F,
+            bot: "bot",
+            logical: &l,
+            generation: 0,
+            attempt: &a.attempt_id,
+            turn: "mt",
+            lease_generation: a.lease_generation,
+        };
+        k.record_foreground_transport(
+            exec,
+            &json!({
+                "kind":"execution_progress","id":"provider-failure-mt","turnId":"mt",
+                "summary":"private message",
+                "diagnostic":{"errorCode":"model_http_rejected","httpStatus":status,
+                "providerCode":"invalid_request_error","providerParam":param}
+            }),
+        )
+        .unwrap();
+        let rounds = if empty {
+            json!([])
+        } else {
+            json!([{"calls":[{}]}])
+        };
+        k.record_foreground_execution(
+            exec,
+            &json!({
+                "id":"mt","turnId":"mt","role":"assistant","kind":"agent_turn","content":"",
+                "rounds":rounds,"meta":{"modelRejected":true}
+            }),
+            &[],
+        )
+        .unwrap();
+        let failure = FailureFacts::new(FailureStage::ModelLoad, CauseCode::Unknown)
+            .bind(
+                FailureSubjectV1::Attempt {
+                    attempt_id: a.attempt_id.clone(),
+                },
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+        k.transition_attempt(
+            op("fail"),
+            &a.attempt_id,
+            a.version + 1,
+            db::Transition::Failed(&failure),
+        )
+        .unwrap();
+        let p = projection(&k, &l);
+        let row = p
+            .attempts
+            .iter()
+            .find(|r| r.attempt_id == a.attempt_id)
+            .unwrap();
+        let f = row.failure.as_ref().unwrap().fields();
+        assert_eq!(f.diagnostic_id, failure.fields().diagnostic_id);
+        assert_eq!(f.cause_code, expected);
+        if expected == CauseCode::ModelMismatch {
+            assert!(!row.retryable && !f.retryable && row.action_ids.is_empty());
+            assert!(p.actions.iter().all(|a| a.kind != "retry_attempt"));
+        }
+        assert!(
+            !serde_json::to_string(&p)
+                .unwrap()
+                .contains("private message")
+        );
+        assert_eq!(
+            snap(&k, &l).attempts[0].failure_cause_code.as_deref(),
+            Some("UNKNOWN")
+        );
     }
 }

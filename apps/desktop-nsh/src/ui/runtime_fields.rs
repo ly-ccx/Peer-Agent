@@ -189,7 +189,6 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
             }
             bot.state.running = running.max(live_worker_count);
             bot.state.needs_you = needs_you;
-            bot.state.agent_status = None;
             bot.state.phase = None;
             if projection.attempts.iter().any(|a| {
                 a.state == peer_contract::projection::AttemptState::EffectUnknown
@@ -211,6 +210,9 @@ pub(super) fn roster_frame(s: &RuntimeSnapshot) -> RuntimeSnapshot {
             bot.state.running = live_worker_count;
             bot.state.needs_you = u32::from(has_warn);
             bot.state.phase = has_error.then(|| "blocked".into());
+        }
+        // Only running/attention summaries are replaced by the live projection.
+        if !bot.history_unavailable() {
             bot.state.agent_status = None;
         }
         bot.active_sessions.clear();

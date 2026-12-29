@@ -352,6 +352,11 @@ thread_local! { static HOOK: std::cell::Cell<Option<Probe>>=const{std::cell::Cel
 type ReadOperation<T> = dyn FnOnce(&MatterRead<'_>) -> MatterStoreResult<T> + Send;
 pub struct MatterQuery<T>(Box<ReadOperation<T>>);
 impl<T: Send + 'static> MatterQuery<T> {
+    /// Validate the identical scoped projection inside a command's snapshot.
+    pub(super) fn in_snapshot(self, read: &MatterRead<'_>) -> MatterStoreResult<T> {
+        (self.0)(read)
+    }
+
     pub(super) fn new(
         op: impl FnOnce(&MatterRead<'_>) -> MatterStoreResult<T> + Send + 'static,
     ) -> Self {

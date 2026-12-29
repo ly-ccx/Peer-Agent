@@ -70,6 +70,22 @@ pub(super) fn snapshot(
                     },
                     _ => RpcError::internal_error("Projection unavailable"),
                 })?;
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            let result = {
+                let mut view = result;
+                peer_project_agent::vnext::desktop_retry::limit_offers(
+                    ctx.project_host.host(),
+                    k,
+                    main,
+                    &mut view,
+                    ctx.desktop_submission_current(),
+                );
+                view
+            };
             Ok(result)
         },
     )
@@ -262,6 +278,20 @@ pub(crate) fn action(ctx: &ServerContext, p: Value, kind: &str) -> Result<Value,
             // the original attempt, version and operation key. Never retry transport
             // errors, unproven outcomes or a user's input.
             let apply = |k: &mut MatterKernelV10| {
+                #[cfg(all(
+                    feature = "local-daily",
+                    target_os = "macos",
+                    not(feature = "local-acceptance")
+                ))]
+                if kind == "retry_attempt" {
+                    return actions::retry_from_desktop(
+                        ctx.project_host.host(),
+                        k,
+                        main,
+                        &q,
+                        || ctx.desktop_submission_current(),
+                    );
+                }
                 actions::execute(ctx.project_host.host(), k, main, kind, &q)
             };
             let result = match apply(k) {

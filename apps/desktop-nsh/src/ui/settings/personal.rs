@@ -98,6 +98,20 @@ pub fn general_settings_view(
         "en" => 2usize,
         _ => 0usize,
     });
+    effect(move || {
+        draft.with(|state| {
+            lang_sig.set(if state.locale.to_ascii_lowercase().starts_with("en") {
+                1usize
+            } else {
+                0usize
+            });
+            reply_sig.set(match state.reply_language.as_str() {
+                "zh-CN" => 1usize,
+                "en" => 2usize,
+                _ => 0usize,
+            });
+        });
+    });
 
     let save_cb = Rc::clone(&on_save);
     let archive_cb = Rc::clone(&on_open_archive);
@@ -394,7 +408,6 @@ pub fn appearance_settings_view(
     on_set_theme: Rc<dyn Fn(SettingsAppearanceMode)>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
-    let p = theme.get().palette();
     let cur = draft.get_untracked();
 
     let mode_sig = signal(match cur.appearance_mode {
@@ -480,7 +493,7 @@ pub fn appearance_settings_view(
                             text(if zh { "外观" } else { "Appearance" })
                                 .text_size(px(FONT_SIZE_DISPLAY))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
@@ -489,7 +502,7 @@ pub fn appearance_settings_view(
                                 "Paper / Obsidian matte surfaces, neutral sliders, and diff layout."
                             })
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
+                            .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 ),
         )
@@ -593,7 +606,7 @@ pub fn appearance_settings_view(
                             (false, true) => "Ink flow",
                             _ => "Static glow",
                         })
-                        .text_color(p.graphite_base),
+                        .text_color(move || theme.get().palette().graphite_base),
                     )
                     .child(crate::ui::controls::frost_switch_on_change(
                         theme,
@@ -742,61 +755,69 @@ pub fn appearance_settings_view(
                 ),
             ))
             .child(dynamic(move || {
-                let pal = theme.get().palette();
                 let size = code_sig.get() as f32;
+                let body_size = body_sig.get() as f32;
                 let split = diff_sig.get() == 1;
-                let line = move |added: bool| {
-                    let (code, bg, ink) = if added {
-                        (
-                            "12  +  let ready = true;",
-                            pal.state_success_soft,
-                            pal.state_success,
-                        )
-                    } else {
-                        (
-                            "12  -  let ready = false;",
-                            pal.state_danger_soft,
-                            pal.state_danger,
-                        )
+                nsh_core::element::untracked(|| {
+                    let line = move |added: bool| {
+                        let code = if added {
+                            "12  +  let ready = true;"
+                        } else {
+                            "12  -  let ready = false;"
+                        };
+                        view()
+                            .flex_grow(1.)
+                            .min_w_0()
+                            .px(px(12.))
+                            .py(px(7.))
+                            .bg(move || {
+                                let pal = theme.get().palette();
+                                if added {
+                                    pal.state_success_soft
+                                } else {
+                                    pal.state_danger_soft
+                                }
+                            })
+                            .child(
+                                text(code)
+                                    .font_family(crate::ui::theme::FONT_STACK_MONO)
+                                    .text_size(px(size))
+                                    .text_color(move || {
+                                        let pal = theme.get().palette();
+                                        if added {
+                                            pal.state_success
+                                        } else {
+                                            pal.state_danger
+                                        }
+                                    }),
+                            )
                     };
                     view()
-                        .flex_grow(1.)
-                        .min_w_0()
-                        .px(px(12.))
-                        .py(px(7.))
-                        .bg(bg)
+                        .rounded(px(RADIUS_ROW))
+                        .overflow_hidden()
+                        .bg(move || theme.get().palette().paper_sunken)
+                        .flex_col()
                         .child(
-                            text(code)
-                                .font_family(crate::ui::theme::FONT_STACK_MONO)
-                                .text_size(px(size))
-                                .text_color(ink),
+                            text(if zh {
+                                "示例 · 代码变更"
+                            } else {
+                                "Example · Code changes"
+                            })
+                            .px(px(12.))
+                            .py(px(7.))
+                            .text_size(px(body_size))
+                            .text_color(move || theme.get().palette().graphite_base),
                         )
-                };
-                view()
-                    .rounded(px(RADIUS_ROW))
-                    .overflow_hidden()
-                    .bg(pal.paper_sunken)
-                    .flex_col()
-                    .child(
-                        text(if zh {
-                            "示例 · 代码变更"
-                        } else {
-                            "Example · Code changes"
-                        })
-                        .px(px(12.))
-                        .py(px(7.))
-                        .text_size(px(body_sig.get() as f32))
-                        .text_color(pal.graphite_base),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .when(split, |r| r.flex_row())
-                            .when(!split, |r| r.flex_col())
-                            .items_stretch()
-                            .child(line(false))
-                            .child(line(true)),
-                    )
+                        .child(
+                            view()
+                                .w_full()
+                                .when(split, |r| r.flex_row())
+                                .when(!split, |r| r.flex_col())
+                                .items_stretch()
+                                .child(line(false))
+                                .child(line(true)),
+                        )
+                })
             })),
         )
 }
@@ -863,7 +884,7 @@ fn global_memory(theme: Signal<FrostTheme>, zh: bool) -> View {
                 "No visible memories"
             })
             .text_size(px(FONT_SIZE_META))
-            .text_color(theme.get().palette().graphite_soft),
+            .text_color(move || theme.get().palette().graphite_soft),
         )
     }
     for entry in mem.items {
@@ -892,6 +913,12 @@ pub fn instructions_settings_view(
     let cur = draft.get_untracked();
     let auto_org_sig = signal(cur.memory_auto_organize);
     let pref_learn_sig = signal(cur.memory_preference_learning);
+    effect(move || {
+        draft.with(|state| {
+            auto_org_sig.set(state.memory_auto_organize);
+            pref_learn_sig.set(state.memory_preference_learning);
+        });
+    });
     let save_cb = Rc::clone(&on_save);
 
     view()
@@ -959,7 +986,7 @@ pub fn instructions_settings_view(
                     })
                     .placeholder_color(move||theme.get().palette().graphite_mute)
                     .caret_color(move||theme.get().palette().graphite_base)
-                    .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
+                    .focus_visible(move |s| s.bg(move || theme.get().palette().control_hover))
                     .value(move || draft.with(|d| d.system_instructions.clone()))
                     .on_change(move |v: &str| {
                         draft.update(|d| {d.modified.insert("systemInstructions".into());d.system_instructions = v.to_owned();});
@@ -1189,7 +1216,6 @@ pub fn shortcuts_settings_view(
     recording_shortcut: Signal<bool>,
     on_save: Rc<dyn Fn(FullSettingsState)>,
 ) -> View {
-    let p = theme.get().palette();
     let recording_id = signal(Option::<String>::None);
     let conflict_notice = signal(Option::<String>::None);
     let save_cb = Rc::clone(&on_save);
@@ -1213,7 +1239,7 @@ pub fn shortcuts_settings_view(
                             text(if zh { "快捷键" } else { "Keyboard Shortcuts" })
                                 .text_size(px(FONT_SIZE_DISPLAY))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
@@ -1222,7 +1248,7 @@ pub fn shortcuts_settings_view(
                                 "Click the keys and press a new shortcut. Press Esc to cancel."
                             })
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
+                            .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 )
                 .child(
@@ -1245,31 +1271,33 @@ pub fn shortcuts_settings_view(
                 ),
         )
         .child(dynamic(move || {
-            let pal = theme.get().palette();
             let Some(msg) = conflict_notice.get() else {
                 return view();
             };
-            view()
-                .w_full()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(RADIUS_ROW))
-                .bg(pal.state_warn_soft)
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(peer_icon(PeerIconName::Warning, 14.0, pal.state_warn))
-                .child(
-                    text(msg)
-                        .text_size(px(FONT_SIZE_META))
-                        .text_color(pal.graphite_base),
-                )
+            nsh_core::element::untracked(|| {
+                view()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(RADIUS_ROW))
+                    .bg(move || theme.get().palette().state_warn_soft)
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(peer_icon(PeerIconName::Warning, 14.0, move || {
+                        theme.get().palette().state_warn
+                    }))
+                    .child(
+                        text(msg)
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(move || theme.get().palette().graphite_base),
+                    )
+            })
         }))
         .child(dynamic(move || {
-            let pal = theme.get().palette();
-            let dark = theme.get().is_dark();
             let active_rec = recording_id.get();
             let list = draft.with(|d| d.shortcuts.clone());
+            nsh_core::element::untracked(|| {
             let mut card = settings_section_card(
                 theme,
                 if zh { "全局与协作快捷键" } else { "Global & Workspace Bindings" },
@@ -1300,14 +1328,6 @@ pub fn shortcuts_settings_view(
                     "请按下组合键…"
                 } else {
                     "Press keys…"
-                };
-                let hover_bg = pal.control_hover;
-                let active_bg = pal.control_active;
-                let ring = pal.focus_ring;
-                let base_bg = if dark {
-                    pal.control_fill
-                } else {
-                    pal.paper_raised
                 };
 
                 // Native `nsh_base::shortcut_input` (`#6972`): owns `KeyCapture::All`,
@@ -1361,14 +1381,21 @@ pub fn shortcuts_settings_view(
                     .rounded(px(crate::ui::theme::RADIUS_SM))
                     .border_curve(CURVE)
                     .border_1() // physical keycap edge cue (R12 allowlisted)
-                    .border_color(pal.hairline)
-                    .bg(base_bg)
-                    .hover(move |s| s.bg(hover_bg))
+                    .border_color(move || theme.get().palette().hairline)
+                    .bg(move || {
+                        let t = theme.get();
+                        if t.is_dark() {
+                            t.palette().control_fill
+                        } else {
+                            t.palette().paper_raised
+                        }
+                    })
+                    .hover(move |s| s.bg(move || theme.get().palette().control_hover))
                     .focus(move |s| {
-                        s.bg(active_bg)
+                        s.bg(move || theme.get().palette().control_active)
                             .outline(px(2.0))
                             .outline_offset(px(1.0))
-                            .outline_color(ring)
+                            .outline_color(move || theme.get().palette().focus_ring)
                     })
                     .style_with(move |s| {
                         s.shadow(crate::ui::theme::segment_active_shadow(theme.get()))
@@ -1377,7 +1404,7 @@ pub fn shortcuts_settings_view(
                     .justify_center()
                     .text_size(px(FONT_SIZE_BODY))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.graphite_base);
+                    .text_color(move || theme.get().palette().graphite_base);
 
                 card = card.child(settings_row(
                     theme,
@@ -1391,6 +1418,7 @@ pub fn shortcuts_settings_view(
                 ));
             }
             card
+            })
         }))
 }
 

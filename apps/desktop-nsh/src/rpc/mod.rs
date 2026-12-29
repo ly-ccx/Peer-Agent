@@ -7,6 +7,7 @@ pub mod automations;
 pub mod capabilities;
 pub mod conversation;
 mod decode;
+pub(crate) use decode::ApprovalFacts;
 pub mod directory;
 pub(crate) mod editor;
 pub mod group;
@@ -2818,11 +2819,31 @@ impl PeerRpcClient {
         }
         self.call::<E>(&request).await
     }
-    /// Decode once at the transport boundary, including control responses.
+    /// Keep the registered response and the original decision facts together.
+    /// Neither the request nor the public response contract changes.
+    pub(crate) async fn approval_reply(
+        &self,
+        req: &DecideApprovalRequest,
+    ) -> Result<(peer_contract::responses::ApprovalDecision, ApprovalFacts), LocalCoreError> {
+        self.call_with_facts::<peer_contract::registry::ProjectBotDecideApproval, ApprovalFacts>(
+            req,
+        )
+        .await
+    }
+
     pub async fn call<E: peer_contract::RpcEndpoint>(
         &self,
         req: &E::Request,
     ) -> Result<E::Response, LocalCoreError> {
+        self.call_with_facts::<E, serde::de::IgnoredAny>(req)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    async fn call_with_facts<E: peer_contract::RpcEndpoint, F: serde::de::DeserializeOwned>(
+        &self,
+        req: &E::Request,
+    ) -> Result<(E::Response, F), LocalCoreError> {
         let params = serde_json::to_value(req).map_err(|err| LocalCoreError::Protocol {
             message: format!("{} request: {err}", E::METHOD),
         })?;
@@ -2859,7 +2880,13 @@ impl PeerRpcClient {
                 value.to_string().len(),
             ));
         }
-        decode::response::<E>(value)
+        #[cfg(test)]
+        if E::METHOD == peer_contract::registry::PROJECT_BOT_DECIDE_APPROVAL {
+            crate::state::approvals::approval_pairs::observe_result(&value).await;
+        }
+        let facts = F::deserialize(&value)
+            .map_err(|_| decode::invalid(E::METHOD, "invalid decision facts"))?;
+        decode::response::<E>(value).map(|reply| (reply, facts))
     }
 }
 

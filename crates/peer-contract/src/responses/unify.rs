@@ -113,7 +113,7 @@ records! {
     BotHostStatusParams {} [workspace_id:String]
     BotHostStatusFullResult {enabled:bool} [ok:bool,owned_workspaces:Vec<String>,input_delivery_blockers:BTreeMap<String,crate::events::DeliveryBlockerWire>,code:String,message:String]
     ProjectionActionParams {workspace_id:String,bot_id:String,logical_conversation_id:String,operation_id:String,action_id:String,expected_version:u64} [attempt_id:String,confirmed:bool,retry_input:bool,answers:Vec<GateAnswer>]
-    ProjectionActionResult {} [projection:crate::projection::ReadProjectionV1Response,ok:bool,status:String,reason:String,code:String,projection_seq:u64,actions:Vec<crate::projection::NeedsYouActionProjection>,matter_summary:crate::projection::MatterProjectionV2,gate:GateView]
+    ProjectionActionResult {} [receipt:String,projection:crate::projection::ReadProjectionV1Response,ok:bool,status:String,reason:String,code:String,projection_seq:u64,actions:Vec<crate::projection::NeedsYouActionProjection>,matter_summary:crate::projection::MatterProjectionV2,gate:GateView]
     VerifySessionParams {workspace_id:String,session_id:String,operation_id:String,expected_version:i64,expected_result_id:String} [focus:String]
     VerifySessionResult {ok:bool} [session_id:String,code:String,message:String]
     MatterCommentParams {workspace_id:String,matter_id:String,operation_id:String,version:u64,body:String} []

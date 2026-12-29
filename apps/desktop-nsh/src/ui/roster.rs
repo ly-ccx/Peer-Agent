@@ -246,6 +246,14 @@ fn roster_time(raw: &str, today: chrono::NaiveDate) -> String {
 }
 
 pub fn bot_preview(bot: &BotListItem, strings: UiStrings) -> String {
+    if bot.history_unavailable() {
+        return if strings.locale.is_zh() {
+            "历史记录待核对"
+        } else {
+            "History needs verification"
+        }
+        .into();
+    }
     if bot
         .last_preview_card
         .as_ref()

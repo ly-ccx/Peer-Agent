@@ -47,6 +47,25 @@ impl ModelBinding {
             model: None,
         }
     }
+    pub(crate) fn account_source(&self) -> Result<String, ModelError> {
+        peer_store::usage_accounts::UsageAccounts::source_revision(&self.home)
+            .map_err(|_| ModelError::new("model_oauth_binding_changed"))
+    }
+    pub(crate) fn current_source(&self, rev: &str) -> bool {
+        peer_store::ModelConfigStore::new(&self.home)
+            .read_existing()
+            .is_ok_and(|s| s.source_revision == rev && self.validate_value(&s.value).is_ok())
+    }
+    /// Only a concrete selected model can renew its own configured account.
+    /// This hint is a veto, never a substitute for the Helper snapshot.
+    pub(crate) fn selected_subscription(&self, account: Option<&str>) -> bool {
+        self.model.is_some()
+            && self.channel["authMethod"] == "oauth_chatgpt"
+            && self.channel["oauthConfigured"] == true
+            && account.is_some_and(|id| {
+                !id.trim().is_empty() && self.channel["oauthAccountId"].as_str() == Some(id)
+            })
+    }
     pub(crate) fn validate(&self) -> Result<(), ModelError> {
         let config = read_binding(&self.home.join("llm-providers.json"))?;
         self.validate_value(&config)
@@ -89,10 +108,27 @@ mod tests {
         std::fs::write(&path, doc.to_string()).unwrap();
         let cancel = CancellationToken::new();
         let b = ModelBinding::new(home, &doc, &json!({"modelProviderId":"m"})).unwrap();
+        use super::super::crud;
+        assert_eq!(
+            crud::set_default(home, "b", &cancel).await.unwrap_err(),
+            "CONDITIONAL_EDIT_REQUIRED"
+        );
+        let store = peer_store::ModelConfigStore::new(home);
         for _ in 0..4 {
-            super::super::crud::set_default(home, "b", &cancel)
-                .await
-                .unwrap();
+            let scope = uuid::Uuid::new_v4();
+            let (shown, version) = crud::edit_directory(home, scope).unwrap();
+            let guard = store.begin(std::time::Duration::ZERO, None).unwrap();
+            let planned = crud::plan_default(
+                guard.snapshot(),
+                "b",
+                crud::EditCondition {
+                    scope,
+                    group_id: "b",
+                    expected: shown["conditions"]["b"]["complete"].as_str().unwrap(),
+                },
+            )
+            .unwrap();
+            assert_eq!(guard.commit(&version, &planned, None).unwrap().value, doc);
             let current = read_binding(&path).unwrap();
             assert_eq!(doc, current);
             b.validate().unwrap();

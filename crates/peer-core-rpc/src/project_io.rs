@@ -204,6 +204,22 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
         peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ => (Interactive, crate::delivery_receipt::read_followup),
         #[cfg(feature = "local-acceptance")]
         peer_contract::delivery_receipt::MATTER_FOLLOWUP => (Write, crate::delivery_receipt::queue_followup),
+        #[cfg(feature = "local-acceptance")]
+        peer_contract::delivery_receipt::FOLLOWUP_PLAN => (Interactive, crate::delivery_receipt::read_plan),
+        #[cfg(feature = "local-acceptance")]
+        peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ => (Interactive, crate::delivery_receipt::read_standalone),
+        #[cfg(feature = "local-acceptance")]
+        peer_contract::delivery_receipt::STANDALONE_FOLLOWUP => (Write, crate::delivery_receipt::queue_standalone),
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        peer_contract::delivery_receipt::QUEUE_CHANGE_READ => (Interactive, crate::delivery_receipt::tray::read),
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        peer_contract::delivery_receipt::QUEUE_PRIORITIZE => (Write, crate::delivery_receipt::tray::prioritize),
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        peer_contract::delivery_receipt::QUEUE_REMOVE => (Write, crate::delivery_receipt::tray::remove),
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        peer_contract::delivery_receipt::QUEUE_TAKE_BACK => (Write, crate::delivery_receipt::tray::take_back),
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        peer_contract::delivery_receipt::QUEUE_CONTINUE => (Write, crate::delivery_receipt::tray::resume),
         peer_contract::registry::READ_DELIVERY_RECEIPT => (Interactive, crate::delivery_receipt::read),
         peer_contract::registry::WORKER_DELIVERY_SEND => {
             (Write, crate::worker_delivery_rpc::handle_send)
@@ -606,6 +622,9 @@ impl ProjectIo {
                 | peer_contract::registry::PROJECT_ACCESS_READ
                 | peer_contract::registry::READ_DELIVERY_RECEIPT
                 | peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ
+                | peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ
+                | peer_contract::delivery_receipt::FOLLOWUP_PLAN
+                | peer_contract::delivery_receipt::QUEUE_CHANGE_READ
                 | peer_contract::registry::WORKER_QUEUE_LIST
         ) {
             // No file-token coalescing: a later get requires its own WAL view.

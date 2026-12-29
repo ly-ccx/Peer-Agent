@@ -223,7 +223,7 @@ struct MatterSidebarInfo {
     has_open_gate: bool,
     title: Option<String>,
     run_count: usize,
-    inactive_run_ids: HashSet<String>,
+    live_runs: HashSet<(String, String, u64)>,
 }
 
 fn load_matter_sidebar_info(
@@ -251,20 +251,20 @@ fn load_matter_sidebar_info(
         let number = doc["number"].as_u64().and_then(|n| u32::try_from(n).ok());
         let title = doc["title"].as_str().map(str::to_owned);
 
-        let mut inactive_run_ids = HashSet::new();
-        for run in &runs {
-            if !peer_state_kernel::is_live_run_state(
-                run["state"].as_str(),
-                run["hostStatus"].as_str(),
-            ) {
-                if let Some(rid) = run["runId"].as_str() {
-                    inactive_run_ids.insert(rid.to_owned());
+        let live_runs = runs
+            .iter()
+            .filter_map(|run| {
+                let state = run["state"].as_str()?;
+                if !peer_state_kernel::is_live_run_state(Some(state), run["hostStatus"].as_str()) {
+                    return None;
                 }
-                if let Some(sid) = run["sessionId"].as_str() {
-                    inactive_run_ids.insert(sid.to_owned());
-                }
-            }
-        }
+                Some((
+                    run["runId"].as_str()?.to_owned(),
+                    run["sessionId"].as_str()?.to_owned(),
+                    run["followUpEpoch"].as_u64()?,
+                ))
+            })
+            .collect();
         let run_count = runs.len();
         map.insert(
             mid,
@@ -275,7 +275,7 @@ fn load_matter_sidebar_info(
                 has_open_gate,
                 title,
                 run_count: run_count.max(1),
-                inactive_run_ids,
+                live_runs,
             },
         );
     }
@@ -292,7 +292,13 @@ pub fn build_active_workers(
     let candidates: Vec<&BotListSession> = sessions
         .iter()
         .filter(|s| {
-            is_live_sidebar_worker(&s.status, s.host_status.as_deref(), false, false, false)
+            s.ended_at.is_none()
+                && (s.matter_owner.is_some()
+                    || !s
+                        .plan_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("plan-matter-")))
+                && is_live_sidebar_worker(&s.status, s.host_status.as_deref(), false, false, false)
         })
         .collect();
     if candidates.is_empty() {
@@ -314,13 +320,18 @@ pub fn build_active_workers(
     for s in candidates {
         let matter_id = s.matter_owner.as_ref().map(|o| o.matter_id.clone());
         let info = matter_id.as_deref().and_then(|mid| matter_map.get(mid));
-        if let Some(info) = info {
-            let run_inactive = s
-                .run_id
-                .as_deref()
-                .is_some_and(|rid| info.inactive_run_ids.contains(rid))
-                || info.inactive_run_ids.contains(&s.session_id);
-            if run_inactive
+        if let Some(owner) = &s.matter_owner {
+            let (Some(info), Some(run)) = (info, &s.run_id) else {
+                continue;
+            };
+            // A different epoch of the same session may already be settled.
+            // Require this exact run instead of denying a whole session by id.
+            let identity = (
+                run.clone(),
+                s.session_id.clone(),
+                s.follow_up_epoch.unwrap_or(owner.follow_up_epoch),
+            );
+            if !info.live_runs.contains(&identity)
                 || !is_live_sidebar_worker(
                     &s.status,
                     s.host_status.as_deref(),
@@ -331,10 +342,6 @@ pub fn build_active_workers(
             {
                 continue;
             }
-        } else if matter_id.is_some()
-            && !is_live_sidebar_worker(&s.status, s.host_status.as_deref(), false, false, false)
-        {
-            continue;
         }
         let canon_status = canonical_live_worker_status(&s.status, s.host_status.as_deref());
         let runtime_id = s.runtime_id.clone().unwrap_or_else(|| "peer".to_owned());
@@ -462,10 +469,8 @@ mod item735_sidebar_tests {
         ));
     }
 
-    #[test]
-    fn standalone_direct_worker_enters_active_workers_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let sess = BotListSession {
+    fn live_session() -> BotListSession {
+        BotListSession {
             session_id: "standalone-1".into(),
             matter_owner: None,
             title: "执行现场".into(),
@@ -487,7 +492,51 @@ mod item735_sidebar_tests {
             model_id: Some("gpt-6.3-astra".into()),
             follow_up_epoch: Some(0),
             worker_conversation_id: Some("worker-standalone-1".into()),
-        };
+        }
+    }
+
+    #[test]
+    fn sidebar_keeps_parallel_runs_and_drops_finished_or_unbound_matter_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = live_session();
+        let mut other = first.clone();
+        other.run_id = Some("run-2".into());
+        other.session_id = "other-session".into();
+        let mut old = first.clone();
+        old.status = "waiting_agent".into();
+        old.host_status = None;
+        old.runtime_id = None;
+        old.ended_at = Some("2026-12-22T00:00:00Z".into());
+        let mut missing = first.clone();
+        missing.plan_id = Some("plan-matter-unavailable".into());
+        missing.matter_owner = Some(peer_protocol::project_matter::MatterOwner {
+            matter_id: "missing".into(),
+            matter_number: Some(61),
+            follow_up_epoch: 0,
+            run_available: false,
+        });
+        let mut detached = missing.clone();
+        detached.matter_owner = None;
+        let rows = build_active_workers(
+            dir.path(),
+            "ws-a",
+            &[first, old, missing, detached, other],
+            1200,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|w| w.runtime_id == "codex" && w.is_standalone)
+        );
+        assert!(rows.iter().any(|w| w.run_id == "run-2"));
+        assert!(rows.iter().any(|w| w.run_id == "run-standalone-1"));
+    }
+
+    #[test]
+    fn standalone_direct_worker_enters_active_workers_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sess = live_session();
         let rows = build_active_workers(
             dir.path(),
             "ws-a",

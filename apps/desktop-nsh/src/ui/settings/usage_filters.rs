@@ -48,8 +48,10 @@ pub fn selection(
             .map(|(_, name)| name.clone())
             .unwrap_or_else(|| all.into());
         let list = options.clone();
-        menu_button(theme, label, move || {
-            choices(&list, all, current.as_deref(), move |id| selected.set(id))
+        nsh_core::element::untracked(|| {
+            menu_button(theme, label, move || {
+                choices(&list, all, current.as_deref(), move |id| selected.set(id))
+            })
         })
     }))
 }

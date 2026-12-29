@@ -180,6 +180,34 @@ impl Transcript {
             return;
         }
         let stream = tail["streamId"].as_str().unwrap_or_default();
+        if stream.is_empty() {
+            // A closed stream and the history commit are separate observations.
+            // Keep only visible prose in this verified RunKey until its own
+            // assistant message is visible. Never promote it to a history row.
+            if let Some(row) = &mut self.live {
+                let text = normalized_assistant_text(row);
+                if text.is_empty()
+                    || self.rows.iter().any(|stored| {
+                        if stored["role"] != "assistant" || stored["kind"] == "direct_tool_step" {
+                            return false;
+                        }
+                        let body = normalized_assistant_text(stored);
+                        !body.is_empty()
+                            && (stored["id"] == row["id"]
+                                || (row["turnId"].as_str().is_some_and(|id| !id.is_empty())
+                                    && row["turnId"] == stored["turnId"]
+                                    && body.contains(&text)))
+                    })
+                {
+                    self.live = None;
+                } else if row["pendingHistory"] != true {
+                    let view = Arc::make_mut(row);
+                    view["live"] = json!(false);
+                    view["pendingHistory"] = json!(true);
+                }
+            }
+            return;
+        }
         let revision = tail["streamRevision"].as_u64().unwrap_or_default();
         if stream == self.stream && revision < self.rev {
             return;
@@ -192,18 +220,31 @@ impl Transcript {
         self.stream = stream.into();
         self.rev = revision;
         self.live = None;
-        if stream.is_empty() {
-            return;
-        }
         let id = tail["assistantMessageId"].as_str().unwrap_or(stream);
-        if self.rows.iter().any(|m| m["id"] == id) {
+        let prior_same_turn = prior.as_ref().filter(|v| {
+            v["id"] == id
+                || (v["turnId"].is_string()
+                    && !v["turnId"].as_str().unwrap_or_default().is_empty()
+                    && v["turnId"] == tail["turnId"])
+        });
+        if self
+            .rows
+            .iter()
+            .any(|m| m["id"] == id && m["kind"] != "direct_tool_step")
+        {
             return;
         }
         let is_explicit_terminal = tail["isStreaming"] == false;
         let is_terminal = tail["isStreaming"] != true;
         if is_terminal {
             let tail_turn = tail["turnId"].as_str().unwrap_or_default();
-            let tail_text = normalized_assistant_text(&tail);
+            let mut tail_text = normalized_assistant_text(&tail);
+            if let Some(prev) = prior_same_turn {
+                let old = normalized_assistant_text(prev);
+                if old.len() > tail_text.len() && old.starts_with(&tail_text) {
+                    tail_text = old;
+                }
+            }
             let tail_tools = tool_call_ids(&tail);
             let persisted_dup = self.rows.iter().any(|m| {
                 if m["role"] != "assistant" {
@@ -215,11 +256,7 @@ impl Transcript {
                 let m_text = normalized_assistant_text(m);
                 let text_covered =
                     tail_text.is_empty() || m_text == tail_text || m_text.contains(&tail_text);
-                if !tail_turn.is_empty()
-                    && m_turn == tail_turn
-                    && !has_new_tool
-                    && (is_explicit_terminal || text_covered)
-                {
+                if !tail_turn.is_empty() && m_turn == tail_turn && !has_new_tool && text_covered {
                     return true;
                 }
                 let shares_tool =
@@ -260,12 +297,6 @@ impl Transcript {
                     })
             })
         });
-        let prior_same_turn = prior.as_ref().filter(|v| {
-            v["id"] == id
-                || (v["turnId"].is_string()
-                    && !v["turnId"].as_str().unwrap_or_default().is_empty()
-                    && v["turnId"] == tail["turnId"])
-        });
         if let Some(prev) = prior_same_turn
             && let Some(prev_segs) = prev["segments"].as_array()
         {
@@ -284,11 +315,79 @@ impl Transcript {
         let at = prior_same_turn
             .and_then(|v| source_time(v))
             .or_else(|| source_time(&tail));
+        let pending = is_explicit_terminal
+            && (!live_text.trim().is_empty()
+                || parts.iter().any(|s| {
+                    s["type"] == "text"
+                        && s["content"].as_str().is_some_and(|t| !t.trim().is_empty())
+                }));
         self.live = Some(Arc::new(
-            json!({"createdAt":at,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":live_text,"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
+            json!({"createdAt":at,"pendingHistory":pending,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":live_text,"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
         ));
     }
 }
+#[test]
+fn worker_final_text_outlives_terminal_tool_rows_until_receipted() {
+    let mut t = Transcript::default();
+    let page = json!({"window":[
+        {"role":"user","id":"input","content":"audit"},
+        {"role":"assistant","id":"call","turnId":"run","kind":"direct_tool_step",
+         "segments":[{"type":"tool-call","toolCallId":"tool","result":"read"}]},
+        {"role":"assistant","id":"terminal","turnId":"run","kind":"direct_tool_step",
+         "content":"","runtimeProtocol":{"phase":"terminal","status":"completed"}}
+    ]});
+    let mut tail = json!({"streamId":"worker-s","turnId":"run","assistantMessageId":"external-worker-1",
+        "streamRevision":11,"accumulatedText":"部分核验完成。完整报告","isStreaming":true});
+    t.apply(page.clone(), tail.clone(), false);
+    tail["streamRevision"] = json!(12);
+    tail["isStreaming"] = json!(false);
+    t.apply(page.clone(), tail.clone(), false);
+    assert_eq!(t.turns().len(), 2);
+    assert_eq!(
+        normalized_assistant_text(&t.turns()[1]),
+        "部分核验完成。完整报告"
+    );
+    t.apply(page.clone(), Value::Null, false);
+    assert_eq!(
+        normalized_assistant_text(&t.turns()[1]),
+        "部分核验完成。完整报告"
+    );
+    assert_eq!(tool_call_ids(&t.turns()[1]).len(), 1);
+    assert_ne!(t.turns()[1]["live"], true);
+    assert_eq!(t.turns()[1]["pendingHistory"], true);
+    let saved = json!({"window":[{"role":"assistant","id":"external-worker-1","turnId":"run","content":"保存后的完整报告"}]});
+    t.apply(saved, Value::Null, false);
+    assert!(t.live.is_none());
+    assert_eq!(normalized_assistant_text(&t.turns()[1]), "保存后的完整报告");
+    t.apply(page, tail, false);
+    assert!(t.live.is_none());
+}
+
+#[test]
+fn worker_missing_tail_never_becomes_a_duplicate_or_a_new_turn() {
+    let mut t = Transcript::default();
+    let mut tail = json!({"streamId":"worker-s","turnId":"first","assistantMessageId":"result",
+        "streamRevision":1,"isStreaming":true,"accumulatedText":"only on screen"});
+    t.apply(Value::Null, tail.clone(), false);
+    tail["isStreaming"] = json!(false);
+    tail["streamRevision"] = json!(2);
+    tail["accumulatedText"] = json!("");
+    t.apply(
+        json!({"window":[{"id":"tool-step","turnId":"first","role":"assistant","content":""}]}),
+        tail,
+        false,
+    );
+    assert_eq!(normalized_assistant_text(&t.turns()[0]), "only on screen");
+    t.apply(json!({"window":[]}), Value::Null, false);
+    assert_eq!(normalized_assistant_text(&t.turns()[0]), "only on screen");
+    t.apply(json!({"window":[{"role":"assistant","turnId":"first","id":"alias","content":"only on screen"}]}),Value::Null,false);
+    assert_eq!(t.turns().len(), 1);
+    assert!(t.live.is_none());
+    t.apply(Value::Null,json!({"streamId":"worker-t","turnId":"second","assistantMessageId":"result-2","accumulatedText":"new","isStreaming":true}),false);
+    assert_eq!(t.turns().len(), 2);
+    assert_eq!(normalized_assistant_text(&t.turns()[1]), "new");
+}
+
 #[test]
 fn history_owns_settled_id_and_reset_replaces_tail() {
     let mut t = Transcript::default();
@@ -400,7 +499,7 @@ impl Transcript {
                         }
                     }
                     segments.extend(parts);
-                    for k in ["live", "interrupted", "streamFailure"] {
+                    for k in ["live", "interrupted", "streamFailure", "pendingHistory"] {
                         group[k] = m[k].clone()
                     }
                 } else {
@@ -551,21 +650,40 @@ fn r41_repro_dedups_terminal_reattach_and_preserves_steps_and_time() {
 use crate::rpc::worker_conversation::RunKey;
 #[derive(Default)]
 pub(super) struct Cache(std::collections::VecDeque<(RunKey, String, Transcript)>);
+
+fn worker_owner_key(s: &super::RuntimeSnapshot, ws: &str) -> String {
+    s.bots
+        .iter()
+        .find(|b| b.workspace_id == ws)
+        .map(|b| {
+            format!(
+                "{}:{}:{}:{}",
+                s.generation,
+                s.read_connection_epoch,
+                s.workspace_read_epoch(ws),
+                super::reads::registration(b)
+            )
+        })
+        .unwrap_or_default()
+}
+
 impl super::RuntimeBridge {
+    #[cfg(test)]
     pub(crate) fn worker_owner(&self, key: &RunKey) -> (u64, String) {
         let s = self.snapshot();
-        (
-            s.generation,
-            s.bots
-                .iter()
-                .find(|b| b.workspace_id == key.ws)
-                .map(|b| format!("{}:{}", s.generation, super::reads::registration(b)))
-                .unwrap_or_default(),
-        )
+        (s.generation, worker_owner_key(&s, &key.ws))
+    }
+    pub(crate) fn worker_connection_state(
+        &self,
+        key: &RunKey,
+    ) -> (bool, bool, bool, (u64, String)) {
+        let s = self.snapshot();
+        let owner = worker_owner_key(&s, &key.ws);
+        (s.ready, s.connected, s.reconnecting, (s.generation, owner))
     }
     pub(crate) fn worker_cached(&self, key: &RunKey) -> Transcript {
-        let (_, owner) = self.worker_owner(key);
-        if owner.is_empty() || key.expected.is_none() {
+        let (_, connected, _, (_, owner)) = self.worker_connection_state(key);
+        if !connected || owner.is_empty() || key.expected.is_none() {
             return Transcript::default();
         }
         self.worker_history
@@ -582,6 +700,10 @@ impl super::RuntimeBridge {
         if owner.is_empty() || key.expected.is_none() || !t.read.confirmed {
             return;
         }
+        let (_, connected, _, (_, current_owner)) = self.worker_connection_state(key);
+        if !connected || current_owner != owner {
+            return;
+        }
         if let Ok(mut c) = self.worker_history.lock() {
             c.0.retain(|(k, _, _)| k != key);
             if t.rows.len() <= 120 {
@@ -590,4 +712,152 @@ impl super::RuntimeBridge {
             }
         }
     }
+}
+
+#[test]
+fn first_read_gap_worker_cache_rejects_disconnected_reuse_and_stale_owner_overwrite() {
+    let bridge = super::RuntimeBridge::new_isolated();
+    let key = RunKey {
+        ws: "ws-worker".into(),
+        session: "sess-1".into(),
+        epoch: 1,
+        expected: Some("worker-conv-1".into()),
+    };
+    bridge.update_snapshot(|s| {
+        s.ready = true;
+        s.connected = true;
+        s.generation = 1;
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: "ws-worker".into(),
+            bot_id: "bot-w1".into(),
+            ..Default::default()
+        });
+    });
+
+    let (_, owner_g1) = bridge.worker_owner(&key);
+    assert!(!owner_g1.is_empty());
+    let mut t1 = Transcript::default();
+    t1.apply(
+        json!({"window":[{"id":"gen1-msg","role":"assistant","content":"旧代消息"}]}),
+        Value::Null,
+        false,
+    );
+    bridge.cache_worker(&key, &owner_g1, &t1);
+    assert_eq!(
+        bridge.worker_cached(&key).rows.len(),
+        1,
+        "reverse control: current connected owner must read cached confirmed transcript"
+    );
+
+    // After disconnect, worker_cached must not reuse stale pre-disconnect content.
+    bridge.update_snapshot(|s| s.connected = false);
+    assert!(
+        bridge.worker_cached(&key).rows.is_empty(),
+        "disconnected worker mount must not reuse stale cached rows"
+    );
+
+    // Reconnect under generation 2 and cache gen-2 content; late gen-1 cache_worker must not evict it.
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 2;
+    });
+    let (_, owner_g2) = bridge.worker_owner(&key);
+    assert_ne!(owner_g1, owner_g2);
+    let mut t2 = Transcript::default();
+    t2.apply(
+        json!({"window":[{"id":"gen2-msg","role":"assistant","content":"新代消息"}]}),
+        Value::Null,
+        false,
+    );
+    bridge.cache_worker(&key, &owner_g2, &t2);
+    bridge.cache_worker(&key, &owner_g1, &t1);
+
+    let cached = bridge.worker_cached(&key);
+    assert_eq!(cached.rows.len(), 1);
+    assert_eq!(
+        cached.rows[0]["id"], "gen2-msg",
+        "stale gen-1 cache_worker must not evict or overwrite gen-2 cache"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn r2_gap_f6_same_gen_reconnect_and_same_name_workspace_aba_reject_stale_worker_cache() {
+    let bridge = super::RuntimeBridge::new_isolated();
+    let key = RunKey {
+        ws: "ws-worker-aba".into(),
+        session: "sess-aba".into(),
+        epoch: 1,
+        expected: Some("worker-conv-aba".into()),
+    };
+    bridge.update_snapshot(|s| {
+        s.ready = true;
+        s.connected = true;
+        s.generation = 1;
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: "ws-worker-aba".into(),
+            bot_id: "bot-same-name".into(),
+            ..Default::default()
+        });
+    });
+    let (_, owner_before) = bridge.worker_owner(&key);
+    let mut t_pre = Transcript::default();
+    t_pre.apply(
+        json!({"window":[{"id":"pre-disc-msg","role":"assistant","content":"断连前旧行"}]}),
+        Value::Null,
+        false,
+    );
+    bridge.cache_worker(&key, &owner_before, &t_pre);
+    assert_eq!(bridge.worker_cached(&key).rows.len(), 1);
+
+    // 1. Same-generation disconnect -> reconnect must mint a new owner identity so pre-disconnect
+    // cache cannot revive and late cache_worker writes cannot overwrite post-reconnect cache.
+    bridge.update_snapshot(|s| s.connected = false);
+    bridge.update_snapshot(|s| s.connected = true);
+    let (_, owner_reconnected) = bridge.worker_owner(&key);
+    assert_ne!(
+        owner_before, owner_reconnected,
+        "F6: same-generation reconnect must advance worker owner epoch"
+    );
+    assert!(
+        bridge.worker_cached(&key).rows.is_empty(),
+        "F6: same-generation reconnect must not reuse pre-disconnect cached transcript"
+    );
+    let mut t_post = Transcript::default();
+    t_post.apply(
+        json!({"window":[{"id":"post-reco-msg","role":"assistant","content":"同代重连新行"}]}),
+        Value::Null,
+        false,
+    );
+    bridge.cache_worker(&key, &owner_reconnected, &t_post);
+    bridge.cache_worker(&key, &owner_before, &t_pre);
+    assert_eq!(
+        bridge.worker_cached(&key).rows[0]["id"],
+        "post-reco-msg",
+        "F6: pre-disconnect owner must not overwrite post-reconnect cache"
+    );
+
+    // 2. Same-name workspace remove + re-add at same generation must advance owner identity.
+    bridge.update_snapshot(|s| s.bots.retain(|b| b.workspace_id != "ws-worker-aba"));
+    bridge.update_snapshot(|s| {
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: "ws-worker-aba".into(),
+            bot_id: "bot-same-name".into(),
+            ..Default::default()
+        });
+    });
+    let (_, owner_readded) = bridge.worker_owner(&key);
+    assert_ne!(
+        owner_reconnected, owner_readded,
+        "F6: same-name workspace remove+readd must advance worker owner epoch"
+    );
+    assert!(
+        bridge.worker_cached(&key).rows.is_empty(),
+        "F6: same-name re-added workspace must not revive pre-removal cache"
+    );
+    bridge.cache_worker(&key, &owner_reconnected, &t_post);
+    assert!(
+        bridge.worker_cached(&key).rows.is_empty(),
+        "F6: pre-removal owner must not write into same-name re-added workspace cache"
+    );
 }

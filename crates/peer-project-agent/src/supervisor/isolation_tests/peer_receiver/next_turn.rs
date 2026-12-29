@@ -435,7 +435,7 @@ pub(super) fn finished(output: &Observe<'_>, requests: &[Value]) {
     assert_eq!(rows[1]["content"], req.text);
     let [a, b] = ordered_images();
     let inputs = [
-        ("followup-1", req.text.as_str(), vec![]),
+        ("followup-1", req.text.as_str(), if output.desktop_input { vec![a.clone(), b.clone()] } else { vec![] }),
         ("pure-image", "", vec![a.clone()]),
         ("mixed", "  image with text\n ", vec![b.clone()]),
         ("ordered", "  A then B ", vec![a, b]),

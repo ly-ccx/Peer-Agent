@@ -114,6 +114,51 @@ impl Resident {
     }
 }
 
+/// The pinned or selected conversation may be outside the prefetched rows.
+/// Recheck only a missing policy for this selection and identity. An unrelated
+/// publication or a failed request does not start a retry loop.
+pub(super) fn watch_access(
+    live: Signal<crate::state::RuntimeSnapshot>,
+    selection: Signal<Option<super::roster::RosterSelection>>,
+    bridge: Arc<RuntimeBridge>,
+) {
+    let pending = computed(move || {
+        live.with(|s| {
+            if !s.ready || !s.connected || s.reconnecting {
+                return None;
+            }
+            let ws = match selection.get() {
+                Some(super::roster::RosterSelection::Bot(ws)) => ws,
+                Some(super::roster::RosterSelection::Group(_)) => return None,
+                None => crate::state::default_bot(&s.bots)?.workspace_id.clone(),
+            };
+            let mut matching = s.bots.iter().filter(|bot| bot.workspace_id == ws);
+            let bot = matching.next()?;
+            let registration = bot.profile.registration_id.as_deref()?;
+            if matching.next().is_some()
+                || registration.is_empty()
+                || registration.trim() != registration
+                || bot.history_unavailable()
+                || (s.access_revisions.contains_key(&ws) && s.access_policies.contains_key(&ws))
+            {
+                return None;
+            }
+            Some((
+                s.generation,
+                s.edits.source,
+                s.input_origins.get(&ws).copied(),
+                registration.to_owned(),
+                ws,
+            ))
+        })
+    });
+    effect(move || {
+        if let Some((_, _, _, _, ws)) = pending.get() {
+            bridge.send_worker_command(crate::state::AppCommand::ReadAccess(ws));
+        }
+    });
+}
+
 #[derive(Clone)]
 struct DraftRegistration(Option<String>);
 
@@ -143,6 +188,7 @@ pub(super) fn visible(workspace: &str) -> Memo<bool> {
                 let mut rows = s.bots.iter().filter(|b| b.workspace_id == ws);
                 let Some(bot) = rows.next() else { return false };
                 rows.next().is_none()
+                    && !bot.history_unavailable()
                     && bot.profile.registration_id == registration
                     && (registration.is_none()
                         || crate::state::send_check::Origin::capture(s, &ws).is_some())

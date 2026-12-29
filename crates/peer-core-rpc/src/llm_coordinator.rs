@@ -17,7 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const OAUTH_REFRESH_LEAD_MS: u64 = 60_000;
@@ -36,10 +36,11 @@ impl Drop for ResetFlagGuard {
 }
 
 struct ActiveOAuthSession {
+    owner: u64,
     session_id: String,
     cancel: CancellationToken,
     prompt: Option<OAuthEvent>,
-    done: Arc<Notify>,
+    done: Option<oneshot::Receiver<bool>>,
 }
 
 pub struct LlmCoordinator {
@@ -220,41 +221,67 @@ impl LlmCoordinator {
         });
     }
 
+    #[cfg(test)]
     pub fn pending_oauth(&self) -> Value {
+        self.pending_for(0)
+    }
+    pub(crate) fn pending_for(&self, owner: u64) -> Value {
         self.active_oauth
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().and_then(|s| s.prompt.clone()))
+            .and_then(|guard| guard.as_ref().filter(|s| s.owner == owner && !s.cancel.is_cancelled()).and_then(|s| s.prompt.clone()))
             .map(|p| json!(p))
             .unwrap_or(Value::Null)
     }
 
-    pub async fn cancel_oauth(&self, session_id: Option<&str>) -> Value {
-        let taken = {
-            let Ok(mut guard) = self.active_oauth.lock() else {
-                return json!({ "success": true });
-            };
-            let should_cancel = guard
-                .as_ref()
-                .is_some_and(|active| session_id.is_none_or(|target| active.session_id == target));
-            if should_cancel { guard.take() } else { None }
-        };
-        if let Some(active) = taken {
-            active.cancel.cancel();
-            let _ = tokio::time::timeout(OAUTH_CANCEL_WAIT, active.done.notified()).await;
+    pub(crate) fn disconnected(&self, owner: u64) {
+        if let Ok(mut slot) = self.active_oauth.lock()
+            && slot.as_ref().is_some_and(|s| s.owner == owner)
+            && let Some(s) = slot.take()
+        {
+            s.cancel.cancel();
         }
-        json!({ "success": true })
+    }
+    pub async fn cancel_oauth(&self, owner: u64, session_id: Option<&str>) -> Value {
+        let waiting = self.active_oauth.lock().ok().and_then(|mut slot| {
+            let active = slot.as_mut().filter(|s| {
+                s.owner == owner && session_id == Some(s.session_id.as_str())
+            })?;
+            active.cancel.cancel();
+            active.prompt = None;
+            active.done.take()
+        });
+        // A lost or late cancel must not be reported as an acknowledgement
+        // of cancellation after the credential transaction already committed.
+        let stopped = match waiting {
+            Some(done) => matches!(tokio::time::timeout(OAUTH_CANCEL_WAIT, done).await, Ok(Ok(true))),
+            None => false,
+        };
+        json!({ "success": stopped })
     }
 
     pub async fn start_oauth(
         &self,
-        home: PathBuf,
-        hub: Arc<PeerHub>,
-        shutdown: CancellationToken,
+        ctx: &crate::server::ServerContext,
         params: Value,
     ) -> Result<Value, RpcError> {
+        #[cfg(not(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance"))))]
         peer_runtime::model_config::require_direct_writer()
             .map_err(|e| RpcError::invalid_request(e.code))?;
+        #[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+        let (group, expected, scope, client) = {
+            let denied = || RpcError::invalid_request("MODEL_TARGET_CHANGED");
+            let p: peer_contract::params::ClassicLlmOauthStartParams =
+                serde_json::from_value(params.clone()).map_err(|_| denied())?;
+            if p.id.trim().is_empty() || p.id != p.id.trim() {
+                return Err(denied());
+            }
+            (p.group_id.ok_or_else(denied)?, p.expected.ok_or_else(denied)?, ctx.edit_scope, ctx.model_client().ok_or_else(denied)?)
+        };
+        let owner = ctx.client_id();
+        let home = ctx.config.data_home.clone();
+        let caller = ctx.peer.clone();
+        let shutdown = ctx.shutdown_token();
         let obj = params.as_object();
         let existing_id = obj
             .and_then(|o| o.get("id"))
@@ -334,34 +361,35 @@ impl LlmCoordinator {
                 "unsupported_oauth_method:{auth_method}"
             )));
         }
-        if !matches!(auth_method.as_str(), "oauth_chatgpt" | "oauth_grok") {
-            return Err(RpcError::invalid_params(format!(
-                "unsupported_oauth_method:{auth_method}"
-            )));
+        let flow = model_auth::subscription::flow(&auth_method).ok_or_else(|| {
+            RpcError::invalid_params(format!("unsupported_oauth_method:{auth_method}"))
+        })?;
+
+        #[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+        if existing_id.is_none() || draft.is_some()
+            || existing_view.as_ref().is_none_or(|p| p["groupId"] != group || p["authMethod"] != auth_method)
+        {
+            return Err(RpcError::invalid_request("MODEL_TARGET_CHANGED"));
         }
 
-        // Cancel any previous active OAuth flow and wait for loopback port 1455 release.
-        let _ = self.cancel_oauth(None).await;
-
         let session_id = Uuid::new_v4().to_string();
-        let flow = if auth_method == "oauth_grok" {
-            "device"
-        } else {
-            "pkce"
-        };
         let cancel = shutdown.child_token();
-        let done = Arc::new(Notify::new());
+        let (task_done, done) = oneshot::channel();
 
         {
             let mut guard = self
                 .active_oauth
                 .lock()
                 .map_err(|_| RpcError::internal_error("oauth_state_lock_poisoned"))?;
+            if guard.is_some() {
+                return Err(RpcError::invalid_request("OAUTH_IN_PROGRESS"));
+            }
             *guard = Some(ActiveOAuthSession {
+                owner,
                 session_id: session_id.clone(),
                 cancel: cancel.clone(),
                 prompt: None,
-                done: Arc::clone(&done),
+                done: Some(done),
             });
         }
 
@@ -370,8 +398,7 @@ impl LlmCoordinator {
         let task_session_id = session_id.clone();
         let task_provider_id = existing_id.clone();
         let task_auth = auth_method.clone();
-        let task_hub = Arc::clone(&hub);
-        let task_done = Arc::clone(&done);
+        let task_caller = caller.clone();
         let prompt_tx_cell = Arc::new(Mutex::new(Some(prompt_tx)));
         let prompt_tx_for_present = Arc::clone(&prompt_tx_cell);
 
@@ -381,18 +408,7 @@ impl LlmCoordinator {
             let present_provider = task_provider_id.clone();
             let present_auth = task_auth.clone();
 
-            let auth_hub = Arc::clone(&task_hub);
-            let auth_session = task_session_id.clone();
-            let auth_provider = task_provider_id.clone();
-            let auth_method_cb = task_auth.clone();
-
-            let outcome = model_auth::run_interactive_oauth(
-                &home,
-                task_provider_id.as_deref(),
-                draft.as_ref(),
-                &task_auth,
-                &cancel,
-                move |prompt| {
+            let present = move |prompt: &peer_protocol::ModelAuthorizationPrompt| {
                     let val = OAuthEvent {
                         session_id: present_session.clone(),
                         provider_id: present_provider.clone(),
@@ -412,26 +428,37 @@ impl LlmCoordinator {
                     if let Ok(mut tx_guard) = prompt_tx_for_present.lock()
                         && let Some(tx) = tx_guard.take()
                     {
-                        let _ = tx.send(Ok(val));
+                        tx.send(Ok(val)).map_err(|_| peer_runtime::model::ModelError::new("CANCELLED"))?;
                     }
                     Ok(())
-                },
-                move || {
-                    let hub = Arc::clone(&auth_hub);
-                    let event = OAuthEvent {
-                        session_id: auth_session.clone(),
-                        provider_id: auth_provider.clone(),
-                        auth_method: Some(auth_method_cb.clone()),
-                        ..Default::default()
-                    };
-                    tokio::spawn(async move {
-                        let _ = hub
-                            .emit::<peer_contract::registry::LlmOauthAuthorized>(event)
-                            .await;
-                    });
-                },
-            )
-            .await;
+                };
+            #[cfg(not(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance"))))]
+            let outcome = {
+                // The ordinary route remains gated by require_direct_writer.
+                model_auth::run_interactive_oauth(&home, task_provider_id.as_deref(),
+                    draft.as_ref(), &task_auth, &cancel, present, || {}).await
+            };
+            #[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+            let outcome = {
+                let check = || {
+                    !cancel.is_cancelled()
+                        && client.current()
+                        && active_slot.lock().is_ok_and(|s| s.as_ref().is_some_and(|a|
+                            a.owner == owner && a.session_id == task_session_id))
+                };
+                model_auth::reauthorize_subscription(
+                    &home, task_provider_id.as_deref().unwrap_or_default(), &task_auth,
+                    crud::EditCondition { scope, group_id: &group, expected: &expected },
+                    &cancel, check, present,
+                ).await.map(|()| {
+                    // This branch only runs after Helper CAS and exact readback.
+                    // Do not echo the old directory's cached expiry in the event.
+                    let mut provider = existing_view.unwrap_or_default();
+                    provider["oauthStatus"] = json!({"status": "connected"});
+                    provider["apiKeyConfigured"] = json!(true);
+                    model_auth::InteractiveOAuthResult { provider, models: None }
+                }).map_err(|e| e.code.to_owned())
+            };
 
             // Clear active slot and wake any cancel/replacement waiter BEFORE notifying clients.
             if let Ok(mut guard) = active_slot.lock()
@@ -441,7 +468,7 @@ impl LlmCoordinator {
             {
                 *guard = None;
             }
-            task_done.notify_waiters();
+            let _ = task_done.send(matches!(&outcome, Err(code) if code == "CANCELLED"));
 
             match outcome {
                 Ok(result) => {
@@ -451,6 +478,15 @@ impl LlmCoordinator {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_owned();
+                    let authorized = OAuthEvent {
+                        session_id: task_session_id.clone(),
+                        provider_id: Some(provider_id.clone()),
+                        auth_method: Some(task_auth),
+                        ..Default::default()
+                    };
+                    let _ = task_caller
+                        .emit_caller::<peer_contract::registry::LlmOauthAuthorized>(authorized)
+                        .await;
                     if let Some(provider) = crate::server::event_record(result.provider) {
                         let event = OAuthEvent {
                             session_id: task_session_id,
@@ -461,12 +497,12 @@ impl LlmCoordinator {
                                 .and_then(|m| crate::server::event_record(Value::Array(m))),
                             ..Default::default()
                         };
-                        let _ = task_hub
-                            .emit::<peer_contract::registry::LlmOauthCompleted>(event)
+                        let _ = task_caller
+                            .emit_caller::<peer_contract::registry::LlmOauthCompleted>(event)
                             .await;
                     }
-                    let _ = task_hub
-                        .emit::<peer_contract::registry::LlmProvidersChanged>(
+                    let _ = task_caller
+                        .emit_caller::<peer_contract::registry::LlmProvidersChanged>(
                             peer_contract::events::ProvidersChanged {
                                 reason: "oauth_completed".into(),
                                 id: None,
@@ -492,8 +528,8 @@ impl LlmCoordinator {
                         message: Some(safe_message),
                         ..Default::default()
                     };
-                    let _ = task_hub
-                        .emit::<peer_contract::registry::LlmOauthFailed>(event)
+                    let _ = task_caller
+                        .emit_caller::<peer_contract::registry::LlmOauthFailed>(event)
                         .await;
                 }
             }
@@ -502,9 +538,11 @@ impl LlmCoordinator {
         match prompt_rx.await {
             Ok(Ok(prompt_payload)) => {
                 let response = json!(prompt_payload);
-                let _ = hub
-                    .emit::<peer_contract::registry::LlmOauthPrompt>(prompt_payload)
-                    .await;
+                if caller.emit_caller::<peer_contract::registry::LlmOauthPrompt>(prompt_payload)
+                    .await.is_err() {
+                    self.cancel_oauth(owner, Some(&session_id)).await;
+                    return Err(RpcError::internal_error("OAUTH_CONNECTION_LOST"));
+                }
                 Ok(response)
             }
             Ok(Err(err)) => Err(RpcError::internal_error(err)),

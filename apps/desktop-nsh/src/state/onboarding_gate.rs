@@ -130,7 +130,9 @@ async fn mark_completed_silently(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
 
 /// Asynchronous zero-hijack router spawned once after `apply_bootstrap`.
 pub(crate) fn evaluate_after_bootstrap(rpc: PeerRpcClient, bridge: Arc<RuntimeBridge>) {
-    if std::env::var_os("PEER_NSH_CAPTURE_SUITE").is_some() {
+    // The dedicated self-test starts with an in-process model and no provider
+    // setup. Do not suggest signing in or probe local services on this build.
+    if cfg!(feature = "local-selftest") || std::env::var_os("PEER_NSH_CAPTURE_SUITE").is_some() {
         return;
     }
     let snap = bridge.snapshot();

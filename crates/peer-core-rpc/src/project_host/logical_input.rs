@@ -17,6 +17,7 @@ struct Turn {
     epoch: String,
     a: db::ClaimedTurnAttempt,
     interrupted: Option<usize>,
+    renewal: Option<peer_runtime::model::AccountRenewal>,
     disposition: Option<peer_store::matter::v11::FinalizeTurnDisposition>,
     turn_still_active: bool,
     was_autonomous_wake: bool,
@@ -39,6 +40,14 @@ impl Turn {
                 .holds_lease_generation(&self.item.workspace_id, &self.epoch)
     }
     fn read(&self, k: &db::MatterKernelV10, now: i64) -> Result<db::ClaimedInput, Cause> {
+        self.read_at(k, now, self.renewal.as_ref())
+    }
+    fn read_at(
+        &self,
+        k: &db::MatterKernelV10,
+        now: i64,
+        renewal: Option<&peer_runtime::model::AccountRenewal>,
+    ) -> Result<db::ClaimedInput, Cause> {
         if !self.current() {
             return Err(Cause::AdmissionDenied);
         }
@@ -48,7 +57,12 @@ impl Turn {
             .ok_or(Cause::BindingInvalid)?;
         self.rt
             .host
-            .revalidate_input(&self.item.workspace_id, &input.admission)
+            .validate_attempt_account(
+                &self.item.workspace_id,
+                &input.admission,
+                &self.a.attempt_id,
+                renewal,
+            )
             .map_err(|cause| {
                 if input.continuation {
                     Cause::BindingInvalid
@@ -147,6 +161,38 @@ impl Turn {
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let checked = self.start(&turn).map_err(failure)?;
+        #[cfg(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))]
+        if let Some(model) = peer.as_ref()
+            && let Some(send) =
+                self.rt
+                    .manual_sends
+                    .take(&self.a, &self.item, &self.epoch, &checked)
+        {
+            let current = |renewal: &peer_runtime::model::AccountRenewal| {
+                if cancel.is_cancelled()
+                    || !send.connected()
+                    || !self.current()
+                    || self.rt.host.takeover_requested(&self.item.workspace_id)
+                {
+                    return false;
+                }
+                db::MatterKernelV10::open_live(&self.rt.data_home)
+                    .ok()
+                    .and_then(|k| {
+                        self.read_at(&k, chrono::Utc::now().timestamp_millis(), Some(renewal))
+                            .ok()
+                    })
+                    .is_some_and(|live| send.matches(&live))
+            };
+            self.renewal = model
+                .prepare_manual_chat_login(cancel, &self.a.attempt_id, &current)
+                .await
+                .map_err(|_| failure(Cause::OauthFailed))?;
+        }
         if !checked.isolated
             && (checked.matter.is_none() || peer.is_some() || checked.surface == "decision_gate")
         {
@@ -170,7 +216,13 @@ impl Turn {
             let result = self
                 .rt
                 .host
-                .run_logical_input(token, peer.as_ref(), verifier.as_ref(), cancel)
+                .run_logical_input(
+                    token,
+                    self.renewal.as_ref(),
+                    peer.as_ref(),
+                    verifier.as_ref(),
+                    cancel,
+                )
                 .await
                 .map_err(|_| None)?;
             if self.current() {
@@ -221,6 +273,11 @@ impl Turn {
                 {
                     self.interrupted = Some(result.tool_calls);
                     Err(failure(Cause::Unknown))
+                }
+                TurnEndKind::Failed { code }
+                    if result.tool_calls == 0 && code == "model_directory_isolation_required" =>
+                {
+                    Err(failure(Cause::OauthFailed))
                 }
                 TurnEndKind::Failed { .. } | TurnEndKind::CircuitOpen if result.tool_calls == 0 => {
                     Err(failure(Cause::Unknown))
@@ -289,7 +346,10 @@ impl Turn {
             Err(Some(f)) => {
                 failed_code = Some(format!("{:?}", f.cause));
                 let retry = f.default_retryable()
-                    && !matches!(f.cause, Cause::ModelMismatch | Cause::BindingInvalid);
+                    && !matches!(
+                        f.cause,
+                        Cause::ModelMismatch | Cause::BindingInvalid | Cause::OauthFailed
+                    );
                 let failure = f
                     .bind(
                         FailureSubjectV1::Attempt {
@@ -483,6 +543,7 @@ pub(super) fn claim(
         writer,
         epoch,
         interrupted: None,
+        renewal: None,
         disposition: None,
         turn_still_active: false,
         was_autonomous_wake: false,

@@ -308,25 +308,21 @@ pub fn async_button(
                 _ => p.control_fill,
             }
         })
-        .hover(move |s| {
-            let p = theme.get().palette();
-            match variant {
-                PeerButtonVariant::Primary | PeerButtonVariant::Danger => s.opacity(0.88),
-                _ => s.bg(p.control_hover),
-            }
+        .hover(move |s| match variant {
+            PeerButtonVariant::Primary | PeerButtonVariant::Danger => s.opacity(0.88),
+            _ => s.bg(move || theme.get().palette().control_hover),
         })
         .active(move |s| {
-            let p = theme.get().palette();
             let s = match variant {
                 PeerButtonVariant::Primary | PeerButtonVariant::Danger => s.opacity(0.80),
-                _ => s.bg(p.control_active),
+                _ => s.bg(move || theme.get().palette().control_active),
             };
             if reduced() { s } else { s.scale(0.975) }
         })
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(if is_primary || is_danger { 2.0 } else { 1.0 }))
-                .outline_color(ring())
+                .outline_color(ring)
         })
         .label(label_for_a11y)
         .on_press(move || {

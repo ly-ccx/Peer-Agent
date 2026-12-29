@@ -277,6 +277,8 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             };
             if bridge.clear_editor(&editor, &sent) {
                 batch(|| {
+                    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                    editor_guard.cleared_after_receipt();
                     draft.set(String::new());
                     quote.set(None);
                     attachments.set(Vec::new());
@@ -1030,7 +1032,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             queue_strip::QueueStripCallbacks {
                 editor: target.target_id.clone(),
                 guard: editor_guard,
-                accept_text: Rc::new(move |text| {
+                accept: Rc::new(move |take| {
                     if !visible.get_untracked()
                         || queue_target_key.get_untracked() != target
                         || !draft.with_untracked(String::is_empty)
@@ -1038,6 +1040,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         || !attachments.with_untracked(Vec::is_empty)
                         || key_owner.as_ref().is_some_and(|k| {
                             !bridge.drafts.lock().is_ok_and(|book| {
+                                #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                                if take.files.is_some() {
+                                    return mounted.as_ref().is_some_and(|e| book.can_take_back(e));
+                                }
                                 mounted.as_ref().is_some_and(|e| book.owns(e)) && !book.occupied(k)
                             })
                         })
@@ -1048,7 +1054,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     {
                         return false;
                     }
-                    draft.try_set(text.to_owned())
+                    take.install(draft, attachments)
                 }),
             },
         )

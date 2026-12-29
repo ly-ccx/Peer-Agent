@@ -267,7 +267,10 @@ impl Intent {
             return None;
         }
         self.verify_delta(effects, after, &mut expected)?;
-        if matches!(self.change, Change::RemoveRow {} | Change::RemoveGroup {}) {
+        // Removing a model keeps its channel, including an empty one.
+        // Continue from the receipt's remaining rows and conditions just as
+        // for an add. Only removal of the channel itself detaches its form.
+        if matches!(self.change, Change::RemoveGroup {}) {
             return Some(Outcome::Removed);
         }
         let mut confirmed = effects.group.clone()?;

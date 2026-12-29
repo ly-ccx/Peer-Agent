@@ -18,6 +18,14 @@ pub(crate) struct Environment {
 }
 impl Environment {
     pub(crate) fn read() -> Result<Option<Self>, ModelError> {
+        #[cfg(feature = "local-selftest")]
+        return Self::from_lookup(|key| match key {
+            "PEER_MODEL_ID" => Some("R46 本机模拟".into()),
+            "PEER_MODEL_BASE_URL" => Some("http://127.0.0.1:1/v1".into()),
+            "PEER_MODEL_API_KEY" => Some("local-simulation-only".into()),
+            _ => None,
+        });
+        #[cfg(not(feature = "local-selftest"))]
         Self::from_lookup(|key| std::env::var(key).ok())
     }
     pub(crate) fn from_lookup(

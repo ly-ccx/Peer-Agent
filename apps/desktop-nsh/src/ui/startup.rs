@@ -4,7 +4,7 @@ use super::{controls::primary_button, theme::FrostTheme};
 use crate::state::{RuntimeBridge, RuntimeSnapshot};
 use nsh_core::{
     canvas::{FillRule, svg_path},
-    element::{Painter, canvas, reduce_motion},
+    element::{Painter, canvas},
     geometry::px,
     prelude::*,
 };
@@ -15,6 +15,13 @@ use std::{
 
 #[cfg(test)]
 thread_local! { static TIMERS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct StartupTimerProbe {
+    pub started: Arc<std::sync::atomic::AtomicUsize>,
+    pub active: Arc<std::sync::atomic::AtomicUsize>,
+}
 const CAT: &str = include_str!("brand_startup.d");
 const INTRO: f32 = 560.;
 const REVEAL: f32 = 680.;
@@ -125,16 +132,25 @@ fn paint(theme: FrostTheme, (w, h): (f32, f32), ms: f32, reveal: Option<f32>) ->
         .fill_svg(CAT)
 }
 
+fn startup_is_still(motion_reduced: bool, has_error: bool) -> bool {
+    motion_reduced || has_error
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Startup {
     pub ready: Memo<bool>,
-    finished: Signal<bool>,
+    pub(super) finished: Signal<bool>,
 }
 impl Startup {
-    pub fn skip(self) {
-        if self.ready.get_untracked() {
-            self.finished.set(true);
+    /// Consumes a dismiss gesture once boot is ready and the overlay is still mounted.
+    /// Returns `true` only when this call dismissed the splash so callers do not leak the
+    /// same keypress/gesture to underlying overlays or composers (F9).
+    pub fn skip(self) -> bool {
+        if self.finished.get_untracked() || !self.ready.get_untracked() {
+            return false;
         }
+        self.finished.set(true);
+        true
     }
     pub fn new(snapshot: Signal<RuntimeSnapshot>) -> Self {
         let ready = computed(move || snapshot.with(|s| s.ready));
@@ -149,10 +165,18 @@ impl Startup {
         snapshot: Signal<RuntimeSnapshot>,
         bridge: Arc<RuntimeBridge>,
     ) -> impl IntoElement {
+        #[cfg(test)]
+        let system_reduce_override = use_context::<super::motion::SystemReduceMotionOverride>();
+        #[cfg(test)]
+        let timer_probe = use_context::<StartupTimerProbe>();
         let error =
             computed(move || snapshot.with(|s| if s.ready { None } else { s.last_error.clone() }));
         let still = computed(move || {
-            reduce_motion() || super::surface_effects::capture() || error.get().is_some()
+            #[cfg(test)]
+            let reduced = super::motion::reduced_with_system(system_reduce_override);
+            #[cfg(not(test))]
+            let reduced = super::motion::reduced();
+            startup_is_still(reduced, error.get().is_some())
         });
         let size = signal((1280., 860.));
         let clock = signal((INTRO, None::<f32>));
@@ -185,20 +209,46 @@ impl Startup {
             let task = set_interval(Duration::from_millis(16), tick);
             #[cfg(test)]
             TIMERS.set(TIMERS.get() + 1);
+            #[cfg(test)]
+            if let Some(ref probe) = timer_probe {
+                probe
+                    .started
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                probe
+                    .active
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            #[cfg(test)]
+            let cleanup_probe = timer_probe.clone();
             cleanup(move || {
                 task.cancel();
                 #[cfg(test)]
                 TIMERS.set(TIMERS.get() - 1);
+                #[cfg(test)]
+                if let Some(ref probe) = cleanup_probe {
+                    probe
+                        .active
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
             });
         });
         when(
             move || !self.finished.get(),
             move || {
+                // A splash can have no focused view. Bind only for its lifetime
+                // so Return cannot submit the newly mounted editor behind it.
+                for key in ["enter", "escape"] {
+                    on_key_with(key, KeyOptions { when: nsh_core::keymap::When::Always, ..Default::default() }, move |_| {
+                        let _ = self.skip();
+                    });
+                }
                 let b = bridge.clone();
-                view()
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
+                super::controls::PeerOverlayBackdrop::transparent(move || {
+                    let _ = self.skip();
+                })
+                    .interactive_when(move || !self.finished.get())
+                    .build()
+                    .test_id("boot-overlay")
                     .w_full()
                     .h_full()
                     .items_center()
@@ -206,7 +256,6 @@ impl Startup {
                     .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
                         size.set((b.size.width.0, b.size.height.0))
                     })
-                    .on_press_down(move || self.skip())
                     .child(dynamic(move || {
                         let theme = theme.get();
 
@@ -289,58 +338,4 @@ impl Startup {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        state::apply_wave1_verification_fixture,
-        ui::shell::{ShellProps, peer_shell_with_bridge},
-    };
-    use nsh_core::geometry::Size;
-    use std::sync::OnceLock;
-
-    #[test]
-    fn boot_hides_empty_shell_then_releases_clock_and_restores_split() {
-        static B: OnceLock<Arc<RuntimeBridge>> = OnceLock::new();
-        let bridge = B.get_or_init(RuntimeBridge::new_isolated);
-        #[component]
-        fn BootShell() -> impl IntoElement {
-            peer_shell_with_bridge(ShellProps::default(), B.get().unwrap().clone())
-        }
-        let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<BootShell>());
-        config.viewport = Size::new(px(1280.), px(860.));
-        let started = std::time::Instant::now();
-        let mut app = nsh_testing::Headless::start(config).unwrap();
-        app.first_render().unwrap();
-        app.wait_for("正在启动…").unwrap();
-        let boot = started.elapsed();
-        assert!(!app.shows("尚无机器人") && !app.shows("选择一位机器人开始协作"));
-        assert!(TIMERS.get() <= 1);
-        bridge.update_snapshot(|s| s.last_error = Some("连接超时".into()));
-        app.wait_for("重试连接").unwrap();
-        assert_eq!(TIMERS.get(), 0);
-        bridge.update_snapshot(|s| s.last_error = None);
-        app.wait_for("正在启动…").unwrap();
-        let retry = started.elapsed();
-        bridge.update_snapshot(|s| {
-            apply_wave1_verification_fixture(s);
-            s.connected = true;
-            s.ready = true;
-        });
-        let ready = started.elapsed();
-        let gone = app.wait_for_gone("正在启动…", Duration::from_secs(4));
-        eprintln!(
-            "startup headless boot={boot:?} retry={retry:?} ready={ready:?} wait={:?} gone={}",
-            started.elapsed() - ready,
-            gone.is_ok()
-        );
-        gone.unwrap();
-        app.wait_for("展开为全宽").unwrap();
-        assert_eq!(TIMERS.get(), 0);
-        assert!(app.shows("Peer"));
-        app.press("展开为全宽").unwrap();
-        app.wait_for("还原分栏").unwrap();
-        app.press("还原分栏").unwrap();
-        app.wait_for("展开为全宽").unwrap();
-        assert_eq!(TIMERS.get(), 0);
-    }
-}
+mod tests;

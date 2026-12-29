@@ -1,6 +1,8 @@
 //! In-memory only. An input receipt can retire exactly the version the user sent.
 use super::*;
 mod input;
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub(crate) use input::complete_image;
 use crate::rpc::group::GroupImage;
 use input::{Accepted, Handoff};
 pub(super) use input::{Binding, Phase};

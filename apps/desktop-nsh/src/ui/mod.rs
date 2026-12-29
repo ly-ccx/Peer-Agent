@@ -108,6 +108,13 @@ use nsh_core::{
 };
 
 /// Reopens, unminimizes, and focuses the main Peer Agent window (`longbridge/nsh#6571`).
+#[cfg(feature = "local-selftest")]
+pub(crate) const MAIN_TITLE: &str = "Peer R46 自测";
+#[cfg(all(feature = "local-daily", not(feature = "local-selftest")))]
+pub(crate) const MAIN_TITLE: &str = "Peer R46 真实数据";
+#[cfg(not(any(feature = "local-selftest", feature = "local-daily")))]
+pub(crate) const MAIN_TITLE: &str = "Peer Agent";
+
 /// Ensures clicking the macOS Dock icon, Tray menu, notification, or deep-link restores
 /// an already-open minimized or background window instead of being a reactive no-op.
 fn focus_main_window(main_open: Signal<bool>) {
@@ -165,7 +172,7 @@ fn refresh_permissions(bridge: Arc<RuntimeBridge>) {
 /// and registered `peer://` URL scheme for deep links & OAuth callbacks.
 pub fn root() -> Root {
     let root = Root::of::<PeerApp>().capabilities_json(CANVAS_CAPABILITIES_JSON);
-    #[cfg(not(feature = "local-acceptance"))]
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
     let root = root.url_schemes(["peer"]);
     root
 }
@@ -681,7 +688,7 @@ pub fn multi_window_app_view(
     let main_win = window()
         .id("main")
         .kind(WindowKind::Normal)
-        .title("Peer Agent")
+        .title(MAIN_TITLE)
         .default_size(default_size)
         .attributes(main_window_attributes)
         .open(main_open)
@@ -801,6 +808,7 @@ pub fn multi_window_app_view(
                         let b_n = b_content.clone();
                         let b_b = b_content.clone();
                         let b_f = b_content.clone();
+                        let b_t = b_content.clone();
                         let wb_cbs = build_workbench_callbacks(
                             b_content.clone(),
                             ws_id.clone(),
@@ -872,7 +880,7 @@ pub fn multi_window_app_view(
                                     );
                                 }),
                                 on_toggle_theme: Rc::new(move || {
-                                    shared_theme.update(|t| *t = t.toggle());
+                                    b_t.send_ui_command(AppCommand::ToggleTheme);
                                 }),
                                 workbench: wb_cbs,
                             },

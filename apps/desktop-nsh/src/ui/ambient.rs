@@ -100,12 +100,14 @@ fn bake(key: Palette) -> Sprites {
 }
 fn clouds(key: Palette, sprites: Sprites, empty: bool, phase: Signal<f32>) -> View {
     let mut layer = view().absolute().inset_0();
-    let lift = if empty { 0.14 } else { 0. };
+    // Keep the color behind the centered welcome screen. With history,
+    // anchor the strongest color at the window floor, independent of the dock.
+    let offset = if empty { -0.14 } else { 0.14 };
     for (i, (x, y, w, h, strength)) in [
-        (0.49, 0.92 - lift, 1.92, 1.10, 0.79),
-        (0.85, 0.77 - lift, 1.31, 0.95, 0.66),
-        (0.19, 0.85 - lift, 1.1, 0.88, 0.59),
-        (0.39, 0.79 - lift, 0.95, 0.59, 0.54),
+        (0.49, 0.92 + offset, 1.92, 1.10, 0.79),
+        (0.85, 0.77 + offset, 1.31, 0.95, 0.66),
+        (0.19, 0.85 + offset, 1.1, 0.88, 0.59),
+        (0.39, 0.79 + offset, 0.95, 0.59, 0.54),
         (0.87, 0.04, 0.88, 0.54, 0.26),
     ]
     .into_iter()

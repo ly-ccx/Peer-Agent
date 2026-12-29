@@ -1,6 +1,23 @@
 //! Single admission owner, shared by every local connection to a Core.
-//! Production currently has no enforceable exclusion of other same-user
-//! binaries or Vault clients. No config option or RPC can install an owner.
+//! Normal builds require an isolated root. The signed daily candidate has a
+//! narrower metadata-only scope. It never claims exclusion of outside writers.
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+mod daily;
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+pub(crate) use daily::ModelClient;
+pub(crate) enum DedicatedEdit {
+    DefaultModel,
+    ChannelBudget,
+    PriceBackfill,
+}
 use super::{RpcError, ServerContext};
 use peer_protocol::directory::*;
 use peer_runtime::{
@@ -44,10 +61,43 @@ const ACTIONS: &[Action] = &[
     Action::CopyRow,
 ];
 
-// A host implementing this port must *own* its isolated filesystem and
-// credential domain, and serialize revocation with the owner below. A PID,
-// path check, advisory lock, client assertion or a directory flag cannot do it.
-trait Isolation: Send + Sync {
+impl DedicatedEdit {
+    fn matches_original(&self, before: &Value, after: &Value) -> bool {
+        let (list, field) = match self {
+            Self::DefaultModel => ("models", "isDefault"),
+            Self::ChannelBudget => ("channels", "spendBudget"),
+            Self::PriceBackfill => return false,
+        };
+        let mut allowed = before.clone();
+        let (Some(rows), Some(new)) = (allowed[list].as_array_mut(), after[list].as_array()) else {
+            return false;
+        };
+        let mut count = 0;
+        for (row, replacement) in rows.iter_mut().zip(new) {
+            if row.get(field) != replacement.get(field) {
+                let Some(value) = replacement.get(field) else {
+                    return false;
+                };
+                row[field] = value.clone();
+                count += 1;
+            }
+        }
+        allowed == *after
+            && count
+                <= if matches!(self, Self::DefaultModel) {
+                    2
+                } else {
+                    1
+                }
+    }
+}
+
+// General edits require a proven empty credential domain. Signed desktop
+// metadata edits use only the restricted planner and the original connection.
+trait WriteScope: Send + Sync {
+    fn desktop(&self) -> Option<Uuid> {
+        None
+    }
     fn home(&self) -> &Path;
     fn authority(&self, connection: Uuid) -> Result<u64, Reason>;
     fn empty_vault(&self) -> bool;
@@ -55,7 +105,7 @@ trait Isolation: Send + Sync {
 #[derive(Default)]
 pub(super) struct Directory(Mutex<Option<Owner>>);
 struct Owner {
-    isolation: Box<dyn Isolation>,
+    access: Box<dyn WriteScope>,
     revision: String,
     sessions: HashMap<Uuid, Session>,
     frozen: bool,
@@ -146,16 +196,16 @@ impl Owner {
     }
     fn authority(&self, c: &Caller) -> Result<u64, Reason> {
         c.live()?;
-        if self.frozen || self.isolation.home() != c.home {
+        if self.frozen || self.access.home() != c.home {
             return Err(Reason::IsolationRequired);
         }
-        self.isolation.authority(c.connection)
+        self.access.authority(c.connection)
     }
     fn validate(&self, c: &Caller, authority: u64) -> Result<(), Reason> {
         if self.authority(c)? != authority {
             return Err(Reason::Denied);
         }
-        if !self.isolation.empty_vault() {
+        if self.access.desktop().is_none() && !self.access.empty_vault() {
             return Err(Reason::CredentialsUnproven);
         }
         Ok(())
@@ -249,7 +299,32 @@ impl Owner {
         } else {
             None
         };
-        let Some(mut expected) = plan(&snap.value, &original.target, dest, &req.change)? else {
+        let proposed = if self.access.desktop().is_some() {
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            {
+                if !daily::ACTIONS.contains(&req.change.action()) {
+                    return Err(Reason::Unsupported);
+                }
+                peer_runtime::model_config::directory::plan_existing(
+                    &snap.value,
+                    &original.target,
+                    &req.change,
+                )?
+            }
+            #[cfg(not(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            )))]
+            return Err(Reason::Denied);
+        } else {
+            plan(&snap.value, &original.target, dest, &req.change)?
+        };
+        let Some(mut expected) = proposed else {
             guard.finish().map_err(|_| {
                 self.freeze();
                 Reason::Unavailable
@@ -318,6 +393,9 @@ impl Directory {
             && let Some(owner) = lock.as_mut()
         {
             owner.sessions.remove(&connection);
+            if owner.access.desktop() == Some(connection) {
+                *lock = None;
+            }
         }
     }
     pub(super) fn freeze(&self) {
@@ -331,11 +409,14 @@ impl Directory {
         let mut lock = self.0.lock().map_err(|_| Reason::Unavailable)?;
         c.live()?;
         if let Some(o) = lock.as_mut() {
-            if o.isolation.home() != c.home {
+            if o.access.home() != c.home {
                 o.freeze();
                 return Err(Reason::Denied);
             }
-            if let Err(reason) = o.isolation.authority(c.connection) {
+            if o.access.desktop().is_some_and(|id| id != c.connection) {
+                return Err(Reason::Denied);
+            }
+            if let Err(reason) = o.access.authority(c.connection) {
                 o.freeze();
                 return Err(reason);
             }
@@ -371,7 +452,9 @@ impl Directory {
             });
         }
         let authority = o.authority(c)?;
-        if !o.isolation.empty_vault() || !credential_free(&snap.value) {
+        if o.access.desktop().is_none()
+            && (!o.access.empty_vault() || !credential_free(&snap.value))
+        {
             o.freeze();
             return Ok(DirectoryView::ReadOnly {
                 version,
@@ -409,7 +492,24 @@ impl Directory {
             version,
             scope: s.scope.clone(),
             next_operation: s.next,
-            actions: ACTIONS.to_vec(),
+            actions: {
+                #[cfg(all(
+                    feature = "local-daily",
+                    target_os = "macos",
+                    not(feature = "local-acceptance")
+                ))]
+                if o.access.desktop().is_some() {
+                    daily::ACTIONS.to_vec()
+                } else {
+                    ACTIONS.to_vec()
+                }
+                #[cfg(not(all(
+                    feature = "local-daily",
+                    target_os = "macos",
+                    not(feature = "local-acceptance")
+                )))]
+                ACTIONS.to_vec()
+            },
             create: s.bind(Target::New, Domain::Complete, true),
             groups,
         })
@@ -445,6 +545,7 @@ impl ServerContext {
     /// conditions. They have no general-purpose directory mutation authority.
     pub(crate) fn dedicated_directory_edit(
         &self,
+        kind: DedicatedEdit,
         stop: &CancellationToken,
         deadline: Instant,
         prepare: impl FnOnce(&peer_store::ModelConfigSnapshot) -> Result<Value, RpcError>,
@@ -462,10 +563,16 @@ impl ServerContext {
         let guard = owner.begin(&c, authority).map_err(|_| unavailable())?;
         let snap = guard.snapshot();
         project(&snap.value).map_err(|_| unavailable())?;
-        if !credential_free(&snap.value) {
+        let daily = owner.access.desktop().is_some();
+        if (daily && matches!(kind, DedicatedEdit::PriceBackfill))
+            || (!daily && !credential_free(&snap.value))
+        {
             return Err(unavailable());
         }
         let doc = prepare(snap)?;
+        if daily && !kind.matches_original(&snap.value, &doc) {
+            return Err(unavailable());
+        }
         if doc == snap.value {
             let unchanged = peer_store::ModelConfigSnapshot {
                 source_revision: snap.source_revision.clone(),
@@ -516,6 +623,12 @@ impl ServerContext {
         }
         let service = &self.engine.directory;
         let value = if method == peer_contract::registry::READ_DIRECTORY {
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            service.admit_desktop(self, &caller)?;
             let view = service.read(&caller).map_err(|reason| RpcError {
                 code: if reason == Reason::Denied {
                     -32003
@@ -554,5 +667,9 @@ impl ServerContext {
         value.map_err(|_| RpcError::internal_error("DIRECTORY_RESPONSE_UNAVAILABLE"))
     }
 }
+#[cfg(any(test, feature = "test-fixtures"))]
+mod isolated;
+#[cfg(feature = "test-fixtures")]
+pub use isolated::isolated_model_edits;
 #[cfg(test)]
 mod tests;

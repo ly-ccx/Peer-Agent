@@ -79,7 +79,6 @@ pub fn new_bot_defaults(
         },
     );
 
-    let p = theme.get().palette();
     let open = signal(
         crate::ui::surface_effects::capture()
             && std::env::var("PEER_NSH_CAPTURE_SUITE")
@@ -107,15 +106,26 @@ pub fn new_bot_defaults(
             .h(px(30.))
             .rounded(px(crate::ui::theme::RADIUS_CHIP))
             .bg(move || {
+                let p = theme.get().palette();
                 if open.get() {
                     p.paper_raised
                 } else {
                     p.control_fill
                 }
             })
-            .child(text(label).text_size(px(11.5)).text_color(p.graphite_soft))
-            .child(view().w(px(0.5)).h(px(11.)).bg(p.hairline))
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .text_color(move || theme.get().palette().graphite_soft),
+            )
+            .child(
+                view()
+                    .w(px(0.5))
+                    .h(px(11.))
+                    .bg(move || theme.get().palette().hairline),
+            )
             .child(dynamic(move || {
+                let p = theme.get().palette();
                 let (kind, manifest, model, _) =
                     crate::ui::composer::runtime_capsule::resolve_capsule_summary(
                         &catalog,
@@ -171,9 +181,13 @@ pub fn new_bot_defaults(
                                     text(name)
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.graphite_base),
+                                        .text_color(move || theme.get().palette().graphite_base),
                                 )
-                                .child(text(hint).text_size(px(11.)).text_color(p.graphite_soft)),
+                                .child(
+                                    text(hint)
+                                        .text_size(px(11.))
+                                        .text_color(move || theme.get().palette().graphite_soft),
+                                ),
                         )
                         .child(unified_runtime_capsule_trigger(
                             theme,
@@ -233,7 +247,9 @@ pub fn new_bot_defaults(
                                             })
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.graphite_base),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_base
+                                            }),
                                         )
                                         .child(
                                             text(if zh {
@@ -242,7 +258,9 @@ pub fn new_bot_defaults(
                                                 "Saved automatically"
                                             })
                                             .text_size(px(11.))
-                                            .text_color(p.graphite_soft),
+                                            .text_color(move || {
+                                                theme.get().palette().graphite_soft
+                                            }),
                                         ),
                                 )
                                 .child(row(

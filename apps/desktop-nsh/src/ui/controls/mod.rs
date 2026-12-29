@@ -68,7 +68,7 @@ pub(crate) static LOADING_ANIMATIONS: std::sync::atomic::AtomicUsize =
 
 /// The 24-unit track and arc share a center. Rotate only the square icon,
 /// never the button, label, or engine logo.
-pub(crate) fn spinner(size: f32, color: Hsla) -> View {
+pub(crate) fn spinner(size: f32, color: impl IntoReactive<AdaptiveColor>) -> View {
     loading_motion(peer_icon(PeerIconName::Loader, size, color), true)
 }
 
@@ -999,7 +999,7 @@ pub(crate) fn recessed_input_action(
             .placeholder(ph)
             .placeholder_color(move || theme.get().palette().input_placeholder)
             .caret_color(move || theme.get().palette().graphite_base)
-            .focus_visible(move |s| s.bg(theme.get().palette().control_hover))
+            .focus_visible(move |s| s.bg(move || theme.get().palette().control_hover))
             .value(value)
             .on_change(on_change)
             .on_submit(submit)
@@ -1109,11 +1109,13 @@ pub fn frost_slider(
                 ))
                 .child(dynamic(move || {
                     let cur = value.get();
-                    text(format!("{cur}{unit_suffix}"))
-                        .w(px(42.0))
-                        .text_size(px(FONT_SIZE_META))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.get().palette().graphite_soft)
+                    nsh_core::element::untracked(|| {
+                        text(format!("{cur}{unit_suffix}"))
+                            .w(px(42.0))
+                            .text_size(px(FONT_SIZE_META))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(move || theme.get().palette().graphite_soft)
+                    })
                 }))
                 .child(
                     view()
@@ -1133,15 +1135,15 @@ pub fn frost_slider(
                         .disabled(move || value.get() == reset)
                         .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
                         .bg(move || theme.get().palette().control_fill)
-                        .hover(move |s| s.bg(theme.get().palette().control_hover))
+                        .hover(move |s| s.bg(move || theme.get().palette().control_hover))
                         .active(move |s| {
-                            let s = s.bg(theme.get().palette().control_active);
+                            let s = s.bg(move || theme.get().palette().control_active);
                             if reduced() { s } else { s.scale(0.975) }
                         })
                         .focus_visible(move |s| {
                             s.outline(px(2.0))
                                 .outline_offset(px(1.0))
-                                .outline_color(theme.get().palette().focus_ring)
+                                .outline_color(move || theme.get().palette().focus_ring)
                         })
                         .on_press(move || restore(reset - value.get_untracked()))
                         .child(text(reset_label).text_size(px(12.)).text_color(move || {
@@ -1238,7 +1240,6 @@ pub fn stat_summary_cell(
     value_label: impl Into<String>,
     sub_label: Option<String>,
 ) -> View {
-    let p = theme.get().palette();
     let mut cell = view()
         .flex_1()
         .min_w_0()
@@ -1253,14 +1254,14 @@ pub fn stat_summary_cell(
             text(key_label.into())
                 .text_size(px(FONT_SIZE_MICRO))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.graphite_soft),
+                .text_color(move || theme.get().palette().graphite_soft),
         )
         .child(
             text(value_label.into())
                 .text_size(px(FONT_SIZE_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .truncate()
-                .text_color(p.graphite_base),
+                .text_color(move || theme.get().palette().graphite_base),
         );
     if let Some(sub) = sub_label
         && !sub.trim().is_empty()
@@ -1269,7 +1270,7 @@ pub fn stat_summary_cell(
             text(sub)
                 .text_size(px(FONT_SIZE_MICRO))
                 .truncate()
-                .text_color(p.graphite_fade),
+                .text_color(move || theme.get().palette().graphite_fade),
         );
     }
     cell
@@ -1277,27 +1278,28 @@ pub fn stat_summary_cell(
 
 /// Borderless progress bar used by Usage Quota windows and budget meters.
 pub fn quota_meter_bar(theme: Signal<FrostTheme>, percent: f32, tone: StatusTone) -> View {
-    let p = theme.get().palette();
     let clamped = percent.clamp(0.0, 100.0);
-    let fill_color = match tone {
-        StatusTone::Error => p.state_danger,
-        StatusTone::Warning => p.state_warn,
-        StatusTone::Success => p.state_success,
-        StatusTone::Running => p.keycap_bg,
-        StatusTone::Idle => p.graphite_soft,
-    };
     view()
         .w_full()
         .h(px(5.0))
         .rounded(px(RADIUS_PILL))
-        .bg(p.slider_track)
+        .bg(move || theme.get().palette().slider_track)
         .overflow_hidden()
         .child(
             view()
                 .w(relative(clamped / 100.0))
                 .h(px(5.0))
                 .rounded(px(RADIUS_PILL))
-                .bg(fill_color),
+                .bg(move || {
+                    let p = theme.get().palette();
+                    match tone {
+                        StatusTone::Error => p.state_danger,
+                        StatusTone::Warning => p.state_warn,
+                        StatusTone::Success => p.state_success,
+                        StatusTone::Running => p.keycap_bg,
+                        StatusTone::Idle => p.graphite_soft,
+                    }
+                }),
         )
 }
 

@@ -12,6 +12,38 @@ pub(super) struct WorkerEditor {
 }
 
 impl WorkerEditor {
+    #[cfg(feature = "local-acceptance")]
+    pub(super) fn observe(&self, target: &Target, bridge: &Arc<RuntimeBridge>) {
+        let fields = self.fields;
+        let target = target.clone();
+        let bridge = bridge.clone();
+        let initial = bridge.clone();
+        // Only a change of receiver, connection, permissions or task version
+        // warrants a new observation. Streaming text and typing do not.
+        let selection = computed(move || match fields {
+            Some(fields) => fields.live.with(|s| target.selection(s)),
+            None => target.selection(&initial.snapshot()),
+        });
+        let owner = self.clone();
+        let ticket = signal(0_u64);
+        effect(move || {
+            let selected = selection.get();
+            let id = ticket.get_untracked().wrapping_add(1);
+            ticket.set(id);
+            owner.update(|row| row.observed = None);
+            let Some(selected) = selected else { return };
+            let editor = owner.clone();
+            let bridge = bridge.clone();
+            let _job = spawn(async move {
+                let observed = selected.observe(&bridge).await;
+                if ticket.try_get() == Some(id) && observed.is_some()
+                    && selection.try_get().flatten().as_ref() == Some(&selected) {
+                    editor.update(|row| row.observed = observed);
+                }
+            });
+        });
+    }
+
     pub(super) fn mount(
         drafts: Signal<BTreeMap<String, Draft>>,
         key: String,

@@ -6,6 +6,7 @@ pub use actor::{
 };
 mod heartbeat;
 mod worker_followup;
+mod queue_control;
 mod worker_launch;
 pub use worker_followup::{
     NextTurn, OpeningBody, OpeningIssue, OpeningRecord, OpeningTransfer, OpeningUse,
@@ -560,19 +561,30 @@ impl MatterKernelV10 {
         })
     }
 
-    /// Single read-only scan returning every workspace scope that currently has
-    /// active/pending durable work (matters, unsettled runs, open/answered gates,
-    /// non-terminal turn attempts, pending timeline outbox, open approvals,
-    /// gate continuations, or active orphan epochs).
     pub fn has_auto_queued_main_chat_deliveries(&self, scope: &str) -> Result<bool> {
         super::v11::has_auto_queued_main_chat_deliveries(&self.db, scope)
     }
 
+    /// Single read-only scan returning every workspace scope that currently has
+    /// active/pending durable work (matters, unsettled runs, open/answered gates,
+    /// non-terminal turn attempts, pending timeline outbox, open approvals,
+    /// gate continuations, active orphan epochs, or stranded delivery links).
+    /// Scope discovery is only a hint. The actor checks the full confirmed
+    /// answer, timeline and ownership before linking any delivered report.
     pub fn scopes_with_active_obligations(&self) -> Result<std::collections::HashSet<String>> {
         let mut stmt = self.db.prepare(
             "SELECT DISTINCT scope FROM matters WHERE status IN ('pending','in_progress','waiting')
              UNION
              SELECT DISTINCT scope FROM matter_runs WHERE state != 'settled'
+             UNION
+             SELECT DISTINCT m.scope FROM matter_results r
+               JOIN matters m ON m.scope=r.workspace_id AND m.matter_id=r.matter_id
+                 AND m.active_run_id=r.run_id AND m.brief_revision=r.brief_revision
+               JOIN worker_mailbox b ON b.run_id=r.run_id AND b.epoch=r.epoch AND b.matter_id=m.matter_id
+               WHERE m.status='delivered' AND r.finalization_status='running'
+                 AND r.timeline_delivery_status='none' AND r.execution_outcome='completed'
+                 AND r.verification_status='passed' AND b.kind='settled'
+                 AND b.state='cancelled' AND b.ack_at IS NULL
              UNION
              SELECT DISTINCT scope FROM decision_gates WHERE status IN ('open','answered')
              UNION

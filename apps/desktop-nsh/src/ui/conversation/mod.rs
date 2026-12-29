@@ -111,7 +111,7 @@ pub fn bot_conversation_view(
             .and_then(|lt| lt.visible_placeholder_chars()),
     );
     let highlighted_msg = signal(Option::<String>::None);
-    let search_open = signal(false);
+    let search = scrubber::ChatSearch::new(editor, airspace);
     let list_ref = element_ref();
     let scrubber_visible = computed(move || messages_sig.with(scrubber::has_scrubber_turns));
     provide_context(scrubber::ScrubberVisible(scrubber_visible));
@@ -471,11 +471,25 @@ pub fn bot_conversation_view(
     let dock_height = signal(140_f32);
     provide_context(message_list::DockHeight(dock_height));
     scrubber::viewport::Viewport::install(list_ref);
+    let history_ws = bot.workspace_id.clone();
+    let initially_unavailable = bot.history_unavailable();
+    let history_unavailable = computed(move || {
+        live.map_or(initially_unavailable, |f| {
+            f.live.with(|s| {
+                s.bots.iter().any(|row| row.workspace_id == history_ws && row.history_unavailable())
+            })
+        })
+    });
     let bottom_dock = super::composer::dock_frame()
-        .style_with(move |s| if empty.get(){s.pt(px(16.))}else{s.absolute().bottom(px(0.)).pt(px(super::surface_effects::DOCK_FADE))})
+        .pt(px(super::surface_effects::DOCK_FADE))
+        .style_with(move |s| {
+            if empty.get() {
+                s
+            } else {
+                s.absolute().bottom(px(0.))
+            }
+        })
         .flex_shrink_0()
-        .child(when(move ||!empty.get(),move ||super::surface_effects::edge(theme.get(), false)))
-        .child(when(move ||!empty.get(),move ||super::surface_effects::dock_fade(theme.get())))
         .child(
             super::composer::dock_column()
                 .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
@@ -691,6 +705,18 @@ pub fn bot_conversation_view(
                         },
                     )
                 })
+                .child(when(
+                    move || history_unavailable.get(),
+                    move || {
+                        text(if zh {
+                            "这段历史未通过校验，原会话已保留。恢复前暂停发送。"
+                        } else {
+                            "History verification failed. Your conversation is preserved. Sending is paused."
+                        })
+                        .text_size(px(13.))
+                        .text_color(theme.get().palette().graphite_soft)
+                    },
+                ))
                 .child(composer),
         );
 
@@ -705,7 +731,7 @@ pub fn bot_conversation_view(
                 && (ev.modifiers.cmd || ev.modifiers.ctrl)
                 && ev.key.eq_ignore_ascii_case("f")
             {
-                search_open.set(true);
+                search.show(false);
             }
         })
         .child(super::ambient::stage(
@@ -808,7 +834,7 @@ pub fn bot_conversation_view(
         .when(floating_header, |v| {
             v.child(when(
                 move || !empty.get(),
-                move || super::surface_effects::edge(theme.get(), true),
+                move || super::surface_effects::header_guard(theme.get()),
             ))
             .child(when(
                 move || !empty.get(),
@@ -821,7 +847,7 @@ pub fn bot_conversation_view(
             messages_sig,
             list_ref,
             highlighted_msg,
-            search_open,
+            search,
         ))
         .child(bottom_dock)
 }

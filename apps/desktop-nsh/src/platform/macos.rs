@@ -70,7 +70,15 @@ pub(crate) fn set_macos_dock_icon_bytes(png_bytes: &[u8]) -> bool {
     true
 }
 
+#[cfg(feature = "local-selftest")]
+mod selftest;
+
 pub fn run() -> ExitCode {
+    #[cfg(feature = "local-selftest")]
+    if let Err(err) = selftest::prepare() {
+        eprintln!("R46 self-test launch failed: {err}");
+        return ExitCode::FAILURE;
+    }
     #[cfg(feature = "local-acceptance")]
     if crate::state::resolve_data_home().is_none_or(|home| {
         peer_core_rpc::daemon::check_acceptance_destination(&home).is_err()
@@ -94,15 +102,15 @@ pub fn run() -> ExitCode {
     bridge.start_core_worker();
 
     let options = platform::AppOptions {
-        app_id: "com.peeragent.desktop".to_owned(),
-        title: "Peer Agent".to_owned(),
+        app_id: peer_core_rpc::local_client::p01_bundle::HOST_BUNDLE_IDENTIFIER.to_owned(),
+        title: ui::MAIN_TITLE.to_owned(),
         size: (WINDOW_WIDTH, WINDOW_HEIGHT),
-        keep_alive_on_close: true,
+        keep_alive_on_close: !cfg!(feature = "local-selftest"),
         ..platform::AppOptions::default()
     };
 
     let code = platform::run_app(platform::AppSource::Rust(ui::root()), options);
-    bridge.shutdown_blocking(false, Duration::from_secs(3));
+    bridge.shutdown_blocking(cfg!(feature = "local-selftest"), Duration::from_secs(3));
     code
 }
 
@@ -154,7 +162,7 @@ pub(crate) fn configure_main_color_space() {
     for i in 0..windows.count() {
         let window = windows.objectAtIndex(i);
         if window.styleMask().contains(NSWindowStyleMask::Titled)
-            && window.title().to_string() == "Peer Agent"
+            && window.title().to_string() == ui::MAIN_TITLE
         {
             use_standard_color_space(&window);
         }
@@ -405,6 +413,21 @@ fn run_silent_perf_probe() -> ExitCode {
 
     if env::var("PEER_NSH_PERF_PROBE").as_deref() == Ok("roster") && bridge.snapshot().ready {
         startup_probe::exercise(&app, &bridge);
+    } else if env::var("PEER_NSH_PERF_PROBE").as_deref() == Ok("providers")
+        && bridge.snapshot().ready
+    {
+        // Exercise normal settings hydration through the signed desktop.
+        // Report aggregate availability only. Never submit a directory edit.
+        bridge.send_ui_command(AppCommand::OpenSettingsSection(
+            crate::rpc::SettingsSection::Providers,
+        ));
+        bridge.send_ui_command(AppCommand::RefreshSettings);
+        for _ in 0..100 {
+            pump_run_loop(&app, Duration::from_millis(50));
+            if bridge.snapshot().edits.catalog.is_some() {
+                break;
+            }
+        }
     } else if env::var("PEER_NSH_PERF_PROBE").as_deref() == Ok("onboarding_fresh")
         && bridge.snapshot().ready
     {
@@ -471,6 +494,11 @@ fn run_silent_perf_probe() -> ExitCode {
         "onboardingCompleted": snap.settings_state.onboarding_completed,
         "syncRuntimeQuotas": snap.settings_state.sync_runtime_quotas,
         "readyBrainCount": crate::state::onboarding_gate::ready_brain_count(&snap),
+        "providerCount": snap.providers.len(),
+        "providerRows": snap.providers.iter().map(|p| p.model_entries.len()).sum::<usize>(),
+        "directoryActions": snap.edits.catalog.as_ref()
+            .filter(|_| !snap.edits.uncertain)
+            .map(|catalog| &catalog.actions),
         "localOllamaProbed": snap.local_ollama.is_some(),
         "discoveredProjectCount": snap.discovered_projects.items.len(),
         "coreReadyMs": (core_ready_ms * 100.0).round() / 100.0,
@@ -639,7 +667,16 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let ready_deadline = Instant::now() + Duration::from_secs(8);
     while !boot && Instant::now() < ready_deadline {
         pump_run_loop(&app, Duration::from_millis(60));
-        if bridge.snapshot().ready {
+        let live = bridge.snapshot();
+        // The underlying workspace policy is loaded just after bootstrap.
+        // Freeze a presentation only after the same draft guard as the UI
+        // can evaluate the registered workspaces. Never synthesize access.
+        if live.ready
+            && live.bots.iter().all(|b| {
+                b.profile.registration_id.is_none()
+                    || crate::state::send_check::Origin::capture(&live, &b.workspace_id).is_some()
+            })
+        {
             break;
         }
     }
@@ -663,6 +700,12 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
     let is_wave4 = proof || capture_suite.eq_ignore_ascii_case("wave4");
     let is_wave5 = capture_suite.eq_ignore_ascii_case("wave5");
     let is_wave6 = capture_suite.eq_ignore_ascii_case("wave6");
+    // Fixed examples are presentation data. Keep live, multi-step, and unseeded
+    // captures on their own path so later Core reads cannot erase a sample.
+    let fixed_wave = (is_wave2 && !composer)
+        || is_wave3
+        || (is_wave4 && !proof)
+        || (is_wave6 && env::var_os("PEER_NSH_PRESERVE_LIVE_DATA").is_none());
 
     // Hydrate rich verification scene (preserving live Core connection/generation/PID metadata).
     let mut capture_matter = None;
@@ -730,7 +773,9 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         pump_run_loop(&app, Duration::from_millis(250));
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
     } else if actions {
-        bridge.update_snapshot(|s| composer_capture::prepare_actions(s, capture_dir));
+        let mut scene = bridge.snapshot();
+        composer_capture::prepare_actions(&mut scene, capture_dir);
+        bridge.install_capture_scene(scene);
         pump_run_loop(&app, Duration::from_millis(250));
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
     } else if unlock {
@@ -817,30 +862,33 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
-    } else if is_wave6 {
-        if env::var_os("PEER_NSH_PRESERVE_LIVE_DATA").is_none() {
-            bridge.update_snapshot(apply_wave5_verification_fixture);
+    } else if fixed_wave {
+        let mut scene = bridge.snapshot();
+        if is_wave2 {
+            apply_wave2_verification_fixture(&mut scene);
+        } else if is_wave3 {
+            apply_wave3_verification_fixture(&mut scene);
+        } else if is_wave4 {
+            apply_wave4_verification_fixture(&mut scene);
+        } else {
+            apply_wave5_verification_fixture(&mut scene);
         }
+        bridge.install_capture_scene(scene);
+        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
+        pump_run_loop(&app, Duration::from_millis(320));
+    } else if is_wave6 {
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
     } else if is_wave5 {
         bridge.update_snapshot(apply_wave5_downloading_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
-    } else if is_wave4 {
+    } else if proof {
         bridge.update_snapshot(apply_wave4_verification_fixture);
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(320));
-    } else if is_wave3 {
-        bridge.update_snapshot(apply_wave3_verification_fixture);
-        bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
-        pump_run_loop(&app, Duration::from_millis(320));
-    } else if is_wave2 {
-        if composer {
-            bridge.update_snapshot(|s| composer_capture::prepare(s, false, capture_dir));
-        } else {
-            bridge.update_snapshot(apply_wave2_verification_fixture);
-        }
+    } else if composer {
+        bridge.update_snapshot(|s| composer_capture::prepare(s, false, capture_dir));
         bridge.send_ui_command(AppCommand::SetWorkPanelOpen(true));
         pump_run_loop(&app, Duration::from_millis(300));
     } else if !boot && bridge.snapshot().bots.len() < 2 {
@@ -1617,7 +1665,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 if let Some(gid) = spec.select_group {
                     bridge.send_ui_command(AppCommand::SelectGroup(gid.to_owned()));
                 } else if let Some(idx) = spec.select_bot_idx {
-                    if scenes {
+                    if scenes || fixed_wave {
                         if let Some(bot) = bridge.presentation_snapshot().bots.get(idx) {
                             bridge.send_ui_command(AppCommand::SelectWorkspace(
                                 bot.workspace_id.clone(),
@@ -1726,7 +1774,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 composer_capture::glass_count(&view)
             );
         }
-        if boot || glass_probe || actions || privacy || scenes {
+        if boot || glass_probe || actions || privacy || scenes || surfaces {
             // Embedded AppView leaves its host window and app untouched. Match
             // the standalone launcher's AppKit appearance for native materials.
             let name = if spec.theme.is_dark() {
@@ -1834,8 +1882,14 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 pump_run_loop(&app, Duration::from_millis(500));
             }
             if capture_suite == "tahoe-fast-mode-routing" {
-                assert!(composer_capture::operate(&view, &window, "GPT-5.4 · 高"));
-                pump_run_loop(&app, Duration::from_millis(400));
+                // Theme changes preserve open settings. Open the two nested
+                // menus only on the initial frame, then verify both captures.
+                if spec.key == "paper" {
+                    assert!(composer_capture::operate(&view, &window, "默认与备选"));
+                    pump_run_loop(&app, Duration::from_millis(450));
+                    assert!(composer_capture::operate(&view, &window, "GPT-5.4 · 高"));
+                    pump_run_loop(&app, Duration::from_millis(400));
+                }
             }
             if capture_suite == "fenced-worktree-confirm-modal" {
                 assert!(composer_capture::operate(&view, &window, "解除记录"));
@@ -1880,7 +1934,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                     pump_run_loop(&app, Duration::from_millis(220));
                 }
                 if trace_wide {
-                    assert!(composer_capture::operate(&view, &window, "read 1"));
+                    assert!(composer_capture::operate(&view, &window, "读取 1"));
                 }
             }
             if capture_suite == "r25-usage" && spec.key == "paper"
@@ -1903,7 +1957,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
                 ));
             }
             if capture_suite == "process-panel" {
-                for label in ["12 步 · 3.5s · 2 处异常 · 查看过程记录", "bash 1"] {
+                for label in ["12 步 · 3.5s · 2 处异常 · 查看过程记录", "命令 1"] {
                     assert!(composer_capture::operate(&view, &window, label), "{label}");
                     pump_run_loop(&app, Duration::from_millis(180));
                 }
@@ -2017,7 +2071,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             pump_run_loop(&app, Duration::from_millis(200));
         }
         if capture_suite == "process-panel" {
-            for label in ["bash 1", "返回工作现场"] {
+            for label in ["命令 1", "返回工作现场"] {
                 assert!(composer_capture::operate(&view, &window, label), "{label}");
                 pump_run_loop(&app, Duration::from_millis(180));
             }

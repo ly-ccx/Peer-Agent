@@ -71,6 +71,7 @@ pub(crate) async fn budget(
                 .as_ref()
                 .is_some_and(|c| c.enabled == Some(true) && c.monthly_limit_usd.is_some())
     });
+    let mut confirmed = false;
     bridge.update_snapshot(|s| {
         if !edit.current(rpc, bridge, s) {
             return;
@@ -94,9 +95,16 @@ pub(crate) async fn budget(
                 s.edits.directory += 1;
                 crate::rpc::usage::reconcile_budget_cards(&mut s.usage_state, &s.providers);
                 Writes::finish(s, Outcome::Budget(saved.revision));
+                confirmed = true;
                 return;
             }
         }
         Writes::finish(s, Outcome::Unknown);
     });
+    drop(lane);
+    // A budget receipt proves only the amount. Obtain separate conditions
+    // for the next model action even if the notification hasn't arrived.
+    if confirmed {
+        refresh_providers_and_catalog(rpc, bridge).await;
+    }
 }

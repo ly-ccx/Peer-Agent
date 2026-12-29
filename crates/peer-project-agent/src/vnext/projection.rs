@@ -139,6 +139,22 @@ fn is_restricted_local_code(code: &str) -> bool {
 fn sanitized_failure_detail(input: &MatterPresentationInput) -> Option<LocalizedText> {
     if let Some(code) = input.failure_code.as_deref().map(str::trim) {
         let lower = code.to_ascii_lowercase();
+        if lower == "worker_exit_unconfirmed"
+            && input.is_read_only
+            && input.execution_outcome == Some(ProjectionOutcome::Interrupted)
+            && input.matter_status != "cancelled"
+        {
+            return Some(loc(
+                "未能确认本次只读执行的结果。请先查看子线程和过程记录。",
+                "The outcome of this read-only run is unconfirmed. Review the thread and its steps first.",
+            ));
+        }
+        if lower == "worker_report_unconfirmed" {
+            return Some(loc(
+                "只读执行已结束，未能确认报告。请查看子线程和过程记录，任务没有重跑。",
+                "Read-only execution ended without a confirmed report. Review the thread and its steps. The task was not rerun.",
+            ));
+        }
         if lower.contains("429") || lower.contains("rate_limit") {
             return Some(loc(
                 "模型服务触发限流（HTTP 429），未产生有效交付",
@@ -1924,10 +1940,10 @@ fn historical_failure(
     serde_json::from_value(payload).map_err(|_| Error::Incompatible)
 }
 
-fn attempt_failure(a: &db::AttemptRecord) -> Result<FailureV1> {
+fn attempt_failure(a: &db::AttemptRecord, rejected_effort: bool) -> Result<FailureV1> {
     let real_duration = (!a.input_ref.starts_with("archive:") && a.updated_at > a.created_at)
         .then_some((a.updated_at - a.created_at) as u64);
-    failure(a.diagnostic_json.as_deref(), || {
+    let failure = failure(a.diagnostic_json.as_deref(), || {
         let stage = a
             .failure_stage
             .as_deref()
@@ -1948,7 +1964,25 @@ fn attempt_failure(a: &db::AttemptRecord) -> Result<FailureV1> {
             a.user_safe_message.as_deref(),
             real_duration,
         )
-    })
+    })?;
+    let fields = failure.fields();
+    if !rejected_effort
+        || fields.failure_stage != FailureStage::ModelLoad
+        || fields.cause_code != CauseCode::Unknown
+        || !matches!(&fields.subject, FailureSubjectV1::Attempt {attempt_id} if attempt_id == &a.attempt_id)
+    {
+        return Ok(failure);
+    }
+    // A provider rejected this model option. Keep the original diagnostic ID.
+    // An incompatible frozen binding is reported separately at the Frozen stage.
+    let mut fields = fields.clone();
+    let zh = fields.user_safe_message
+        == user_safe_message(fields.failure_stage, fields.cause_code, true);
+    fields.cause_code = CauseCode::ModelMismatch;
+    fields.user_safe_message =
+        user_safe_message(fields.failure_stage, fields.cause_code, zh).into();
+    fields.retryable = false;
+    fields.try_into().map_err(|_| Error::Incompatible)
 }
 fn item(
     s: &db::BotProjectionDbSnapshot,
@@ -2337,6 +2371,8 @@ pub fn read(
         {
             continue;
         }
+        let rejected_effort = s.effort_rejections.contains(id);
+        let retryable = a.retryable != 0 && !rejected_effort;
         let mut ids = vec![];
         let replacement = a
             .superseded_by_attempt_id
@@ -2344,8 +2380,7 @@ pub fn read(
             .and_then(|id| s.attempts.iter().find(|x| x.attempt_id == *id));
         if replacement.is_none()
             && (st == AttemptState::EffectUnknown
-                || (matches!(st, AttemptState::Failed | AttemptState::Cancelled)
-                    && a.retryable != 0))
+                || (matches!(st, AttemptState::Failed | AttemptState::Cancelled) && retryable))
         {
             let subject = ActionSubject::Attempt {
                 attempt_id: id.clone(),
@@ -2388,7 +2423,7 @@ pub fn read(
             actions.push(act)
         }
         let failure_opt = match st {
-            AttemptState::Failed => Some(attempt_failure(a)?),
+            AttemptState::Failed => Some(attempt_failure(a, rejected_effort)?),
             AttemptState::EffectUnknown => a
                 .diagnostic_json
                 .as_deref()
@@ -2417,7 +2452,7 @@ pub fn read(
             version: a.version as u64,
             failure: failure_opt,
             duration_ms,
-            retryable: st != AttemptState::EffectUnknown && a.retryable != 0,
+            retryable: st != AttemptState::EffectUnknown && retryable,
             message_id: a.timeline_message_id.clone(),
             action_ids: ids,
         })
@@ -2514,6 +2549,7 @@ pub fn read_archived_matters_page(
         resources: page.resources,
         views: page.views,
         attempts: Vec::new(),
+        effort_rejections: Default::default(),
         gates: page.gates,
         gate_continuations: Vec::new(),
         mailbox: page.mailbox,

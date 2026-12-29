@@ -26,6 +26,7 @@ mod group_chat;
 mod input_prediction_rpc;
 mod interactive_rpc;
 mod llm_coordinator;
+pub use peer_runtime::model_auth::subscription;
 pub mod local_client;
 mod mcp_coordinator;
 mod model_routing_rpc;
@@ -57,6 +58,8 @@ mod transport;
 mod vault;
 mod verification;
 mod delivery_receipt;
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub use peer_protocol::delivery_receipt::{followup_digest, tray_digest};
 mod worker_delivery_rpc;
 mod workspace;
 mod workspace_discover;

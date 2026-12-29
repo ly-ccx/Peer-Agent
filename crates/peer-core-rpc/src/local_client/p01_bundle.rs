@@ -24,7 +24,7 @@ pub use crate::protocol::BundleIdentity;
 /// Production Apple Developer Team OU for Peer Agent signed macOS bundles.
 pub const DEFAULT_MACOS_TEAM_OU: &str = "82672N97RP";
 /// Expected macOS code signing identifier for the desktop host binary.
-pub const HOST_BUNDLE_IDENTIFIER: &str = "com.peeragent.desktop";
+pub const HOST_BUNDLE_IDENTIFIER: &str = peer_runtime::credentials::DESKTOP_BUNDLE_ID;
 /// Expected macOS code signing identifier for bundled `peer-native`.
 pub const NATIVE_BINARY_IDENTIFIER: &str = "peer-native";
 /// Expected macOS code signing identifier for bundled `peer-credential-helper`.
@@ -1199,7 +1199,12 @@ mod mac {
     }
 
     pub(super) fn run_tool(tool: &str, args: &[&str]) -> Result<String, LocalCoreError> {
-        let output = checked_output(Command::new(tool).args(args))
+        let mut command = Command::new(tool);
+        if tool == "/usr/sbin/lsof" {
+            // Keep the opt-in CLI comparison backend independent of Finder's locale.
+            command.env("LC_ALL", "en_US.UTF-8");
+        }
+        let output = checked_output(command.args(args))
             .map_err(|err| binding_invalid(format!("failed to execute {tool}: {err}")))?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();

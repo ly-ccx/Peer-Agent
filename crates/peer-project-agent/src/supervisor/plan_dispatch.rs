@@ -249,6 +249,22 @@ impl SessionSupervisor {
             req.target_repo.clone_from(&handoff.repo_key);
         }
         self.check_delegation_capabilities(req.read_only, &req.required_capabilities)?;
+        let roster = if creation.is_some()
+            && matter.is_none()
+            && req.supersedes.is_none()
+            && retry.is_none()
+            && fresh_followup_attachments.is_none()
+            && runtime_handoff.is_none()
+            && worker_slot_is_unspecified(&req.worker_model_selection)
+        {
+            crate::subagent_roster::select_unnamed(
+                &self.data_home,
+                &req.workspace_id,
+                &mut req.runtime_spec,
+            )?
+        } else {
+            None
+        };
         let selection = self.resolve_worker_selection_for_isolation(
             &req.workspace_id,
             req.runtime_spec.as_ref(),
@@ -596,6 +612,10 @@ impl SessionSupervisor {
             "modelSelection": model_selection,
             "initialAttemptId": uuid::Uuid::new_v4().to_string(),
         });
+        if let Some((profile, revision)) = roster {
+            origin["profileId"] = json!(profile);
+            origin["rosterRevision"] = json!(revision);
+        }
         if let Some(runtime_spec) = &req.runtime_spec {
             origin["runtimeSpec"] = json!(runtime_spec);
         }

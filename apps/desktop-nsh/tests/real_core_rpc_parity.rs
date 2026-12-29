@@ -1488,17 +1488,43 @@ async fn clean_settings_and_drawer_use_real_core_contracts() {
         return;
     };
     let tmp = TempDir::new().unwrap();
-    let cfg = LocalCoreClientConfig::new(tmp.path())
+    let directory = tmp.path().join("llm-providers.json");
+    assert!(!directory.exists());
+    let config = || LocalCoreClientConfig::new(tmp.path())
         .with_transport(TransportMode::Stdio)
-        .with_binary_path(binary)
+        .with_binary_path(binary.clone())
         .with_client_info("peer-desktop", env!("CARGO_PKG_VERSION"))
         .with_heartbeat_interval(None)
         .with_reverse_host(build_nsh_reverse_host_handler(|_| Ok(()), |_| {}));
+    let missing = PeerRpcClient::connect(config()).await.unwrap();
+    missing.ensure_global_bot().await.unwrap();
+    let view = RuntimeBridge::updater_settings_bridge(missing.clone());
+    hydrate_wave4_domains_rpc(&missing, &view).await;
+    let state = view.snapshot();
+    assert!(state.settings_domain_errors.contains_key("providers"));
+    let builtin = state
+        .runtime_catalog
+        .engines
+        .iter()
+        .find(|e| e.kind == "peer")
+        .unwrap();
+    assert_eq!(builtin.diagnostic.as_deref(), Some("directory_unavailable"));
+    assert!(builtin.models.is_empty() && !builtin.admitted);
+    missing.shutdown(true).await.unwrap();
+    assert!(
+        !directory.exists(),
+        "a read must not create a missing directory"
+    );
+
+    // Mount a distinct, authoritative empty directory for the successful path.
+    fs::write(&directory, r#"{"version":2,"channels":[],"models":[]}"#).unwrap();
+    let cfg = config();
     let rpc = PeerRpcClient::connect(cfg).await.unwrap();
     let ws = rpc.ensure_global_bot().await.unwrap().workspace_id;
     let bridge = RuntimeBridge::updater_settings_bridge(rpc.clone());
     hydrate_wave4_domains_rpc(&rpc, &bridge).await;
     let snap = bridge.snapshot();
+    assert!(!snap.settings_domain_errors.contains_key("providers"));
     assert_eq!(snap.runtime_directory.entries[0].display_name, "Peer Core");
     assert!(snap.runtime_directory.entries[0].is_builtin);
     assert!(snap.runtime_directory.manifests.len() >= 11);
@@ -1507,7 +1533,7 @@ async fn clean_settings_and_drawer_use_real_core_contracts() {
         snap.runtime_catalog
             .engines
             .iter()
-            .any(|e| e.kind == "peer")
+            .any(|e| e.kind == "peer" && !e.admitted && e.models.is_empty())
     );
     assert_eq!(snap.model_routing.roles.len(), 8);
     assert_eq!(snap.usage_state.total_tokens, 0);

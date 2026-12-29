@@ -105,6 +105,137 @@ async fn competing(rpc: &PeerRpcClient, action: &str) {
     );
 }
 
+fn configured_controls(
+    unavailable: bool,
+    rt: &tokio::runtime::Runtime,
+    rpc: &PeerRpcClient,
+    bridge: &Arc<RuntimeBridge>,
+) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = mount_with(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":"settings"}]}),
+        1360.,
+        bridge.clone(),
+    );
+    b.update_snapshot(|s| s.locale = "zh".into());
+    rt.block_on(publish(rpc, &b));
+    assert_eq!(b.snapshot().providers.len(), 7);
+    assert_eq!(b.snapshot().providers[0].group_id, "group-6");
+    // Initial presentation can precede the editable snapshot.
+    b.update_snapshot(|s| s.edits.catalog = None);
+    b.send_ui_command(AppCommand::OpenSettingsSection(SettingsSection::Providers));
+    app.wait_for("只读 · 请刷新状态").unwrap();
+    assert!(!app.shows("移除"));
+    rt.block_on(publish(rpc, &b));
+    app.wait_for("保存渠道").unwrap();
+    let mut inbox = b.test_worker();
+    let mut commit = || {
+        let cmd = inbox
+            .try_recv()
+            .expect("a user action must reach the worker");
+        let remove = matches!(cmd, AppCommand::RemoveProviderModel { .. });
+        rt.block_on(handle_wave4_worker_command(rpc, &b, cmd));
+        if remove {
+            b.settle_pick();
+        }
+        let s = b.snapshot();
+        assert!(s.command_error.is_none(), "{:?}", s.command_error);
+        assert!(!s.edits.uncertain);
+    };
+    app.press("id:remove-model-entry-6-0").unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert_eq!(b.snapshot().providers[0].model_entries.len(), 1);
+    assert_eq!(b.snapshot().providers[1].model_entries.len(), 1);
+    app.type_text("add-channel-model", "extra").unwrap();
+    app.press("id:channel-add-model").unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert_eq!(b.snapshot().providers[0].model_entries.len(), 2);
+    app.clear("provider-name").unwrap();
+    app.type_text("provider-name", "Renamed").unwrap();
+    app.press("保存渠道").unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert_eq!(b.snapshot().providers[0].name, "Renamed");
+    app.press("id:default-model-entry-6-1").unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert!(b.snapshot().providers[0].model_entries[0].is_default);
+    assert!(
+        !app.screen()
+            .layout_nodes()
+            .iter()
+            .any(|n| n.test_id.as_deref() == Some("remove-model-entry-6-1"))
+    );
+    app.clear("budget-limit").unwrap();
+    app.type_text("budget-limit", "51").unwrap();
+    app.press("保存预算").unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    // Moving the default and updating the budget must not strand the form.
+    let sign_in_control = if unavailable {
+        "登录结果待核对"
+    } else {
+        "启动授权登录"
+    };
+    app.press("Channel 0").unwrap();
+    app.wait_for(sign_in_control).unwrap();
+    app.press("Renamed").unwrap();
+    app.wait_for("保存预算").unwrap();
+    let extra = b.snapshot().providers[0].model_entries[1].id.clone();
+    app.press(&format!("id:remove-model-{extra}")).unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert_eq!(b.snapshot().providers[0].model_entries.len(), 1);
+    app.type_text("add-channel-model", "extra").unwrap();
+    app.press("id:channel-add-model").unwrap();
+    commit();
+    app.wait(Duration::from_millis(150)).unwrap();
+    assert_eq!(b.snapshot().providers[0].model_entries.len(), 2);
+    // A different subscription with the same slug never receives this login.
+    for index in [0,1] {
+        app.press(&format!("Channel {index}")).unwrap();
+        app.wait_for(sign_in_control).unwrap();
+        let snapshot = b.snapshot();
+        let target = snapshot
+            .providers
+            .iter()
+            .find(|p| p.group_id == format!("group-{index}"))
+            .unwrap();
+        if unavailable {
+            assert_eq!(target.oauth_status.as_deref(), Some("unavailable"));
+            assert!(app.shows("刷新状态") && !app.shows("启动授权登录"));
+            assert!(
+                !app.screen()
+                    .layout_nodes()
+                    .iter()
+                    .any(|n| n.test_id.as_deref() == Some("channel-reauthorize"))
+            );
+            assert!(inbox.try_recv().is_err());
+            continue;
+        }
+        assert_eq!(target.oauth_status.as_deref(), Some("expired"));
+        app.press("id:channel-reauthorize").unwrap();
+        let AppCommand::ReloginSubscription {
+            provider_id,
+            group_id,
+            expected,
+            ..
+        } = inbox.try_recv().unwrap()
+        else {
+            panic!("subscription selection missing");
+        };
+        assert_eq!(group_id, format!("group-{index}"));
+        assert_eq!(provider_id, format!("entry-{index}-0"));
+        assert_eq!(
+            expected,
+            b.snapshot().edits.conditions[&provider_id].complete
+        );
+    }
+    println!("configured controls verified through NSH and Core");
+}
+
 #[test]
 #[ignore = "invoked only by the matching private Core test"]
 fn joint_desktop() {
@@ -122,6 +253,10 @@ fn joint_desktop() {
         s.generation = 1;
         s.locale = "zh".into()
     });
+    if matches!(case.as_str(), "configured" | "configuredUnavailable") {
+        configured_controls(case == "configuredUnavailable", &rt, &rpc, &bridge);
+        return;
+    }
     if case.starts_with("edits") {
         rt.block_on(edits_round(&rpc, &other, &bridge, &case));
         return;
@@ -643,6 +778,25 @@ fn joint_desktop() {
             if stale {
                 assert_eq!(now.edits.providers.results["g"].1, Outcome::Rejected);
                 assert!(now.settings_saved.is_none());
+            } else if by_row {
+                let Outcome::Confirmed(next) = &now.edits.providers.results["g"].1 else {
+                    panic!("the remaining channel requires a receipt");
+                };
+                assert!(
+                    next.catalog
+                        .as_ref()
+                        .unwrap()
+                        .group(&next.group)
+                        .unwrap()
+                        .rows
+                        .iter()
+                        .all(|row| row.id != "g")
+                );
+                assert!(
+                    now.providers
+                        .iter()
+                        .any(|p| p.id == next.id && p.group_id == next.group)
+                );
             } else {
                 assert_eq!(now.edits.providers.results["g"].1, Outcome::Removed);
             }
@@ -731,55 +885,7 @@ fn joint_desktop() {
     }
 }
 
-async fn other_change(other: &PeerRpcClient, change: Change) -> String {
-    let peer_core_rpc::ConnectionState::Connected { generation, .. } = other.state() else {
-        panic!()
-    };
-    let DirectoryView::Conditional {
-        groups,
-        scope,
-        next_operation,
-        ..
-    } = other.inner().read_directory(generation).await.unwrap()
-    else {
-        panic!()
-    };
-    let g = groups.last().unwrap();
-    let target = match &change {
-        Change::RemoveRow {} => {
-            assert_eq!(g.rows[0].id, "X");
-            g.rows[0].conditions.complete.clone()
-        }
-        Change::AddModel { .. } => {
-            assert!(g.rows.is_empty());
-            g.conditions.complete.clone()
-        }
-        Change::Rename { .. } => g.conditions.rename.clone(),
-        _ => panic!(),
-    }
-    .unwrap();
-    let req = DirectoryMutation {
-        version: Version::V1,
-        scope,
-        operation: next_operation,
-        target,
-        change,
-    };
-    let res = other
-        .inner()
-        .mutate_directory(generation, &req, Default::default())
-        .await
-        .unwrap();
-    let Reply::Committed { effects } = res.outcome else {
-        panic!("B not committed")
-    };
-    if matches!(req.change, Change::RemoveRow {}) {
-        assert_eq!(effects.group_id, "X");
-        assert_eq!(effects.removed, ["X"]);
-        assert!(effects.group.as_ref().unwrap().rows.is_empty());
-    }
-    effects.added.first().cloned().unwrap_or_default()
-}
+use crate::state_wave4::edits::tests::other_change;
 
 // Same assertions as state_wave4/edits/tests.rs. SaveProvider enters the original
 // provider_save::save through the worker; only the private Core holds the file.

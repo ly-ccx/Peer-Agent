@@ -117,8 +117,11 @@ impl Writes {
             } else {
                 changed(s)
             };
-            s.command_error = Some(message.into());
+            let msg: String = message.into();
+            s.edits.provider_error = Some(msg.clone());
+            s.command_error = Some(msg);
             s.settings_saved = None;
+            s.edits.saved_domain = None;
             if !unknown && s.edits.providers.pending.is_none() {
                 s.edits
                     .providers
@@ -129,7 +132,18 @@ impl Writes {
         }
         s.edits.directory += 1;
         s.settings_saved = None;
-        s.command_error = None;
+        s.edits.saved_domain = None;
+        let prior_provider_error = s.edits.owns_provider_error(s.command_error.as_deref());
+        s.edits.provider_error = None;
+        if prior_provider_error {
+            s.command_error = s
+                .edits
+                .preference_failure
+                .as_ref()
+                .map(|f| f.message.clone());
+        } else if !s.edits.owns_command_error(s.command_error.as_deref()) {
+            s.command_error = None;
+        }
         s.edits.providers.pending = Some((old.id.clone(), edit.operation.clone()));
         true
     }
@@ -143,15 +157,31 @@ impl Writes {
             return;
         };
         match &outcome {
-            Outcome::Rejected => s.command_error = Some(changed(s).into()),
-            Outcome::Unknown => {
-                s.command_error = Some(uncertain(s).into());
+            Outcome::Rejected => {
+                let msg: String = changed(s).into();
+                s.edits.provider_error = Some(msg.clone());
+                s.command_error = Some(msg);
                 s.settings_saved = None;
+                s.edits.saved_domain = None;
             }
-            _ if s.command_error.is_none() && s.edits.failed.is_empty() => {
-                s.settings_saved = Some(std::time::Instant::now())
+            Outcome::Unknown => {
+                let msg: String = uncertain(s).into();
+                s.edits.provider_error = Some(msg.clone());
+                s.command_error = Some(msg);
+                s.settings_saved = None;
+                s.edits.saved_domain = None;
             }
-            _ => {}
+            _ => {
+                let own_error = s
+                    .command_error
+                    .as_deref()
+                    .is_some_and(|e| !s.edits.owns_command_error(Some(e)));
+                if !own_error {
+                    s.edits.provider_error = None;
+                    s.settings_saved = Some(std::time::Instant::now());
+                    s.edits.saved_domain = Some(edits::SavedDomain::Providers);
+                }
+            }
         }
         s.edits.providers.results.insert(key, (op, outcome));
     }
@@ -369,7 +399,11 @@ impl ProviderSave {
             }
             Writes::finish(s, outcome);
             if readonly {
-                s.command_error = Some(read_only(s).into())
+                let msg: String = read_only(s).into();
+                s.edits.provider_error = Some(msg.clone());
+                s.command_error = Some(msg);
+                s.settings_saved = None;
+                s.edits.saved_domain = None;
             }
             if ticket.directory(rpc, s) {
                 edits::publish_directory(s, &read);
@@ -387,7 +421,11 @@ impl ProviderSave {
                 s.edits.directory += 1;
                 Writes::finish(s, Outcome::Rejected);
                 edits::install_directory(s, None);
-                s.command_error = Some(read_only(s).into());
+                let msg: String = read_only(s).into();
+                s.edits.provider_error = Some(msg.clone());
+                s.command_error = Some(msg);
+                s.settings_saved = None;
+                s.edits.saved_domain = None;
             }
         })
     }

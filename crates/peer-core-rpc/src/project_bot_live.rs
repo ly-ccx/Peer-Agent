@@ -549,7 +549,18 @@ pub async fn handle_create(ctx: &ServerContext, params: Value) -> Result<Value, 
         result["profile"].clone()
     } else {
         match host.ensure_bot(&workspace_id, managed, display_name) {
-            Ok((profile, _)) => json!(profile),
+            Ok((profile, created)) => {
+                if created
+                    && let Err(code) = crate::project_bot::register_new_folder_bot(
+                        &ctx.config.data_home,
+                        &workspace_id,
+                        profile.agent_conversation_id.as_deref().unwrap_or_default(),
+                    )
+                {
+                    return Ok(ok_fail(code));
+                }
+                json!(profile)
+            }
             Err(err) => return Ok(ok_fail(err.code)),
         }
     };
@@ -864,6 +875,21 @@ pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, 
     Ok(result)
 }
 
+// The daily desktop also accepts documents and managed uploads. Take the
+// same direct-only path as quoted inputs, preserving the original body. The
+// writer checks busy/paused/backlogged slots in the admission transaction.
+fn direct_only_upload(surface: &str, params: &Value) -> bool {
+    cfg!(all(feature = "local-daily", not(feature = "local-acceptance")))
+        && surface == "desktop"
+        && params["attachments"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["kind"] != "image"
+                    || item.get("draftBlobDigest").is_some()
+                    || item.get("blobDigest").is_some()
+            })
+        })
+}
+
 // A text/file summary cannot stand in for its body. Only complete inline
 // images round-trip through this tray without another attachment owner.
 fn queue_material_complete(
@@ -1084,6 +1110,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         && quote_refs.is_empty()
         && task_refs.is_empty()
         && attachment_refs.is_empty()
+        && !direct_only_upload(surface, &params)
         && (!text.trim().is_empty() || !attachments.is_empty())
     {
         let target_conv_id = conversation_id
@@ -1136,16 +1163,17 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 now_ms,
             };
             let unconfirmed = || RpcError::internal_error("DELIVERY_UNCONFIRMED");
-            // Only newly provisioned isolated roots can carry terminal queue
-            // observations. Neither a client field nor a legacy catalog opts in.
-            let isolated = surface == "desktop" && ctx.input_negotiated()
-                && peer_runtime::manifest::RuntimeInstanceStore::new(host.data_home())
-                    .requires_worker_origin().map_err(|_| unconfirmed())?;
+            // Only the negotiated desktop can hand over a complete original.
+            // The same host selects admission, authenticated list and edits.
+            let scoped = surface == "desktop" && ctx.input_negotiated()
+                && host.supervisor().uses_scoped_queue(
+                    peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat,
+                ).map_err(|_| unconfirmed())?;
             #[cfg(feature = "local-acceptance")]
-            if !isolated {
+            if !scoped {
                 return Err(unconfirmed());
             }
-            let queued = if isolated {
+            let queued = if scoped {
                 use peer_store::matter::v10::actor::send_record::{QueueAnswer, QueueDecision};
                 let registration = params["registrationId"].as_str().ok_or_else(unconfirmed)?;
                 let current = || {
@@ -1155,10 +1183,18 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                         && !peer_store::ReadDeadline::expired()).then_some(revision)
                 };
                 let before = current().ok_or_else(unconfirmed)?;
-                if !host.holds_lease(workspace_id)
-                    || !peer_protocol::delivery_receipt::valid_input(&params)
+                if !peer_protocol::delivery_receipt::valid_input(&params)
                     || !queue_material_complete(&params, &queued_atts)
                 {
+                    return Err(unconfirmed());
+                }
+                #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+                if !ctx.project_host.desktop_input_writer(workspace_id)
+                    || current().as_ref() != Some(&before)
+                {
+                    return Err(unconfirmed());
+                }
+                if !host.holds_lease(workspace_id) {
                     return Err(unconfirmed());
                 }
                 let decision = actor.decide_desktop_queue(cmd, registration.into(), host.host_id().into(),
@@ -1258,8 +1294,33 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             Err(err) => Ok(ok_fail(err.code)),
         };
     }
-    let input_result =
-        host.submit_conversation_input(&input_request, conversation_id, runtime_override.as_ref());
+    let direct = || {
+        host.submit_conversation_input(&input_request, conversation_id, runtime_override.as_ref())
+    };
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    let input_result = if let Some((conversation, record)) =
+        ctx.project_host
+            .manual_send(ctx, &params, conversation_id, &input_id)
+    {
+        host.submit_desktop_input_observed(
+            &input_request,
+            conversation,
+            runtime_override.as_ref(),
+            record,
+        )
+    } else {
+        direct()
+    };
+    #[cfg(not(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    )))]
+    let input_result = direct();
     let input = match input_result {
         Ok(i) => i,
         Err(err) => {
@@ -2795,6 +2856,24 @@ pub fn handle_submit_coordination_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+    #[test]
+    fn daily_documents_use_direct_admission_without_degrading_to_tray_metadata() {
+        let image = json!({"kind":"image", "id":"a", "dataUrl":"data:image/png;base64,eA=="});
+        let direct = |parts: Value| direct_only_upload("desktop", &json!({"attachments":parts}));
+        assert!(!direct(json!([])));
+        assert!(!direct(json!([image, image])));
+        for part in [
+            json!({"kind":"text", "text":"full text"}),
+            json!({"kind":"file", "blobDigest":"a".repeat(64)}),
+            json!({"kind":"image", "draftBlobDigest":"b".repeat(64)}),
+        ] {
+            assert!(direct(json!([image, part])));
+            assert!(!direct_only_upload("tui", &json!({"attachments":[part]})));
+        }
+    }
+
     use crate::{CoreEngine, CoreServerConfig};
     use peer_runtime::CancellationToken;
     use std::sync::Arc;

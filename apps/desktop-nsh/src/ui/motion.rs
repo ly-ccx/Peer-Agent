@@ -93,10 +93,33 @@ pub fn canvas(wide: Signal<bool>) -> AnimatedValue {
     offset
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) struct SystemReduceMotionOverride(pub bool);
+
+pub(crate) fn is_reduced_from(
+    manual_reduced: bool,
+    system_reduced: bool,
+    capture_mode: bool,
+) -> bool {
+    manual_reduced || system_reduced || capture_mode
+}
+
+#[cfg(test)]
+pub(crate) fn reduced_with_system(system_override: Option<SystemReduceMotionOverride>) -> bool {
+    is_reduced_from(
+        nsh_core::element::reduce_motion(),
+        system_override.map_or_else(crate::platform::reduce_motion, |v| v.0),
+        super::surface_effects::capture(),
+    )
+}
+
 pub fn reduced() -> bool {
-    nsh_core::element::reduce_motion()
-        || crate::platform::reduce_motion()
-        || super::surface_effects::capture()
+    is_reduced_from(
+        nsh_core::element::reduce_motion(),
+        crate::platform::reduce_motion(),
+        super::surface_effects::capture(),
+    )
 }
 fn run(
     value: AnimatedValue,
@@ -395,5 +418,14 @@ mod tests {
                 .unwrap();
             assert!(!app.shows("mounted"));
         }
+    }
+
+    #[test]
+    fn r4_reduced_motion_combines_manual_system_and_capture_without_mutating_prefs() {
+        assert!(!is_reduced_from(false, false, false));
+        assert!(is_reduced_from(true, false, false));
+        assert!(is_reduced_from(false, true, false));
+        assert!(is_reduced_from(false, false, true));
+        assert!(is_reduced_from(true, true, false));
     }
 }

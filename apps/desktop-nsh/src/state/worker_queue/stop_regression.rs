@@ -88,11 +88,28 @@ pub(super) fn apply(store: &WorkerQueueStore, frame: QueueDeltaNotification, ful
 
 // Answer only initialization. Keep all queue requests observable and unanswered
 // so a list response cannot mask a mutation by the action callback.
-async fn reader() -> (PeerRpcClient, BufReader<DuplexStream>) {
+async fn reader(scoped: bool) -> (PeerRpcClient, BufReader<DuplexStream>) {
+    view_reader(scoped, &[]).await
+}
+
+// Shared in-memory transport for projection tests. No connection to a desktop
+// bundle or to a signed service. Callers own any responses after initialize.
+pub(crate) async fn view_reader(
+    scoped: bool,
+    extra: &[&str],
+) -> (PeerRpcClient, BufReader<DuplexStream>) {
     let (client, wire) = tokio::io::duplex(65536);
     let (read, write) = tokio::io::split(client);
     let home = tempfile::tempdir().unwrap();
-    let config = LocalCoreClientConfig::new(home.path())
+    let config = if extra.is_empty() {
+        LocalCoreClientConfig::new(home.path())
+    } else {
+        crate::rpc::build_client_config(
+            home.path().into(),
+            peer_core_rpc::DefaultReverseHostHandler::new(),
+        )
+    };
+    let config = config
         .with_transport(TransportMode::Stdio)
         .with_heartbeat_interval(None);
     let mut wire = BufReader::new(wire);
@@ -101,6 +118,11 @@ async fn reader() -> (PeerRpcClient, BufReader<DuplexStream>) {
         wire.read_line(&mut line).await.unwrap();
         let req: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(req["method"], "core.initialize");
+        if !extra.is_empty() {
+            assert_eq!(req["params"]["client"]["name"], "peer-desktop");
+            assert!(req["params"]["bundle"].is_null());
+            assert_eq!(req["params"]["queueChanges"], json!(peer_contract::delivery_receipt::QUEUE_CHANGES));
+        }
         let init = InitializeResult {
             bound_cdhash: None,
             protocol_version: PROTOCOL_VERSION,
@@ -111,7 +133,16 @@ async fn reader() -> (PeerRpcClient, BufReader<DuplexStream>) {
             pid: 4242,
             capabilities: CoreCapabilitiesSummary {
                 project_session_coordination_version: Some(1),
-                domains: vec!["core".into(), "project".into()],
+                domains: if scoped {
+                    use peer_contract::delivery_receipt::{ADMISSION_QUERY, SCOPED_INPUT};
+                    ["core", "project", ADMISSION_QUERY, SCOPED_INPUT]
+                        .into_iter()
+                        .chain(extra.iter().copied())
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    vec!["core".into(), "project".into()]
+                },
                 planned_domains: vec![],
                 bidirectional_host_calls: true,
                 registered_external_capabilities: vec![],
@@ -135,13 +166,63 @@ async fn no_frame(wire: &mut BufReader<DuplexStream>) {
     );
 }
 
+// A fresh read in scoped builds needs both negotiated capabilities and the
+// live attachment. Keep the wire assertion independent of any queue response.
+fn attach_current(bridge: &RuntimeBridge, rpc: &PeerRpcClient) {
+    use crate::rpc::{BotListItem, WorkspaceAccessLevel};
+    use crate::state_wave4::edits::Source;
+    bridge.attach_reader(rpc);
+    bridge.update_snapshot(|s| {
+        s.connected = true;
+        s.generation = 1;
+        s.edits.source.attachment = 1;
+        s.edits.source = Source::of(rpc, s);
+        let mut bot = BotListItem {
+            workspace_id: "ws".into(),
+            logical_conversation_id: "logical".into(),
+            ..Default::default()
+        };
+        bot.profile.registration_id = Some("registered".into());
+        s.bots.push(bot);
+        s.access_policies.insert("ws".into(), WorkspaceAccessLevel::AskBeforeLocal);
+        s.access_revisions.insert("ws".into(), 1);
+    });
+}
+
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+#[tokio::test(start_paused = true)]
+async fn a_late_stop_cannot_request_a_tray_without_the_current_scoped_reader() {
+    for scoped in [false, true] {
+        let (rpc, mut wire) = reader(scoped).await;
+        let bridge = RuntimeBridge::new_isolated();
+        attach_current(&bridge, &rpc);
+        if scoped {
+            bridge.update_snapshot(|s| s.access_revisions.clear());
+        }
+        let key = QueueTargetKey::main_chat("ws", "logical");
+        let (stopped, _) = start_successor(&bridge.worker_queues, &key);
+        let running = bridge.worker_queues.get(&key);
+        let response = QueueActionResponse {
+            ok: true,
+            state_revision: Some(12),
+            items: stopped.items,
+            ..Default::default()
+        };
+        bridge.finish_queue_action(key.clone(), Some(response.clone()), |result| {
+            assert_eq!(result, Some(response));
+        });
+        no_frame(&mut wire).await;
+        assert_eq!(bridge.worker_queues.get(&key), running);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn late_stop_action_only_requests_the_original_target_and_returns_the_reply() {
     for key in targets() {
         for revision in [Some(12), Some(13), None, Some(0)] {
-            let (rpc, mut wire) = reader().await;
+            let (rpc, mut wire) = reader(true).await;
             let bridge = RuntimeBridge::new_isolated();
-            bridge.attach_reader(&rpc);
+            attach_current(&bridge, &rpc);
             let (stopped, _) = start_successor(&bridge.worker_queues, &key);
             let running = bridge.worker_queues.get(&key);
             let response = QueueActionResponse {
@@ -177,7 +258,7 @@ async fn late_stop_action_only_requests_the_original_target_and_returns_the_repl
 #[tokio::test(start_paused = true)]
 async fn legacy_action_is_rejected_before_write_and_none_does_not_refresh() {
     for key in targets() {
-        let (rpc, mut wire) = reader().await;
+        let (rpc, mut wire) = reader(false).await;
         let bridge = RuntimeBridge::new_isolated();
         bridge.attach_reader(&rpc);
         let (stopped, _) = start_successor(&bridge.worker_queues, &key);

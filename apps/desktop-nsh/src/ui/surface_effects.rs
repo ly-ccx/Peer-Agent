@@ -1,7 +1,8 @@
 //! Native window material, local glass and the opaque fallback share one policy.
 #![forbid(unsafe_code)]
 use super::theme::{
-    CURVE, CURVE_PILL, FrostPalette, FrostTheme, RADIUS_POPOVER, glass_pill_shadow, popover_shadow,
+    CURVE, CURVE_PILL, FrostPalette, FrostTheme, RADIUS_PILL, RADIUS_POPOVER, glass_pill_shadow,
+    popover_shadow,
 };
 use nsh_core::{
     GlassEffect, MacOsBackdrop, MacOsBackdropBlending, MacOsBackdropMaterial, MacOsBackdropState,
@@ -611,6 +612,12 @@ fn backing(theme: FrostTheme, radius: f32, kind: Material) -> View {
     )
 }
 
+/// The highlight inside a header pill has circular ends, including when an
+/// icon grows into a wider count button. Keep the original hit and focus node.
+pub(crate) fn header_action(control: View) -> View {
+    control.rounded(px(RADIUS_PILL)).border_curve(CURVE_PILL)
+}
+
 pub(crate) fn header_island(theme: FrostTheme, right: bool) -> View {
     let base = if SurfaceEffectPolicy::current(theme).glass() {
         interactive_glass_pill(view().relative().rounded(px(18.)), theme)
@@ -676,10 +683,10 @@ pub(crate) fn sheet(theme: Signal<FrostTheme>) -> View {
 // Keep the insets even when native material makes the opaque guards unnecessary.
 pub(crate) const HEADER_FADE: f32 = 52.;
 pub(crate) const DOCK_FADE: f32 = 16.;
-pub(crate) fn edge(theme: FrostTheme, top: bool) -> impl IntoElement {
+pub(crate) fn header_guard(theme: FrostTheme) -> impl IntoElement {
     when(
         move || material(theme) == Material::Solid,
-        move || opaque_edge(theme, top),
+        move || opaque_header(theme),
     )
 }
 
@@ -715,42 +722,21 @@ pub(crate) fn header_fade(theme: FrostTheme) -> impl IntoElement {
     )
 }
 
-/// Soft vertical gradient fade behind the floating bottom composer dock when native
-/// glass is active so scrolled message text never slices starkly beside the rounded
-/// composer edges. Does not emit `opaque-edge` test id.
-pub(crate) fn dock_fade(theme: FrostTheme) -> impl IntoElement {
-    when(
-        move || material(theme) != Material::Solid,
-        move || {
-            let color = super::theme::stage(theme);
-            let layer = || {
-                view()
-                    .absolute()
-                    .left(px(0.))
-                    .right(px(0.))
-                    .pointer_events(nsh_core::PointerEvents::None)
-            };
-            layer()
-                .inset_0()
-                .child(
-                    layer()
-                        .top(px(0.))
-                        .h(px(DOCK_FADE + 12.))
-                        .bg_linear_to_b()
-                        .gradient_from(color.opacity(0.))
-                        .gradient_to(color.opacity(0.94)),
-                )
-                .child(layer().top(px(DOCK_FADE + 12.)).bottom(px(0.)).bg(color))
-        },
-    )
+/// Fade only the messages, measured upwards from the bottom of the viewport.
+/// The opaque reading surface and its ambient color stay behind the whole dock.
+pub(crate) fn dock_fade<T: Styled>(feed: T, bottom: impl Fn() -> f32 + 'static) -> T {
+    feed.mask_linear(nsh_core::geometry::deg(0.), move || {
+        let inset = bottom();
+        vec![
+            (black().opacity(0.), px(inset)).into(),
+            (black(), px(inset + DOCK_FADE)).into(),
+        ]
+    })
 }
 
-fn opaque_edge(theme: FrostTheme, top: bool) -> View {
-    let color = if top {
-        theme.palette().paper_sheet
-    } else {
-        super::theme::stage(theme)
-    };
+fn opaque_header(theme: FrostTheme) -> View {
+    let color = theme.palette().paper_sheet;
+    let height = super::theme::CARD_HEADER_HEIGHT;
     let layer = || {
         view()
             .absolute()
@@ -758,31 +744,24 @@ fn opaque_edge(theme: FrostTheme, top: bool) -> View {
             .right(px(0.))
             .pointer_events(nsh_core::PointerEvents::None)
     };
-    let backing = layer().test_id("opaque-edge").bg(color);
-    let ramp = layer()
-        .h(px(if top { HEADER_FADE } else { DOCK_FADE }))
-        .bg_linear_to_b();
-    if top {
-        let height = super::theme::CARD_HEADER_HEIGHT;
-        layer()
-            .top(px(0.))
-            .h(px(height + HEADER_FADE))
-            .child(backing.top(px(0.)).h(px(height)))
-            .child(
-                ramp.top(px(height))
-                    .gradient_from(color)
-                    .gradient_to(color.opacity(0.)),
-            )
-    } else {
-        layer()
-            .inset_0()
-            .child(
-                ramp.top(px(0.))
-                    .gradient_from(color.opacity(0.))
-                    .gradient_to(color),
-            )
-            .child(backing.top(px(DOCK_FADE)).bottom(px(0.)))
-    }
+    layer()
+        .top(px(0.))
+        .h(px(height + HEADER_FADE))
+        .child(
+            layer()
+                .test_id("opaque-edge")
+                .top(px(0.))
+                .h(px(height))
+                .bg(color),
+        )
+        .child(
+            layer()
+                .top(px(height))
+                .h(px(HEADER_FADE))
+                .bg_linear_to_b()
+                .gradient_from(color)
+                .gradient_to(color.opacity(0.)),
+        )
 }
 
 pub(crate) static GLASS_MOUNT_COUNT: std::sync::atomic::AtomicU64 =
@@ -856,9 +835,11 @@ mod tests {
         fn Islands() -> impl IntoElement {
             let t = FrostTheme::Paper;
             view()
-                .child(edge(t, true))
+                .child(header_guard(t))
                 .child(island(t, 18.).h(px(36.)))
-                .child(edge(t, false))
+                .child(dock_fade(view().test_id("masked-feed").h(px(240.)), || {
+                    124.
+                }))
                 .child(island(t, 22.).h(px(124.)).child(text("editor")))
         }
         for (version, native) in [(26, true), (13, false)] {
@@ -886,7 +867,20 @@ mod tests {
                     .filter(|n| n.test_id.as_deref() == Some(name))
                     .collect::<Vec<_>>()
             };
-            assert_eq!(named("opaque-edge").len(), if native { 0 } else { 2 });
+            // The fallback header still needs a solid guard. The dock only masks
+            // messages, even on the solid fallback where a flat fill hid the ink.
+            assert_eq!(named("opaque-edge").len(), if native { 0 } else { 1 });
+            let feed = &styles[&named("masked-feed")[0].id];
+            let masks = &feed.effects.as_ref().unwrap().mask_images;
+            assert_eq!(masks.len(), 1);
+            assert_eq!(
+                masks[0].kind,
+                nsh_core::GradientKind::Linear {
+                    angle: nsh_core::geometry::deg(0.),
+                }
+            );
+            assert_eq!(masks[0].stops[0], (black().opacity(0.), px(124.)).into());
+            assert_eq!(masks[0].stops[1], (black(), px(124. + DOCK_FADE)).into());
             let layers = named("island-material");
             assert_eq!(layers.len(), 2);
             for (layer, radius) in layers.into_iter().zip([18., 22.]) {

@@ -203,7 +203,7 @@ impl Input {
 }
 
 impl MatterActor {
-    /// Only the host of a newly provisioned isolated root uses this entry.
+    /// The authenticated host selects this path for scoped desktop inputs.
     /// The caller supplies the original host and scheduler owner, never a
     /// replacement taken from the current writer at commit time.
     pub fn decide_desktop_queue(
@@ -424,10 +424,11 @@ impl Input {
 
 // Any original queued row on this scoped list could be used as custody
 // evidence. Fail closed if the same WAL snapshot cannot substantiate it.
-pub(super) fn verify_initial_rows(
+pub(super) fn verify_rows(
     db: &Connection,
     registration: &str,
     snap: &v11::ProjectedSlotSnapshot,
+    coverage: super::Coverage,
 ) -> Result<()> {
     if !db
         .prepare(
@@ -438,31 +439,53 @@ pub(super) fn verify_initial_rows(
     {
         return Err(Error::Fenced);
     }
+    let changes = match coverage {
+        super::Coverage::Initial => None,
+        super::Coverage::Tray => Some(crate::matter::v10::queue_control::History::read(
+            db, &snap.slot.scope, MAIN, &snap.slot.target_id, registration,
+        ).map_err(|_| Error::Fenced)?),
+    };
     for row in snap
         .items
         .iter()
-        .filter(|r| r.version == 1 && r.delivery_status == v11::DeliveryStatus::Queued)
+        .filter(|r| matches!(r.delivery_status, v11::DeliveryStatus::Queued | v11::DeliveryStatus::Claimed))
     {
-        if row.sender_ref != PRINCIPAL
-            || row.sender_kind != v11::DeliverySenderKind::User
-            || row.intent != v11::DeliveryIntent::Followup
-            || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
-        {
-            return Err(Error::Fenced);
+        if let Some(ref history) = changes {
+            history.version(row).map_err(|_| Error::Fenced)?;
+        } else if row.version != 1 || row.delivery_status != v11::DeliveryStatus::Queued {
+            continue;
         }
-        let input = Input {
-            workspace: row.scope.clone(),
-            registration: registration.into(),
-            logical: row.target_id.clone(),
-            operation: row.delivery_id.clone(),
-        };
-        let fingerprint = input.fingerprint(&row.body_text, &row.attachments_json);
-        if !matches!(input.lookup(db, Some(&fingerprint))?,
-            Some(QueueDecision::Replay(QueueAnswer::Queued {seq, version, state_revision, ..}))
-                if seq == row.seq && version == row.version && state_revision <= snap.slot.state_revision)
-        {
+        if !original_desktop_row(db, registration, row, snap.slot.state_revision)? {
             return Err(Error::Fenced);
         }
     }
     Ok(())
+}
+
+// Membership in a legacy tray is not a receipt for a scoped desktop submit.
+// This proof has to come from the same transaction as the actual claim.
+pub(in crate::matter) fn original_desktop_row(
+    db: &Connection,
+    registration: &str,
+    row: &v11::WorkerDeliveryRow,
+    revision: i64,
+) -> Result<bool> {
+    if row.target_kind != MAIN
+        || row.sender_ref != PRINCIPAL
+        || row.sender_kind != v11::DeliverySenderKind::User
+        || row.intent != v11::DeliveryIntent::Followup
+        || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
+    {
+        return Ok(false);
+    }
+    let input = Input {
+        workspace: row.scope.clone(),
+        registration: registration.into(),
+        logical: row.target_id.clone(),
+        operation: row.delivery_id.clone(),
+    };
+    let fingerprint = input.fingerprint(&row.body_text, &row.attachments_json);
+    Ok(matches!(input.lookup(db, Some(&fingerprint))?,
+        Some(QueueDecision::Replay(QueueAnswer::Queued {seq, version: 1, state_revision, ..}))
+            if seq == row.seq && state_revision <= revision))
 }

@@ -285,6 +285,9 @@ pub(super) fn row_reactive(
         })
     });
 
+    let pending_history = computed(move || {
+        row_memo.with(|row| row.as_ref().is_some_and(|m| m["pendingHistory"] == true))
+    });
     let failure_memo = computed(move || {
         row_memo.with(|r| {
             let m = r.as_ref()?;
@@ -456,6 +459,21 @@ pub(super) fn row_reactive(
             };
             crate::ui::conversation::quiet_rail::quiet_orchestration_rail(
                 theme, strings, &msg, None,
+            )
+        }))
+        .child(dynamic(move || {
+            if !pending_history.get() {
+                return view();
+            }
+            let note = if strings.locale.is_zh() {
+                "已保留本次输出，尚未确认写入会话。"
+            } else {
+                "Output is visible here. Saving to the conversation is unconfirmed."
+            };
+            view().child(
+                text(note)
+                    .text_color(theme.get().palette().graphite_soft)
+                    .text_size(px(crate::ui::theme::FONT_SIZE_MICRO)),
             )
         }))
         .child(dynamic(move || {

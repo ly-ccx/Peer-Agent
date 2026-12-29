@@ -5,6 +5,8 @@ pub use peer_contract::delivery_receipt::{
 };
 use peer_contract::delivery_receipt::{AdmissionReceipt, ReceiptQuery};
 use serde_json::Value;
+mod desktop;
+pub use desktop::*;
 
 /// Until the new store is admitted these payloads cannot distinguish
 /// an original receipt from the current view, even between two new peers.
@@ -138,7 +140,8 @@ pub fn followup_digest(text: &str, images: &[FollowupImage]) -> String {
 }
 
 pub fn followup_method(method: &str) -> bool {
-    matches!(method, MATTER_FOLLOWUP | MATTER_FOLLOWUP_READ)
+    QUEUE_CHANGES.contains(&method) || matches!(method, QUEUE_CHANGE_READ | MATTER_FOLLOWUP | MATTER_FOLLOWUP_READ | FOLLOWUP_PLAN
+        | STANDALONE_FOLLOWUP | STANDALONE_FOLLOWUP_READ)
 }
 
 pub fn followup_request(params: &Value) -> Option<MatterFollowup> {
@@ -154,6 +157,9 @@ pub fn followup_query(params: &Value) -> Option<FollowupKey> {
 }
 
 pub fn followup_matches(method: &str, params: &Value, value: &Value) -> bool {
+    if !matches!(method, MATTER_FOLLOWUP | MATTER_FOLLOWUP_READ) {
+        return desktop::matches_reply(method, params, value);
+    }
     let Ok(answer) = serde_json::from_value::<FollowupReceipt>(value.clone()) else {
         return false;
     };

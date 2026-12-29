@@ -1428,3 +1428,113 @@ fn r22_missing_plan_and_migrated_legacy_run_allow_record_only_without_deleting_f
         }
     }
 }
+
+#[test]
+fn roster_dispatch_freezes_only_ready_member_and_requires_a_choice_before_reserving() {
+    use peer_protocol::subagent_roster::{BotSubagentProfile, RosterEdit, RosterPatch};
+    let f = Fixture::new(false);
+    let home = f._home.path();
+    let ws = f.scope.as_str();
+    let mut p = f.host.profiles().read_strict(ws).unwrap().unwrap();
+    let registration = p.registration_id.clone().unwrap();
+    p.runtime_binding = Some(peer_protocol::runtime_harness::RuntimeBinding::default());
+    f.host.profiles().save(p).unwrap();
+    let catalog = home.join("llm-providers.json");
+    fs::write(&catalog, json!([
+        {"id":"m1","groupId":"main","provider":"openai","model":"default-chat","apiKeyConfigured":true,"isDefault":true},
+        {"id":"m2","groupId":"main","provider":"openai","model":"worker","apiKeyConfigured":true}
+    ]).to_string()).unwrap();
+    let add = |id: &str, expected_revision| {
+        crate::subagent_roster::owner_patch(
+            home,
+            ws,
+            &RosterPatch {
+                registration_id: registration.clone(),
+                expected_revision,
+                operation_id: format!("add-{id}"),
+                edit: RosterEdit::Upsert {
+                    item: BotSubagentProfile {
+                        id: id.to_owned(),
+                        name: id.to_owned(),
+                        description: "Read-only analysis".into(),
+                        runtime_instance_id: "peer-builtin".into(),
+                        model_id: "main::worker".into(),
+                        reasoning_effort: None,
+                    },
+                },
+            },
+            || Ok(()),
+        )
+        .unwrap();
+    };
+    let run = |op: &str, profile: Option<&str>| {
+        let mut args = json!({
+            "operationId":op,"title":"Audit","goal":"Verify the assignment",
+            "doneMeans":["Evidence."],"specBody":"Read the assignment.",
+            "deliveryContract":"research_report","workspaceMode":"read_only","isolation":"none"
+        });
+        if let Some(id) = profile {
+            args["profile"] = json!(id);
+        }
+        f.service
+            .dispatch_supervised(f.host.supervisor(), &f.turn(), &args)
+    };
+    assert!(
+        crate::subagent_roster::select(home, ws, &json!({}), &mut None)
+            .unwrap()
+            .is_none()
+    );
+    add("only", 0);
+    let first = run("first", None).unwrap();
+    let frozen = &f.plan(&first)["delegationOrigin"];
+    assert_eq!(frozen["profileId"], "only");
+    assert_eq!(frozen["rosterRevision"], 1);
+    assert_eq!(
+        frozen["workerRuntimeSelection"]["binding"]["model"],
+        "main::worker"
+    );
+    add("second", 1);
+    let replay = run("first", None).unwrap();
+    assert_eq!(replay["runId"], first["runId"]);
+    let Err(MatterError::RuntimeRejected(error)) = run("next", None) else {
+        panic!("multiple profiles must not reserve")
+    };
+    assert_eq!(error.code, "PROFILE_UNAVAILABLE");
+    let details: Value = serde_json::from_str(&error.detail).unwrap();
+    assert_eq!(details["causeCode"], "PROFILE_SELECTION_REQUIRED");
+    assert_eq!(details["availableProfileIds"].as_array().unwrap().len(), 2);
+    assert_eq!(f.host.supervisor().list_sessions(ws).len(), 1);
+    let next = run("next", Some("second")).unwrap();
+    assert_eq!(f.plan(&next)["delegationOrigin"]["profileId"], "second");
+    assert_eq!(f.plan(&first)["delegationOrigin"]["profileId"], "only");
+    let mut explicit = Some(peer_protocol::runtime_harness::WorkerRuntimeSpec {
+        instance_id: "peer-builtin".into(),
+        model: Some("main::default-chat".into()),
+        effort: None,
+    });
+    assert!(
+        crate::subagent_roster::select(home, ws, &json!({}), &mut explicit)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        explicit.as_ref().unwrap().model.as_deref(),
+        Some("main::default-chat")
+    );
+    assert!(
+        crate::subagent_roster::select(home, ws, &json!({"profile":"only"}), &mut explicit)
+            .is_err()
+    );
+    assert!(crate::subagent_roster::select(home, ws, &json!({"profile":null}), &mut None).is_err());
+    fs::write(&catalog, "{").unwrap();
+    assert!(crate::subagent_roster::select(home, ws, &json!({}), &mut None).is_err());
+    fs::write(&catalog, "[]").unwrap();
+    assert!(
+        crate::subagent_roster::select(home, ws, &json!({}), &mut None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::subagent_roster::select(home, ws, &json!({"profile":"only"}), &mut None).is_err()
+    );
+}

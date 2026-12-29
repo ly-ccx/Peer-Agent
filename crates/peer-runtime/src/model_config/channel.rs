@@ -287,6 +287,87 @@ fn select_wire_name<'a>(
         .ok_or(ModelError::new("native_model_channel_unsupported"))
 }
 
+/// The Codex catalog also describes client modes. These cannot be passed
+/// as a plain reasoning.effort by the native Responses encoder.
+fn responses_efforts(flat: &Value) -> bool {
+    let Some(model @ ("gpt-6.3-astra" | "gpt-6.2-sol")) = text(flat, "model") else {
+        return false;
+    };
+    let Ok((provider, d)) = descriptor(flat) else {
+        return false;
+    };
+    let Ok(auth) = auth_method(flat, d) else {
+        return false;
+    };
+    let base = text(flat, "baseUrl").or_else(|| text(&d["defaults"], "baseUrl"));
+    (auth == "oauth_chatgpt"
+        || (provider == "openai"
+            && auth == "api_key"
+            && base.is_some_and(official_openai_api_base)))
+        && matches!(
+            select_wire_name(flat, provider, auth, model, d, false, base),
+            Ok("openai-responses")
+        )
+}
+
+pub(super) fn client_mode(effort: &str, map: Option<&Value>) -> bool {
+    let unsupported = |value: &str| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "persistent" | "ultra"
+        )
+    };
+    let mapped = map.and_then(|m| {
+        m.get(effort).filter(|v| !v.is_null()).or_else(|| {
+            if effort == "default" {
+                m.get("medium")
+            } else {
+                None
+            }
+        })
+    });
+    unsupported(effort) || mapped.and_then(Value::as_str).is_some_and(unsupported)
+}
+
+pub(crate) fn unsupported_client_mode(flat: &Value, effort: &str) -> bool {
+    responses_efforts(flat)
+        && client_mode(effort, normalized_map(&flat["reasoningEffortMap"]).as_ref())
+}
+
+/// Only touch a view or a transient catalog row, never the saved model.
+pub(crate) fn project_native_efforts(row: &mut Value) {
+    if !responses_efforts(row) {
+        return;
+    }
+    let map = normalized_map(&row["reasoningEffortMap"]);
+    let allowed = |s: &str| !client_mode(s.trim(), map.as_ref());
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    for key in ["reasoningEffortValues", "reasoningEffortLevels"] {
+        if let Some(entries) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            let declared = entries
+                .iter()
+                .any(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()));
+            entries.retain(|entry| entry.as_str().is_none_or(allowed));
+            if declared
+                && !entries
+                    .iter()
+                    .any(|s| s.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                entries.push(json!("off"));
+            }
+        }
+    }
+    if obj
+        .get("reasoningDefaultEffort")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !allowed(s))
+    {
+        obj.remove("reasoningDefaultEffort");
+    }
+}
+
 /// Only an exact provider/model/endpoint combination may opt into a paid tier.
 pub fn supports_fast_channel(flat: &Value) -> bool {
     let Ok((provider, descriptor)) = descriptor(flat) else {
@@ -323,22 +404,17 @@ pub fn supports_fast_channel(flat: &Value) -> bool {
         "openai" => {
             official_openai_api_base(base)
                 && url.path().trim_end_matches('/') == "/v1"
-                && matches!(wire, Ok("openai-chat" | "openai-responses"))
-                && matches!(
-                    model,
-                    "gpt-5.5"
-                        | "gpt-5.4"
-                        | "gpt-5.4-2026-03-05"
-                        | "gpt-5.4-mini"
-                        | "gpt-5.2"
-                        | "gpt-5.1"
-                        | "gpt-5"
-                        | "gpt-5-mini"
-                        | "gpt-4.1"
-                        | "gpt-4.1-mini"
-                        | "gpt-4o"
-                        | "gpt-4o-mini"
-                )
+                && match model {
+                    // Published Responses API IDs only. Do not infer paid support
+                    // from a family prefix, an OAuth catalog or a custom gateway.
+                    "gpt-6.3-astra" | "gpt-6.2-sol" => matches!(wire, Ok("openai-responses")),
+                    "gpt-5.5" | "gpt-5.4" | "gpt-5.4-2026-03-05" | "gpt-5.4-mini" | "gpt-5.2"
+                    | "gpt-5.1" | "gpt-5" | "gpt-5-mini" | "gpt-4.1" | "gpt-4.1-mini"
+                    | "gpt-4o" | "gpt-4o-mini" => {
+                        matches!(wire, Ok("openai-chat" | "openai-responses"))
+                    }
+                    _ => false,
+                }
         }
         "anthropic" => {
             url.host_str() == Some("api.anthropic.com")
@@ -420,6 +496,9 @@ pub(super) fn resolve(flat: &Value, selected: &Value) -> Result<Channel, ModelEr
     // Its identifier is data, never a URL component or a lookup-based admission rule.
     if auth == "oauth_chatgpt" && flat["model"].as_str() != Some(model) {
         return Err(ModelError::new("model_selection_invalid"));
+    }
+    if unsupported_client_mode(flat, effort) {
+        return Err(ModelError::new("model_effort_unsupported"));
     }
     if effort.len() > 64 {
         return Err(ModelError::new("model_generation_invalid"));
@@ -504,6 +583,112 @@ mod tests {
             value["wireOverride"] = json!(wire);
         }
         value
+    }
+
+    #[test]
+    fn peer_responses_keeps_client_modes_out_of_catalog_and_wire() {
+        let home = tempfile::tempdir().unwrap();
+        for auth in ["api_key", "oauth_chatgpt"] {
+            let mut row = flat("gpt-6.3-astra", Some("https://api.openai.com/v1"), None);
+            row["id"] = json!("official");
+            row["authMethod"] = json!(auth);
+            row["apiKeyConfigured"] = json!(true);
+            row["oauthConfigured"] = json!(true);
+            row["reasoningDefaultEffort"] = json!("persistent");
+            row["reasoningEffortLevels"] =
+                json!(["low", "high", "xhigh", "max", "ultra", "persistent"]);
+            row["reasoningEffortValues"] = json!([
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]);
+            let levels = json!(["low", "medium", "high", "xhigh", "max"]);
+            let view = crate::model_config::crud::to_view(home.path(), &row);
+            assert_eq!(view["reasoningEffortValues"], levels);
+            assert_ne!(view["reasoningDefaultEffort"], "persistent");
+            let catalog = crate::model_catalog::project(&json!([row])).unwrap();
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(json!(catalog[0].supported_reasoning_efforts), levels);
+            assert_ne!(catalog[0].default_reasoning_effort, "persistent");
+            assert_eq!(row["reasoningEffortValues"].as_array().unwrap().len(), 7);
+            for effort in ["persistent", "ultra", "PERSISTENT"] {
+                assert!(resolve(&row, &json!({"reasoningEffort":effort})).is_err());
+            }
+            assert!(resolve(&row, &json!({"reasoningEffort":"max"})).is_ok());
+            row["reasoningEffortMap"] = json!({"medium":"persistent","max":"ultra"});
+            for effort in ["medium", "default", "max"] {
+                assert!(resolve(&row, &json!({"reasoningEffort":effort})).is_err());
+            }
+            let view = crate::model_config::crud::to_view(home.path(), &row);
+            assert_eq!(
+                view["reasoningEffortValues"],
+                json!(["low", "high", "xhigh"])
+            );
+            if auth == "api_key" {
+                row["baseUrl"] = json!("https://custom.invalid/v1");
+                assert_eq!(
+                    crate::model_config::crud::to_view(home.path(), &row)["reasoningEffortValues"],
+                    row["reasoningEffortValues"]
+                );
+                assert!(resolve(&row, &json!({"reasoningEffort":"persistent"})).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn official_api_preserves_each_effort_without_enabling_fast_by_default() {
+        use crate::model::wire::{WireInput, encode_runtime};
+        for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+            let mut row = flat(model, Some("https://api.openai.com/v1"), None);
+            row["reasoningEffortLevels"] = json!(["off", "low", "default", "high", "xhigh"]);
+            row["reasoningEffortValues"] = json!(["low", "medium", "high", "xhigh", "max"]);
+            for effort in ["low", "medium", "high", "xhigh", "max"] {
+                for fast in [None, Some(false), Some(true)] {
+                    let mut selection = json!({"reasoningEffort": effort});
+                    if let Some(enabled) = fast {
+                        selection["fastMode"] = json!(enabled);
+                    }
+                    let ch = resolve(&row, &selection).unwrap();
+                    assert!(matches!(ch.wire, Wire::Responses));
+                    let body = encode_runtime(
+                        ch.wire,
+                        &WireInput {
+                            model,
+                            system: "",
+                            stable_system: None,
+                            messages: &[json!({"role":"user","content":"ping"})],
+                            tools: None,
+                            options: &ch.generation,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(body["reasoning"]["effort"], effort, "{model} {effort}");
+                    assert_eq!(body["model"], model);
+                    assert_eq!(
+                        body.get("service_tier").and_then(Value::as_str),
+                        fast.filter(|on| *on).map(|_| "priority"),
+                        "{model} {fast:?}"
+                    );
+                }
+            }
+            for denied in [
+                flat(model, Some("https://gateway.invalid/v1"), None),
+                flat(model, Some("https://api.openai.com/v1/other"), None),
+                flat(
+                    model,
+                    Some("https://api.openai.com/v1"),
+                    Some("openai-chat"),
+                ),
+                flat(&format!("{model}-custom"), None, None),
+                flat(&format!("other/{model}"), None, None),
+            ] {
+                assert!(!supports_fast_channel(&denied));
+            }
+        }
     }
 
     #[test]

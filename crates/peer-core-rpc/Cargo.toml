@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish = false
 
 [features]
+test-fixtures = []
+local-daily = ["peer-project-agent/local-daily", "peer-runtime/local-daily"]
+local-selftest = ["local-acceptance", "peer-runtime/local-selftest"]
 local-acceptance = ["peer-runtime/local-acceptance"]
 
 [dependencies]

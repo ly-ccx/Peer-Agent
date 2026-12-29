@@ -2,6 +2,8 @@
 //! its outstanding originals. Queue observations never write editor text.
 use super::*;
 use crate::state::{RuntimeSnapshot, send_check::Origin};
+#[cfg(feature = "local-acceptance")]
+pub(super) mod bound;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -9,6 +11,8 @@ use std::sync::{
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct WorkerInput {
+    #[cfg(feature = "local-acceptance")]
+    observed: Option<Arc<bound::Observed>>,
     instance: u64,
     revision: u64,
     origin: Origin,
@@ -42,7 +46,9 @@ impl Target {
                 && runs.next().is_some_and(|r| {
                     r.session_id == self.session
                         && r.follow_up_epoch == self.epoch
-                        && !r.is_read_only
+                        // A read-only research run may receive an owner's
+                        // question. Only the bound path can establish that.
+                        && (!r.is_read_only || cfg!(feature = "local-acceptance"))
                 })
                 && runs.next().is_none()
         } else {
@@ -93,6 +99,10 @@ impl WorkerInput {
         let Some(epoch) = self.request.expected_epoch else {
             return false;
         };
+        #[cfg(feature = "local-acceptance")]
+        if self.observed.as_ref().is_some_and(|observed| !observed.current(&s, rpc)) {
+            return false;
+        }
         self.origin.current(&s, rpc)
             && Target {
                 workspace: self.request.workspace_id.clone(),
@@ -142,6 +152,8 @@ impl Draft {
 
     pub(crate) fn mount(&mut self) -> u64 {
         static INSTANCE: AtomicU64 = AtomicU64::new(1);
+        #[cfg(feature = "local-acceptance")]
+        { self.observed = None; }
         self.instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
         self.instance
     }
@@ -190,6 +202,8 @@ impl Draft {
             ),
         };
         let original = Arc::new(WorkerInput {
+            #[cfg(feature = "local-acceptance")]
+            observed: self.observed.clone(),
             instance,
             revision: self.revision,
             files: self.files.clone(),
@@ -227,6 +241,30 @@ impl Draft {
         reply: &WorkerReply,
         zh: bool,
     ) {
+        #[cfg(feature = "local-acceptance")]
+        if let WorkerReply::Acquired(_) = reply {
+            if self.instance != original.instance
+                || !self.originals.iter().any(|o| Arc::ptr_eq(o, original))
+            {
+                return;
+            }
+            // A confirmed older original no longer occupies a pending slot.
+            // It never owns an edit made after the press, even an edit-back.
+            self.originals.retain(|o| !Arc::ptr_eq(o, original));
+            if self.revision == original.revision
+                && self.pending
+                && self.op == original.request.operation_id
+                && self.mode == Mode::Worker
+                && self.text == original.request.text
+                && Arc::ptr_eq(&self.files, &original.files)
+            {
+                self.text.clear();
+                self.files = Arc::default();
+                self.changed();
+                self.status = reply.label(zh);
+            }
+            return;
+        }
         if self.instance != original.instance
             || self.revision != original.revision
             || !self.pending

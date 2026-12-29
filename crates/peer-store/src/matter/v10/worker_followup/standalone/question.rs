@@ -1,7 +1,11 @@
-//! Local owner only. This type is not a desktop or RPC request.
+//! The local writer is never selected by an RPC request. Both sources
+//! reach the same transaction, but only the desktop keeps a bound origin.
 use super::*;
 use crate::PeerEndpoint;
-use peer_protocol::delivery_receipt::{FollowupDecision as Decision, FollowupImage};
+use peer_protocol::delivery_receipt::{
+    FollowupDecision as Decision, FollowupImage, StandaloneOrigin,
+};
+mod desktop;
 use v11::{
     DeliveryEngineKind::Peer, DeliveryHeadState::Running,
     DeliveryTargetKind::StandaloneWorker as Target,
@@ -21,7 +25,7 @@ pub struct StandaloneQuestion {
     pub writer: String,
 }
 impl StandaloneQuestion {
-    fn fingerprint(&self) -> Stored<String> {
+    fn fingerprint(&self, desktop: Option<&StandaloneOrigin>) -> Stored<String> {
         if [
             &self.workspace,
             &self.session,
@@ -38,7 +42,7 @@ impl StandaloneQuestion {
         {
             return Err(E::Invalid);
         }
-        Ok(hash(
+        let local = hash(
             serde_json::to_vec(&(
                 METHOD,
                 &self.workspace,
@@ -52,7 +56,14 @@ impl StandaloneQuestion {
                 &self.attachments,
             ))?
             .as_slice(),
-        ))
+        );
+        match desktop {
+            None => Ok(local),
+            Some(origin) => {
+                self.check_origin(origin)?;
+                Ok(hash(&serde_json::to_vec(&(&local, origin))?))
+            }
+        }
     }
 }
 impl MatterQuery<Option<Decision>> {
@@ -60,13 +71,17 @@ impl MatterQuery<Option<Decision>> {
         Self::new(move |r| r.question(&session, &operation, None))
     }
     pub fn replay_standalone(q: &StandaloneQuestion) -> Stored<Self> {
-        let fp = q.fingerprint()?;
+        let fp = q.fingerprint(None)?;
         let session = q.session.clone();
         let op = q.operation.clone();
         Ok(Self::new(move |r| r.question(&session, &op, Some(&fp))))
     }
 }
 impl MatterRead<'_> {
+    pub(in crate::matter::v10) fn check_standalone_parent(&self, session:&str, logical:&str) -> Stored<()> {
+        if self.first_command(session)?.command["logical"] != logical {return Err(E::SessionOwned)}
+        Ok(())
+    }
     fn first_command(&self, session: &str) -> Stored<OpeningRecord> {
         let op:String=self.db.query_row("SELECT operation_id FROM control_operations WHERE scope=? AND principal=? AND subject_id=? AND state='committed'",params![self.scope,CLAIM,session],|r|r.get(0))?;
         let issued = self
@@ -83,6 +98,16 @@ impl MatterRead<'_> {
         op: &str,
         expected: Option<&str>,
     ) -> Stored<Option<Decision>> {
+        Ok(self
+            .question_record(session, op, expected)?
+            .map(|(decision, _)| decision))
+    }
+    fn question_record(
+        &self,
+        session: &str,
+        op: &str,
+        expected: Option<&str>,
+    ) -> Stored<Option<(Decision, Option<StandaloneOrigin>)>> {
         let opening = self.first_command(session)?;
         let prior:Option<(String,String,String,String,String)>=self.db.query_row(
             "SELECT method,state,subject_id,fingerprint,receipt_json FROM control_operations WHERE scope=? AND principal=? AND operation_id=?",
@@ -108,7 +133,21 @@ impl MatterRead<'_> {
         {
             return Err(E::Invalid);
         }
-        Ok(Some(answer))
+        let origin = desktop::origin(&p["source"])?;
+        if let Some(original) = &origin {
+            let subject = &original.plan.subject;
+            if !original.valid()
+                || original.operation_id != op
+                || !answer.valid_for(op)
+                || subject.session_id != session
+                || subject.workspace_id != self.scope
+                || opening.command["bot"] != subject.registration_id
+                || opening.command["logical"] != subject.logical_conversation_id
+            {
+                return Err(E::Invalid);
+            }
+        }
+        Ok(Some((answer, origin)))
     }
 }
 impl MatterStore {
@@ -120,7 +159,18 @@ impl MatterStore {
         decode: impl Fn(&FollowupImage) -> Stored<Vec<u8>>,
         pin: impl FnOnce() -> Option<G>,
     ) -> Stored<Decision> {
-        let fp = q.fingerprint()?;
+        self.commit_question(q, None, plan, endpoint, decode, pin)
+    }
+    fn commit_question<G>(
+        &self,
+        q: &StandaloneQuestion,
+        desktop: Option<&StandaloneOrigin>,
+        plan: &Value,
+        endpoint: &PeerEndpoint,
+        decode: impl Fn(&FollowupImage) -> Stored<Vec<u8>>,
+        pin: impl FnOnce() -> Option<G>,
+    ) -> Stored<Decision> {
+        let fp = q.fingerprint(desktop)?;
         let m = member(plan)?;
         let o = &plan["delegationOrigin"];
         if q.workspace != m["scope"]
@@ -164,7 +214,10 @@ impl MatterStore {
                 sender_kind:v11::DeliverySenderKind::User,sender_ref:v11::FOLLOWUP_OWNER.into(),intent:v11::DeliveryIntent::Followup,body_text:q.text.clone(),
                 attachments_json:images,engine_kind:Peer,supports_mid_turn_steer:false,ack_unknown_risk:false,interrupt_requested:false,write_mode:false,claim_owner:String::new(),claim_ttl_ms:0,now_ms:now
             })?;
-            let source=json!({"operation":cmd["operation"],"plan":q.plan_digest,"input":q.input,"revision":q.draft_revision,"writer":q.writer});
+            let mut source=json!({"operation":cmd["operation"],"plan":q.plan_digest,"input":q.input,"revision":q.draft_revision,"writer":q.writer});
+            if let Some(origin) = desktop {
+                source["desktop"] = serde_json::to_value(origin)?;
+            }
             let issued=hash(cmd.to_string().as_bytes());
             let evidence=hash(serde_json::to_vec(&(&source,&issued,&answer,&fp))?.as_slice());
             let record=json!({"source":source,"issued":issued,"decision":answer,"request":fp,"evidence":evidence});
@@ -184,12 +237,13 @@ impl MatterQuery<v11::ProjectedSlotSnapshot> {
             }
             let snap = v11::read_projected_slot_snapshot(r.db, r.scope, Target, &sid)
                 .map_err(|_| E::Unavailable)?;
+            let changes=crate::matter::v10::queue_control::History::read(r.db,r.scope,Target,&sid,&bot)?;
             for row in &snap.items {
+                changes.version(row)?;
                 r.checked_question(&sid, row)?;
                 match row.delivery_status {
-                    v11::DeliveryStatus::Queued
-                        if row.version == 1 && row.claim_owner.is_none() => {}
-                    v11::DeliveryStatus::Claimed if row.version == 2 => {
+                    v11::DeliveryStatus::Queued if row.claim_owner.is_none() => {}
+                    v11::DeliveryStatus::Claimed => {
                         let claim = r.standalone_phase(&row.delivery_id, NEXT)?;
                         r.check_front(&claim)?;
                     }
@@ -232,7 +286,7 @@ impl MatterRead<'_> {
             || row.sender_kind != v11::DeliverySenderKind::User
             || row.intent != v11::DeliveryIntent::Followup
             || row.body_sha256 != v11::body_sha256_hex(&row.body_text)
-            || !matches!(self.question(sid,&row.delivery_id,Some(&q.fingerprint()?))?,
+            || !matches!(self.question(sid,&row.delivery_id,Some(&q.fingerprint(desktop::origin(source)?.as_ref())?))?,
                         Some(Decision::QueuedForNextTurn{seq,..}) if seq==row.seq.to_string())
         {
             return Err(E::Invalid);

@@ -3,7 +3,14 @@ use super::super::{ForegroundHead, LogicalTimelinePage, Result as StoreResult};
 use super::*;
 
 pub struct DirectoryReader(HeldPool);
-pub type DirectoryEntry = (String, Option<(LogicalTimelinePage, ForegroundHead)>);
+/// A verified binding and its optional preview are separate facts from one
+/// read transaction. A checksum error never becomes a successful empty page.
+#[derive(Debug)]
+pub enum DirectoryDetails {
+    Verified(Box<(LogicalTimelinePage, ForegroundHead)>),
+    HistoryUnavailable,
+}
+pub type DirectoryEntry = (String, Option<DirectoryDetails>);
 type Entry = StoreResult<Option<DirectoryEntry>>;
 
 impl DirectoryReader {
@@ -141,7 +148,10 @@ fn read(
             super::super::remaining(deadline)?;
             if let Ok(Some((id, page))) = entry {
                 match k.directory_snapshot_in(&tx, w, b, id) {
-                    Ok(snapshot) => *page = Some(snapshot),
+                    Ok(snapshot) => *page = Some(DirectoryDetails::Verified(Box::new(snapshot))),
+                    Err(Error::DigestConflict) if !tx.is_autocommit() => {
+                        *page = Some(DirectoryDetails::HistoryUnavailable);
+                    }
                     Err(e)
                         if tx.is_autocommit()
                             || e.is_busy()

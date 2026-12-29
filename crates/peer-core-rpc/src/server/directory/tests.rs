@@ -6,67 +6,23 @@ use std::{
     fs,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::Ordering,
     },
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
-#[derive(Default)]
-struct Control {
-    revoked: AtomicBool,
-    occupied: AtomicBool,
-    epoch: AtomicU64,
-}
-struct PrivateRoot {
-    root: tempfile::TempDir,
-    control: Arc<Control>,
-}
-impl Isolation for PrivateRoot {
-    fn home(&self) -> &Path {
-        self.root.path()
-    }
-    fn authority(&self, _: Uuid) -> Result<u64, Reason> {
-        if self.control.revoked.load(Ordering::SeqCst) {
-            Err(Reason::Denied)
-        } else {
-            Ok(self.control.epoch.load(Ordering::SeqCst))
-        }
-    }
-    fn empty_vault(&self) -> bool {
-        !self.control.occupied.load(Ordering::SeqCst)
-    }
-}
+use super::isolated::{owner, Control};
 fn fixture() -> Value {
     json!({"version":2,"future":{"untouched":[null,true,3]},"channels":[
         {"id":"g","groupId":"g","name":"N","channelId":"openai-compatible","provider":"openai","authMethod":"api_key","baseUrl":"https://a.invalid/v1","spendBudget":{"monthlyLimitUsd":"20"},"extra":{"a":1,"b":2},"z":0.0,"customHeaders":{"X-Probe":"a","x-probe":"b","X-Number":0.0}},
         {"id":"h","name":"H","channelId":"openai-compatible","baseUrl":"https://h.invalid/v1"}],
         "models":[{"id":"g","groupId":"g","model":"one","isDefault":false},{"id":"n","groupId":"g","model":"two","enabled":true},{"id":"z","groupId":"h","model":"three","isDefault":true}]})
 }
-fn owner(doc: &Value) -> (Owner, Arc<Control>) {
-    let root = tempfile::tempdir().unwrap();
-    let control = Arc::new(Control::default());
-    fs::write(root.path().join("llm-providers.json"), doc.to_string()).unwrap();
-    let revision = ModelConfigStore::new(root.path())
-        .read_existing()
-        .unwrap()
-        .source_revision;
-    (
-        Owner {
-            revision,
-            isolation: Box::new(PrivateRoot {
-                root,
-                control: control.clone(),
-            }),
-            sessions: HashMap::new(),
-            frozen: false,
-        },
-        control,
-    )
-}
 struct Client {
     id: u64,
     events: usize,
     writes: usize,
+    login_events: Vec<Value>,
     reader: BufReader<ReadHalf<DuplexStream>>,
     writer: WriteHalf<DuplexStream>,
 }
@@ -80,6 +36,7 @@ impl Client {
             id: 0,
             events: 0,
             writes: 0,
+            login_events: Vec::new(),
             reader: BufReader::new(reader),
             writer,
         };
@@ -112,6 +69,16 @@ impl Client {
                     .unwrap();
             assert_ne!(count, 0);
             let msg: Value = serde_json::from_str(&line).unwrap();
+            if matches!(
+                msg["method"].as_str(),
+                Some(
+                    peer_contract::registry::LLM_OAUTH_PROMPT
+                        | peer_contract::registry::LLM_OAUTH_FAILED
+                )
+            ) {
+                self.login_events.push(msg);
+                continue;
+            }
             if msg["method"] == LLM_PROVIDERS_CHANGED {
                 self.events += 1;
                 continue;
@@ -141,7 +108,7 @@ impl Client {
 }
 async fn start(doc: &Value) -> (Arc<CoreEngine>, Client, Client) {
     let (owner, _) = owner(doc);
-    let config = CoreServerConfig::new("test", owner.isolation.home().to_owned());
+    let config = CoreServerConfig::new("test", owner.access.home().to_owned());
     let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
     *engine.directory.0.lock().unwrap() = Some(owner);
     let a = Client::new(&engine).await;
@@ -426,7 +393,7 @@ fn directory_scopes_replay_busy_cancel_revoke_and_unknown_sources() {
         "import",
     ] {
         let (o, control) = owner(&fixture());
-        let root = o.isolation.home().to_owned();
+        let root = o.access.home().to_owned();
         let file = root.join("llm-providers.json");
         let service = Directory(Mutex::new(Some(o)));
         let token = CancellationToken::new();
@@ -496,7 +463,7 @@ fn directory_scopes_replay_busy_cancel_revoke_and_unknown_sources() {
 #[test]
 fn directory_leaf_aba_noop_and_lost_reply() {
     let (o, _) = owner(&fixture());
-    let home = o.isolation.home().to_owned();
+    let home = o.access.home().to_owned();
     let s = Directory(Mutex::new(Some(o)));
     let cancel = CancellationToken::new();
     let a = caller(&home, &cancel);
@@ -560,7 +527,7 @@ fn directory_leaf_aba_noop_and_lost_reply() {
 #[test]
 fn directory_empty_members_copy_defaults_and_unsupported_compensation() {
     let (o, _) = owner(&fixture());
-    let home = o.isolation.home().to_owned();
+    let home = o.access.home().to_owned();
     let s = Directory(Mutex::new(Some(o)));
     let token = CancellationToken::new();
     let a = caller(&home, &token);
@@ -861,7 +828,7 @@ async fn directory_compatibility_reads_and_well_formed_legacy_writes() {
             cold(&engine).0,
             owner.revision.clone(),
             owner.count(),
-            owner.isolation.empty_vault(),
+            owner.access.empty_vault(),
             owner.frozen,
             engine.llm.maintenance_attempts(),
             engine.llm.pending_oauth(),
@@ -1015,7 +982,7 @@ fn directory_partial_snapshots_invalid_successor_and_wrong_origins() {
             _ => unreachable!(),
         }
         let (o, _) = owner(&doc);
-        let home = o.isolation.home().to_owned();
+        let home = o.access.home().to_owned();
         let file = home.join("llm-providers.json");
         let service = Directory(Mutex::new(Some(o)));
         let token = CancellationToken::new();
@@ -1044,3 +1011,5 @@ fn directory_partial_snapshots_invalid_successor_and_wrong_origins() {
 
 #[cfg(unix)]
 mod joint;
+#[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+mod existing;

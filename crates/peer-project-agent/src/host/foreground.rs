@@ -343,6 +343,7 @@ impl NativeProjectHost {
                         turn: &turn,
                         worker_selection: worker.clone(),
                     },
+                    None,
                     models.0,
                     models.1,
                     cancel,

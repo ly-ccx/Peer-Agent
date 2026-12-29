@@ -8,6 +8,8 @@ publish = false
 default-run = "peer-native"
 
 [features]
+local-daily = ["peer-core-rpc/local-daily"]
+local-selftest = ["local-acceptance", "peer-core-rpc/local-selftest"]
 local-acceptance = ["peer-core-rpc/local-acceptance"]
 test-fixtures = ["peer-project-agent/test-fixtures","peer-runtime/test-fixtures", "dep:sha2"]
 

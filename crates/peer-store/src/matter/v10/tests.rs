@@ -4867,7 +4867,17 @@ fn fail_gate_turn_retries_bounded_before_unknown() -> Result<()> {
 
 #[test]
 fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak() -> Result<()> {
-    let (_dir, mut k, l) = fixture()?;
+    exercise_report_handoff(false)
+}
+
+#[test]
+fn delivered_report_relinks_only_after_confirmed_indexed_answer_and_survives_restart() -> Result<()>
+{
+    exercise_report_handoff(true)
+}
+
+fn exercise_report_handoff(legacy_cancel: bool) -> Result<()> {
+    let (dir, mut k, l) = fixture()?;
     let admission = test_admission();
     let res = k.settle_run(op("settle-1"), R, evidence("rep-1"))?;
     let r_settled = Run { version: 2, ..R };
@@ -5195,6 +5205,14 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
         10000,
     )?;
     let res2 = k.settle_run(op("settle-2"), r2, evidence("rep-2"))?;
+    k.record_verification(
+        op("verify-2"),
+        Run { version: 2, ..r2 },
+        &res2,
+        1,
+        "passed",
+        &json!({"proof":"ref"}),
+    )?;
     let snap2 = k.claim_task_turn(op("claim-2"), "bot", &json!(["r2", 0, 1]).to_string(), 5000)?;
     let mail2 = snap2.target.unwrap();
     let result2 = snap2.result.unwrap();
@@ -5241,10 +5259,149 @@ fn autonomous_wake_handoff_idempotency_quiet_settle_link_and_zero_pending_leak()
         turn: "t-wake-2",
         lease_generation: wake2_claim.lease_generation,
     };
+    // #93: the parent resolves the matter *during* its own reporting turn.
+    // A real cancellation must still fence that turn, unlike successful delivery.
+    k.db.execute_batch("SAVEPOINT cancel_instead")?;
+    host_write(&k.db).cancel_pending_notices("m2").unwrap();
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE run_id='r2' AND state='cancelled'"
+        ),
+        1
+    );
+    k.db.execute_batch("ROLLBACK TO cancel_instead; RELEASE cancel_instead")?;
+    host_write(&k.db).retire_delivery_notices("m2").unwrap();
+    assert_eq!(
+        count(
+            &k.db,
+            "SELECT count(*) FROM worker_mailbox WHERE run_id='r2' AND state='leased' AND ack_at IS NULL"
+        ),
+        1,
+        "delivery must preserve the active parent wake until its terminal reply"
+    );
+    k.db.execute("UPDATE matters SET status='delivered',delivery_json=json_object('summary','verified'),active_run_id='r2' WHERE matter_id='m2'", [])?;
+    if legacy_cancel {
+        host_write(&k.db).cancel_pending_notices("m2").unwrap();
+    }
     let final_msg_id = k.seal_foreground_reply(
         wake2_exec,
         &json!({"kind":"agent_reply","role":"assistant","content":"All steps complete."}),
     )?;
+    if legacy_cancel {
+        // Previous builds lost the parent's finalization right after sealing.
+        let attempt = &wake2_claim.attempt_id;
+        let terminal = json!({"id":"t-wake-2","turnId":"t-wake-2","kind":"agent_turn"});
+        assert!(matches!(
+            k.finish_foreground_reply(wake2_exec, &terminal, &[]),
+            Err(Error::Fenced)
+        ));
+        k.transition_attempt(
+            op("interrupted-wake"),
+            attempt,
+            wake2_claim.version + 2,
+            Transition::EffectUnknown,
+        )?;
+        while k.commit_next_timeline_item(F, &l)?.is_some() {}
+        assert!(k.restore_confirmed_reports(F, "bot", &l)?.is_empty());
+        let snap = k.read_bot_projection_snapshot("w", "bot", &l, None, 32)?;
+        let row = snap
+            .attempts
+            .iter()
+            .find(|a| &a.attempt_id == attempt)
+            .unwrap();
+        assert_eq!(
+            k.indexed_answer("w", "bot", &l, row)?,
+            Some(final_msg_id.clone())
+        );
+        k.verify_all_segments(F, &l)?;
+        k.reconcile_effect_unknown(
+            op("verify-legacy"),
+            attempt,
+            row.version,
+            Transition::Answered,
+            Reconciliation {
+                operation_ref: &row.idempotency_key,
+                evidence_ref: &final_msg_id,
+                effect_confirmed: true,
+            },
+        )?;
+        let completed = "SELECT count(*) FROM matter_results WHERE run_id='r2' AND finalization_status='completed' AND timeline_delivery_status='acked' AND finalization_reply_message_id=timeline_message_id";
+        assert_eq!(count(&k.db, completed), 1);
+
+        // The first, quiet settlement is unrelated. Close its fixture so
+        // it cannot hide a missing startup signal for the delivered report.
+        k.db.execute("UPDATE matters SET status='delivered',delivery_json=json_object('summary','quiet'),active_run_id='r' WHERE matter_id='m'", [])?;
+        assert!(!k.scopes_with_active_obligations()?.contains("w"));
+        // Old explicit recovery linked only the main chat. Recreate the exact
+        // pre-upgrade result shape, reopen, and prove idempotent backfill.
+        k.db.execute("UPDATE matter_results SET finalization_status='running',finalization_reply_message_id=NULL,finalization_summary=NULL,timeline_delivery_status='none',timeline_message_id=NULL,version=version-1 WHERE run_id='r2'",[])?;
+        drop(k);
+        let mut k = MatterKernelV10::open_isolated(dir.path())?;
+        assert!(k.restore_confirmed_reports(F, "other-bot", &l)?.is_empty());
+        k.db.execute(
+            "UPDATE worker_mailbox SET lease_generation=lease_generation+1 WHERE run_id='r2'",
+            [],
+        )?;
+        assert!(k.restore_confirmed_reports(F, "bot", &l)?.is_empty());
+        k.db.execute(
+            "UPDATE worker_mailbox SET lease_generation=lease_generation-1 WHERE run_id='r2'",
+            [],
+        )?;
+        let before = k.read_bot_projection_snapshot("w", "bot", &l, None, 32)?;
+        assert!(
+            before
+                .results
+                .iter()
+                .any(|r| r.run_id == "r2" && r.finalization_status == "running")
+        );
+        // A delivered matter may be the only remaining startup work for
+        // a non-global bot. The scan must reach recovery without a new input.
+        assert!(k.scopes_with_active_obligations()?.contains("w"));
+        assert_eq!(k.restore_confirmed_reports(F, "bot", &l)?.len(), 1);
+        assert!(k.restore_confirmed_reports(F, "bot", &l)?.is_empty());
+        assert_eq!(count(&k.db, completed), 1);
+        assert!(!k.scopes_with_active_obligations()?.contains("w"));
+        let after = k.read_bot_projection_snapshot("w", "bot", &l, None, 32)?;
+        assert_eq!(before.active_matter_count, after.active_matter_count + 1);
+        assert!(after.results.iter().any(|r| r.run_id == "r2"
+            && r.finalization_status == "completed"
+            && r.timeline_delivery_status == "acked"));
+        assert!(
+            after
+                .matters
+                .iter()
+                .any(|m| m.matter_id == "m2" && m.status == "delivered")
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM worker_mailbox WHERE run_id='r2' AND state='cancelled' AND ack_at IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &k.db,
+                "SELECT count(*) FROM timeline_outbox WHERE purpose='answer' AND payload_json->>'text'='All steps complete.'"
+            ),
+            1
+        );
+        assert!(
+            k.claim_next_due_input(op("never-repeat"), &l, 5000)?
+                .is_none()
+        );
+        k.enqueue_admitted_input(
+            op("after-proof"),
+            &l,
+            "next-input",
+            "next",
+            None,
+            Some(&admission),
+        )?;
+        assert!(k.claim_next_due_input(op("has-next"), &l, 5000)?.is_some());
+        return Ok(());
+    }
     k.finish_foreground_reply(
         wake2_exec,
         &json!({"id":"t-wake-2","turnId":"t-wake-2","kind":"agent_turn"}),
@@ -6778,3 +6935,5 @@ fn v10_timeline_raw_payload_matches_outbox_index_window_and_snapshot() -> Result
     }
     Ok(())
 }
+
+mod desktop_retry;

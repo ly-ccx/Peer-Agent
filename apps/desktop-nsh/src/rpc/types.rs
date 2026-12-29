@@ -459,7 +459,9 @@ impl BotPresentation for BotListItem {
             .to_ascii_lowercase()
             .as_str()
         {
-            "blocked" | "error" | "failed" | "unavailable" => StatusTone::Error,
+            "blocked" | "error" | "failed" | "unavailable" | BotListItem::HISTORY_UNAVAILABLE => {
+                StatusTone::Error
+            }
             "effect_unknown" | "waiting_provider" | "needs_you" | "waiting_user"
             | "waiting_input" | "needs_user" => StatusTone::Warning,
             "thinking" | "working" | "running" | "responding" | "streaming" | "in_progress" => {

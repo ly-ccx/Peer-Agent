@@ -447,6 +447,16 @@ pub fn validate_delivery_security(
 }
 
 impl SessionSupervisor {
+    /// Select the existing scoped MainChat protocol for this Mac's local
+    /// daily candidate. Worker origin stays a property of the catalog alone.
+    pub fn uses_scoped_queue(&self, target: WorkerDeliveryTargetKind) -> Result<bool, ProjectError> {
+        let isolated = peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
+            .requires_worker_origin()
+            .map_err(|error| ProjectError::code(error.code))?;
+        Ok(isolated || (cfg!(all(target_os = "macos", feature = "local-daily"))
+            && target == WorkerDeliveryTargetKind::MainChat))
+    }
+
     pub(crate) fn reject_unbound_worker_write(&self, kind: WorkerDeliveryTargetKind) -> Result<(), ProjectError> {
         if kind != WorkerDeliveryTargetKind::MainChat
             && peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
@@ -846,8 +856,7 @@ impl SessionSupervisor {
     ) -> Result<QueueListResponse, ProjectError> {
         use peer_store::matter::v10::actor::send_record;
         let scoped = match scoped_registration {
-            Some(registration) if peer_runtime::manifest::RuntimeInstanceStore::new(&self.data_home)
-                .requires_worker_origin().map_err(|e| ProjectError::code(e.code))? => Some(registration),
+            Some(registration) if self.uses_scoped_queue(req.target_kind)? => Some(registration),
             _ => None,
         };
         let snap = match (scoped, req.target_kind) {
@@ -866,7 +875,7 @@ impl SessionSupervisor {
                 ).map_err(|_| ProjectError::code("QUEUE_UNAVAILABLE"))?
             }
             (Some(registration), WorkerDeliveryTargetKind::MainChat) =>
-                send_record::read_scoped_desktop_queue(
+                send_record::read_controlled_desktop_queue(
                     &self.data_home, req.workspace_id.clone(), registration.into(), req.target_id.clone(),
                 ).map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?,
             _ => send_record::read_current_queue(
@@ -880,7 +889,7 @@ impl SessionSupervisor {
             // or clamp a missing version. Neither can become custody evidence.
             for (row, item) in snap.items.iter().zip(&items) {
                 if row.version <= 0 || row.seq <= 0
-                    || (row.version == 1 && row.delivery_status == v11::DeliveryStatus::Queued
+                    || (row.delivery_status == v11::DeliveryStatus::Queued
                         && (!complete_main_images(&item.attachments)
                             || !serde_json::to_string(&item.attachments)
                                 .is_ok_and(|raw| raw == row.attachments_json)))

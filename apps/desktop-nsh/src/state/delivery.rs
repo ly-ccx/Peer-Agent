@@ -231,6 +231,8 @@ pub(crate) fn error(e: &LocalCoreError, zh: bool) -> String {
         _ => startup::reason(e, zh).into(),
     }
 }
+pub(crate) const APPROVAL_UNCONFIRMED: (&str, &str) =
+    ("操作结果未确认", "operation result unconfirmed");
 pub(crate) fn rejection(v: &Value, zh: bool) -> String {
     let fields = [
         &v["errorCode"],
@@ -366,6 +368,7 @@ fn interruption(
     a: &peer_contract::projection::TurnAttemptProjection,
     when: &str,
     zh: bool,
+    conversation: &ConversationThreadState,
 ) -> String {
     let f = a.failure.as_ref().map(|f| f.fields());
     let stage = f.map(|f| f.failure_stage);
@@ -414,8 +417,32 @@ fn interruption(
                 "长时间未收到执行状态，暂时无法确认结果",
                 "no recent status updates, outcome unconfirmed",
             )),
+            ExecutionInterrupted
+                if f.failure_stage == peer_contract::projection::FailureStage::Timeline =>
+            {
+                let recorded = a.message_id.as_ref().is_some_and(|id| {
+                    !id.is_empty()
+                        && conversation.messages.iter().any(|m| {
+                            m.id == *id && m.role == ConversationRole::Assistant && !m.streaming
+                        })
+                });
+                return match (zh, recorded) {
+                    (true, true) => {
+                        format!("{when} 的回复已写入会话，收尾状态仍需核对。核对不会重发。")
+                    }
+                    (true, false) => {
+                        format!("{when} 的回合在保存回复时中断，请先核对结果。核对不会重发。")
+                    }
+                    (false, true) => format!(
+                        "The {when} reply was saved. Check how the turn ended. This won't resend it."
+                    ),
+                    (false, false) => format!(
+                        "Saving the {when} reply was interrupted. Check the result. This won't resend it."
+                    ),
+                };
+            }
             ExecutionInterrupted => Some((
-                "写入操作发出后，未收到完成回执",
+                "尚未确认完整结果",
                 "execution interrupted, outcome unconfirmed",
             )),
             StreamDisconnected => Some(("连接意外断开", "connection lost")),
@@ -424,7 +451,7 @@ fn interruption(
             FrameLimit => Some(("响应过大", "response too large")),
             InvalidFrame => Some(("响应格式异常", "invalid response")),
             EngineError => Some(("引擎报告错误", "engine reported an error")),
-            ApprovalUnreconciled => Some(("操作结果未确认", "operation result unconfirmed")),
+            ApprovalUnreconciled => Some(APPROVAL_UNCONFIRMED),
             StopUnconfirmed => Some(("未能确认停止", "stop unconfirmed")),
             _ => None,
         }
@@ -532,7 +559,7 @@ fn notice(s: &RuntimeSnapshot, ws: &str, c: &ConversationThreadState) -> Option<
                 .created_at_ms
                 .map(|t| crate::local_time::display(&t.to_string()))
                 .unwrap_or_else(|| tr("较早", "Earlier").to_owned());
-            let reason = interruption(a, &when, zh);
+            let reason = interruption(a, &when, zh, c);
             return Some(Notice {
                 input_id: (!a.input_id.is_empty()).then(|| a.input_id.clone()),
                 busy: s.recovering.contains(ws),
@@ -889,6 +916,37 @@ pub(super) fn group(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn interrupted_save_requires_the_exact_committed_reply() {
+        let mut attempt: peer_contract::projection::TurnAttemptProjection =
+            serde_json::from_value(serde_json::json!({
+                "inputId":"i","attemptId":"a","state":"effect_unknown","version":2,
+                "retryable":false,"actionIds":[],"messageId":"wrong",
+                "failure":{"subject":{"kind":"attempt","attemptId":"a"},
+                "causeCode":"EXECUTION_INTERRUPTED","failureStage":"timeline",
+                "helperLookupSource":"none","helperExists":null,"helperExitKind":null,
+                "retryable":false,"diagnosticId":"diag-1","userSafeMessage":"执行中断"}
+            }))
+            .unwrap();
+        let mut c = super::ConversationThreadState::default();
+        c.messages = vec![super::ConversationMessage {
+            id: "m".to_string(),
+            role: super::ConversationRole::Assistant,
+            streaming: true,
+            ..Default::default()
+        }]
+        .into();
+        assert!(!super::interruption(&attempt, "09:14", true, &c).contains("已写入"));
+        attempt.message_id = Some("m".into());
+        assert!(super::interruption(&attempt, "09:14", true, &c).contains("核对不会重发"));
+        assert!(!super::interruption(&attempt, "09:14", true, &c).contains("已写入"));
+        c.messages[0].streaming = false;
+        assert!(super::interruption(&attempt, "09:14", true, &c).contains("已写入"));
+        assert!(super::interruption(&attempt, "09:14", false, &c).contains("was saved"));
+        c.messages[0].role = super::ConversationRole::User;
+        assert!(!super::interruption(&attempt, "09:14", true, &c).contains("已写入"));
+    }
+
+    #[test]
     fn control_handshake_failure_keeps_the_attempt_fence_and_language() {
         for code in [
             "RUNTIME_CONTROL_HTTP_UNAVAILABLE",
@@ -899,8 +957,11 @@ mod tests {
                 "inputId":"i","attemptId":"a","state":"effect_unknown","version":1,"retryable":false,"actionIds":[],
                 "failure":{"subject":{"kind":"attempt","attemptId":"a"},"causeCode":code,"failureStage":"acp_turn","helperLookupSource":"none","helperExists":null,"helperExitKind":null,"retryable":false,"diagnosticId":"diag-1","userSafeMessage":if code=="RUNTIME_CONTROL_HTTP_UNAVAILABLE"{"引擎不支持本轮工具连接，消息尚未发送。请检查引擎设置。"}else if code=="RUNTIME_CONTROL_DISCOVERY_TIMEOUT"{"等待引擎确认工具超时，消息尚未发送。请检查引擎连接。"}else{"本轮授权工具不可用，消息尚未发送。请检查权限和引擎设置。"}}
             })).unwrap();
-            assert!(super::interruption(&attempt, "now", true).contains("消息尚未发送"));
-            let en = super::interruption(&attempt, "now", false);
+            assert!(
+                super::interruption(&attempt, "now", true, &Default::default())
+                    .contains("消息尚未发送")
+            );
+            let en = super::interruption(&attempt, "now", false, &Default::default());
             assert!(en.contains("Your message was not sent.") && en.contains("paused"));
         }
     }

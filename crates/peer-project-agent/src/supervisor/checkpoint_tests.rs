@@ -441,6 +441,7 @@ fn v10_sqlite_lifecycle_projects_real_started_and_ended_timestamps_in_list_sessi
         let sessions = host.supervisor().list_sessions(scope);
         {
             let _expired = peer_store::ReadDeadline::enter(std::time::Instant::now());
+            assert!(host.supervisor().checked_bot_sessions(Some(scope)).is_err());
             assert!(matches!(
                 host.supervisor().workspace_presence_sessions(scope),
                 Err(peer_store::matter::MatterStoreError::Busy)
@@ -526,6 +527,22 @@ fn v10_sqlite_lifecycle_projects_real_started_and_ended_timestamps_in_list_sessi
     assert_eq!(running_bot.started_at.as_deref(), Some(expected_start));
     assert_eq!(running_bot.ended_at, None);
 
+    let sidebar = |rows: &std::collections::HashMap<_, _>| {
+        let (bots, _) = crate::directory::BotDirectory::new(home.path())
+            .query_items_checked(rows, None, false)
+            .unwrap();
+        bots.into_iter()
+            .find(|b| b.workspace_id == *scope)
+            .unwrap()
+            .active_workers
+    };
+    let mut snapshot = host.supervisor().checked_bot_sessions(Some(scope)).unwrap();
+    assert_eq!(sidebar(&snapshot).len(), 1);
+    // A mismatched generation of the same session cannot be shown as live.
+    snapshot.get_mut(scope).unwrap()[0].follow_up_epoch = Some(1);
+    assert!(sidebar(&snapshot).is_empty());
+    let before_settle = host.supervisor().checked_bot_sessions(Some(scope)).unwrap();
+
     // 3. Settled: matter_runs.ended_at written by real kernel settlement.
     let end_ms: i64 = 1_797_504_056_643;
     let expected_end = "2026-12-17T10:40:56.643Z";
@@ -563,6 +580,9 @@ fn v10_sqlite_lifecycle_projects_real_started_and_ended_timestamps_in_list_sessi
         )
         .unwrap();
 
+    // A concurrent terminal write also wins over an in-flight inventory read.
+    assert!(sidebar(&before_settle).is_empty());
+    assert!(sidebar(&host.supervisor().checked_bot_sessions(Some(scope)).unwrap()).is_empty());
     let settled = find_listed("sess-v10-timing-1");
     assert_eq!(settled["startedAt"], expected_start);
     assert_eq!(settled["endedAt"], expected_end);

@@ -34,6 +34,26 @@ pub(super) fn provision(home: &Path, options: &DaemonOptions) -> io::Result<()> 
     }
     destination(home)?;
     RuntimeInstanceStore::create_isolated_worker_root(home).map_err(|_| denied())?;
+    #[cfg(feature = "local-selftest")]
+    {
+        // The offline catalog has no persisted account. A missing source
+        // means "unavailable" to directory reconciliation, never "empty".
+        // Materialize only the initial, empty v2 snapshot of this new root.
+        verify(home)?;
+        let store = peer_store::ModelConfigStore::new(home);
+        let tx = store
+            .begin(std::time::Duration::from_secs(2), None)
+            .map_err(|_| denied())?;
+        let empty = serde_json::json!({"version":2,"channels":[],"models":[]});
+        if tx.snapshot().value != empty
+            || !matches!(fs::symlink_metadata(home.join("llm-providers.json")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound)
+        {
+            return Err(denied());
+        }
+        let revision = tx.snapshot().source_revision.clone();
+        tx.commit(&revision, &empty, None).map_err(|_| denied())?;
+    }
     verify(home)
 }
 
@@ -53,91 +73,8 @@ pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn private_parent() -> tempfile::TempDir {
-        let parent = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
-        fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        parent
-    }
-
-    /// In-process handler tests only. This never initializes a client.
-    pub(crate) struct Serving {
-        _parent: tempfile::TempDir,
-        root: PathBuf,
-        stop: CancellationToken,
-        serving: tokio::task::JoinHandle<io::Result<()>>,
-    }
-
-    impl Serving {
-        pub(crate) async fn start(version: &str) -> (Self, Arc<CoreEngine>) {
-            let parent = private_parent();
-            let root = parent.path().join("h");
-            assert!(!root.exists());
-            assert!(
-                root.join("run/core.sock")
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .len()
-                    <= MAX_UNIX_SOCKET_BYTES
-            );
-            let stop = CancellationToken::new();
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let serving = tokio::spawn(serve_daemon(
-                CoreServerConfig::new(version, root.clone()),
-                DaemonOptions {
-                    handler_ready: Some(tx),
-                    ..Default::default()
-                },
-                stop.clone(),
-                None,
-            ));
-            let live = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-                .await
-                .unwrap()
-                .expect("daemon startup")
-                .upgrade()
-                .unwrap();
-            assert_eq!(live.config.data_home, root);
-            let d = read_daemon_descriptor(&root).unwrap().unwrap();
-            assert_eq!(d.pid, std::process::id());
-            assert_eq!(live.daemon_meta.as_ref().unwrap().endpoint, d.endpoint);
-            verify(&root).unwrap();
-            live.recovery
-                .admit(
-                    peer_contract::registry::PROJECT_BOT_CREATE,
-                    &serde_json::Value::Null,
-                )
-                .await
-                .unwrap();
-            eprintln!(
-                "fresh private root held by serving PID {} with project recovery ready",
-                d.pid
-            );
-            (
-                Self {
-                    _parent: parent,
-                    root,
-                    stop,
-                    serving,
-                },
-                live,
-            )
-        }
-        pub(crate) fn path(&self) -> &Path {
-            &self.root
-        }
-        pub(crate) async fn finish(self) {
-            drop(self.drain().await);
-        }
-
-        pub(crate) async fn drain(self) -> tempfile::TempDir {
-            verify(&self.root).unwrap();
-            self.stop.cancel();
-            self.serving.await.unwrap().unwrap();
-            assert!(read_daemon_descriptor(&self.root).unwrap().is_none());
-            eprintln!("daemon drained and descriptor removed");
-            self._parent
-        }
-    }
+    use crate::daemon::test_host::private_parent;
+    pub(crate) use crate::daemon::test_host::Serving;
 
     #[test]
     fn exclusive_root_never_falls_back_after_loss() {
@@ -241,6 +178,11 @@ pub(crate) mod tests {
         offered["queueMatterFollowup"] = json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP);
         offered["matterFollowupRead"] =
             json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ);
+        offered["standaloneFollowupRead"] = json!(peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ);
+        offered["queueStandaloneFollowup"] = json!(peer_contract::delivery_receipt::STANDALONE_FOLLOWUP);
+        offered["followupPlan"] = json!(peer_contract::delivery_receipt::FOLLOWUP_PLAN);
+        offered["queueChangeRead"] = json!(peer_contract::delivery_receipt::QUEUE_CHANGE_READ);
+        offered["queueChanges"] = json!(peer_contract::delivery_receipt::QUEUE_CHANGES);
         let mut unsigned = crate::client::RawDaemonConnection::connect(&d.endpoint, &d.transport)
             .await
             .unwrap();
@@ -253,7 +195,11 @@ pub(crate) mod tests {
         for method in [
             peer_contract::delivery_receipt::MATTER_FOLLOWUP,
             peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ,
-        ] {
+            peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ,
+            peer_contract::delivery_receipt::STANDALONE_FOLLOWUP,
+            peer_contract::delivery_receipt::FOLLOWUP_PLAN,
+            peer_contract::delivery_receipt::QUEUE_CHANGE_READ,
+        ].into_iter().chain(peer_contract::delivery_receipt::QUEUE_CHANGES) {
             let result = unsigned
                 .send_raw_request(method, json!({}), Duration::from_secs(5))
                 .await

@@ -3,6 +3,8 @@ pub mod actions;
 pub mod authority;
 pub mod context;
 pub mod conversation;
+#[cfg(feature = "local-daily")]
+pub mod desktop_retry;
 pub mod engine;
 pub mod host;
 pub mod input;

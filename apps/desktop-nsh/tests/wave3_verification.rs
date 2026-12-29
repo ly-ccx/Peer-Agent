@@ -1179,7 +1179,9 @@ async fn real_peer_native_stdio_wave3_matter_fs_git_pages_resource_edit_openui_e
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
-    let isolated_home = std::env::temp_dir().join(format!("peer-nsh-wave3-e2e-home-{unique}"));
+    // Keep the daemon socket below the macOS sockaddr_un path limit.
+    let isolated = tempfile::tempdir().unwrap();
+    let isolated_home = isolated.path().to_owned();
     let workspace_dir = std::env::temp_dir().join(format!("peer-nsh-wave3-e2e-ws-{unique}"));
     let outside_dir = std::env::temp_dir().join(format!("peer-nsh-wave3-e2e-outside-{unique}"));
     std::fs::create_dir_all(&isolated_home).expect("create isolated home");
@@ -1300,7 +1302,7 @@ async fn real_peer_native_stdio_wave3_matter_fs_git_pages_resource_edit_openui_e
     assert!(!post_boot.items.is_empty());
 
     let _ = client.shutdown(true).await;
-    let _ = std::fs::remove_dir_all(&isolated_home);
+    isolated.close().expect("remove test home");
     let _ = std::fs::remove_dir_all(&workspace_dir);
     let _ = std::fs::remove_dir_all(&outside_dir);
 }

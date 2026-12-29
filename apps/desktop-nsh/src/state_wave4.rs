@@ -288,7 +288,7 @@ fn apply_directory(s: &mut RuntimeSnapshot, dir: RuntimeDirectoryState, partial:
 /// publish to the UI in <50ms WITHOUT blocking behind slower external CLI probes
 /// (`runtime.instances.probe({ all: true })`).
 pub async fn hydrate_wave4_domains_rpc(rpc: &PeerRpcClient, bridge: &RuntimeBridge) {
-    Box::pin(hydrate_domains(rpc, bridge, None)).await;
+    Box::pin(hydrate_domains(rpc, bridge, None, None)).await;
 }
 fn login_dispatched(s: &mut RuntimeSnapshot, id: &str, revision: u64) {
     let dir = &mut s.runtime_directory;
@@ -325,14 +325,19 @@ async fn hydrate_instance(rpc: &PeerRpcClient, bridge: &RuntimeBridge, id: &str)
         probe = s.edits.probe;
         s.probing_instance = Some(id.into());
     });
-    Box::pin(hydrate_domains(rpc, bridge, Some(id))).await;
+    Box::pin(hydrate_domains(rpc, bridge, Some(id), None)).await;
     bridge.update_snapshot(|s| {
         if s.edits.probe == probe && s.probing_instance.as_deref() == Some(id) {
             s.probing_instance = None
         }
     });
 }
-async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Option<&str>) {
+async fn hydrate_domains(
+    rpc: &PeerRpcClient,
+    bridge: &RuntimeBridge,
+    target: Option<&str>,
+    review: Option<crate::rpc::OAuthSessionState>,
+) {
     bridge.attach_reader(rpc);
     let ticket = edits::Read::issue(rpc, bridge, true, true);
     if !ticket.source.valid(rpc, &bridge.snapshot()) {
@@ -362,7 +367,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
     ) = tokio::join!(
         rpc.read_providers(ticket.source.connection),
         rpc.llm_catalog(),
-        edits::read(rpc),
+        edits::read_with_capability(rpc),
         rpc.vault_global_rules_get(),
         rpc.runtime_instances_list(),
         rpc.runtime_manifests_list(),
@@ -457,11 +462,7 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             return;
         }
         if ticket.preferences(rpc, s) {
-            if let Ok(ref view) = settings_raw_res {
-                edits::publish(s, view);
-            } else {
-                s.edits.revisions.clear();
-            }
+            edits::publish_read_result(s, &settings_raw_res);
             if let Ok(ref rules) = global_rules_res {
                 apply_settings_json(&mut s.settings_state, None, Some(rules));
             }
@@ -487,6 +488,13 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             s.automations.proposals = crate::rpc::automations::active_proposals(&rows);
         }
         edits::publish_directory(s, &providers_groups_res);
+        if let Some(receipt) = review.as_ref()
+            && providers_groups_res
+                .as_ref()
+                .is_ok_and(|reading| !reading.uncertain)
+        {
+            crate::state::subscription::reviewed(s, receipt);
+        }
         if rt_instances_val
             .as_ref()
             .and_then(|v| v.revision)
@@ -498,7 +506,20 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             return;
         }
         if raw_providers.is_none() {
-            edits::clear_peer(&mut initial_catalog);
+            // The installation is still real even if the provider directory
+            // is unreadable. Never publish its models, probe defaults or old
+            // choices, including in the fixed roster view.
+            for engine in initial_catalog
+                .engines
+                .iter_mut()
+                .chain(initial_catalog.roster_instances.iter_mut().flatten())
+                .filter(|e| e.kind == "peer")
+            {
+                engine.admitted = false;
+                engine.models.clear();
+                engine.supported_efforts.clear();
+                engine.diagnostic = Some("directory_unavailable".to_owned());
+            }
         } else if rt_instances_val.is_none() {
             edits::replace_peer(s, &mut initial_catalog);
         }
@@ -553,8 +574,8 @@ async fn hydrate_domains(rpc: &PeerRpcClient, bridge: &RuntimeBridge, target: Op
             computer_use_res.ok().as_ref(),
         );
         if ticket.preferences(rpc, s)
-            && let Ok(view) = &settings_raw_res
-            && let Some(key) = view.settings.emergency_stop_hotkey.as_deref()
+            && let Ok(read) = &settings_raw_res
+            && let Some(key) = read.view.settings.emergency_stop_hotkey.as_deref()
         {
             s.security_state.emergency_stop_hotkey = key.into();
         }
@@ -860,7 +881,14 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         return;
     }
     if matches!(cmd, AppCommand::RefreshSettings) {
-        hydrate_wave4_domains_rpc(rpc, bridge).await;
+        let review = bridge.snapshot().oauth_session.filter(|s| {
+            s.domain == "llm"
+                && matches!(
+                    s.status,
+                    OAuthSessionPhase::CheckRequired | OAuthSessionPhase::Completed
+                )
+        });
+        Box::pin(hydrate_domains(rpc, bridge, None, review)).await;
         return;
     }
     if let AppCommand::DismissSettingsDomainError(domain) = cmd {
@@ -871,7 +899,21 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
     }
     if matches!(cmd, AppCommand::DismissCommandError) {
         bridge.update_snapshot(|s| {
-            s.command_error = None;
+            if s.edits.owns_provider_error(s.command_error.as_deref()) {
+                s.edits.provider_error = None;
+                s.command_error = s
+                    .edits
+                    .preference_failure
+                    .as_ref()
+                    .map(|f| f.message.clone());
+            } else if s.edits.owns_command_error(s.command_error.as_deref()) {
+                let settled = s.edits.settled;
+                s.edits.failed.retain(|_, op| *op > settled);
+                s.edits.preference_failure = None;
+                s.command_error = s.edits.provider_error.clone();
+            } else {
+                s.command_error = None;
+            }
         });
         return;
     }
@@ -886,11 +928,17 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
         }
         return;
     }
-    bridge.update_snapshot(|s| {
-        if s.edits.failed.is_empty() {
-            s.command_error = None;
-        }
-    });
+    if !matches!(cmd, AppCommand::SavePreferencesAt { .. }) {
+        bridge.update_snapshot(|s| {
+            if !s
+                .edits
+                .has_unresolved_preference_error(s.command_error.as_deref())
+                && !s.edits.owns_provider_error(s.command_error.as_deref())
+            {
+                s.command_error = None;
+            }
+        });
+    }
     let source = edits::Source::of(rpc, &bridge.snapshot());
     let fail =
         |msg: &str| {
@@ -921,6 +969,7 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             | AppCommand::BatchCreateProjectBots(_)
             | AppCommand::SetSyncRuntimeQuotas(_)
     );
+    let relogin = matches!(&cmd, AppCommand::ReloginSubscription { .. });
     let saving = refresh
         || matches!(
             &cmd,
@@ -1065,22 +1114,114 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             let source = edit.source;
             let op = edit.operation;
             let keys = edit.keys();
+            let touches_mode = keys.iter().any(|k| k == "appearance.mode");
             let result = edits::write(rpc, bridge, edit, seq).await;
             bridge.update_snapshot(|s| {
+                let mut keys = keys;
+                let mut result = result;
+                if let Err(err) = &mut result {
+                    // A mixed save can commit the conditional preferences before the
+                    // memory request fails. Only an accepted, same-source receipt
+                    // proves those fields were saved. Never replay that half.
+                    let before = keys.len();
+                    if source == s.edits.source {
+                        keys.retain(|k| {
+                            if s.edits
+                                .last_writer
+                                .get(k)
+                                .is_some_and(|&(writer, _)| writer == op)
+                            {
+                                s.edits.failed.remove(k);
+                                if s.edits.queued_writer.get(k) == Some(&op) {
+                                    s.edits.queued_writer.remove(k);
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                    if keys.len() < before {
+                        err.retry = None;
+                        err.message = if s.locale.starts_with("zh") {
+                            "偏好设置已保存。记忆开关未确认，请刷新后核对。".into()
+                        } else {
+                            "Preferences saved. Refresh to check the unconfirmed memory switches."
+                                .into()
+                        };
+                    }
+                }
                 if source.valid(rpc, s) {
-                    s.edits.settle(op, keys, result.is_ok());
+                    s.edits.settle(op, keys.clone(), result.is_ok());
+                    if touches_mode {
+                        s.appearance_seq = s.appearance_seq.max(seq);
+                    }
                     match result {
                         Ok(()) if s.edits.failed.is_empty() => {
+                            if s.edits.owns_command_error(s.command_error.as_deref()) {
+                                s.command_error = s.edits.provider_error.clone();
+                            }
+                            s.edits.preference_failure = None;
                             s.settings_saved = Some(std::time::Instant::now());
-                            s.command_error = None;
+                            s.edits.saved_domain = Some(edits::SavedDomain::Preferences);
                         }
                         Ok(()) => {
                             s.settings_saved = None;
+                            s.edits.saved_domain = None;
                         }
-                        Err(error) => {
+                        Err(err) => {
                             s.settings_saved = None;
-                            s.command_error = Some(error);
+                            s.edits.saved_domain = None;
+                            s.command_error = Some(err.message.clone());
+                            s.edits.preference_failure = Some(edits::PreferenceFailure {
+                                op,
+                                kind: err.kind,
+                                source,
+                                fields: keys,
+                                message: err.message,
+                                retry: err.retry,
+                            });
                         }
+                    }
+                } else if let Err(err) = result
+                    && source.client != 0
+                    && source.client == s.edits.source.client
+                    && bridge.current_reader(rpc)
+                {
+                    // Same-client disconnect, fast reconnect, or stale attachment:
+                    // always settle local waiting state and release stale appearance preview
+                    // without mutating a different client's state or accepting any late Ok.
+                    s.edits.settled = s.edits.settled.max(op);
+                    if touches_mode {
+                        s.appearance_seq = s.appearance_seq.max(seq);
+                    }
+                    let superseded = s.edits.confirmed >= op
+                        || (!keys.is_empty()
+                            && keys.iter().all(|k| {
+                                s.edits.queued_writer.get(k).is_some_and(|&q| q > op)
+                                    || s.edits.last_writer.get(k).is_some_and(|&(w, _)| w > op)
+                            }));
+                    let has_newer_pref_failure = s
+                        .edits
+                        .preference_failure
+                        .as_ref()
+                        .is_some_and(|f| f.op >= op);
+                    if !superseded && !has_newer_pref_failure {
+                        s.settings_saved = None;
+                        s.edits.saved_domain = None;
+                        if s.command_error.is_none()
+                            || s.edits.owns_command_error(s.command_error.as_deref())
+                        {
+                            s.command_error = Some(err.message.clone());
+                        }
+                        s.edits.preference_failure = Some(edits::PreferenceFailure {
+                            op,
+                            kind: err.kind,
+                            source,
+                            fields: keys,
+                            message: err.message,
+                            retry: None,
+                        });
                     }
                 }
             });
@@ -1217,7 +1358,13 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                     .insert(group_id, json!({"ok":models.is_some(),"models":models}));
             });
         }
-        AppCommand::SetDefaultProviderModel {
+        AppCommand::ReloginSubscription {
+            source: shown,
+            provider_id,
+            group_id,
+            expected,
+        }
+        | AppCommand::SetDefaultProviderModel {
             source: shown,
             provider_id,
             group_id,
@@ -1254,6 +1401,40 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 })
             {
                 fail(provider_save::changed(&snap));
+                return;
+            }
+            if relogin {
+                if !snap.providers.iter().any(|p| {
+                    p.group_id == group_id
+                        && p.id == provider_id
+                        && peer_core_rpc::subscription::flow(&p.auth_method).is_some()
+                }) {
+                    fail(provider_save::changed(&snap));
+                    return;
+                }
+                let result = rpc
+                    .call::<peer_contract::registry::ClassicLlmOauthStart>(
+                        &peer_contract::params::ClassicLlmOauthStartParams {
+                            id: provider_id.clone(),
+                            group_id: Some(group_id),
+                            expected: Some(expected),
+                        },
+                    )
+                    .await;
+                drop(lane);
+                // Only a prompt can move the session to waiting. A start
+                // acknowledgement is never evidence of a changed account.
+                match result {
+                    Ok(e)
+                        if e.provider_id.as_ref() == Some(&provider_id)
+                            && !e.session_id.is_empty() => {}
+                    Err(peer_core_rpc::LocalCoreError::Rpc(e)) => {
+                        fail(crate::rpc::OAuthSessionState::safe_failure(&e.message));
+                    }
+                    _ => fail(
+                        "未能确认登录是否启动，请刷新状态。 / Refresh to check whether sign-in started.",
+                    ),
+                }
                 return;
             }
             let result = rpc
@@ -1317,11 +1498,10 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             }
         }
         AppCommand::CancelOAuthFlow { session_id } => {
-            let Some(session) = bridge
-                .snapshot()
-                .oauth_session
-                .filter(|s| session_id.as_ref().is_none_or(|id| *id == s.session_id))
-            else {
+            let Some(session) = bridge.snapshot().oauth_session.filter(|s| {
+                (s.domain != "llm" || s.pending())
+                    && session_id.as_ref().is_none_or(|id| *id == s.session_id)
+            }) else {
                 return;
             };
             let id = Some(session.session_id.as_str());
@@ -1331,7 +1511,18 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
                 rpc.llm_oauth_cancel(id).await
             };
             if result.as_ref().is_ok_and(|v| v.success) {
-                bridge.update_snapshot(|s| s.oauth_session = None)
+                bridge.update_snapshot(|s| {
+                    if let Some(current) = s.oauth_session.as_mut().filter(|v| {
+                        v.domain == session.domain && v.session_id == session.session_id
+                    }) {
+                        if current.domain == "llm" {
+                            current
+                                .settle_subscription(Some("CANCELLED"), s.locale.starts_with("zh"));
+                        } else {
+                            s.oauth_session = None;
+                        }
+                    }
+                })
             } else {
                 fail("取消未确认 / Cancellation unconfirmed")
             }
@@ -2097,8 +2288,13 @@ async fn dispatch_domain(rpc: &PeerRpcClient, bridge: &Arc<RuntimeBridge>, cmd: 
             if source != edits::Source::of(rpc, s) || !bridge.current_reader(rpc) {
                 return;
             }
-            s.settings_saved = (s.edits.failed.is_empty() && s.command_error.is_none())
-                .then(std::time::Instant::now)
+            let own_error = s.command_error.as_deref().is_some_and(|e| {
+                !s.edits.owns_command_error(Some(e)) && !s.edits.owns_provider_error(Some(e))
+            });
+            s.settings_saved = (!own_error).then(std::time::Instant::now);
+            if !own_error {
+                s.edits.saved_domain = Some(edits::SavedDomain::Other);
+            }
         });
     }
     if refresh {
@@ -2311,6 +2507,8 @@ pub fn apply_wave4_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         ],
     };
 
+    // One populated fixture replaces the result for the model directory only.
+    snapshot.settings_domain_errors.remove("providers");
     snapshot.providers = vec![
         LlmProviderRecord {
             id: "prov-openai-oauth".to_owned(),

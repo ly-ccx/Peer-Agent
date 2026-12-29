@@ -1205,9 +1205,10 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
                 <= island.origin.x.0 + island.size.width.0 + 0.5,
         "work-panel-toggle with badge clipped outside header-island-right: toggle={toggle:?} island={island:?}"
     );
-    for label in ["扩展能力", "分栏工作台"] {
+    for label in ["能力与工具", "资源与文件"] {
         let sel = format!("label:{label}");
-        if let Ok(Some(node)) = app.screen().layout(&sel) {
+        let node = app.screen().layout(&sel).unwrap().unwrap_or_else(|| panic!("missing header action {label}"));
+        {
             assert!(
                 node.bounds.origin.x.0 >= island.origin.x.0 - 0.5
                     && node.bounds.origin.x.0 + node.bounds.size.width.0
@@ -1217,9 +1218,9 @@ fn full_shell_navigation_takeover_and_geometry_invariants() {
             );
         }
     }
-    if let Some(left_island) = node_bounds(&app, "header-island-left")
-        && let Some(bot_btn) = node_bounds(&app, "header-bot-settings-trigger")
     {
+        let left_island = node_bounds(&app, "header-island-left").expect("left header");
+        let bot_btn = node_bounds(&app, "header-bot-settings-trigger").expect("bot settings");
         assert!(
             bot_btn.origin.x.0 >= left_island.origin.x.0 - 0.5
                 && bot_btn.origin.x.0 + bot_btn.size.width.0

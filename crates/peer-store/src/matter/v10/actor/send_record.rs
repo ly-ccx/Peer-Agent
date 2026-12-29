@@ -200,16 +200,31 @@ pub fn read_scoped_desktop_queue(
         workspace,
         DeliveryTargetKind::MainChat,
         logical,
-        Some(registration),
+        Some((registration, Coverage::Initial)),
     )
 }
+
+// A legacy edit can be displayed without proving the editor transfer.
+// An actionable snapshot must additionally prove every subsequent change.
+pub fn read_controlled_desktop_queue(
+    home: &Path,
+    workspace: String,
+    registration: String,
+    logical: String,
+) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
+    read_queue(home, workspace, DeliveryTargetKind::MainChat, logical,
+        Some((registration, Coverage::Tray)))
+}
+
+#[derive(Clone, Copy)]
+enum Coverage { Initial, Tray }
 
 fn read_queue(
     home: &Path,
     workspace: String,
     kind: DeliveryTargetKind,
     target: String,
-    registration: Option<String>,
+    registration: Option<(String, Coverage)>,
 ) -> std::result::Result<v11::ProjectedSlotSnapshot, ActorError> {
     let until = crate::ReadDeadline::after(std::time::Duration::from_secs(5));
     RoPool::route_until(home,until)?.run(until, move |k| {
@@ -226,8 +241,8 @@ fn read_queue(
             {
                 projection.slot.state_revision = 0;
             }
-            if let Some(registration) = &registration {
-                decision::verify_initial_rows(&k.db, registration, &projection)?;
+            if let Some((registration, coverage)) = &registration {
+                decision::verify_rows(&k.db, registration, &projection, *coverage)?;
             }
             Ok(projection)
         }).map_err(ActorError::from_kernel)
@@ -235,4 +250,12 @@ fn read_queue(
 }
 
 mod decision;
+pub(in crate::matter) use decision::original_desktop_row;
+pub(in crate::matter::v10) fn verify_tray_rows(
+    db: &Connection,
+    registration: &str,
+    snap: &v11::ProjectedSlotSnapshot,
+) -> Result<()> {
+    decision::verify_rows(db, registration, snap, Coverage::Tray)
+}
 pub use decision::{QueueAnswer, QueueDecision, RefusalBasis, read_queue_answer};

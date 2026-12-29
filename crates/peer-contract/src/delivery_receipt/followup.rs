@@ -2,6 +2,9 @@
 //! negotiates this operation. A queue receipt conveys no dispatch authority.
 use serde::{Deserialize, Serialize};
 
+mod desktop;
+pub use desktop::*;
+
 pub const MATTER_FOLLOWUP: &str = "deliveryReceipt.matterFollowup";
 pub const MATTER_FOLLOWUP_READ: &str = "deliveryReceipt.matterFollowupRead";
 
@@ -69,7 +72,7 @@ pub enum FollowupSender {
     },
 }
 impl FollowupSender {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         let counter = |s: &str| s.parse::<u64>().is_ok_and(|v| v.to_string() == s);
         match self {
             Self::LocalOwner { writer } => token(writer),
@@ -214,32 +217,34 @@ pub struct FollowupReceipt {
 }
 impl FollowupReceipt {
     pub fn matches(&self, key: &FollowupKey) -> bool {
-        self.origin.valid()
-            && &self.origin.key == key
-            && match &self.decision {
-                FollowupDecision::QueuedForNextTurn {
-                    delivery_id,
-                    version,
-                    seq,
-                    head_version,
-                    state_revision,
-                    queued,
-                } => {
-                    *delivery_id == key.operation_id
-                        && version == "1"
-                        && positive(seq)
-                        && positive(head_version)
-                        && positive(state_revision)
-                        && *queued > 0
-                }
-                FollowupDecision::Refused {
-                    reason,
-                    head_version,
-                    state_revision,
-                } => {
-                    reason == "effect_unknown" && positive(head_version) && positive(state_revision)
-                }
+        self.origin.valid() && &self.origin.key == key && self.decision.valid_for(&key.operation_id)
+    }
+}
+
+impl FollowupDecision {
+    pub fn valid_for(&self, operation_id: &str) -> bool {
+        match self {
+            FollowupDecision::QueuedForNextTurn {
+                delivery_id,
+                version,
+                seq,
+                head_version,
+                state_revision,
+                queued,
+            } => {
+                delivery_id == operation_id
+                    && version == "1"
+                    && positive(seq)
+                    && positive(head_version)
+                    && positive(state_revision)
+                    && *queued > 0
             }
+            FollowupDecision::Refused {
+                reason,
+                head_version,
+                state_revision,
+            } => reason == "effect_unknown" && positive(head_version) && positive(state_revision),
+        }
     }
 }
 

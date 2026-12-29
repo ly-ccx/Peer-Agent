@@ -18,13 +18,39 @@ impl NativeProjectHost {
     }
 
     pub fn has_pending_wake_work(&self, workspace_id: &str) -> bool {
-        let now_ms = parse_iso_ms(&now_iso()).unwrap_or(0);
-        self.inbox.has_pending(workspace_id)
-            || self
-                .supervisor
-                .has_due_coordination_wakes(workspace_id, now_ms)
-            || self.has_due_delivery(workspace_id, now_ms)
+        self.has_pending_foreground_work(workspace_id)
             || MatterService::new(&self.data_home).has_work(workspace_id)
+    }
+
+    /// A maintenance-only pass must still advance due timers and eligible
+    /// workers. Do not claim a new inbox batch here: it needs normal admission.
+    pub fn advance_background_work(
+        &self,
+        workspace_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>, ProjectError> {
+        let Some(epoch) = self.lease_epoch(workspace_id) else {
+            return Ok(Vec::new());
+        };
+        let may_run = || {
+            !cancel.is_cancelled()
+                && !self.takeover_requested(workspace_id)
+                && self.holds_lease_generation(workspace_id, &epoch)
+        };
+        if may_run()
+            && matches!(self.has_runnable_input(workspace_id), Ok(false))
+            && let Ok(changes) = MatterService::new(&self.data_home).admit_wait_signals(
+                workspace_id,
+                parse_iso_ms(&now_iso()).unwrap_or(0),
+                &[],
+            )
+        {
+            self.publish_matter_changes(workspace_id, &changes);
+        }
+        if !may_run() {
+            return Ok(Vec::new());
+        }
+        Ok(self.supervisor.promote_queued(workspace_id, true)?.start)
     }
 
     /// Resolve the active runtime selection for an existing conversation (used by wake turns

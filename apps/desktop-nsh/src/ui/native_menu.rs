@@ -174,7 +174,6 @@ pub(in crate::ui) fn menu_button(
 ) -> View {
     let button = element_ref();
     let airspace = use_context::<OverlayAirspaceCoordinator>().unwrap_or_default();
-    let p = theme.get().palette();
     let id = label.clone();
     crate::ui::controls::peer_pressable(theme, label.clone(), move || {
         show(airspace, id.clone(), Anchor::Button(button), items(), || {});
@@ -185,7 +184,7 @@ pub(in crate::ui) fn menu_button(
     .min_w_0()
     .max_w(px(145.))
     .rounded(px(crate::ui::theme::RADIUS_CHIP))
-    .bg(p.control_fill)
+    .bg(move || theme.get().palette().control_fill)
     .flex_row()
     .items_center()
     .gap(px(5.))
@@ -194,12 +193,12 @@ pub(in crate::ui) fn menu_button(
             .truncate()
             .min_w_0()
             .text_size(px(FONT_SIZE_META))
-            .text_color(p.graphite_base),
+            .text_color(move || theme.get().palette().graphite_base),
     )
     .child(crate::ui::icons::peer_icon(
         PeerIconName::ChevronDown,
         12.,
-        p.graphite_soft,
+        move || theme.get().palette().graphite_soft,
     ))
 }
 
@@ -218,20 +217,22 @@ pub(in crate::ui) fn picker(
             .unwrap_or_default();
         let choices = options.clone();
         let change = change.clone();
-        menu_button(theme, label, move || {
-            choices
-                .iter()
-                .map(|(id, label)| {
-                    let value = *id;
-                    let cb = change.clone();
-                    let mut item = Item::new(label.clone(), move || {
-                        selected.set(value);
-                        cb(value)
-                    });
-                    item.checked = current == value;
-                    Some(item)
-                })
-                .collect()
+        nsh_core::element::untracked(|| {
+            menu_button(theme, label, move || {
+                choices
+                    .iter()
+                    .map(|(id, label)| {
+                        let value = *id;
+                        let cb = change.clone();
+                        let mut item = Item::new(label.clone(), move || {
+                            selected.set(value);
+                            cb(value)
+                        });
+                        item.checked = current == value;
+                        Some(item)
+                    })
+                    .collect()
+            })
         })
     }))
 }
@@ -298,37 +299,4 @@ impl From<OverflowMenuAction> for Item {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::airspace::OVERLAY_SEARCH_MODAL;
-    use super::*;
-    #[test]
-    fn dismiss_reopen_stale_selection_and_single_dispatch() {
-        #[component]
-        fn Harness() -> impl IntoElement {
-            let airspace = OverlayAirspaceCoordinator::new();
-            airspace.set_open(OVERLAY_SEARCH_MODAL, true);
-            let closed = signal(0);
-            let first = Lease::acquire(airspace, "bot".into(), move || closed.set(1)).unwrap();
-            let old = first.key.clone();
-            assert_eq!(airspace.depth(), 2);
-            assert!(Lease::acquire(airspace, "other".into(), || {}).is_none());
-            drop(first);
-            assert_eq!(closed.get_untracked(), 1);
-            assert_eq!(airspace.depth(), 1);
-            assert!(!claim(airspace, &old));
-            let second = Lease::acquire(airspace, "bot".into(), || {}).unwrap();
-            assert!(!claim(airspace, &old));
-            assert!(claim(airspace, &second.key));
-            assert!(!claim(airspace, &second.key));
-            drop(second);
-            assert!(airspace.is_slot_open(OVERLAY_SEARCH_MODAL));
-            airspace.set_open(OVERLAY_SEARCH_MODAL, false);
-            assert!(!airspace.is_active());
-            view().child(text("native-menu-ok"))
-        }
-        let root = nsh_testing::windowed_root::<Harness>();
-        let mut app =
-            nsh_testing::Headless::start(nsh_engine::EngineConfig::new(root)).expect("start");
-        app.wait_for("native-menu-ok").expect("lease harness");
-    }
-}
+mod tests;

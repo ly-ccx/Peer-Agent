@@ -48,7 +48,14 @@ impl MatterRead<'_> {
     }
 
     pub fn pending_handoffs(&self) -> MatterStoreResult<Vec<Value>> {
-        let mut stmt=self.db.prepare("SELECT json_extract(document,'$.pendingHandoff.request') FROM matter_documents WHERE scope=? AND json_type(document,'$.pendingHandoff')='object'")?;
+        // Closing a Matter can leave the handoff in its historical brief.
+        // Only an already activated successor may still need its final receipt.
+        let mut stmt = self.db.prepare(
+            "SELECT json_extract(document,'$.pendingHandoff.request') FROM matter_documents
+             WHERE scope=? AND json_type(document,'$.pendingHandoff')='object'
+               AND ((status NOT IN ('delivered','cancelled') AND cancel_settling=0)
+                    OR json_extract(document,'$.pendingHandoff.phase')='activated')",
+        )?;
         documents(stmt.query_map([self.scope], |row| row.get(0))?)
     }
 

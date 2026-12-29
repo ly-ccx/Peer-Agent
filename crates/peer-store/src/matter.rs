@@ -1468,8 +1468,25 @@ impl MatterWrite<'_> {
         Ok(())
     }
 
+    /// A successful resolution can be made by the reporting parent itself.
+    /// The owner of a leased settlement must still commit (or fail) its
+    /// report with the original generation, result version and deadline.
+    pub fn retire_delivery_notices(&self, id: &str) -> MatterStoreResult<()> {
+        self.retire_notices(id, true)
+    }
+
     pub fn cancel_pending_notices(&self, id: &str) -> MatterStoreResult<()> {
-        self.db.execute("UPDATE worker_mailbox SET state='cancelled',version=version+1 WHERE matter_id=?2 AND state IN ('pending','leased') AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",params![self.scope,id])?;
+        self.retire_notices(id, false)
+    }
+
+    fn retire_notices(&self, id: &str, preserve_parent_wake: bool) -> MatterStoreResult<()> {
+        self.db.execute(
+            "UPDATE worker_mailbox SET state='cancelled',version=version+1
+             WHERE matter_id=?2 AND state IN ('pending','leased')
+               AND NOT (?3 AND kind='settled' AND state='leased')
+               AND EXISTS(SELECT 1 FROM matters WHERE scope=?1 AND matter_id=?2)",
+            params![self.scope, id, preserve_parent_wake],
+        )?;
         Ok(())
     }
 

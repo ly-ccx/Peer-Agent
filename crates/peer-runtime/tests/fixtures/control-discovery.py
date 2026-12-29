@@ -3,7 +3,7 @@
 import json, os, sys
 
 
-def discover_control(servers):
+def discover_control(servers, *, cli=False):
     if not servers:
         return
     import urllib.request
@@ -24,8 +24,14 @@ def discover_control(servers):
             payload["id"] = 1
         req = urllib.request.Request(server["url"], json.dumps(payload).encode(), headers)
         with client.open(req, timeout=3) as response:
+            if cli and method == "initialize":
+                assert "matter_read" in json.load(response)["result"]["peerCommands"]
             if method == "tools/list":
-                assert json.load(response)["result"]["tools"]
+                tools = json.load(response)["result"]["tools"]
+                if cli:
+                    assert tools == []
+                else:
+                    assert tools
 
 
 if "--mcp-config" in sys.argv:
@@ -36,7 +42,11 @@ for arg in sys.argv:
         discover_control([{"url": json.loads(arg.split("=", 1)[1])}])
 
 def read_bound_spec(prompt):
-    if "First call matter_read" not in prompt:
+    if '"$PEER_CLI_BIN" matter read --include-spec' in prompt:
+        # In-process fixtures use the test executable as an alias. Exercise
+        # the same scoped server and digest check without spawning libtest.
+        discover_control([{"url": os.environ["PEER_CONTROL_MCP_ENDPOINT"]}], cli=True)
+    elif "First call matter_read" not in prompt:
         return ""
     import hashlib
     import urllib.request

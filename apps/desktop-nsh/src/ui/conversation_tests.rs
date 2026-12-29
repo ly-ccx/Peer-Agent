@@ -135,6 +135,90 @@ fn mount_source(
     (app, b, ws)
 }
 #[test]
+fn roster_preserves_blocked_history_and_opens_the_selected_editor_beyond_prefetch() {
+    use crate::rpc::{BotListItem, WorkspaceAccessLevel};
+    use crate::state::AppCommand;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let bridge = RuntimeBridge::new_isolated();
+    let mut inbox = bridge.test_worker();
+    let (mut app, b, ws) = mount_source(
+        json!({"messages":[{"id":"r","kind":"agent_reply","content":"Visible reply","createdAt":"2026-12-21T07:16:22Z"}]}),
+        860.,
+        bridge,
+        true,
+        Some("logical"),
+        |s| {
+            let primary = default_bot(&s.bots).unwrap().workspace_id.clone();
+            s.access_revisions.remove(&primary);
+            s.access_policies.remove(&primary);
+            s.bots.sort_by_key(|bot| bot.is_global());
+            assert!(s.bots.iter().position(|bot| bot.is_global()).unwrap() >= 2);
+        },
+    );
+    let mut reads = 0;
+    while let Ok(cmd) = inbox.try_recv() {
+        if let AppCommand::ReadAccess(target) = cmd {
+            assert_eq!(target, ws);
+            reads += 1;
+        }
+    }
+    assert_eq!(reads, 1);
+    assert!(b.snapshot().capture_input_source(&ws).is_none());
+    b.update_snapshot(|s| s.revision += 1);
+    app.wait(Duration::from_millis(80)).unwrap();
+    while let Ok(cmd) = inbox.try_recv() {
+        assert!(!matches!(cmd, AppCommand::ReadAccess(_)));
+    }
+    b.update_snapshot(|s| {
+        s.access_policies
+            .insert(ws.clone(), WorkspaceAccessLevel::AskBeforeLocal);
+        s.access_revisions.insert(ws.clone(), 2);
+    });
+    app.wait_for("id:message-editor").unwrap();
+    let editor = app
+        .screen()
+        .layout("id:message-editor")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(editor.size.height.0 > 0. && editor.size.width.0 > 0.);
+    assert!(b.snapshot().capture_input_source(&ws).is_some());
+    app.type_text("id:message-editor", "unsent draft").unwrap();
+    b.update_snapshot(|s| {
+        let bot = s.bots.iter_mut().find(|b| b.workspace_id == ws).unwrap();
+        bot.state.agent_status = Some(BotListItem::HISTORY_UNAVAILABLE.into());
+    });
+    app.wait_for("这段历史未通过校验，原会话已保留。恢复前暂停发送。")
+        .unwrap();
+    assert!(b.snapshot().capture_input_source(&ws).is_none());
+    let frame = super::runtime_fields::roster_frame(&b.snapshot());
+    let guarded = default_bot(&frame.bots).unwrap();
+    assert!(guarded.history_unavailable());
+    assert_eq!(
+        super::roster::bot_preview(
+            guarded,
+            super::i18n::UiStrings::for_locale(super::i18n::Locale::ZhCn)
+        ),
+        "历史记录待核对"
+    );
+    app.wait_for_gone("id:composer-send", Duration::from_secs(1))
+        .unwrap();
+    b.update_snapshot(|s| {
+        s.bots
+            .iter_mut()
+            .find(|b| b.workspace_id == ws)
+            .unwrap()
+            .state
+            .agent_status = None;
+    });
+    app.wait_for("id:message-editor").unwrap();
+    app.wait_for("unsent draft").unwrap();
+    while let Ok(cmd) = inbox.try_recv() {
+        assert!(!matches!(cmd, AppCommand::SendBotMessage { .. }));
+    }
+}
+
+#[test]
 fn reply_copy_quote_code_and_details() {
     let body = "示例代码\n\n```rust\nfn answer() {}\n```";
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -216,6 +300,39 @@ fn user_copy_and_quote() {
     app.press("引用回复").unwrap();
     app.wait_for("移除引用").unwrap();
 }
+#[test]
+fn streaming_single_reply_has_no_phantom_gap() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let body = "本机模拟回复。";
+    let (mut app, _, _) = mount_source(
+        json!({"messages":[
+            {"id":"done","kind":"agent_reply","content":body},
+            {"id":"live","kind":"agent_reply","content":body}
+        ]}),
+        860.,
+        RuntimeBridge::new_isolated(),
+        true,
+        None,
+        |s| {
+            let ws = default_bot(&s.bots).unwrap().workspace_id.clone();
+            s.conversations.get_mut(&ws).unwrap().messages[1].streaming = true;
+        },
+    );
+    app.wait_for("id:bubble-live >> 复制").unwrap();
+    let geometry = |id: &str| {
+        let bubble = format!("id:bubble-{id}");
+        let row = app.screen().layout(&bubble).unwrap().unwrap().bounds;
+        let copy = app
+            .screen()
+            .layout(&format!("{bubble} >> 复制"))
+            .unwrap()
+            .unwrap()
+            .bounds;
+        (row.size.height, copy.origin.y - row.origin.y)
+    };
+    assert_eq!(geometry("live"), geometry("done"));
+}
+
 #[test]
 fn streaming_shell_preserves_scroll_and_history() {
     let mut history: Vec<_> = (0..10)
@@ -1532,17 +1649,18 @@ fn bot_name_debounces_and_flushes_on_tab_change() {
 }
 
 fn busy_composer() -> (Headless, Arc<RuntimeBridge>, String) {
-    busy_composer_for("conversation", |_| {})
+    busy_composer_for(RuntimeBridge::new_isolated(), "conversation", |_| {})
 }
 
 fn busy_composer_for(
+    bridge: Arc<RuntimeBridge>,
     logical: &str,
     prepare: impl FnOnce(&mut crate::state::RuntimeSnapshot),
 ) -> (Headless, Arc<RuntimeBridge>, String) {
     let (mut app, bridge, ws) = mount_source(
         json!({"messages":[{"id":"first","role":"user","content":"第一条"}]}),
         860.,
-        RuntimeBridge::new_isolated(),
+        bridge,
         true,
         Some(logical),
         prepare,
@@ -1588,10 +1706,10 @@ fn paste_image(app: &mut Headless) {
 fn busy_composer_queues_enter_then_click_without_stopping() {
     use crate::state::AppCommand;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     let owner = crate::ui::queue_fixture::owner::QueueOwner::global();
-    #[cfg(feature = "local-acceptance")]
-    let (mut app, b, ws) = busy_composer_for(&owner.logical, |s| {
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    let (mut app, b, ws) = busy_composer_for(owner.view_bridge(), &owner.logical, |s| {
         let ws = default_bot(&s.bots).unwrap().workspace_id.clone();
         let thread = s.conversations.remove(&ws).unwrap();
         s.conversations.insert(owner.workspace.clone(), thread);
@@ -1600,7 +1718,7 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
         bot.bot_id = owner.workspace.clone();
         owner.mount(s);
     });
-    #[cfg(not(feature = "local-acceptance"))]
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
     let (mut app, b, ws) = busy_composer();
     let mut worker = b.test_worker();
     let mut ids = Vec::new();
@@ -1623,7 +1741,7 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
             app.press("id:composer-send").unwrap();
         }
         while let Ok(cmd) = worker.try_recv() {
-            #[cfg(feature = "local-acceptance")]
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
             if matches!(cmd, AppCommand::SendBotMessage { .. }) {
                 owner.project_command(&b, &cmd, peer_store::matter::v11::DeliveryEngineKind::Peer);
             }
@@ -3159,10 +3277,22 @@ fn r45f_failed_message_remove_single_and_clear_all_and_fill_back_no_duplicate() 
     use crate::state::{AppCommand, merge_conversation_page, optimistic_input};
 
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let (mut app, b, ws) = mount_registered(
-        "conversation",
+    let (mut app, b, ws) = mount_source(
         json!({"messages":[{"id":"u0","role":"user","content":"正常历史消息"}]}),
         900.,
+        RuntimeBridge::new_isolated(),
+        true,
+        Some("conversation"),
+        |s| {
+            // Mount the projection for this registered history, not the
+            // previous bot placeholder supplied by the generic fixture.
+            let ws = &default_bot(&s.bots).unwrap().workspace_id;
+            s.projections
+                .get_mut(ws)
+                .unwrap()
+                .wire
+                .logical_conversation_id = s.conversations[ws].logical_conversation_id.clone();
+        },
     );
     let mut worker = b.test_worker();
 
@@ -3815,3 +3945,7 @@ fn first_read_switch_back_keeps_draft_and_scopes_late_failure() {
 
 #[cfg(unix)]
 mod joint;
+
+mod subscription_login;
+#[cfg(all(target_os = "macos", feature = "local-daily", not(feature = "local-acceptance")))]
+mod retry_recorded;

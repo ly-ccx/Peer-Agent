@@ -24,23 +24,128 @@ fn prompt(bridge: &RuntimeBridge, domain: &str, event: OAuthEvent) {
         auth_method: event.auth_method,
         state: event.state,
     };
-    bridge
-        .update_snapshot(|s| s.oauth_session = Some(OAuthSessionState::from_prompt_event(&prompt)));
-}
-fn settle(bridge: &RuntimeBridge, session_id: String, completed: bool) {
     bridge.update_snapshot(|s| {
-        if let Some(session) = s
-            .oauth_session
-            .as_mut()
-            .filter(|session| session.session_id == session_id)
+        // A repeated prompt must not resurrect a completed or cancelled flow.
+        if domain == "llm"
+            && s.oauth_session.as_ref().is_some_and(|current| {
+                current.domain == domain && current.session_id == prompt.session_id
+            })
         {
-            session.status = if completed {
-                crate::rpc::OAuthSessionPhase::Completed
-            } else {
-                crate::rpc::OAuthSessionPhase::Failed
-            };
+            return;
+        }
+        s.oauth_session = Some(OAuthSessionState::from_prompt_event(&prompt));
+    });
+}
+
+fn matching<'a>(
+    s: &'a mut RuntimeSnapshot,
+    domain: &str,
+    event: &OAuthEvent,
+) -> Option<&'a mut OAuthSessionState> {
+    s.oauth_session.as_mut().filter(|session| {
+        session.domain == domain
+            && session.session_id == event.session_id
+            && session.pending()
+            && (domain != "llm"
+                || session.provider_or_server_id.is_empty()
+                || event
+                    .provider_id
+                    .as_ref()
+                    .is_none_or(|id| id == &session.provider_or_server_id))
+    })
+}
+
+fn authorized(bridge: &RuntimeBridge, event: OAuthEvent) {
+    bridge.update_snapshot(|s| {
+        if let Some(session) = matching(s, "llm", &event) {
+            session.clear_prompt();
+            session.status = crate::rpc::OAuthSessionPhase::Confirming;
         }
     });
+}
+
+fn settle(bridge: &RuntimeBridge, domain: &str, event: OAuthEvent, failed: bool) {
+    bridge.update_snapshot(|s| {
+        let zh = s.locale.starts_with("zh");
+        if let Some(session) = matching(s, domain, &event) {
+            if domain == "llm" {
+                let error = failed.then(|| event.code.as_deref().unwrap_or_default());
+                session.settle_subscription(error, zh);
+            } else {
+                session.status = if failed {
+                    crate::rpc::OAuthSessionPhase::Failed
+                } else {
+                    crate::rpc::OAuthSessionPhase::Completed
+                };
+            }
+        }
+    });
+}
+
+#[test]
+fn subscription_result_only_settles_the_active_prompt_and_drops_its_url() {
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| s.locale = "zh".into());
+    let start = |id: &str| {
+        prompt(
+            &bridge,
+            "llm",
+            OAuthEvent {
+                session_id: id.into(),
+                authorization_url: Some("https://example.invalid/auth".into()),
+                provider_id: Some("entry".into()),
+                user_code: Some("fixture".into()),
+                ..Default::default()
+            },
+        )
+    };
+    let result = |id: &str, error: Option<&str>| OAuthEvent {
+        session_id: id.into(),
+        code: error.map(str::to_owned),
+        provider_id: Some("entry".into()),
+        ..Default::default()
+    };
+    let settle = |b: &RuntimeBridge, domain: &str, id: &str, error: Option<&str>| {
+        settle(b, domain, result(id, error), error.is_some());
+    };
+    start("first");
+    start("second");
+    settle(&bridge, "llm", "first", Some("model_oauth_timeout"));
+    settle(&bridge, "mcp", "second", None);
+    assert!(bridge.snapshot().oauth_session.unwrap().pending());
+    settle(
+        &bridge,
+        "llm",
+        "second",
+        Some("model_oauth_account_changed"),
+    );
+    settle(&bridge, "llm", "second", None);
+    let session = bridge.snapshot().oauth_session.unwrap();
+    assert_eq!(session.status, crate::rpc::OAuthSessionPhase::Failed);
+    assert!(session.message.unwrap().contains("原账号"));
+    assert!(session.authorization_url.is_empty() && session.user_code.is_none());
+    start("third");
+    authorized(
+        &bridge,
+        OAuthEvent {
+            provider_id: Some("other".into()),
+            ..result("third", None)
+        },
+    );
+    assert_eq!(
+        bridge.snapshot().oauth_session.unwrap().status,
+        crate::rpc::OAuthSessionPhase::AwaitingAuthorization
+    );
+    authorized(&bridge, result("third", None));
+    let pending = bridge.snapshot().oauth_session.unwrap();
+    assert_eq!(pending.status, crate::rpc::OAuthSessionPhase::Confirming);
+    assert!(pending.authorization_url.is_empty() && pending.user_code.is_none());
+    settle(&bridge, "llm", "third", None);
+    start("third");
+    settle(&bridge, "llm", "third", Some("CANCELLED"));
+    let session = bridge.snapshot().oauth_session.unwrap();
+    assert_eq!(session.status, crate::rpc::OAuthSessionPhase::Completed);
+    assert!(session.authorization_url.is_empty() && session.user_code.is_none());
 }
 
 pub(super) async fn dispatch(
@@ -65,23 +170,30 @@ pub(super) async fn dispatch(
         ),
         LLM_OAUTH_COMPLETED => settle(
             bridge,
-            decode_notification::<LlmOauthCompleted>(method, params)?.session_id,
-            true,
+            "llm",
+            decode_notification::<LlmOauthCompleted>(method, params)?,
+            false,
         ),
         MCP_OAUTH_COMPLETED => settle(
             bridge,
-            decode_notification::<McpOauthCompleted>(method, params)?.session_id,
-            true,
+            "mcp",
+            OAuthEvent {
+                session_id: decode_notification::<McpOauthCompleted>(method, params)?.session_id,
+                ..Default::default()
+            },
+            false,
         ),
         LLM_OAUTH_FAILED => settle(
             bridge,
-            decode_notification::<LlmOauthFailed>(method, params)?.session_id,
-            false,
+            "llm",
+            decode_notification::<LlmOauthFailed>(method, params)?,
+            true,
         ),
         MCP_OAUTH_FAILED => settle(
             bridge,
-            decode_notification::<McpOauthFailed>(method, params)?.session_id,
-            false,
+            "mcp",
+            decode_notification::<McpOauthFailed>(method, params)?,
+            true,
         ),
         HOST_NOTIFICATION_SHOW => {
             let note = decode_notification::<HostNotificationShow>(method, params)?;
@@ -139,6 +251,8 @@ pub(super) async fn dispatch(
             decode_notification::<ProjectBotChanged>(method, params)?;
             if let Ok(snap) = rpc.bootstrap().await {
                 let prev = bridge.snapshot();
+                #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                let snap = with_global_folder(&prev, snap);
                 let mut stale_projection_workspaces: Vec<String> = Vec::new();
                 for bot in &snap.bots {
                     let prev_workers = prev
@@ -229,7 +343,13 @@ pub(super) async fn dispatch(
                     decode_notification::<ProjectBotGlobalPreferencesChanged>(method, params)?;
                 }
             }
+            if !bridge.current_reader(rpc) {
+                return Ok(());
+            }
             if let Ok(snap) = rpc.bootstrap().await {
+                if !bridge.current_reader(rpc) {
+                    return Ok(());
+                }
                 Box::pin(hydrate_bootstrap_and_sidecars(rpc, bridge, snap)).await;
             }
         }
@@ -285,7 +405,10 @@ pub(super) async fn dispatch(
             decode_notification::<LeaseChanged>(method, params)?;
         }
         LLM_OAUTH_AUTHORIZED => {
-            decode_notification::<LlmOauthAuthorized>(method, params)?;
+            authorized(
+                bridge,
+                decode_notification::<LlmOauthAuthorized>(method, params)?,
+            );
         }
         LLM_OAUTH_REFRESHED => {
             decode_notification::<LlmOauthRefreshed>(method, params)?;
@@ -313,7 +436,8 @@ pub(super) async fn dispatch(
             decode_notification::<WorkspaceBotTeamsChanged>(method, params)?;
         }
         WORKER_QUEUE_DELTA => {
-            let covered = params["items"].is_array() && params.get("nextCursor").is_none()
+            let covered = params["items"].is_array()
+                && params.get("nextCursor").is_none()
                 && params.get("hasMore").is_none();
             let mut delta = decode_notification::<WorkerQueueDelta>(method, params)?;
             if !covered {
@@ -362,4 +486,86 @@ async fn sync_stale_active_bot_projections(rpc: &PeerRpcClient, bridge: &Runtime
     for ws in stale {
         hydrate_single_projection(rpc, bridge, &ws).await;
     }
+}
+
+// A global bot has a private Core folder from project.bot.get, not a row
+// in the user's project list. A list-only refresh must not replace the
+// editor between its click and its receipt. As with roster_with_paths,
+// carry display metadata only within the same live registration.
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+fn with_global_folder(
+    previous: &RuntimeSnapshot,
+    mut next: BootstrapSnapshot,
+) -> BootstrapSnapshot {
+    if previous.connected
+        && !previous.reconnecting
+        && previous.generation == next.connection_generation
+        && previous.daemon_pid == next.daemon_pid
+    {
+        for bot in next
+            .bots
+            .iter_mut()
+            .filter(|b| b.is_global() && b.path.is_empty())
+        {
+            if let Some(reg) = bot
+                .profile
+                .registration_id
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                && let Some(old) = previous.bots.iter().find(|b| {
+                    b.is_global()
+                        && b.workspace_id == bot.workspace_id
+                        && b.bot_id == bot.bot_id
+                        && b.profile.registration_id.as_deref() == Some(reg)
+                        && b.logical_conversation_id == bot.logical_conversation_id
+                })
+            {
+                bot.path.clone_from(&old.path);
+            }
+        }
+    }
+    next
+}
+
+#[test]
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+fn global_folder_follows_only_the_live_registration() {
+    let mut bot = BotListItem {
+        workspace_id: "__global__".into(),
+        bot_id: "global-r46".into(),
+        logical_conversation_id: "first".into(),
+        ..Default::default()
+    };
+    bot.profile.registration_id = Some("r".into());
+    let next = BootstrapSnapshot {
+        bots: vec![bot.clone()],
+        daemon_pid: 24,
+        connection_generation: 7,
+        ..Default::default()
+    };
+    bot.path = "/isolated/global".into();
+    let mut before = RuntimeSnapshot::default();
+    before.bots.push(bot);
+    before.daemon_pid = 24;
+    before.connected = true;
+    before.generation = 7;
+    assert_eq!(
+        with_global_folder(&before, next.clone()).bots[0].path,
+        "/isolated/global"
+    );
+    let mut updated = next.clone();
+    updated.bots[0].path = "/isolated/next".into();
+    assert_eq!(with_global_folder(&before, updated.clone()), updated);
+    for change in 0..4 {
+        let mut other = next.clone();
+        match change {
+            0 => other.connection_generation += 1,
+            1 => other.daemon_pid += 1,
+            2 => other.bots[0].profile.registration_id = Some("new".into()),
+            _ => other.bots[0].logical_conversation_id = "other".into(),
+        }
+        assert_eq!(with_global_folder(&before, other.clone()), other);
+    }
+    before.reconnecting = true;
+    assert_eq!(with_global_folder(&before, next.clone()), next);
 }

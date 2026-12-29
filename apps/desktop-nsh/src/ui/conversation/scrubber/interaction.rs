@@ -40,7 +40,11 @@ fn ScrubberHarness() -> impl IntoElement {
     let messages = signal(rows(1));
     let list_ref = nsh_core::element::element_ref();
     let highlighted = signal(None::<String>);
-    let search_open = signal(false);
+    let editor = nsh_core::element::element_ref();
+    let search = ChatSearch::new(
+        editor,
+        crate::ui::airspace::OverlayAirspaceCoordinator::new(),
+    );
     let lens_state = ScrubberLensState::new();
     provide_context(lens_state);
     provide_context(ScrubberVisible(computed(move || {
@@ -53,6 +57,8 @@ fn ScrubberHarness() -> impl IntoElement {
     provide_context(ConversationScope(scope));
     on_host_event("change", move |v| match v.as_str().unwrap() {
         "switch" => scope.set("two".to_owned()),
+        "three" => messages.set(rows(13)),
+        "four" => messages.set(rows(12)),
         "dock" => dock.set(285.),
         "prepend" => messages.set(rows(-1)),
         "replace" => messages.update(|h| {
@@ -120,12 +126,30 @@ fn ScrubberHarness() -> impl IntoElement {
             messages,
             list_ref,
             highlighted,
-            search_open,
+            search,
         ))
         .child(
             text(move || format!("jump:{:?}", highlighted.get()))
                 .absolute()
                 .top_0(),
+        )
+        .child(
+            input()
+                .element_ref(&editor)
+                .test_id("test-editor")
+                .absolute()
+                .bottom(px(0.))
+                .w(px(260.))
+                .h(px(32.)),
+        )
+        .child(
+            input()
+                .test_id("other-input")
+                .absolute()
+                .bottom(px(0.))
+                .left(px(300.))
+                .w(px(180.))
+                .h(px(32.)),
         )
         // A sibling with no pointer events makes Headless::hover run the window hit test
         // at its center. It cannot select an ancestor of the actual rail by name.
@@ -457,4 +481,72 @@ fn escape_during_dwell_and_closing_grace() {
     wait(&mut a, 80);
     lens(&a, None);
     assert_eq!(current(&a), 15);
+}
+
+#[test]
+fn rail_appears_only_when_the_fourth_prompt_is_in_history() {
+    let mut a = app();
+    a.send_host_event("change", json!("three")).unwrap();
+    assert!(!a.screen().matches("id:scrubber-rail-pill").unwrap());
+    a.send_host_event("change", json!("four")).unwrap();
+    assert!(a.screen().matches("id:scrubber-rail-pill").unwrap());
+    assert!(a.screen().matches("id:scrubber-tick-4").unwrap());
+    assert!(!a.screen().matches("id:scrubber-tick-5").unwrap());
+    a.hover("id:scrubber-tick-2").unwrap();
+    wait(&mut a, 180);
+    assert!(a.screen().matches("id:scrubber-row-4").unwrap());
+    a.send_host_event("change", json!("three")).unwrap();
+    lens(&a, None);
+    assert!(!a.screen().matches("id:scrubber-rail-pill").unwrap());
+}
+
+#[test]
+fn short_chat_find_uses_the_focused_editor_and_returns_the_draft() {
+    let mut a = app();
+    a.send_host_event("change", json!("three")).unwrap();
+    a.type_text("id:other-input", "outside").unwrap();
+    a.press_key("mod+f").unwrap();
+    assert!(!a.screen().matches("id:scrubber-search-input").unwrap());
+    a.type_text("id:test-editor", "draft").unwrap();
+    a.compose("id:test-editor", "ni").unwrap();
+    a.press_key("mod+f").unwrap();
+    assert!(!a.screen().matches("id:scrubber-search-input").unwrap());
+    a.compose("id:test-editor", "").unwrap();
+    a.press_key("mod+f").unwrap();
+    assert!(a.screen().matches("id:scrubber-search-input").unwrap());
+    a.press_char("Q").unwrap();
+    assert!(a.shows("1 / 3"));
+    a.press_key("Escape").unwrap();
+    assert!(!a.screen().matches("id:scrubber-search-input").unwrap());
+    a.press_char("!").unwrap();
+    assert_eq!(
+        a.screen().input_text("id:test-editor").unwrap(),
+        Some("draft!")
+    );
+}
+
+#[test]
+fn rail_search_steps_only_while_the_search_field_owns_the_keyboard() {
+    let mut a = app();
+    let find = "id:scrubber-search-input";
+    a.press("id:scrubber-search-button").unwrap();
+    a.type_text(find, "Question").unwrap();
+    assert!(a.shows("1 / 15"));
+    a.press_key("Enter").unwrap();
+    assert!(a.shows("2 / 15"));
+    a.press_key("shift+enter").unwrap();
+    assert!(a.shows("1 / 15"));
+    a.press_key("shift+enter").unwrap();
+    assert!(a.shows("15 / 15"));
+    // IME Enter must commit the candidate, never navigate to the first hit.
+    a.compose(find, "是").unwrap();
+    a.press_key("Enter").unwrap();
+    assert_eq!(a.screen().input_text(find).unwrap(), Some("Question是"));
+    assert!(a.shows("0 / 0"));
+    a.type_text("id:other-input", "other").unwrap();
+    a.press_key("Escape").unwrap();
+    assert!(a.screen().matches(find).unwrap());
+    a.type_text(find, "").unwrap();
+    a.press_key("Escape").unwrap();
+    assert!(!a.screen().matches(find).unwrap());
 }

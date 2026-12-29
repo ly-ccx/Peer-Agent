@@ -150,7 +150,7 @@ async fn rpc_call(engine: &Arc<CoreEngine>, method: &str, params: Value) -> Valu
         "params": {
             "protocolVersion": crate::PROTOCOL_VERSION,
             "authToken": "test-token",
-            "client": {"name": "test", "version": "1.0.0"}
+            "client": {"name": "scheduler-fixture", "version": "1.0.0"}
         },
     });
     client
@@ -169,6 +169,7 @@ async fn rpc_call(engine: &Arc<CoreEngine>, method: &str, params: Value) -> Valu
             break;
         }
     }
+    engine.hub.scheduler_test_desktop();
     let req = json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -249,7 +250,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
     )
     .await;
     let engine = start_engine(&home, srv.endpoint.clone());
-    let (ws, _bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
+    let (ws, bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
 
     // Seed an active background child worker (`matter_runs.state = 'running'`) to prove
     // INV-17 orthogonality: background child work MUST NEVER block MainChat queue drain!
@@ -287,6 +288,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
         "project.bot.submitInput",
         json!({
             "workspaceId": ws,
+            "registrationId": bot_id, "conversationId": logical,
             "inputId": "r46-t1",
             "text": "turn one question",
             "surface": "desktop",
@@ -298,28 +300,27 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
         .await
         .expect("Turn 1 must enter mock server");
 
-    // 2. While Turn 1 is active, send 2 queued messages via BOTH `worker.delivery.send`
-    //    AND `project.bot.submitInput`!
+    // 2. While Turn 1 is active, send both messages through the current desktop contract.
     let q1 = rpc_call(
         &engine,
-        "worker.delivery.send",
+        "project.bot.submitInput",
         json!({
-            "workspaceId": ws,
-            "targetKind": "main_chat",
-            "targetId": logical,
-            "operationId": "r46-q1",
+            "workspaceId": ws, "surface":"desktop",
+            "registrationId": bot_id, "conversationId": logical,
+            "inputId": "r46-q1",
             "text": "queued first via tray",
         }),
     )
     .await;
     assert_eq!(q1["result"]["ok"], true, "{q1}");
-    assert_eq!(q1["result"]["outcome"], "queued_for_next_turn", "{q1}");
+    assert_eq!(q1["result"]["status"], "queued_for_next_turn", "{q1}");
 
     let q2 = rpc_call(
         &engine,
         "project.bot.submitInput",
         json!({
             "workspaceId": ws,
+            "registrationId": bot_id, "conversationId": logical,
             "inputId": "r46-q2",
             "text": "queued second via submitInput",
             "surface": "desktop",
@@ -421,7 +422,7 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
     )
     .await;
     let engine = start_engine(&home, srv.endpoint.clone());
-    let (ws, _bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
+    let (ws, bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
 
     // 1. Start Turn 1 and hold it open.
     let sub1 = rpc_call(
@@ -429,6 +430,7 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
         "project.bot.submitInput",
         json!({
             "workspaceId": ws,
+            "registrationId": bot_id, "conversationId": logical,
             "inputId": "r46-stop-t1",
             "text": "initial turn to stop",
             "surface": "desktop",
@@ -444,17 +446,16 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
     for (id, text) in [("r46-stop-q1", "paused one"), ("r46-stop-q2", "paused two")] {
         let q = rpc_call(
             &engine,
-            "worker.delivery.send",
+            "project.bot.submitInput",
             json!({
-                "workspaceId": ws,
-                "targetKind": "main_chat",
-                "targetId": logical,
-                "operationId": id,
+                "workspaceId": ws, "surface":"desktop",
+                "registrationId": bot_id, "conversationId": logical,
+                "inputId": id,
                 "text": text,
             }),
         )
         .await;
-        assert_eq!(q["result"]["outcome"], "queued_for_next_turn", "{q}");
+        assert_eq!(q["result"]["status"], "queued_for_next_turn", "{q}");
     }
 
     // 3. Stop active turn -> MUST settle into `(Idle, PausedAfterStop)` keeping BOTH queued items!
@@ -510,18 +511,88 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
     );
 
     // 4. ResumeQueue -> MUST drain `paused one` then `paused two` in FIFO order!
-    let resumed = rpc_call(
+    let legacy = rpc_call(
         &engine,
         "worker.queue.action",
         json!({
-            "workspaceId": ws,
-            "targetKind": "main_chat",
-            "targetId": logical,
-            "action": "resume_queue",
+            "workspaceId":ws,"targetKind":"main_chat","targetId":logical,"action":"resume_queue",
         }),
     )
     .await;
-    assert_eq!(resumed["result"]["ok"], true, "{resumed}");
+    assert_eq!(legacy["error"]["message"], "UPGRADE_REQUIRED");
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    {
+        use peer_contract::{delivery_receipt::*, worker_delivery::QueueListResponse};
+        let snapshot = rpc_call(
+            &engine,
+            "worker.queue.list",
+            json!({
+                "workspaceId":ws,"targetKind":"main_chat","targetId":logical,
+            }),
+        )
+        .await;
+        let state: QueueListResponse = serde_json::from_value(snapshot["result"].clone()).unwrap();
+        let row = &state.items[0];
+        let access = PolicyStore::new(&home).read_existing(&ws).unwrap();
+        let original = TrayChange {
+            key: TrayKey {
+                workspace_id: ws.clone(),
+                registration_id: bot_id.clone(),
+                logical_conversation_id: logical.clone(),
+                target_id: logical.clone(),
+                target_kind: state.target_kind,
+                action: TrayAction::ResumeQueue,
+                operation_id: "r46-resume".into(),
+            },
+            sender: FollowupSender::Desktop {
+                client: "1".into(),
+                connection: "1".into(),
+                generation: "1".into(),
+                attachment: "1".into(),
+                access_revision: access.revision.to_string(),
+                incarnation: "1".into(),
+            },
+            state_revision: state.state_revision.unwrap(),
+            epoch: state.current_epoch,
+            active_turn_id: state.active_turn_id,
+            drain_policy: state.drain_policy.unwrap(),
+            pause_reason: state.drain_pause_reason,
+            queue_id: row.queue_id.clone(),
+            version: row.version,
+            seq: row.seq,
+            priority_rank: row.priority_rank,
+            content_sha256: crate::tray_digest(&row.full_text, &row.attachments),
+            editor: None,
+        };
+        assert!(original.valid());
+        let resumed = rpc_call(&engine, QUEUE_CONTINUE, json!(original)).await;
+        assert_eq!(resumed["result"]["original"], json!(original), "{resumed}");
+    }
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
+    {
+        // The ordinary build offers no queue writes over RPC. Exercise the
+        // internal scheduler on this isolated engine after asserting refusal.
+        let req = serde_json::from_value(json!({
+            "workspaceId":ws,"targetKind":"main_chat","targetId":logical,
+            "operationId":"r46-resume","action":"resume_queue",
+        }))
+        .unwrap();
+        assert!(
+            engine
+                .project_host
+                .host
+                .supervisor()
+                .execute_worker_queue_action(&req, "owner:desktop")
+                .unwrap()
+                .ok
+        );
+        crate::worker_delivery_rpc::finalize_and_advance_main_chat(
+            &engine.project_host,
+            &ws,
+            Some(&logical),
+            peer_store::matter::v11::FinalizeTurnDisposition::Completed,
+        );
+    }
 
     timeout(Duration::from_secs(10), async {
         loop {
@@ -709,7 +780,7 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
     )
     .await;
     let engine = start_engine(&home, srv.endpoint.clone());
-    let (ws, _bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
+    let (ws, bot_id, logical) = setup_workspace(&home, &ws_dir, &engine);
 
     // 1. Start Turn 1 and hold it inside the mock model server.
     let sub1 = rpc_call(
@@ -717,6 +788,7 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
         "project.bot.submitInput",
         json!({
             "workspaceId": ws,
+            "registrationId": bot_id, "conversationId": logical,
             "inputId": "r46-p-t1",
             "text": "initial turn one",
             "surface": "desktop",
@@ -732,19 +804,18 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
     //    a background worker run creating a ready `worker_mailbox(kind='settled')` (Priority 3).
     let q_user = rpc_call(
         &engine,
-        "worker.delivery.send",
+        "project.bot.submitInput",
         json!({
-            "workspaceId": ws,
-            "targetKind": "main_chat",
-            "targetId": logical,
-            "operationId": "r46-p-user-q1",
+            "workspaceId": ws, "surface":"desktop",
+            "registrationId": bot_id, "conversationId": logical,
+            "inputId": "r46-p-user-q1",
             "text": "USER_QUEUE_PRIORITY_2_MSG",
         }),
     )
     .await;
     assert_eq!(q_user["result"]["ok"], true, "{q_user}");
     assert_eq!(
-        q_user["result"]["outcome"], "queued_for_next_turn",
+        q_user["result"]["status"], "queued_for_next_turn",
         "{q_user}"
     );
 
@@ -857,5 +928,257 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
         ).expect("read final user and parent delivery facts");
         assert_eq!(counts, (1, 0, 0));
     }
+    engine.shutdown_and_drain().await;
+}
+
+fn idle_workspace() -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    Arc<CoreEngine>,
+    String,
+    String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, project) = (dir.path().join("home"), dir.path().join("project"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let engine = start_engine(&home, "http://127.0.0.1:1/chat/completions".into());
+    let (ws, _, logical) = setup_workspace(&home, &project, &engine);
+    (dir, home, engine, ws, logical)
+}
+
+/// Historical handoff intent can remain in a closed brief. It must be
+/// inspectable without attempting a new successor or occupying MainChat.
+fn seed_idle_handoff(
+    home: &Path,
+    logical: &str,
+    n: i64,
+    status: &str,
+    settling: bool,
+    phase: &str,
+) -> String {
+    let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let brief = json!({
+        "status": "in_progress", "cancelSettling": false,
+        "pendingHandoff": {
+            "phase": phase,
+            "request": {"anchors": [], "conversation": logical, "args": {}, "marker": n}
+        }
+    })
+    .to_string();
+    let inserted = db.execute(
+        "INSERT INTO matters(matter_id,scope,owner_bot_id,logical_conversation_id,number,
+             brief_revision,brief_json,status,delivery_contract,changed_at,created_at,cancel_json,delivery_json)
+         SELECT ?1,workspace_id,bot_id,logical_conversation_id,?2,1,?3,?4,'code_patch',100,100,?5,
+             CASE WHEN ?4='delivered' THEN '{}' END FROM logical_conversations WHERE logical_conversation_id=?6",
+        rusqlite::params![format!("matter-{n}"), n, brief, status, json!({"settling":settling}).to_string(), logical],
+    ).unwrap();
+    assert_eq!(inserted, 1);
+    brief
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r46_idle_closed_handoffs_are_history_not_workspace_wakes() {
+    let (_dir, home, engine, ws, logical) = idle_workspace();
+    let rt = &engine.project_host;
+    let original = seed_idle_handoff(&home, &logical, 1, "cancelled", false, "stopping_old");
+    seed_idle_handoff(&home, &logical, 2, "delivered", false, "requested");
+    seed_idle_handoff(&home, &logical, 3, "in_progress", true, "stopping_old");
+    let pending = || {
+        peer_store::matter::MatterStore::new(&home)
+            .require(&ws, peer_store::matter::MatterQuery::pending_handoffs())
+            .unwrap()
+    };
+    assert!(
+        pending().is_empty(),
+        "closed or cancelling handoff re-admitted"
+    );
+    for _ in 0..3 {
+        assert!(!rt.has_pending_wake(&ws));
+        let summary = rt.run_single_tick_locked(&ws, &engine.shutdown, None).await;
+        assert!(!summary.ran_foreground_slot);
+    }
+    let db = MatterKernelV10::open_live_readonly(&home).unwrap();
+    let saved: String = db
+        .db_ref()
+        .query_row(
+            "SELECT brief_json FROM matters WHERE matter_id='matter-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, original);
+    // The final mirror/receipt for an already activated successor still needs settlement.
+    seed_idle_handoff(&home, &logical, 4, "delivered", false, "activated");
+    let retained = pending();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0]["marker"], 4);
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r46_idle_unresolved_matter_maintenance_does_not_claim_main_chat() {
+    let (_dir, home, engine, ws, logical) = idle_workspace();
+    let rt = &engine.project_host;
+    // A blocked, still active handoff remains eligible for background reconciliation.
+    seed_idle_handoff(&home, &logical, 1, "in_progress", false, "stopping_old");
+    let facts = || {
+        let db = MatterKernelV10::open_live_readonly(&home).unwrap();
+        db.db_ref()
+            .query_row(
+                "SELECT
+                (SELECT coalesce(max(state_revision),0) FROM worker_scheduler_slots
+                 WHERE target_kind='main_chat' AND target_id=?1),
+                (SELECT count(*) FROM turn_attempts WHERE logical_conversation_id=?1)",
+                [&logical],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+    };
+    let prior = facts();
+    for _ in 0..3 {
+        assert!(rt.has_pending_wake(&ws));
+        let summary = rt.run_single_tick_locked(&ws, &engine.shutdown, None).await;
+        assert!(
+            !summary.ran_foreground_slot,
+            "background tick occupied MainChat"
+        );
+        assert!(summary.should_dispatch_reviews);
+        assert!(!rt.has_live_foreground_slot_in_memory(&ws));
+        assert_eq!(facts(), prior);
+    }
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r46_idle_timer_settles_once_without_a_chat_turn() {
+    let (_dir, home, engine, ws, logical) = idle_workspace();
+    let rt = &engine.project_host;
+    let task = peer_project_agent::matter::MatterService::new(&home)
+        .create_user(
+            &ws,
+            "due-wait",
+            serde_json::from_value(json!({
+                "title":"Check timer","goal":"Wake on time","doneMeans":"One status change"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let matter = task.receipt["matterId"].as_str().unwrap();
+    let db = rusqlite::Connection::open(home.join(peer_store::matter::MATTER_DATABASE)).unwrap();
+    let waiting = json!({"reason":"scheduled","source":{"kind":"timer","ref":"1"}});
+    assert_eq!(
+        db.execute(
+            "UPDATE matters SET status='waiting', waiting_json=?1 WHERE matter_id=?2",
+            rusqlite::params![waiting.to_string(), matter]
+        )
+        .unwrap(),
+        1
+    );
+    let state = || {
+        db.query_row(
+        "SELECT status,revision, (SELECT count(*) FROM turn_attempts WHERE logical_conversation_id=?2)
+         FROM matters WHERE matter_id=?1", [matter, &logical], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))
+    ).unwrap()
+    };
+    let rev = state().1;
+    assert!(rt.has_pending_wake(&ws));
+    let cancelled = engine.shutdown.child_token();
+    cancelled.cancel();
+    assert!(
+        rt.host
+            .advance_background_work(&ws, &cancelled)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state(), ("waiting".to_string(), rev, 0));
+    let result = rt.run_single_tick_locked(&ws, &engine.shutdown, None).await;
+    assert!(!result.ran_foreground_slot);
+    assert_eq!(state(), ("pending".to_string(), rev + 1, 0));
+    rt.host
+        .advance_background_work(&ws, &engine.shutdown)
+        .unwrap();
+    assert_eq!(state(), ("pending".to_string(), rev + 1, 0));
+    engine.shutdown_and_drain().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r46_idle_worker_promotion_preserves_the_only_start_notification() {
+    use peer_project_agent::{SpawnCriterion, SpawnSessionRequest};
+    let (dir, _home, engine, workspace, parent_id) = idle_workspace();
+    let host = &engine.project_host.host;
+    let mut profile = host.profiles().read(&workspace).unwrap();
+    profile.plan_approval = Some("writes".into());
+    host.profiles().save(profile).unwrap();
+    let sup = host.supervisor();
+    let spawned = sup
+        .spawn_session(
+            SpawnSessionRequest {
+                workspace_id: workspace.clone(),
+                workspace_path: dir.path().join("project"),
+                parent_conversation_id: parent_id,
+                anchor_message_ids: vec!["input-1".into()],
+                input_id: "1".into(),
+                surface: "tui".into(),
+                title: "Write hello".into(),
+                brief: "Create hello.txt".into(),
+                kind: "code".into(),
+                read_only: false,
+                resource_tags: Vec::new(),
+                required_capabilities: vec!["local.file.write".into()],
+                success_criteria: vec![SpawnCriterion {
+                    id: Some("c1".into()),
+                    kind: "file-exists".into(),
+                    description: "hello.txt exists".into(),
+                    command: None,
+                    path: Some("hello.txt".into()),
+                    expect: None,
+                }],
+                priority: "high".into(),
+                depends_on: vec![],
+                supersedes: None,
+                objective_id: None,
+                isolation: "none".into(),
+                target_repo: None,
+                base_ref: None,
+                runtime_spec: None,
+                worker_model_selection: json!({
+                    "providerId": "env", "modelProviderId": "worker-config",
+                    "modelId": "worker-model", "family": "openai", "reasoningEffort": "high",
+                }),
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(spawned.status, "waiting_user");
+    let aid = spawned.approval_id.clone().unwrap();
+
+    // Approval and queueing must not start execution timing.
+    let approved = sup
+        .decide_plan_approval(&workspace, &aid, true, true)
+        .unwrap();
+    assert_eq!(approved.phase, "queued");
+    let cancelled = engine.shutdown.child_token();
+    cancelled.cancel();
+    assert!(
+        host.advance_background_work(&workspace, &cancelled)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(sup.has_queued_worker(&workspace));
+    let starts = host
+        .advance_background_work(&workspace, &engine.shutdown)
+        .unwrap();
+    assert_eq!(starts, vec![spawned.session_id]);
+    assert!(
+        host.advance_background_work(&workspace, &engine.shutdown)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !engine
+            .project_host
+            .has_live_foreground_slot_in_memory(&workspace)
+    );
     engine.shutdown_and_drain().await;
 }

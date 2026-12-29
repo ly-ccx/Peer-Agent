@@ -17,6 +17,13 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod sibling;
+
+/// The signed client and the running Core must agree on one host identity.
+/// A personal build never accepts an interactive self-test host, or vice versa.
+#[cfg(feature = "local-selftest")]
+pub const DESKTOP_BUNDLE_ID: &str = "com.peeragent.r46.selftest";
+#[cfg(not(feature = "local-selftest"))]
+pub const DESKTOP_BUNDLE_ID: &str = "com.peeragent.desktop";
 #[cfg(target_os = "macos")]
 pub use sibling::mac::bind as bind_signed_bundle;
 const MAX_REQUEST: usize = 512 * 1024;
@@ -349,6 +356,19 @@ impl HelperClient {
         secret: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<bool, CredentialError> {
+        self.compare_set_versioned(key, expected_revision, secret, cancel)
+            .await
+            .map(|(applied, _)| applied)
+    }
+
+    /// Keep the Helper's receipt for callers that must verify the exact write.
+    pub(crate) async fn compare_set_versioned(
+        &self,
+        key: &str,
+        expected_revision: Option<&str>,
+        secret: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<(bool, Option<String>), CredentialError> {
         if !oauth_key(key) {
             return Err(CredentialError::InvalidKey);
         }
@@ -387,7 +407,7 @@ impl HelperClient {
             Some(Value::Null) if !applied || secret.is_none() => {}
             _ => return Err(CredentialError::ResponseInvalid),
         }
-        Ok(applied)
+        Ok((applied, response.0["revision"].as_str().map(str::to_owned)))
     }
 
     pub async fn set(

@@ -134,9 +134,6 @@ pub fn settings_nav_sidebar(
     on_select: Rc<dyn Fn(SettingsSection)>,
     on_back: Rc<dyn Fn()>,
 ) -> View {
-    let p = crate::ui::surface_effects::sidebar(theme.get_untracked());
-    let _hover_bg = p.chrome_glass_hover;
-    let _ring = p.focus_ring;
     let back_cb = Rc::clone(&on_back);
 
     view()
@@ -239,74 +236,84 @@ pub fn settings_nav_sidebar(
                 .px(px(10.0))
                 .pb(px(16.0))
                 .child(dynamic(move || {
-                    let pal = crate::ui::surface_effects::sidebar(theme.get());
                     let q = search_query.get();
                     let current = active_section.get();
                     let groups = filter_settings_groups(zh, &q);
-                    let mut col = view().w_full().flex_col().gap(px(16.0));
+                    nsh_core::element::untracked(|| {
+                        let mut col = view().w_full().flex_col().gap(px(16.0));
 
-                    if groups.is_empty() {
-                        return col.child(
-                            view().px(px(10.0)).py(px(14.0)).child(
-                                text(if zh {
-                                    "未找到匹配的设置项"
-                                } else {
-                                    "No matching settings"
-                                })
-                                .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_mute),
-                            ),
-                        );
-                    }
-
-                    for grp in groups {
-                        let mut grp_col = view().w_full().flex_col().gap(px(2.0)).child(
-                            text(grp.label)
-                                .px(px(10.0))
-                                .pb(px(4.0))
-                                .text_size(px(FONT_SIZE_MICRO))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.graphite_fade),
-                        );
-                        for (sec, label) in grp.items {
-                            let is_active = sec == current;
-                            let sel_cb = Rc::clone(&on_select);
-                            let _row_hover = pal.chrome_glass_hover;
-                            let _row_ring = pal.focus_ring;
-                            grp_col = grp_col.child(
-                                crate::ui::controls::PeerSelectableRow::new(
-                                    theme,
-                                    crate::ui::controls::RowSurface::ChromeGlass,
-                                    label.clone(),
-                                )
-                                .selected(is_active)
-                                .radius(RADIUS_ROW)
-                                .on_press(move || sel_cb(sec))
-                                .build()
-                                .h(px(32.0))
-                                .px(px(10.0))
-                                .flex_row()
-                                .items_center()
-                                .child(
-                                    text(label)
-                                        .text_size(px(FONT_SIZE_BODY))
-                                        .font_weight(if is_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .truncate()
-                                        .text_color(if is_active {
-                                            pal.graphite_base
-                                        } else {
-                                            pal.graphite_soft
-                                        }),
+                        if groups.is_empty() {
+                            return col.child(
+                                view().px(px(10.0)).py(px(14.0)).child(
+                                    text(if zh {
+                                        "未找到匹配的设置项"
+                                    } else {
+                                        "No matching settings"
+                                    })
+                                    .text_size(px(FONT_SIZE_META))
+                                    .text_color(move || {
+                                        crate::ui::surface_effects::sidebar(theme.get())
+                                            .graphite_mute
+                                    }),
                                 ),
                             );
                         }
-                        col = col.child(grp_col);
-                    }
-                    col
+
+                        for grp in groups {
+                            let mut grp_col = view().w_full().flex_col().gap(px(2.0)).child(
+                                text(grp.label)
+                                    .px(px(10.0))
+                                    .pb(px(4.0))
+                                    .text_size(px(FONT_SIZE_MICRO))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || {
+                                        crate::ui::surface_effects::sidebar(theme.get())
+                                            .graphite_fade
+                                    }),
+                            );
+                            for (sec, label) in grp.items {
+                                let is_active = sec == current;
+                                let sel_cb = Rc::clone(&on_select);
+                                grp_col = grp_col.child(
+                                    crate::ui::controls::PeerSelectableRow::new(
+                                        theme,
+                                        crate::ui::controls::RowSurface::ChromeGlass,
+                                        label.clone(),
+                                    )
+                                    .selected(is_active)
+                                    .radius(RADIUS_ROW)
+                                    .on_press(move || sel_cb(sec))
+                                    .build()
+                                    .h(px(32.0))
+                                    .px(px(10.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .child(
+                                        text(label)
+                                            .text_size(px(FONT_SIZE_BODY))
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .truncate()
+                                            .text_color(move || {
+                                                let pal = crate::ui::surface_effects::sidebar(
+                                                    theme.get(),
+                                                );
+                                                if is_active {
+                                                    pal.graphite_base
+                                                } else {
+                                                    pal.graphite_soft
+                                                }
+                                            }),
+                                    ),
+                                );
+                            }
+                            col = col.child(grp_col);
+                        }
+                        col
+                    })
                 })),
         )
 }

@@ -401,7 +401,11 @@ pub(super) fn card(
                         ),
                 )
                 .child(
-                    text("仅对当前助手生效，派发子助手时按任务特征自动选派，不影响其他助手")
+                    text(if strings.locale.is_zh() {
+                        "新任务未点名时，只有一名可派就由其执行，多名由主 Bot 选。无人可派时用默认引擎。"
+                    } else {
+                        "For new unassigned tasks, the bot picks among available workers. A sole worker is selected automatically. With none, the default engine runs."
+                    })
                         .text_size(px(11.))
                         .text_color(p.graphite_soft),
                 ),

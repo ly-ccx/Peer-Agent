@@ -105,7 +105,6 @@ pub fn security_settings_view(
     security: SecurityCenterState,
     callbacks: SecurityCallbacks,
 ) -> View {
-    let p = theme.get().palette();
     let cu_sig = signal(security.computer_use_enabled);
     let hotkey_sig = signal(security.emergency_stop_hotkey.clone());
 
@@ -121,7 +120,7 @@ pub fn security_settings_view(
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded(px(RADIUS_PILL))
-                .bg(p.paper_sunken)
+                .bg(move || theme.get().palette().paper_sunken)
                 .child(
                     text(
                         match hook.as_str() {
@@ -206,7 +205,7 @@ pub fn security_settings_view(
                         .to_owned(),
                     )
                     .text_size(px(FONT_SIZE_MICRO))
-                    .text_color(p.graphite_base),
+                    .text_color(move || theme.get().palette().graphite_base),
                 ),
         );
     }
@@ -235,7 +234,7 @@ pub fn security_settings_view(
                 .w_full()
                 .p(px(12.0))
                 .rounded(px(RADIUS_ROW))
-                .bg(p.paper_sunken)
+                .bg(move || theme.get().palette().paper_sunken)
                 .child(
                     text(if zh {
                         "当前没有长期授权规则，所有高风险工具调用均需实时确认。"
@@ -243,7 +242,7 @@ pub fn security_settings_view(
                         "No standing approval rules; sensitive tools require live confirmation."
                     })
                     .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
+                    .text_color(move || theme.get().palette().graphite_soft),
                 ),
         );
     } else {
@@ -288,7 +287,7 @@ pub fn security_settings_view(
                             text(tpl.name.clone())
                                 .text_size(px(FONT_SIZE_BODY))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(neutral_badge(
                             theme,
@@ -302,7 +301,7 @@ pub fn security_settings_view(
                 .child(
                     text(tpl.summary.clone())
                         .text_size(px(FONT_SIZE_MICRO))
-                        .text_color(p.graphite_soft),
+                        .text_color(move || theme.get().palette().graphite_soft),
                 ),
         );
     }
@@ -322,7 +321,7 @@ pub fn security_settings_view(
                     text(if zh { "权限与安全" } else { "Permissions & Security" })
                         .text_size(px(FONT_SIZE_DISPLAY))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.graphite_base),
+                        .text_color(move || theme.get().palette().graphite_base),
                 )
                 .child(
                     text(if zh {
@@ -331,7 +330,7 @@ pub fn security_settings_view(
                         "Local OS execution sandbox baseline, Computer Use safety gates, emergency stop, and Vault."
                     })
                     .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
+                    .text_color(move || theme.get().palette().graphite_soft),
                 ),
         )
         .child(callbacks.guide.map_or_else(view,|g|g()))
@@ -424,11 +423,6 @@ pub fn security_settings_view(
                             .into()
                     };
                     let placeholder = if zh { "按下组合键" } else { "Press keys" };
-                    let base_bg = if theme.get().is_dark() {
-                        p.control_fill
-                    } else {
-                        p.paper_raised
-                    };
                     nsh_base::shortcut_input()
                         .value(move || Some(nsh_val()))
                         .placeholder(Some(placeholder.into()))
@@ -450,20 +444,27 @@ pub fn security_settings_view(
                         .rounded(px(crate::ui::theme::RADIUS_SM))
                         .border_curve(crate::ui::theme::CURVE)
                         .border_1() // physical keycap edge cue (R12 allowlisted)
-                        .border_color(p.hairline)
-                        .bg(base_bg)
-                        .hover(move |s| s.bg(p.control_hover))
+                        .border_color(move || theme.get().palette().hairline)
+                        .bg(move || {
+                            let t = theme.get();
+                            if t.is_dark() {
+                                t.palette().control_fill
+                            } else {
+                                t.palette().paper_raised
+                            }
+                        })
+                        .hover(move |s| s.bg(move || theme.get().palette().control_hover))
                         .focus(move |s| {
-                            s.bg(p.control_active)
+                            s.bg(move || theme.get().palette().control_active)
                                 .outline(px(2.0))
                                 .outline_offset(px(1.0))
-                                .outline_color(p.focus_ring)
+                                .outline_color(move || theme.get().palette().focus_ring)
                         })
                         .items_center()
                         .justify_center()
                         .text_size(px(FONT_SIZE_BODY))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.graphite_base)
+                        .text_color(move || theme.get().palette().graphite_base)
                 })
                     .child(primary_button(
                         theme,
@@ -479,11 +480,17 @@ pub fn security_settings_view(
                         .px(px(12.0))
                         .py(px(8.0))
                         .rounded(px(RADIUS_ROW))
-                        .bg(p.state_warn_soft)
+                        .bg(move || theme.get().palette().state_warn_soft)
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(peer_icon(PeerIconName::ShieldAlert, 14.0, p.state_warn))
+                        .child(dynamic(move || {
+                            peer_icon(
+                                PeerIconName::ShieldAlert,
+                                14.0,
+                                theme.get().palette().state_warn,
+                            )
+                        }))
                         .child(
                             text(if zh {
                                 "已触发急停：Computer Use 已强制关闭并撤销活跃桌面控制会话。"
@@ -491,7 +498,7 @@ pub fn security_settings_view(
                                 "Emergency stop triggered: Computer Use disabled and active sessions terminated."
                             })
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_base),
+                            .text_color(move || theme.get().palette().graphite_base),
                         ),
                 )
             }),
@@ -515,16 +522,18 @@ pub fn security_settings_view(
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(status_dot(
-                        if security.sandbox_enforced==Some(true) {
-                            StatusTone::Success
-                        } else {
-                            StatusTone::Warning
-                        },
-                        7.0,
-                        None,
-                        p,
-                    ))
+                    .child(dynamic(move || {
+                        status_dot(
+                            if security.sandbox_enforced == Some(true) {
+                                StatusTone::Success
+                            } else {
+                                StatusTone::Warning
+                            },
+                            7.0,
+                            None,
+                            theme.get().palette(),
+                        )
+                    }))
                     .child(neutral_badge(
                         theme,
                         sandbox_label(security.sandbox_enforced,zh),

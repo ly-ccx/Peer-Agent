@@ -31,6 +31,8 @@ const CLAIM: [&str; 3] = ["standalone-claim", "standalone-intent", "standalone-r
 pub(super) async fn run(f: &Fixture, session: &str, plan: &str) -> (usize, bool) {
     let cancel = CancellationToken::new();
     let mut observer = Observe {
+        tray_actions: false,
+        desktop_input: false,
         stop: Stop::During,
         supervisor: f.host.supervisor(),
         plan: plan.into(),

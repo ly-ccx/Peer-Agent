@@ -101,7 +101,17 @@ impl MatterQuery<Vec<SidebarRow>> {
                     Err(e) => return Err(e),
                 };
                 let gate = r.open_gate(&id)?.is_some();
-                let runs = r.runs(&id, 0, 50, false)?;
+                // The newest history page is not the active set. A long-running
+                // sibling can predate arbitrarily many completed runs.
+                let mut runs = Vec::new();
+                loop {
+                    let page = r.runs(&id, runs.len() as u32, 101, true)?;
+                    let last = page.len() < 101;
+                    runs.extend(page);
+                    if last {
+                        break;
+                    }
+                }
                 rows.push((id, doc, gate, runs));
             }
             Ok(rows)

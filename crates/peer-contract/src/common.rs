@@ -539,6 +539,14 @@ pub struct BotListItem {
 }
 
 impl BotListItem {
+    /// Existing agentStatus channel. This marks a failed history check, never
+    /// a deletion, a successful empty conversation or authority to dispatch.
+    pub const HISTORY_UNAVAILABLE: &'static str = "historical_source_unavailable";
+
+    pub fn history_unavailable(&self) -> bool {
+        self.state.agent_status.as_deref() == Some(Self::HISTORY_UNAVAILABLE)
+    }
+
     pub fn display_name(&self) -> &str {
         if let Some(name) = self.name.as_deref().filter(|s| !s.trim().is_empty()) {
             return name;

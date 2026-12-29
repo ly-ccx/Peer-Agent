@@ -249,10 +249,47 @@ pub fn plan(
     destination: Option<&Target>,
     change: &Change,
 ) -> Result<Option<Plan>, Reason> {
-    let groups = project(current)?;
     if !credential_free(current) {
         return Err(Reason::CredentialsUnproven);
     }
+    plan_change(current, target, destination, change)
+}
+
+/// ADR 182 §5: existing channel metadata only. This planner never resolves a
+/// credential or changes an endpoint, secret slot, binding or default.
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+pub fn plan_existing(
+    current: &Value,
+    target: &Target,
+    change: &Change,
+) -> Result<Option<Plan>, Reason> {
+    match (target, change) {
+        (Target::Group(_), Change::AddModel { .. })
+        | (Target::Group(_) | Target::Row { .. }, Change::Rename { .. }) => {}
+        (Target::Row { group, id }, Change::RemoveRow {}) => {
+            if !current["models"].as_array().is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r["id"] == *id && r["groupId"] == *group && r["isDefault"] != true)
+            }) {
+                return Err(Reason::Stale);
+            }
+        }
+        _ => return Err(Reason::Unsupported),
+    }
+    plan_change(current, target, None, change)
+}
+
+fn plan_change(
+    current: &Value,
+    target: &Target,
+    destination: Option<&Target>,
+    change: &Change,
+) -> Result<Option<Plan>, Reason> {
+    let groups = project(current)?;
     let mut doc = current.clone();
     let mut gid = target.group().unwrap_or_default().to_owned();
     let mut added = vec![];

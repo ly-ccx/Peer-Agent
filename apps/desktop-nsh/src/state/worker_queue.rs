@@ -8,13 +8,18 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+pub(crate) mod controls;
+
 use crate::rpc::{AttachmentKind, ComposerAttachmentPayload};
 use peer_contract::worker_delivery::{
     BackgroundCoordSummaryWire, ExecutionSlotPhaseWire, QueueActionRequest, QueueActionResponse,
     QueueDeltaNotification, QueueDrainPolicyWire, QueueListRequest, QueueListResponse,
     QueuedAttachmentMeta, QueuedMessageItem, WorkerDeliveryEngineKind, WorkerDeliveryTargetKind,
-    WorkerQueueActionKind, WorkerSendResponse,
+    WorkerQueueActionKind,
 };
+#[cfg(not(feature = "local-acceptance"))]
+use peer_contract::worker_delivery::WorkerSendResponse;
 use std::{
     collections::HashMap,
     sync::{
@@ -133,6 +138,8 @@ impl QueueTargetState {
 
 /// Thread-safe store shared by the Tokio RPC worker and the NSH UI thread.
 pub struct WorkerQueueStore {
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    held: RwLock<HashMap<controls::HeldKey, Arc<controls::Press>>>,
     targets: RwLock<HashMap<QueueTargetKey, QueueTargetState>>,
     version: AtomicU64,
     next_local_seq: AtomicU64,
@@ -148,6 +155,8 @@ impl Default for WorkerQueueStore {
 impl WorkerQueueStore {
     pub fn new() -> Self {
         Self {
+            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+            held: RwLock::new(HashMap::new()),
             targets: RwLock::new(HashMap::new()),
             version: AtomicU64::new(0),
             next_local_seq: AtomicU64::new(1),
@@ -185,7 +194,7 @@ impl WorkerQueueStore {
     pub(super) fn invalidate(&self, before: &super::RuntimeSnapshot, now: &super::RuntimeSnapshot) {
         let changed_host = before.edits.source.attachment != now.edits.source.attachment
             || before.generation != now.generation;
-        let changed_reader = cfg!(feature = "local-acceptance")
+        let changed_reader = cfg!(any(feature = "local-acceptance", feature = "local-daily"))
             && before.input_origins != now.input_origins;
         if !changed_host && !changed_reader && before.bots == now.bots {
             return;
@@ -204,7 +213,7 @@ impl WorkerQueueStore {
             }
             // The original stays in Core. Keep only the revision floor until
             // a new authorized list covers it. Never consume local drafts here.
-            if changed_reader && key.target_kind == WorkerDeliveryTargetKind::MainChat
+            if changed_reader
                 && before.input_origins.get(&key.workspace_id) != now.input_origins.get(&key.workspace_id)
                 && state.state_revision > 0
             {
@@ -229,8 +238,7 @@ impl WorkerQueueStore {
     pub(super) fn notification(&self, delta: QueueDeltaNotification) -> bool {
         // A push carries no registration or read-grant version. Use its
         // revision as a floor, never its payload as a restored original.
-        let hint = cfg!(feature = "local-acceptance")
-            && delta.target_kind == WorkerDeliveryTargetKind::MainChat;
+        let hint = cfg!(any(feature = "local-acceptance", feature = "local-daily"));
         self.reduce_frame(delta, false, hint)
     }
 
@@ -654,6 +662,7 @@ impl crate::state::RuntimeBridge {
         done
     }
 
+    #[cfg(not(feature = "local-acceptance"))]
     pub(crate) async fn worker_delivery_send_rpc(
         self: &Arc<Self>,
         original: Arc<super::matter_input::WorkerInput>,
@@ -718,11 +727,11 @@ impl crate::state::RuntimeBridge {
         };
         let bridge = self.clone_handle();
         let before = bridge.snapshot();
-        let scoped = cfg!(feature = "local-acceptance")
-            && key.target_kind == WorkerDeliveryTargetKind::MainChat;
+        let scoped = cfg!(any(feature = "local-acceptance", feature = "local-daily"));
         if scoped && (!rpc.supports_scoped_input()
             || !before.capture_input_source(&key.workspace_id).is_some_and(|source|
-                source.logical == key.target_id && source.origin.current(&before, &rpc)))
+                (key.target_kind != WorkerDeliveryTargetKind::MainChat || source.logical == key.target_id)
+                    && source.origin.current(&before, &rpc)))
         {
             return;
         }
@@ -809,11 +818,40 @@ impl crate::state::RuntimeBridge {
 }
 
 #[cfg(test)]
-mod stop_regression;
+pub(crate) mod stop_regression;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    #[test]
+    fn all_three_scoped_trays_hide_originals_after_access_changes_until_fresh_read() {
+        for key in super::stop_regression::targets() {
+            let mut old = crate::state::RuntimeSnapshot::default();
+            let mut bot = crate::rpc::BotListItem { workspace_id: "ws".into(), ..Default::default() };
+            bot.profile.registration_id = Some("registration".into());
+            old.bots.push(bot);
+            let mut changed = old.clone();
+            changed.input_origins.insert("ws".into(), 2);
+            let store = WorkerQueueStore::new();
+            let (_stopped, mut latest) = super::stop_regression::start_successor(&store, &key);
+            latest.items.push(QueuedMessageItem { queue_id: "q".into(), version: 1,
+                target_kind: key.target_kind, target_id: key.target_id.clone(),
+                full_text: "private".into(), status: "queued".into(), ..Default::default() });
+            latest.state_revision = Some(14);
+            super::stop_regression::apply(&store, latest.clone(), true);
+            assert_eq!(store.get(&key).items.len(), 1);
+            store.invalidate(&old, &changed);
+            assert!(store.get(&key).items.is_empty());
+            latest.state_revision = Some(15);
+            store.notification(latest.clone());
+            assert!(store.get(&key).items.is_empty());
+            assert_eq!(store.get(&key).refresh_floor, 15);
+            super::stop_regression::apply(&store, latest.clone(), true);
+            assert_eq!(store.get(&key).items, latest.items);
+        }
+    }
 
     #[test]
     fn r46_stale_stop_cannot_displace_successor_or_restore_old_tray() {

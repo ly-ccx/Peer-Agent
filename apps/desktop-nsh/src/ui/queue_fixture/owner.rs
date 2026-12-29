@@ -1,5 +1,5 @@
 //! Internal Actor and holder tests. The real daemon owns the new root for
-//! the entire test. This fixture neither connects nor grants a client rights.
+//! the entire test. UI projection uses a separate in-memory test transport.
 use super::*;
 use peer_contract::worker_delivery::{QueueListRequest, QueueListResponse};
 use std::os::unix::fs::PermissionsExt;
@@ -12,6 +12,7 @@ pub(crate) struct QueueOwner {
     pub workspace: String,
     access: crate::rpc::WorkspaceAccessLevel,
     revision: u64,
+    pub(super) worker: tokio::runtime::Handle,
     shutdown: Option<Box<dyn FnOnce()>>,
 }
 
@@ -52,6 +53,7 @@ impl QueueOwner {
                 .unwrap()
         });
         assert_eq!(pid, std::process::id());
+        let worker = rt.handle().clone();
         let shutdown = Box::new(move || {
             stop.cancel();
             rt.block_on(serving).unwrap().unwrap();
@@ -98,6 +100,7 @@ impl QueueOwner {
             workspace: workspace.into(),
             access: crate::rpc::WorkspaceAccessLevel::from_api_str(policy.access_level.as_str()),
             revision: policy.revision,
+            worker,
             shutdown: Some(shutdown),
         }
     }

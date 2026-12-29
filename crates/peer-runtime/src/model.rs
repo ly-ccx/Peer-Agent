@@ -5,6 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 mod authentication;
+pub use crate::model_oauth::AccountRenewal;
 mod browser_images;
 pub use browser_images::{ADMISSION_CHANGED as BROWSER_IMAGE_ADMISSION_CHANGED, BrowserHistory};
 mod observation;
@@ -28,6 +29,8 @@ pub use continuation::LiveHistory;
 mod error;
 pub(crate) mod gemini_error;
 pub(crate) mod pricing;
+#[cfg(feature = "local-selftest")]
+mod selftest;
 mod sse_frame;
 mod stream;
 mod usage;
@@ -652,28 +655,36 @@ impl PreparedRequest<'_> {
             let mut response = loop {
                 phase = Connect;
                 let send_request = async {
-                    #[cfg(feature = "test-fixtures")]
-                    if let Some(respond) = &model.fixture_response {
+                    #[cfg(feature = "local-selftest")]
+                    {
                         let _guard = admit()?;
-                        return Ok(reqwest::Response::from(
-                            http::Response::builder()
-                                .header("content-type", "text/event-stream")
-                                .body(respond(&outbound))
-                                .expect("static fixture headers"),
-                        ));
+                        selftest::response(model, &outbound)
                     }
-                    match &model.compatibility {
-                        Some(adapter) => adapter.send(model, &outbound, cancel, &admit).await,
-                        None => {
-                            let request = model
-                                .request_builder(
-                                    model.endpoint.clone(),
-                                    "text/event-stream",
-                                    cancel,
-                                )
-                                .await?
-                                .body(outbound.clone());
-                            send_admitted(request, &admit).await
+                    #[cfg(not(feature = "local-selftest"))]
+                    {
+                        #[cfg(feature = "test-fixtures")]
+                        if let Some(respond) = &model.fixture_response {
+                            let _guard = admit()?;
+                            return Ok(reqwest::Response::from(
+                                http::Response::builder()
+                                    .header("content-type", "text/event-stream")
+                                    .body(respond(&outbound))
+                                    .expect("static fixture headers"),
+                            ));
+                        }
+                        match &model.compatibility {
+                            Some(adapter) => adapter.send(model, &outbound, cancel, &admit).await,
+                            None => {
+                                let request = model
+                                    .request_builder(
+                                        model.endpoint.clone(),
+                                        "text/event-stream",
+                                        cancel,
+                                    )
+                                    .await?
+                                    .body(outbound.clone());
+                                send_admitted(request, &admit).await
+                            }
                         }
                     }
                 };

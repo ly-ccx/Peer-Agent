@@ -259,9 +259,11 @@ impl NativeProjectHost {
                 }
             }
         }
-        let is_legacy = self
+        let launched = self
             .supervisor
-            .find_plan_by_session(workspace_id, session_id)
+            .find_plan_by_session(workspace_id, session_id);
+        let is_legacy = launched
+            .as_ref()
             .is_some_and(|p| p["delegationOrigin"]["coordinationBinding"].is_object());
         if is_legacy {
             self.release_lease(workspace_id)?;
@@ -288,6 +290,17 @@ impl NativeProjectHost {
             let _ = self.ensure_lease(workspace_id)?;
         } else if !cancel.is_cancelled() && self.holds_lease(workspace_id) {
             let _ = self.ensure_lease(workspace_id);
+            // The episode and its run-lease guard have returned. Only inspect
+            // the exact reader we launched; never dispatch or repeat work.
+            if run_res.is_err()
+                && let Some(plan) = launched.as_ref()
+                && plan["delegationOrigin"]["matterId"].is_string()
+                && lease_epoch
+                    .as_deref()
+                    .is_some_and(|epoch| self.holds_lease_generation(workspace_id, epoch))
+            {
+                self.recover_worker_results_for(workspace_id, Some(plan))?;
+            }
         }
         run_res
     }

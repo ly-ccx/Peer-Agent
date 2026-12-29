@@ -244,6 +244,7 @@ fn supervisor_spawns_approves_promotes_and_controls_sessions() {
     assert_eq!(project()["startedAt"], started_at);
     let active = sup.to_bot_list_session(
         sup.all_delegated_summaries().into_iter().next().unwrap(),
+        None,
         &SessionDependencies::new(&[]),
         &mut HashMap::new(),
         &mut HashMap::new(),
@@ -345,6 +346,7 @@ fn unspecified_peer_worker_persists_the_resolved_role_model() {
     let parent = host.logical_main(&prof).unwrap();
     let profiles = host.profiles();
     prof.runtime_binding = Some(peer_protocol::runtime_harness::RuntimeBinding::default());
+    let registration = prof.registration_id.clone().unwrap();
     profiles.save(prof).unwrap();
     let sup = SessionSupervisor::new(home, Some(2));
     let spawn = |title: &str, selection: Value| {
@@ -411,6 +413,44 @@ fn unspecified_peer_worker_persists_the_resolved_role_model() {
     )
     .unwrap();
 
+    use peer_protocol::subagent_roster::{BotSubagentProfile, RosterEdit, RosterPatch};
+    let add = |id: &str, expected_revision| {
+        crate::subagent_roster::owner_patch(
+            home,
+            &entry.workspace_id,
+            &RosterPatch {
+                registration_id: registration.clone(),
+                expected_revision,
+                operation_id: format!("add-{id}"),
+                edit: RosterEdit::Upsert {
+                    item: BotSubagentProfile {
+                        id: id.into(),
+                        name: id.into(),
+                        description: "reviewer".into(),
+                        runtime_instance_id: "peer-builtin".into(),
+                        model_id: "glm-coding-plan-cn::glm-5.4".into(),
+                        reasoning_effort: Some("low".into()),
+                    },
+                },
+            },
+            || Ok(()),
+        )
+        .unwrap();
+    };
+    add("first", 0);
+    let single = spawn("new reviewer", json!({}));
+    let origin = &sup.read_plan(&single.plan_id).unwrap()["delegationOrigin"];
+    assert_eq!(origin["profileId"], "first");
+    assert_eq!(origin["rosterRevision"], 1);
+    assert_eq!(origin["workerRuntimeSelection"]["binding"]["effort"], "low");
+    sup.cancel_session_by_agent(
+        &entry.workspace_id,
+        &single.session_id,
+        "release selected reviewer",
+        true,
+    )
+    .unwrap();
+    add("second", 1);
     let explicit = spawn(
         "explicit",
         json!({

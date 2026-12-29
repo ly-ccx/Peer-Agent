@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(feature = "local-acceptance")]
 mod images;
+#[cfg(test)]
+mod detail_tests;
 mod submission;
 use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
@@ -22,6 +24,9 @@ use nsh_core::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 use submission::WorkerEditor;
+
+#[derive(Clone, Copy)]
+pub(super) struct CanStop(pub Memo<bool>);
 
 #[derive(Clone, Copy)]
 struct Drafts(Signal<BTreeMap<String, Draft>>);
@@ -78,7 +83,8 @@ pub(crate) fn draft_rerun(
     strings: UiStrings,
 ) -> impl Fn() + use<> {
     let mut k = key(d, run);
-    if run.is_some() {
+    let detail = run.is_none();
+    if !detail {
         k = worker_key(&d.workspace_id, k);
     }
     let target = use_context::<Drafts>();
@@ -91,7 +97,9 @@ pub(crate) fn draft_rerun(
                     if draft.text.is_empty() || draft.mode == Mode::Bot {
                         draft.mode = Mode::Bot;
                         draft.expanded = true;
-                        if !draft.text.contains(request) {
+                        if detail && draft.text.is_empty() {
+                            draft.edit(request.into());
+                        } else if !draft.text.contains(request) {
                             draft.edit(format!("{}\n{}", request, draft.text));
                         }
                     }
@@ -140,6 +148,10 @@ pub(super) fn composer(
         epoch: r.follow_up_epoch,
         task: Some((mid.clone(), r.run_id.clone())),
     });
+    #[cfg(feature = "local-acceptance")]
+    if let Some(target) = &worker_target {
+        worker_editor.observe(target, &bridge);
+    }
     let worker_queue_key = task.map(|(r, _)| {
         crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), r.run_id.clone())
     });
@@ -264,12 +276,15 @@ pub(super) fn composer(
                 mode_change(next);
             }
         };
+        // Center the native line box, keeping timeline controls outside the text column.
+        const LINE: f32 = 18.;
         let row = crate::ui::surface_effects::island(theme.get(), crate::ui::theme::RADIUS_SHEET)
+            .test_id("detail-comment-row")
             .flex_row()
             .items_center()
             .w_full()
-            .gap(px(4.))
-            .p(px(6.))
+            .gap(px(6.))
+            .p(px(8.))
             .child(icon_button(
                 theme,
                 Icon::Plus,
@@ -294,21 +309,16 @@ pub(super) fn composer(
                             _ => format!("添加评论，或直接指示 {bot} 推进…"),
                         };
                         input()
+                            .test_id("detail-comment")
                             .w_full()
-                            .min_h(px(24.))
-                            .style_with(move |s| {
-                                if draft.with(|d| d.text.is_empty()) {
-                                    s.h(px(24.))
-                                } else {
-                                    s.max_h(px(76.))
-                                }
-                            })
+                            .line_height(px(LINE))
+                            .max_h(px(4. * LINE))
                             .multiline(true)
                             .submit_behavior(SubmitBehavior::Submit)
                             .text_size(px(12.))
                             .text_color(p.graphite_base)
                             .caret_color(p.graphite_base)
-                            .placeholder_color(p.graphite_mute)
+                            .placeholder_color(p.graphite_soft)
                             .placeholder(
                                 if crate::ui::columns::current().right() < 410. || d_has_gate {
                                     match mode.get() {
@@ -345,6 +355,7 @@ pub(super) fn composer(
             )
             .child(
                 crate::ui::controls::peer_pressable(theme, "评论模式", toggle)
+                    .flex_shrink_0()
                     .px(px(6.))
                     .h(px(22.))
                     .rounded(px(crate::ui::theme::RADIUS_CHIP))
@@ -358,7 +369,7 @@ pub(super) fn composer(
                             Mode::Revision => "追改清单",
                             _ => "发给 Bot",
                         })
-                        .text_color(p.graphite_soft)
+                        .text_color(p.graphite_base)
                         .text_size(px(11.)),
                     )
                     .child(crate::ui::icons::peer_icon(
@@ -367,9 +378,9 @@ pub(super) fn composer(
                         p.graphite_soft,
                     )),
             )
-            .child(nav)
             .child(
                 crate::ui::controls::peer_pressable(theme, "发送评论", move || send())
+                    .flex_shrink_0()
                     .w(px(25.))
                     .h(px(25.))
                     .rounded(px(crate::ui::theme::RADIUS_PILL))
@@ -387,7 +398,9 @@ pub(super) fn composer(
         return view()
             .flex_shrink_0()
             .px(px(14.))
-            .py(px(10.))
+            .pt(px(8.))
+            .pb(px(14.))
+            .child(nav.self_end().flex_shrink_0())
             .child(dynamic(move || {
                 (!status.get().is_empty()).then(|| {
                     text(status.get())
@@ -397,9 +410,10 @@ pub(super) fn composer(
             }))
             .child(row);
     }
+    let mounted = task.and_then(|_| use_context::<CanStop>());
     let run = task.map(|(run, session)| {
         (
-            run.session_id.clone(),
+            run.review_key(&ws),
             run.is_active() && run.state != "stopping" && !d.is_terminal(),
             run.is_read_only,
             session,
@@ -407,13 +421,10 @@ pub(super) fn composer(
     });
     let identity = task.and_then(|_| use_context::<super::worker_stream::WorkerLabel>());
     let controls = dynamic(move || {
-        let stop = draft.with(|v| {
-            v.files.is_empty()
-                && show_stop(
-                    run.as_ref().is_some_and(|(_, active, _, _)| *active),
-                    &v.text,
-                )
-        });
+        let is_active = mounted
+            .map(|live| live.0.get())
+            .unwrap_or_else(|| run.as_ref().is_some_and(|(_, active, _, _)| *active));
+        let stop = draft.with(|v| v.files.is_empty() && show_stop(is_active, &v.text));
         let send = send.clone();
         let b = bridge.clone();
         let key = run.clone();
@@ -458,14 +469,8 @@ pub(super) fn composer(
             )
             .child({
                 let stopping = signal(false);
-                let is_active = run.as_ref().is_some_and(|(_, active, _, _)| *active);
                 let has_text = draft.with(|v| !v.empty());
                 let stop_only = stop;
-                effect(move || {
-                    if !is_active && stopping.get_untracked() {
-                        stopping.set(false);
-                    }
-                });
                 let mut actions = view().flex_row().items_center().gap(px(6.)).flex_shrink_0();
                 if is_active {
                     let b_stop = b.clone();
@@ -475,14 +480,20 @@ pub(super) fn composer(
                     actions = actions.child(
                         crate::ui::controls::peer_pressable(theme, "停止子 Agent", move || {
                             if !stopping.get_untracked()
-                                && let Some((id, true, _, session)) = &key_stop
-                                && !session.get_untracked().is_null()
+                                && readable.get_untracked()
+                                && mounted.is_none_or(|live| live.0.get_untracked())
+                                && let Some((target, _, _, session)) = &key_stop
+                                && let Ok(current) =
+                                    serde_json::from_value::<
+                                        peer_contract::responses::WorkerSessionView,
+                                    >(session.get_untracked())
+                                && target.verified_session(&current).is_some()
                             {
                                 stopping.set(true);
                                 b_stop.send_worker_command(AppCommand::StopMatterSession(
                                     w_stop.clone(),
                                     m_stop.clone(),
-                                    id.clone(),
+                                    target.session.clone(),
                                 ))
                             }
                         })
@@ -742,10 +753,10 @@ pub(super) fn composer(
             crate::ui::composer::queue_strip::QueueStripCallbacks {
                 editor: editor_key,
                 guard: editor_guard,
-                accept_text: Rc::new(move |text| {
+                accept: Rc::new(move |take| {
                     let mut current = draft.get_untracked();
                     if !readable.get_untracked()
-                        || read_only
+                        || (read_only && take.files.is_none())
                         || current.instance != instance
                         || !current.originals.is_empty()
                         || current.mode != Mode::Worker
@@ -763,8 +774,11 @@ pub(super) fn composer(
                     {
                         return false;
                     }
-                    current.edit(text.to_owned());
-                    restore(current);
+                    #[cfg(feature = "local-acceptance")]
+                    if let Some(files) = take.files
+                        && !files.is_empty() && !current.append_images(files) { return false; }
+                    current.edit(take.text.to_owned());
+                    if take.apply { restore(current); }
                     true
                 }),
             },
@@ -851,6 +865,8 @@ pub(super) fn standalone_worker_composer(
         epoch: follow_up_epoch,
         task: None,
     };
+    #[cfg(feature = "local-acceptance")]
+    worker_editor.observe(&target, &bridge);
     let send_action = {
         let submit = worker_editor.clone();
         Rc::new(move || {
@@ -869,10 +885,11 @@ pub(super) fn standalone_worker_composer(
         crate::ui::composer::queue_strip::QueueStripCallbacks {
             editor: editor_key,
             guard: editor_guard,
-            accept_text: Rc::new(move |text| {
+            accept: Rc::new(move |take| {
                 let row = current.get_untracked();
                 if !readable.get_untracked()
                     || row.instance != restore.instance
+                    || row.pending || row.mode != Mode::Worker || !row.expanded
                     || !row.text.is_empty()
                     || !row.files.is_empty()
                     || !row.op.is_empty()
@@ -881,7 +898,12 @@ pub(super) fn standalone_worker_composer(
                 {
                     return false;
                 }
-                restore.edit(text);
+                let mut updated = row;
+                #[cfg(feature = "local-acceptance")]
+                if let Some(files) = take.files
+                    && !files.is_empty() && !updated.append_images(files) { return false; }
+                updated.edit(take.text.to_owned());
+                if take.apply { restore.update(|row| *row = updated); }
                 true
             }),
         },

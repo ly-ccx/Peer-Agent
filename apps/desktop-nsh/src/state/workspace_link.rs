@@ -395,6 +395,15 @@ impl RuntimeBridge {
         number: u64,
     ) -> Option<String> {
         let (rpc, worker) = self.read_client.get()?;
+        let matter_ref = format!("#{number}");
+        let mut ticket = None;
+        self.update_snapshot(|s| {
+            // Link number resolution does not write matter_detail_errors on failure; keep
+            // `user_initiated = false` so a failed lookup never swallows an in-flight UserOpen
+            // and never requires rolling back monotonic request sequence numbers (F4).
+            ticket = crate::state::reads::begin_matter_detail_read(s, &ws, &matter_ref, false);
+        });
+        let ticket = ticket?;
         let rpc = rpc.clone();
         let ws_req = ws.clone();
         let detail = worker
@@ -413,13 +422,15 @@ impl RuntimeBridge {
             .await
             .ok()
             .flatten()?;
+        if detail.workspace_id != ws || u64::from(detail.number) != number {
+            return None;
+        }
         let canonical_id = detail.matter_id.clone();
+        let mut accepted = false;
         self.update_snapshot(|s| {
-            s.matter_detail_errors.remove(&canonical_id);
-            s.matter_detail_errors.remove(&format!("#{number}"));
-            crate::state::decisions::index::accept(s, detail);
+            accepted = crate::state::reads::accept_matter_detail(s, &ticket, detail);
         });
-        Some(canonical_id)
+        accepted.then_some(canonical_id)
     }
 
     pub(crate) async fn open_link_file(
@@ -822,4 +833,219 @@ fn r45f_internal_link_parses_all_seven_forms_and_rejects_sensitive_paths() {
             "path must not match internal matter router: {bad}"
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn first_read_positive_permission_denied_and_unattached_matter_link_guards() {
+    assert_eq!(
+        reason(&json!({"status": "permission_denied"})),
+        "没有权限读取此文件。"
+    );
+    assert_eq!(reason(&json!({"status": "sensitive_path"})), PRIVATE);
+    assert_eq!(reason(&json!({"status": "workspace_unavailable"})), UNBOUND);
+
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| {
+        s.ready = true;
+        s.connected = false;
+        s.generation = 1;
+        s.matter_detail_errors
+            .insert("keep-err".into(), "保留原错".into());
+    });
+    assert!(
+        bridge
+            .resolve_matter_id_by_number("ws-missing".into(), 1)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        bridge
+            .snapshot()
+            .matter_detail_errors
+            .get("keep-err")
+            .map(String::as_str),
+        Some("保留原错")
+    );
+}
+
+#[test]
+fn r1_workspace_link_matter_ticket_rejects_stale_generation_and_newer_failure() {
+    use crate::state::reads::{
+        accept_matter_detail, begin_matter_detail_read, fail_matter_detail, matter_detail_key,
+    };
+
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.update_snapshot(|s| {
+        s.ready = true;
+        s.connected = true;
+        s.generation = 1;
+        s.bots.push(crate::rpc::BotListItem {
+            workspace_id: "ws-link".into(),
+            bot_id: "bot-link".into(),
+            ..Default::default()
+        });
+    });
+
+    // 1. Stale generation `#7` link resolution must not write matter_details after reconnect.
+    let mut link_ticket_gen1 = None;
+    bridge.update_snapshot(|s| {
+        link_ticket_gen1 = begin_matter_detail_read(s, "ws-link", "#7", true);
+    });
+    let link_ticket_gen1 = link_ticket_gen1.unwrap();
+    bridge.update_snapshot(|s| {
+        s.generation = 2;
+    });
+    let detail = crate::rpc::MatterDetailSnapshot {
+        workspace_id: "ws-link".into(),
+        matter_id: "matter-7".into(),
+        number: 7,
+        revision: 1,
+        title: "链接目标 #7".into(),
+        ..Default::default()
+    };
+    let mut accepted = false;
+    bridge.update_snapshot(|s| {
+        accepted = accept_matter_detail(s, &link_ticket_gen1, detail.clone());
+    });
+    assert!(!accepted);
+    assert!(!bridge.snapshot().matter_details.contains_key("matter-7"));
+
+    // 2. Same-generation `#7` link resolution arriving after a newer UserOpen failure must not
+    // overwrite matter_details or clear the newer failure.
+    let mut link_ticket = None;
+    let mut newer_user_open = None;
+    bridge.update_snapshot(|s| {
+        link_ticket = begin_matter_detail_read(s, "ws-link", "#7", true);
+    });
+    bridge.update_snapshot(|s| {
+        newer_user_open = begin_matter_detail_read(s, "ws-link", "matter-7", true);
+    });
+    let link_ticket = link_ticket.unwrap();
+    let newer_user_open = newer_user_open.unwrap();
+    bridge.update_snapshot(|s| {
+        assert!(fail_matter_detail(s, &newer_user_open, "新打开失败".into()));
+    });
+    let mut stale_link_accepted = false;
+    bridge.update_snapshot(|s| {
+        stale_link_accepted = accept_matter_detail(s, &link_ticket, detail);
+    });
+    assert!(
+        !stale_link_accepted,
+        "stale workspace_link resolution must not clear newer UserOpen failure"
+    );
+    assert_eq!(
+        bridge
+            .snapshot()
+            .matter_detail_errors
+            .get(&matter_detail_key("ws-link", "matter-7"))
+            .map(String::as_str),
+        Some("新打开失败")
+    );
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_gap_f4_f10_real_reader_number_lookup_reaches_target_and_failure_never_swallows_user_open()
+ {
+    use crate::state::reads::{begin_matter_detail_read, fail_matter_detail, matter_detail_key};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap().join(".peer-agent");
+    let root = home.parent().unwrap().join("r2-link-project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let (rpc, stop) = crate::state::test_daemon::start(&home).await;
+    let created_bot = rpc
+        .inner()
+        .request(
+            "project.bot.create",
+            json!({"path": root, "startFamiliarize": false}),
+        )
+        .await
+        .unwrap();
+    let ws = created_bot["workspaceId"]
+        .as_str()
+        .or_else(|| created_bot["profile"]["workspaceId"].as_str())
+        .unwrap()
+        .to_owned();
+    let configured = rpc.inner().request("project.bot.hostConfigure", json!({"enabled":true})).await.unwrap();
+    assert_eq!(configured["ok"], true, "{configured}");
+    let created_matter = rpc
+        .inner()
+        .request(
+            "project.matter.create",
+            json!({
+                "workspaceId": ws,
+                "operationId": "r2-link-create-1",
+                "brief": {
+                    "title": "Real Reader Link Target",
+                    "goal": "Verify resolve_matter_id_by_number reaches Core RPC target",
+                    "doneMeans": "Canonical ID returned and cached"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    let canonical_id = created_matter["matterId"].as_str().unwrap_or_else(||panic!("create {created_matter}")).to_owned();
+
+    let bridge = RuntimeBridge::new_isolated();
+    bridge.attach_reader(&rpc);
+    let boot = rpc.bootstrap().await.unwrap();
+    super::apply_bootstrap(&bridge, boot);
+
+    // 1. F10: Real attached reader reaches Core RPC target and caches matter_details via reads fence.
+    let resolved = bridge.resolve_matter_id_by_number(ws.clone(), 1).await;
+    assert_eq!(
+        resolved.as_deref(),
+        Some(canonical_id.as_str()),
+        "F10: resolve_matter_id_by_number with real attached reader must resolve #1 to canonical ID"
+    );
+    let snap = bridge.snapshot();
+    assert!(
+        snap.matter_details.contains_key(&canonical_id),
+        "F10: resolved matter detail must be accepted into snapshot.matter_details"
+    );
+    assert!(
+        snap.matter_detail_reads
+            .contains_key(&matter_detail_key(&ws, "#1")),
+        "F10: resolve_matter_id_by_number must traverse begin_matter_detail_read fence"
+    );
+
+    // 2. F4: Failed number lookup must NOT swallow an in-flight UserOpen or decrement sequence numbers.
+    let mut in_flight_user_open = None;
+    bridge.update_snapshot(|s| {
+        in_flight_user_open = begin_matter_detail_read(s, &ws, "#999", true);
+    });
+    let in_flight_user_open = in_flight_user_open.unwrap();
+    let key_999 = matter_detail_key(&ws, "#999");
+    let seq_before = bridge.snapshot().matter_detail_reads[&key_999].latest_seq;
+
+    let missed = bridge.resolve_matter_id_by_number(ws.clone(), 999).await;
+    assert!(missed.is_none());
+    let seq_after = bridge.snapshot().matter_detail_reads[&key_999].latest_seq;
+    assert!(
+        seq_after >= seq_before,
+        "F4: failed number resolution must never roll back monotonic latest_seq ({seq_after} < {seq_before})"
+    );
+
+    let mut user_open_recorded = false;
+    bridge.update_snapshot(|s| {
+        user_open_recorded =
+            fail_matter_detail(s, &in_flight_user_open, "in-flight user open error".into());
+    });
+    assert!(
+        user_open_recorded,
+        "F4: failed resolve_matter_id_by_number must not advance user_seq and swallow in-flight UserOpen"
+    );
+    assert_eq!(
+        bridge
+            .snapshot()
+            .matter_detail_errors
+            .get(&key_999)
+            .map(String::as_str),
+        Some("in-flight user open error")
+    );
+
+    rpc.shutdown(false).await.unwrap();
+    stop.await;
 }

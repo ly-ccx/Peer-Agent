@@ -107,6 +107,15 @@ async fn relay(
                 let v:Value=serde_json::from_str(&line).unwrap();
                 log.push_str(&format!("> {line}\n"));
                 if v["method"]==READ_DIRECTORY {
+                    // The test relay uses a private duplex connection. Supply
+                    // only the result of bundle negotiation to the first client.
+                    if case=="configured" && name=="A" && reads==0 {
+                        let mut clients = engine.hub.clients.lock().unwrap();
+                        let slot=clients.iter_mut().min_by_key(|(id,_)| **id).unwrap().1;
+                        assert!(slot.initialized);
+                        slot.receipt_query=true;
+                        slot.scoped_input=true;
+                    }
                     reads+=1;
                     if reads==2 {
                         if case=="noClosing"{engine.draining.store(true,Ordering::SeqCst);}
@@ -275,7 +284,11 @@ async fn relay(
 #[tokio::test]
 #[ignore = "requires a matching NSH lib test executable and a fresh private artifact directory"]
 async fn joint_host() {
-    let case = std::env::var("JOINT_CASE").unwrap();
+    let mut case = std::env::var("JOINT_CASE").unwrap();
+    let unavailable = case == "configuredUnavailable";
+    if unavailable {
+        case = "configured".into();
+    }
     let dest = std::path::PathBuf::from(std::env::var_os("JOINT_OUT").unwrap());
     fs::create_dir(&dest).unwrap();
     let mut doc = fixture();
@@ -303,20 +316,34 @@ async fn joint_host() {
     if matches!(case.as_str(), "empty" | "first") {
         doc["models"].as_array_mut().unwrap().remove(0);
     }
-    if case == "editsDefault" {
-        doc = json!({"version":2,
-        "channels":(["N","X"].map(|k|json!({"id":k,"provider":"openai","channelId":"openai-compatible","name":k,"baseUrl":"https://example.invalid/v1","authMethod":"api_key"}))),
-        "models":[{"id":"N","groupId":"N","model":"n","isDefault":true,"enabled":true},
-        {"id":"X","groupId":"X","model":"x","isDefault":false,"enabled":true}]});
-    } else if case.starts_with("edits") {
-        doc = json!({"version":2,"channels":[{"id":"g","name":"A","channelId":"openai-compatible","provider":"openai","authMethod":"api_key","baseUrl":"https://a.invalid/v1"}],"models":[{"id":"m","groupId":"g","model":"m","isDefault":true,"enabled":true}]});
+    if case.starts_with("edits") {
+        doc=super::super::isolated::models(case=="editsDefault");
+    }
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    if case == "configured" {
+        doc = super::existing::configured();
+        // The first displayed group has two rows but the file stores
+        // the subscription and other rows with the same model name first.
+        doc["channels"].as_array_mut().unwrap().rotate_right(1);
     }
     let (owner, control) = owner(&doc);
-    let root = owner.isolation.home().to_owned();
+    let root = owner.access.home().to_owned();
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    if case == "configured" && !unavailable {
+        super::existing::seed_joint_subscriptions(&root).await;
+    }
     let config = CoreServerConfig::new("test", root.clone());
     let engine = CoreEngine::new(config, CancellationToken::new(), None).unwrap();
     let mut guard = Some(owner);
-    if case != "default" {
+    if case != "default" && case != "configured" {
         *engine.directory.0.lock().unwrap() = guard.take();
     }
     let socket = tempfile::tempdir().unwrap();
@@ -366,6 +393,17 @@ async fn joint_host() {
         engine.llm.pending_oauth(),
         control.occupied.load(Ordering::SeqCst)
     );
+    if case == "configured" {
+        assert_eq!(after["channels"][0]["name"], "Renamed");
+        assert_eq!(after["channels"][0]["groupId"], "group-6");
+        assert_eq!(after["models"][9]["id"], "entry-6-1");
+        assert_eq!(after["models"][9]["isDefault"], true);
+        assert_eq!(after["models"][10]["groupId"], "group-6");
+        assert_eq!(after["models"][10]["model"], "extra");
+        assert_eq!(after["models"][0], doc["models"][0]);
+        assert_eq!(after["channels"][1], doc["channels"][1]);
+        assert_eq!(after["channels"][0]["spendBudget"]["monthlyLimitUsd"], "51");
+    }
     if case == "editsPending" {
         assert_eq!(after["channels"][0]["name"], "B");
     }

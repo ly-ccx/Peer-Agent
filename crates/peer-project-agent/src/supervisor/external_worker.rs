@@ -30,6 +30,11 @@ pub(super) use super::worker_kernel::{
 };
 pub(crate) use super::worker_transcript::ExternalReportAccumulator;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static BREAK_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(super) fn external(plan: &Value) -> bool {
     super::worker_kernel::WorkerDriverKind::from_plan(plan).is_external()
 }
@@ -913,21 +918,15 @@ impl SessionSupervisor {
             Ok(Some(None)) | Err(_) => true,
             Ok(None) => false,
         };
-        let persist_external_transcript =
-            |builder: &ExternalTranscriptBuilder,
-             interrupted_note: Option<&str>,
-             failure_code: Option<&str>| {
-                if let Some(msg) = builder.to_assistant_message(
-                    last_frozen.as_ref().unwrap_or(&frozen),
-                    interrupted_note,
-                    failure_code,
-                ) {
-                    let at = msg["createdAt"].as_str().unwrap_or("").to_owned();
-                    let _ = self
-                        .conversations
-                        .append_message_idempotent(session, &msg, &at, None);
-                }
-            };
+        let persist_external_transcript = |note, code| {
+            transcript_builder.persist(
+                &self.conversations,
+                session,
+                last_frozen.as_ref().unwrap_or(&frozen),
+                note,
+                code,
+            )
+        };
         let completed = matches!(&receipt,Ok(Some(Some(row))) if row["phase"]=="terminal" && row["status"]=="completed");
         let stop_unconfirmed = matches!(result, Err("runtime_stop_unconfirmed"));
         let lost = lease_lost() && last_frozen.is_some();
@@ -957,12 +956,11 @@ impl SessionSupervisor {
                 if let Ok(mut k) = ir_kernel.lock() {
                     k.finish("interrupted", Some(code));
                 }
-                persist_external_transcript(
-                    &transcript_builder,
-                    Some("执行中断，已保留现有记录"),
-                    Some(code),
-                );
-                return self.retain_external_unknown(plan, workspace, session, owns);
+                let saved =
+                    persist_external_transcript(Some("执行中断，已保留现有记录"), Some(code));
+                let outcome = self.retain_external_unknown(plan, workspace, session, owns)?;
+                saved?;
+                return Ok(outcome);
             }
             // No writable capability. A stop/billing error cannot erase an
             // exact completed turn. Never replace revocation or cancellation.
@@ -1031,12 +1029,34 @@ impl SessionSupervisor {
                 "settlementDiagnostic":reason,
             });
         }
+        let mut transcript_saved = false;
         if result.status == "completed"
             && let Some(matter) = matter_id
         {
             result.stop["deliveryReportBytes"] = json!(report_bytes);
             if output_exceeded_limit {
                 result.stop["outputExceededLimit"] = json!(true);
+            }
+            // A later plan read, generation check or report write can fail
+            // independently of a committed terminal. Keep the authenticated
+            // transcript under this attempt before entering delivery.
+            if completed
+                && !report_rejected
+                && !result.content.trim().is_empty()
+                && !super::gate::error_envelope_with_tools(
+                    &result.content,
+                    result.tool_calls as u64,
+                )
+                && !lease_lost()
+                && owns()
+                && authority()
+                && !cancel.is_cancelled()
+            {
+                transcript_saved = persist_external_transcript(None, None)?;
+            }
+            #[cfg(test)]
+            if BREAK_PUBLICATION.replace(false) {
+                return Err(ProjectError::code("test_failure_before_publication"));
             }
             let _transition = self.transition_lock()?;
             let mut latest = self.read_plan(plan_id)?;
@@ -1088,7 +1108,9 @@ impl SessionSupervisor {
                         &Value::Null,
                     )?;
                     drop(lease);
-                    persist_external_transcript(&transcript_builder, None, None);
+                    if !transcript_saved {
+                        persist_external_transcript(None, None)?;
+                    }
                     result.status = "waiting_agent";
                     result.stop["status"] = json!("waiting_agent");
                     result.stop["matterWaitEventId"] = json!(event);
@@ -1152,7 +1174,7 @@ impl SessionSupervisor {
             result.stop["failureReasonCode"].as_str(),
             Some("error_stub_rejected" | "delivery_error_suspected")
         );
-        if !delivery_error_stub {
+        if !delivery_error_stub && !transcript_saved {
             let (interrupted_note, failure_code) = match result.status {
                 "completed" | "waiting_agent" => (None, None),
                 "cancelled" => (
@@ -1176,7 +1198,7 @@ impl SessionSupervisor {
                         .or(Some("execution_failed")),
                 ),
             };
-            persist_external_transcript(&transcript_builder, interrupted_note, failure_code);
+            persist_external_transcript(interrupted_note, failure_code)?;
         }
         *held_lease = lease;
         Ok(result)

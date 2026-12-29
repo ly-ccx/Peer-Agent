@@ -32,6 +32,38 @@ pub fn execute(
     kind: &str,
     q: &Command,
 ) -> Result<Value> {
+    execute_inner(host, k, main, kind, q, None)
+}
+
+#[cfg(feature = "local-daily")]
+pub fn retry_from_desktop(
+    host: &crate::NativeProjectHost,
+    k: &mut db::MatterKernelV10,
+    main: Main<'_>,
+    q: &Command,
+    current: impl Fn() -> bool,
+) -> Result<Value> {
+    let parent = q
+        .action_id
+        .strip_prefix("retry_attempt-")
+        .ok_or(Error::Incompatible)?;
+    if parent.is_empty()
+        || q.operation_id != format!("retry-{parent}-{}", q.expected_version)
+        || !current()
+    {
+        return Err(Error::PermissionDenied);
+    }
+    execute_inner(host, k, main, "retry_attempt", q, Some(&current))
+}
+
+fn execute_inner(
+    host: &crate::NativeProjectHost,
+    k: &mut db::MatterKernelV10,
+    main: Main<'_>,
+    kind: &str,
+    q: &Command,
+    _desktop: Option<&dyn Fn() -> bool>,
+) -> Result<Value> {
     if q.workspace_id != main.workspace
         || q.bot_id != main.bot
         || q.logical_conversation_id != main.logical
@@ -219,6 +251,25 @@ pub fn execute(
     };
     let receipt = match (&action.subject, kind) {
         (ActionSubject::Attempt { attempt_id }, "retry_attempt") => {
+            #[cfg(feature = "local-daily")]
+            if let Some(current) = _desktop {
+                if !current() {
+                    return Err(Error::PermissionDenied);
+                }
+                let child = db::actor_for(host.data_home())
+                    .map_err(|_| Error::Retryable)?
+                    .with_kernel(true, |writer| {
+                        writer.retry_desktop(
+                            op,
+                            main.bot,
+                            main.logical,
+                            attempt_id,
+                            version,
+                            |a, msg| super::desktop_retry::allowed(host, main, a, msg) && current(),
+                        )
+                    })?;
+                return Ok(json!({"status":"committed","receipt":child}));
+            }
             let attempt = k.retry_checked(op, attempt_id, version, |a| {
                 host.revalidate_input(&q.workspace_id, a).is_ok()
             })?;

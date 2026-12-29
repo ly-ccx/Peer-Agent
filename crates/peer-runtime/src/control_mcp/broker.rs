@@ -867,7 +867,10 @@ impl Request {
                         if matches!(
                             details["causeCode"].as_str(),
                             Some(
-                                "PROFILE_NOT_READY" | "PROFILE_NOT_FOUND" | "ROSTER_EDIT_DISABLED"
+                                "PROFILE_SELECTION_REQUIRED"
+                                    | "PROFILE_NOT_READY"
+                                    | "PROFILE_NOT_FOUND"
+                                    | "ROSTER_EDIT_DISABLED"
                             )
                         ) {
                             failure["details"] = details.clone();

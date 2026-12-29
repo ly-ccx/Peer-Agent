@@ -341,7 +341,15 @@ fn normalize_item_in_memory(item: &mut Map<String, Value>) {
     if auth == "oauth_chatgpt" {
         item.insert("channelId".into(), json!("openai"));
     } else if auth == "oauth_grok" {
-        item.insert("name".into(), json!(GROK_OFFICIAL_NAME));
+        // A template supplies the initial label. Overwriting an existing label
+        // would make a committed rename disagree with the edit directory.
+        if item
+            .get("name")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            item.insert("name".into(), json!(GROK_OFFICIAL_NAME));
+        }
         item.insert("channelId".into(), json!("grok"));
     }
 
@@ -927,7 +935,9 @@ pub fn to_view(home: &Path, item: &Value) -> Value {
         }),
     );
     out.insert("apiKeyConfigured".into(), json!(api_key_configured));
-    Value::Object(out)
+    let mut view = Value::Object(out);
+    super::project_native_efforts(&mut view);
+    view
 }
 
 /// Pure lock-free read of all configured model views.
@@ -1237,6 +1247,15 @@ pub fn plan_default(
     id: &str,
     condition: EditCondition<'_>,
 ) -> Result<Value, String> {
+    plan_selection(snapshot, id, condition, None)
+}
+
+pub fn plan_selection(
+    snapshot: &peer_store::ModelConfigSnapshot,
+    id: &str,
+    condition: EditCondition<'_>,
+    login: Option<&peer_protocol::ModelAccountStatus>,
+) -> Result<Value, String> {
     let normalized = normalize_document(snapshot.value.clone())?;
     let mut matches = normalized.items.iter().filter(|i| i["id"] == id);
     let target = matches.next().ok_or("MODEL_TARGET_CHANGED")?;
@@ -1252,8 +1271,18 @@ pub fn plan_default(
         return Err("MODEL_TARGET_CHANGED".into());
     }
     condition.verify(target, &snapshot.source_revision, "complete")?;
-    if is_oauth_auth_method(target["authMethod"].as_str().unwrap_or("api_key"))
-        && derive_oauth_status(target, now_ms()).is_none_or(|s| s["status"] != "connected")
+    let auth = target["authMethod"].as_str().unwrap_or("api_key");
+    if is_oauth_auth_method(auth)
+        && !match login {
+            Some(s) => {
+                s.channel_id == condition.group_id
+                    && s.auth_method == auth
+                    && s.status == peer_protocol::ModelAccountState::Authenticated
+            }
+            None => {
+                derive_oauth_status(target, now_ms()).is_some_and(|s| s["status"] == "connected")
+            }
+        }
     {
         return Err("OAUTH_SESSION_NOT_CONNECTED".into());
     }

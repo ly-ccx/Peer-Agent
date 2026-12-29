@@ -56,6 +56,86 @@ fn stable_turn_key(v: &Value, index: usize) -> String {
     index.to_string()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerLoopGate {
+    Proceed,
+    WaitCleared,
+    FailCleared,
+}
+
+fn worker_loop_gate(
+    ready: bool,
+    connected: bool,
+    reconnecting: bool,
+    owner: &(u64, String),
+) -> WorkerLoopGate {
+    if !connected {
+        if !ready || reconnecting {
+            WorkerLoopGate::WaitCleared
+        } else {
+            WorkerLoopGate::FailCleared
+        }
+    } else if owner.1.is_empty() {
+        if ready {
+            WorkerLoopGate::FailCleared
+        } else {
+            WorkerLoopGate::WaitCleared
+        }
+    } else {
+        WorkerLoopGate::Proceed
+    }
+}
+
+fn can_commit_worker_response(
+    connected: bool,
+    expected_owner: &(u64, String),
+    current_owner: &(u64, String),
+) -> bool {
+    connected && current_owner == expected_owner && !current_owner.1.is_empty()
+}
+
+fn should_use_tail_only(
+    first: &Result<String, tokio::sync::broadcast::error::RecvError>,
+    drained: &[String],
+    has_live_stream: bool,
+) -> bool {
+    let force_full = match first {
+        Ok(id) => id.is_empty(),
+        Err(_) => true,
+    } || drained.iter().any(String::is_empty);
+    !force_full && has_live_stream
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainOutcome {
+    Continue { only_tail: bool },
+    Closed,
+}
+
+fn drain_coalesced_updates(
+    first: &Result<String, tokio::sync::broadcast::error::RecvError>,
+    events: &mut tokio::sync::broadcast::Receiver<String>,
+    has_live_stream: bool,
+) -> DrainOutcome {
+    let mut drained = Vec::new();
+    let mut saw_lagged = false;
+    loop {
+        match events.try_recv() {
+            Ok(next_id) => drained.push(next_id),
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                saw_lagged = true;
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {
+                return DrainOutcome::Closed;
+            }
+        }
+    }
+    DrainOutcome::Continue {
+        only_tail: !saw_lagged && should_use_tail_only(first, &drained, has_live_stream),
+    }
+}
+
 pub(super) fn live(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -106,133 +186,184 @@ pub(super) fn live(
             let mut before = None;
             let mut only_tail = false;
             let mut cid = key.expected.clone();
+            let mut last_owner: Option<(u64, String)> = None;
             loop {
-                // Fast incremental tail-only refresh once session identity is verified:
-                // avoids calling `project.bot.getSession` on every tool/stream delta.
-                let fast_tail_cid =
-                    (only_tail && before.is_none() && session.with_untracked(|s| !s.is_null()))
+                let (ready, connected, reconnecting, owner) = bridge.worker_connection_state(&key);
+                match worker_loop_gate(ready, connected, reconnecting, &owner) {
+                    gate @ (WorkerLoopGate::WaitCleared | WorkerLoopGate::FailCleared) => {
+                        let mut cleared = Transcript::default();
+                        if gate == WorkerLoopGate::FailCleared {
+                            cleared.read.head = crate::state::reads::Read::Failed;
+                        }
+                        cid = key.expected.clone();
+                        before = None;
+                        // Re-entry below always resets the tail before using it.
+                        last_owner = None;
+                        let _ = session.try_set(Value::Null);
+                        let _ = live_warning.try_set(None);
+                        if !transcript.try_set(cleared) {
+                            return;
+                        }
+                    }
+                    WorkerLoopGate::Proceed => {
+                        let mut next = match transcript.try_get() {
+                            Some(t) => t,
+                            None => return,
+                        };
+                        if last_owner.as_ref() != Some(&owner) {
+                            next = bridge.worker_cached(&key);
+                            cid = key.expected.clone();
+                            only_tail = false;
+                            before = None;
+                            let _ = session.try_set(Value::Null);
+                            let _ = live_warning.try_set(None);
+                            last_owner = Some(owner.clone());
+                        }
+                        if next.rows.is_empty() && next.live.is_none() {
+                            let cached = bridge.worker_cached(&key);
+                            if !cached.rows.is_empty() || cached.live.is_some() {
+                                next = cached;
+                            }
+                        }
+                        // Fast incremental tail-only refresh once session identity is verified:
+                        // avoids calling `project.bot.getSession` on every tool/stream delta.
+                        let fast_tail_cid = (only_tail
+                            && before.is_none()
+                            && session.try_get().is_some_and(|s| !s.is_null()))
                         .then(|| cid.clone())
                         .flatten();
-                let mut next = match transcript.try_get() {
-                    Some(t) => t,
-                    None => return,
-                };
-                let owner = bridge.worker_owner(&key);
-                if next.read.failed() {
-                    next.read.head = crate::state::reads::Read::Idle;
-                    next.read.older = crate::state::reads::Read::Idle;
-                    if !transcript.try_set(next.clone()) {
-                        return;
-                    }
-                }
-                if let Some(verified_cid) = fast_tail_cid {
-                    let tail_res = tokio::select! {
-                        _ = &mut stopped => return,
-                        v = bridge.worker_tail_only(key.clone(), verified_cid) => v,
-                    };
-                    if bridge.worker_owner(&key) != owner {
-                        only_tail = false;
-                        before = None;
-                        continue;
-                    }
-                    match tail_res {
-                        Ok(tail) => {
-                            let finished = tail["isStreaming"] != true;
-                            let preserve = tail.is_null() && next.live.is_some();
-                            next.apply(Value::Null, tail, preserve);
-                            if !next.rows.is_empty() || next.live.is_some() {
-                                let _ = live_warning.try_set(None);
-                            }
-                            if finished {
-                                if !transcript.try_set(next) {
-                                    return;
-                                }
-                                only_tail = false;
-                                continue;
-                            }
-                        }
-                        Err(_) => {
-                            // Stale-while-revalidate: never flash an error banner over already-rendered rows.
-                            if !next.rows.is_empty() || next.live.is_some() {
-                                let _ = live_warning.try_set(None);
-                            }
-                        }
-                    }
-                } else {
-                    let result = tokio::select! {
-                        _ = &mut stopped => return,
-                        v = bridge.worker_window(key.clone(), before.clone(), only_tail) => v,
-                    };
-                    if bridge.worker_owner(&key) != owner {
-                        only_tail = false;
-                        before = None;
-                        continue;
-                    }
-                    match result {
-                        Ok((s, page, tail, warn)) => {
-                            cid = serde_json::from_value::<
-                                peer_contract::responses::WorkerSessionView,
-                            >(s.clone())
-                            .ok()
-                            .and_then(|w| key.verified_session(&w));
-                            if !session.try_set(s) {
+                        if next.read.failed() {
+                            next.read.head = crate::state::reads::Read::Idle;
+                            next.read.older = crate::state::reads::Read::Idle;
+                            if !transcript.try_set(next.clone()) {
                                 return;
                             }
-                            let finished =
-                                only_tail && warn.is_none() && tail["isStreaming"] != true;
-                            let preserve = tail.is_null() && warn.is_some() && next.live.is_some();
-                            next.apply(page, tail, before.is_some() || preserve);
-                            if !only_tail && warn.is_none() {
-                                next.read = crate::state::reads::Window::ready()
-                            }
-                            if warn.is_none() {
-                                bridge.cache_worker(&key, &owner.1, &next)
-                            }
-                            let has_content = !next.rows.is_empty() || next.live.is_some();
-                            // Stale-while-revalidate: once any message/stream content is visible,
-                            // suppress & auto-clear top warning banners to eliminate vertical jitter.
-                            let _ = live_warning.try_set(if has_content { None } else { warn });
-                            if finished {
-                                if !transcript.try_set(next) {
-                                    return;
-                                }
+                        }
+                        if let Some(verified_cid) = fast_tail_cid {
+                            let tail_res = tokio::select! {
+                                _ = &mut stopped => return,
+                                v = bridge.worker_tail_only(key.clone(), verified_cid) => v,
+                            };
+                            let (_, now_connected, _, now_owner) =
+                                bridge.worker_connection_state(&key);
+                            if !can_commit_worker_response(now_connected, &owner, &now_owner) {
                                 only_tail = false;
+                                before = None;
                                 continue;
                             }
-                        }
-                        Err(_) => {
-                            if before.is_some() {
-                                next.read.older = crate::state::reads::Read::Failed
-                            } else {
-                                next.read.head = crate::state::reads::Read::Failed
+                            match tail_res {
+                                Ok(tail) => {
+                                    let finished = tail["isStreaming"] != true;
+                                    let preserve = tail.is_null() && next.live.is_some();
+                                    next.apply(Value::Null, tail, preserve);
+                                    if !next.rows.is_empty() || next.live.is_some() {
+                                        let _ = live_warning.try_set(None);
+                                    }
+                                    if finished {
+                                        if !transcript.try_set(next) {
+                                            return;
+                                        }
+                                        only_tail = false;
+                                        continue;
+                                    }
+                                }
+                                Err(_) => {
+                                    // Fall back once to full `worker_window` verification instead
+                                    // of silently swallowing a tail failure or identity mismatch.
+                                    only_tail = false;
+                                    before = None;
+                                    continue;
+                                }
                             }
-                            if next.rows.is_empty() && next.live.is_none() {
-                                let _ = session.try_set(Value::Null);
-                                let _ = live_warning.try_set(None);
-                            } else {
-                                // Keep already-loaded history cleanly visible without flashing banners.
-                                let _ = live_warning.try_set(None);
+                        } else {
+                            let result = tokio::select! {
+                                _ = &mut stopped => return,
+                                v = bridge.worker_window(key.clone(), before.clone(), only_tail) => v,
+                            };
+                            let (_, now_connected, _, now_owner) =
+                                bridge.worker_connection_state(&key);
+                            if !can_commit_worker_response(now_connected, &owner, &now_owner) {
+                                only_tail = false;
+                                before = None;
+                                continue;
+                            }
+                            match result {
+                                Ok((s, page, tail, warn)) => {
+                                    cid = serde_json::from_value::<
+                                        peer_contract::responses::WorkerSessionView,
+                                    >(s.clone())
+                                    .ok()
+                                    .and_then(|w| key.verified_session(&w));
+                                    if !session.try_set(s) {
+                                        return;
+                                    }
+                                    let finished =
+                                        only_tail && warn.is_none() && tail["isStreaming"] != true;
+                                    let preserve =
+                                        tail.is_null() && warn.is_some() && next.live.is_some();
+                                    next.apply(page, tail, before.is_some() || preserve);
+                                    if !only_tail && warn.is_none() {
+                                        next.read = crate::state::reads::Window::ready()
+                                    }
+                                    if warn.is_none() {
+                                        bridge.cache_worker(&key, &owner.1, &next)
+                                    }
+                                    let has_content = !next.rows.is_empty() || next.live.is_some();
+                                    // Stale-while-revalidate: once any message/stream content is visible,
+                                    // suppress & auto-clear top warning banners to eliminate vertical jitter.
+                                    let _ =
+                                        live_warning.try_set(if has_content { None } else { warn });
+                                    if finished {
+                                        if !transcript.try_set(next) {
+                                            return;
+                                        }
+                                        only_tail = false;
+                                        continue;
+                                    }
+                                }
+                                Err(_) => {
+                                    if before.is_some() {
+                                        next.read.older = crate::state::reads::Read::Failed
+                                    } else {
+                                        next.read.head = crate::state::reads::Read::Failed
+                                    }
+                                    if next.rows.is_empty() && next.live.is_none() {
+                                        let _ = session.try_set(Value::Null);
+                                        let _ = live_warning.try_set(None);
+                                    } else {
+                                        // Keep already-loaded history cleanly visible without flashing banners.
+                                        let _ = live_warning.try_set(None);
+                                    }
+                                }
                             }
                         }
+                        if !transcript.try_set(next) {
+                            return;
+                        }
+                        before = None;
                     }
                 }
-                if !transcript.try_set(next) {
-                    return;
-                }
-                before = None;
                 loop {
                     tokio::select! {
                     _=&mut stopped=>return,
                     cmd=rx.recv()=>match cmd{Some(older)=>{only_tail=false;if older{before=transcript.try_get().and_then(|v|v.cursor);if before.is_none(){continue}}break},None=>return},
-                    _=nsh_core::element::timer(std::time::Duration::from_secs(3)), if session.with(|s|matches!(s["status"].as_str(),Some("running"|"executing"|"starting"|"queued")))=>{only_tail=false;break},
+                    // Retain the 3s fallback while connected and active until Core proves
+                    // four-engine terminal/lifecycle stream event completeness (R2).
+                    _=nsh_core::element::timer(std::time::Duration::from_secs(3)), if bridge.snapshot().connected && session.try_get().is_some_and(|s|matches!(s["status"].as_str(),Some("running"|"executing"|"starting"|"queued")))=>{only_tail=false;break},
                     event=events.recv()=>match event{
                     Ok(id) if !id.is_empty()&&Some(&id)!=cid.as_ref()=>continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed)=>return,
                     other=>{
-                        // Coalesce burst stream notifications into a single smooth refresh.
-                        while events.try_recv().is_ok() {}
-                        only_tail=other.is_ok() && transcript.try_get().is_some_and(|t|t.live.is_some());
-                        break
+                        // Coalesce burst stream notifications while explicitly detecting
+                        // TryRecvError::Lagged / Closed and never dropping full-resync `""`.
+                        let has_live = transcript.try_get().is_some_and(|t| t.live.is_some());
+                        match drain_coalesced_updates(&other, &mut events, has_live) {
+                            DrainOutcome::Closed => return,
+                            DrainOutcome::Continue { only_tail: tail } => {
+                                only_tail = tail;
+                                break;
+                            }
+                        }
                     }
                     }
                     }
@@ -336,10 +467,13 @@ pub(super) fn live(
         }
     });
 
+    let live_fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
     let phase = computed(move || {
-        transcript.with(|t| {
-            crate::ui::first_read::Phase::from_window(&t.read, !turns.with(Vec::is_empty))
-        })
+        transcript
+            .with(|t| {
+                crate::ui::first_read::Phase::from_window(&t.read, !turns.with(Vec::is_empty))
+            })
+            .for_selection(live_fields)
     });
     let alpha = crate::ui::motion::first_content(phase);
     let feedback = crate::ui::first_read::feedback(
@@ -531,8 +665,9 @@ fn history_error_exposes_only_scoped_reload_on_first_render() {
         provide_context(WorkerLabel(identity));
         provide_context(RunStatus("completed".to_owned()));
         provide_context(StageHasFailure(false));
-        // Unconnected RuntimeBridge immediately returns `Err("尚未连接")`!
+        // Unconnected RuntimeBridge immediately returns `Err("尚未连接")` once shell is ready!
         let bridge = RuntimeBridge::new_isolated();
+        bridge.update_snapshot(|s| s.ready = true);
         provide_context(bridge);
         view().w_full().h_full().flex_col().child(live(
             theme, strings, &detail, &run, session, inspector, messages,
@@ -562,3 +697,6 @@ fn history_error_exposes_only_scoped_reload_on_first_render() {
     app.wait_for_gone("尚未连接", std::time::Duration::from_millis(100))
         .unwrap();
 }
+
+#[cfg(test)]
+mod first_read_tests;

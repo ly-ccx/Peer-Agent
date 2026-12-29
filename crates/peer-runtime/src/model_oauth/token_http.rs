@@ -1,12 +1,16 @@
 //! Shared pinned OAuth token exchange: one request, bounded body, no redirects/replay.
 use super::{ModelError, Token};
 use std::time::Duration;
+type RefreshDispatch<'a> = (
+    &'a std::sync::atomic::AtomicBool,
+    &'a (dyn Fn() -> bool + Sync),
+);
 pub(crate) async fn request(
     network: &crate::network::Network,
     cancel: &crate::CancellationToken,
     url: &reqwest::Url,
     form: &str,
-    started: Option<&std::sync::atomic::AtomicBool>,
+    started: Option<RefreshDispatch<'_>>,
 ) -> Result<Token, ModelError> {
     let (_, token) = exchange(network, cancel, url, form, started, false).await?;
     Ok(token)
@@ -16,7 +20,7 @@ pub(crate) async fn exchange(
     cancel: &crate::CancellationToken,
     url: &reqwest::Url,
     form: &str,
-    started: Option<&std::sync::atomic::AtomicBool>,
+    started: Option<RefreshDispatch<'_>>,
     allow_oauth_error: bool,
 ) -> Result<(reqwest::StatusCode, Token), ModelError> {
     let client = network
@@ -29,7 +33,11 @@ pub(crate) async fn exchange(
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|_| ModelError::new("model_oauth_transport_unavailable"))?;
-    if let Some(started) = started {
+    if let Some((started, current)) = started {
+        // DNS and transport preparation can outlive the originating send.
+        if cancel.is_cancelled() || !current() {
+            return Err(ModelError::new("model_oauth_admission_changed"));
+        }
         started.store(true, std::sync::atomic::Ordering::Release);
     }
     let mut response = client

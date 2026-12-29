@@ -245,7 +245,7 @@ impl PeerButton {
             .focus_visible(move |s| {
                 s.outline(px(2.0))
                     .outline_offset(px(outline_offset))
-                    .outline_color(ring())
+                    .outline_color(ring)
             })
             .label(label_text.clone());
 
@@ -296,9 +296,9 @@ impl PeerButton {
                         p.control_fill
                     }
                 })
-                .hover(move |s| s.bg(theme.get().palette().control_hover))
+                .hover(move |s| s.bg(move || theme.get().palette().control_hover))
                 .active(move |s| {
-                    let s = s.bg(theme.get().palette().control_active);
+                    let s = s.bg(move || theme.get().palette().control_active);
                     if reduced() { s } else { s.scale(0.98) }
                 }),
             PeerButtonVariant::Ghost => btn
@@ -317,9 +317,9 @@ impl PeerButton {
                         p.paper_sheet.opacity(0.0)
                     }
                 })
-                .hover(move |s| s.bg(theme.get().palette().control_hover))
+                .hover(move |s| s.bg(move || theme.get().palette().control_hover))
                 .active(move |s| {
-                    let s = s.bg(theme.get().palette().control_active);
+                    let s = s.bg(move || theme.get().palette().control_active);
                     if reduced() { s } else { s.scale(0.98) }
                 }),
             PeerButtonVariant::Danger => btn
@@ -351,19 +351,23 @@ impl PeerButton {
                         }
                     })
                     .hover(move |s| {
-                        let p = theme.get().palette();
-                        s.bg(if chrome {
-                            p.chrome_hover
-                        } else {
-                            p.control_hover
+                        s.bg(move || {
+                            let p = theme.get().palette();
+                            if chrome {
+                                p.chrome_hover
+                            } else {
+                                p.control_hover
+                            }
                         })
                     })
                     .active(move |s| {
-                        let p = theme.get().palette();
-                        let s = s.bg(if chrome {
-                            p.chrome_active
-                        } else {
-                            p.control_active
+                        let s = s.bg(move || {
+                            let p = theme.get().palette();
+                            if chrome {
+                                p.chrome_active
+                            } else {
+                                p.control_active
+                            }
                         });
                         if reduced() { s } else { s.scale(0.975) }
                     });
@@ -513,7 +517,6 @@ pub fn chrome_icon_button(
 
 /// Disabled busy status button (shows monochrome `Loader` SVG + label; blocks presses).
 pub(crate) fn busy_button(theme: Signal<FrostTheme>, label: &'static str) -> View {
-    let p = theme.get().palette();
     view()
         .h(px(32.0))
         .px(px(12.0))
@@ -532,20 +535,22 @@ pub(crate) fn busy_button(theme: Signal<FrostTheme>, label: &'static str) -> Vie
             busy: true,
             ..AccessibilityState::default()
         })
-        .hover(move |s| s.bg(theme.get().palette().control_fill))
-        .active(move |s| s.bg(theme.get().palette().control_fill))
+        .hover(move |s| s.bg(move || theme.get().palette().control_fill))
+        .active(move |s| s.bg(move || theme.get().palette().control_fill))
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(1.0))
-                .outline_color(theme.get().palette().focus_ring)
+                .outline_color(move || theme.get().palette().focus_ring)
         })
         .label(label)
-        .child(super::spinner(14., p.graphite_soft))
+        .child(super::spinner(14., move || {
+            theme.get().palette().graphite_soft
+        }))
         .child(
             text(label)
                 .text_size(px(FONT_SIZE_META))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.graphite_soft),
+                .text_color(move || theme.get().palette().graphite_soft),
         )
 }
 
@@ -571,15 +576,15 @@ pub fn peer_pressable(
         .ease_out()
         .disabled(false)
         .disabled_style(|s| s.opacity(0.45).cursor(Cursor::Default))
-        .hover(move |s| s.bg(theme.get().palette().control_hover))
+        .hover(move |s| s.bg(move || theme.get().palette().control_hover))
         .active(move |s| {
-            let s = s.bg(theme.get().palette().control_active);
+            let s = s.bg(move || theme.get().palette().control_active);
             if reduced() { s } else { s.scale(0.98) }
         })
         .focus_visible(move |s| {
             s.outline(px(2.0))
                 .outline_offset(px(1.0))
-                .outline_color(theme.get().palette().focus_ring)
+                .outline_color(move || theme.get().palette().focus_ring)
         })
         .label(label.into())
         .on_press(on_press)

@@ -79,9 +79,10 @@ use crate::{
         settings::settings_center_view,
         shell_wave4::{Wave4OverlaySignals, build_settings_center_callbacks, wave4_overlays_layer},
         showcase::showcase_view,
+        surface_effects::header_action,
         theme::{
             CARD_HEADER_HEIGHT, FONT_SIZE_META, FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme,
-            RADIUS_CHIP, RADIUS_ROW, StatusTone,
+            RADIUS_ROW, StatusTone,
         },
         tray::{TrayAction, project_tray_snapshot, resolve_tray_icon_mode, tray_popover_card},
         work_panel::work_panel_card,
@@ -385,6 +386,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let display_profile = computed(move || snapshot.with(|s| s.edits.source.client));
     let display_locale = computed(move || snapshot.with(|s| s.locale.clone()));
     let view_mode = signal(props.initial_view_mode);
+    let settings_continuity = super::settings::SettingsContinuity::new(view_mode);
+    provide_context(settings_continuity);
     let selection = signal(initial_sel);
     provide_context(super::navigation::Locate(signal(None)));
     let visits = Rc::new(std::cell::RefCell::new(super::navigation::Visits::default()));
@@ -794,7 +797,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let last_wake = signal(0u32);
     let web_ref = element_ref();
 
-    super::appearance::mount(theme, fields.live, props.subscribe_bridge && !embedded);
+    let live_appearance = props.subscribe_bridge && !embedded;
+    let appearance = super::appearance::mount(theme, fields.live, live_appearance);
 
     // Keep Airspace occlusion coordinator in lockstep with shell-level overlays.
     effect(move || {
@@ -869,6 +873,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
 
     if props.subscribe_bridge {
         // Menu, tray, search, deep links and navigation all converge here.
+        super::drafts::watch_access(fields.live, selection, bridge.clone());
         let missing_page = computed(move || {
             fields.live.with(|s| {
                 if !s.ready || !s.connected {
@@ -1011,12 +1016,34 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                             super::action_feedback::copy(sub_bridge.clone(), value)
                         }
                         AppCommand::SetTheme(next) => {
+                            let mode = if next.is_dark() {
+                                crate::rpc::SettingsAppearanceMode::Dark
+                            } else {
+                                crate::rpc::SettingsAppearanceMode::Light
+                            };
+                            let _ = appearance.select(mode);
                             let _ = theme.try_set(next);
                         }
                         AppCommand::ToggleTheme => {
-                            theme.update(|t| *t = t.toggle());
-                            sub_bridge
-                                .send_worker_command(AppCommand::SetTheme(theme.get_untracked()));
+                            let (saved_mode, ack, ready) = fields.live.with_untracked(|s| {
+                                (s.settings_state.appearance_mode, s.appearance_seq, s.ready)
+                            });
+                            let (mode, seq) = appearance.toggle(
+                                theme.get_untracked(),
+                                saved_mode,
+                                ack,
+                                live_appearance && ready,
+                            );
+                            let mut edit = None;
+                            sub_bridge.update_snapshot(|s| {
+                                edit = Some(crate::state_wave4::edits::theme_intent(s, mode));
+                            });
+                            if let Some(edit) = edit {
+                                sub_bridge.send_worker_command(AppCommand::SavePreferencesAt {
+                                    seq,
+                                    edit,
+                                });
+                            }
                         }
                         AppCommand::ToggleCanvas => {
                             show_canvas.update(|v| *v = !*v);
@@ -1115,6 +1142,10 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                             let _ = view_mode.try_set(ShellViewMode::SettingsCenter);
                         }
                         AppCommand::CloseSettings => {
+                            sub_bridge.update_snapshot(
+                                crate::state_wave4::edits::clear_abandoned_failures,
+                            );
+                            settings_continuity.on_close(sub_bridge.snapshot().edits.settled);
                             let _ = recording_shortcut.try_set(false);
                             let _ = view_mode.try_set(ShellViewMode::Main);
                         }
@@ -1684,6 +1715,34 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let editor_bridge = bridge.clone();
     let boot = super::startup::Startup::new(snapshot);
     let boot_overlay = boot.overlay(theme, snapshot, bridge.clone());
+    // A freshly opened drawer may have no focused child to bubble Escape.
+    // Keep its shortcut local to the interactive layer and let IME/fields
+    // receive their own key events.
+    effect(move || {
+        if drawer_motion.interactive.get()
+            && boot.finished.get()
+            && !recording_shortcut.get()
+            && !search_open.get()
+            && !usage_modal_open.get()
+            && !onboarding_open.get()
+            && !automations_open.get()
+            && !capabilities_open.get()
+            && view_mode.get() == ShellViewMode::Main
+        {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::NotEditing,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !checkout.dismiss() {
+                        bot_drawer_open.set(false);
+                    }
+                },
+            );
+        }
+    });
     // The conversation overlays unmount in Settings. Keep the data reads owned by the shell.
     let refresh = bridge.clone();
     effect(move || {
@@ -1794,8 +1853,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
         })
         .on_key_down(move |ev: &KeyEvent| {
             ambient.wake();
-            boot.skip();
-            if !boot.ready.get_untracked() {
+            if boot.skip() || !boot.ready.get_untracked() {
                 return;
             }
             // Suspend shell shortcut interception while recording custom shortcuts.
@@ -2390,6 +2448,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                         let b_new = preview_bridge_layer.clone();
                         let b_back = preview_bridge_layer.clone();
                         let b_fwd = preview_bridge_layer.clone();
+                        let b_tog = preview_bridge_layer.clone();
                         let wid_a = win_id.clone();
                         let wid_c = win_id.clone();
                         let wid_n = win_id.clone();
@@ -2457,7 +2516,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                                         );
                                     }),
                                     on_toggle_theme: Rc::new(move || {
-                                        theme.update(|t| *t = t.toggle());
+                                        b_tog.send_ui_command(AppCommand::ToggleTheme);
                                     }),
                                     workbench: wb_cbs,
                                 },
@@ -2696,6 +2755,7 @@ fn center_paper_card(
             }
         })
         .test_id("work-panel-toggle")
+        .map(header_action)
         .h(px(28.0))
         .min_w(px(28.0))
         .flex_shrink_0()
@@ -2706,13 +2766,11 @@ fn center_paper_card(
             let p = theme.get().palette();
             let wp_open = work_panel_open.get();
             let badge = show_badge.get();
-            let s = s
-                .rounded(px(if badge { 14.0 } else { RADIUS_CHIP }))
-                .bg(if wp_open {
-                    p.control_fill
-                } else {
-                    p.paper_sheet.opacity(0.0)
-                });
+            let s = s.bg(if wp_open {
+                p.control_fill
+            } else {
+                p.paper_sheet.opacity(0.0)
+            });
             if badge {
                 s.px(px(8.0)).gap(px(5.0))
             } else {
@@ -2738,6 +2796,9 @@ fn center_paper_card(
 
     let group_edit_target = group_opt.cloned();
 
+    // A lone identity shares the outer pill's center. Transfer 4pt of
+    // padding to the button so the avatar, title and outer bounds stay put.
+    let identity_only = bot_opt.is_some() && sidebar_open.get();
     let header = view()
         .test_id("conversation-header")
         .h(px(CARD_HEADER_HEIGHT))
@@ -2750,8 +2811,9 @@ fn center_paper_card(
         .child(
             super::surface_effects::header_island(theme.get(), false)
                 .test_id("header-island-left")
+                .when(identity_only, |v| v.px(px(4.0)))
                 .when(!sidebar_open.get(), |v| {
-                    v.child(icon_button(
+                    v.child(header_action(icon_button(
                         theme,
                         PeerIconName::PanelLeft,
                         15.0,
@@ -2759,7 +2821,7 @@ fn center_paper_card(
                         strings.expand_sidebar,
                         || false,
                         move || sidebar_open.set(true),
-                    ))
+                    )))
                 })
                 .child(if bot_opt.is_some() {
                     let hover_bg = p.control_hover;
@@ -2776,8 +2838,8 @@ fn center_paper_card(
                     .test_id("header-bot-settings-trigger")
                     .cursor_pointer()
                     .h(px(28.0))
-                    .rounded(px(RADIUS_CHIP))
-                    .px(px(6.0))
+                    .map(header_action)
+                    .px(px(if identity_only { 10.0 } else { 6.0 }))
                     .flex_row()
                     .items_center()
                     .min_w_0()
@@ -2799,7 +2861,7 @@ fn center_paper_card(
             super::surface_effects::header_island(theme.get(), true)
                 .test_id("header-island-right")
                 .when_some(group_edit_target, |row, g| {
-                    row.child(icon_button(
+                    row.child(header_action(icon_button(
                         theme,
                         PeerIconName::Pencil,
                         14.5,
@@ -2809,9 +2871,9 @@ fn center_paper_card(
                         move || {
                             group_editor_mode.set(Some(GroupEditorMode::Edit(Box::new(g.clone()))))
                         },
-                    ))
+                    )))
                 })
-                .child(icon_button(
+                .child(header_action(icon_button(
                     theme,
                     PeerIconName::Blocks,
                     15.0,
@@ -2819,9 +2881,9 @@ fn center_paper_card(
                     strings.bot_capabilities,
                     move || capabilities_open.get(),
                     move || capabilities_open.update(|v| *v = !*v),
-                ))
+                )))
                 .child(work_panel_toggle)
-                .child(icon_button(
+                .child(header_action(icon_button(
                     theme,
                     PeerIconName::PanelRight,
                     15.0,
@@ -2834,7 +2896,7 @@ fn center_paper_card(
                         right_route.set(RightPanelRoute::Workbench(WorkbenchTabId::Files));
                         work_panel_open.set(true);
                     },
-                )),
+                ))),
         );
 
     // Subtle degraded-connection notice (strictly absent when healthy!).
@@ -3300,7 +3362,7 @@ fn center_paper_card(
         )
     }));
     if let Some(header) = floating {
-        // The conversation view paints `surface_effects::edge(true)` directly above the
+        // The conversation view paints the header guard directly above the
         // scrolling message list so floating search/scrubber overlays sit crisp above the fade.
         stage
             .child(view().relative().flex_1().min_h_0().child(body))
@@ -3683,6 +3745,60 @@ fn build_matter_detail_callbacks(
     }
 }
 
+fn matter_detail_error_body(
+    theme: Signal<FrostTheme>,
+    zh: bool,
+    err_msg: String,
+    bridge: Arc<RuntimeBridge>,
+    workspace_id: String,
+    matter_id: String,
+) -> View {
+    let pal = theme.get().palette();
+    view()
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.0))
+        .px(px(12.0))
+        .child(peer_icon(PeerIconName::Warning, 22.0, pal.graphite_mute))
+        .child(
+            text(err_msg)
+                .text_size(px(crate::ui::theme::FONT_SIZE_BODY))
+                .text_color(pal.graphite_base)
+                .text_center(),
+        )
+        .child(
+            crate::ui::controls::secondary_button(
+                theme,
+                if zh { "重新加载" } else { "Retry" },
+                Some(PeerIconName::Refresh),
+                move || {
+                    bridge.send_worker_command(AppCommand::LoadMatterDetail {
+                        workspace_id: workspace_id.clone(),
+                        matter_id: matter_id.clone(),
+                    });
+                },
+            )
+            .test_id("matter-detail-retry"),
+        )
+}
+
+fn offline_matter_detail_error(
+    fields: Option<super::runtime_fields::RuntimeFields>,
+    zh: bool,
+) -> Option<String> {
+    fields
+        .is_some_and(|f| f.live.with(|s| s.ready && !s.connected && !s.reconnecting))
+        .then(|| {
+            if zh {
+                "无法读取该任务书，请点击重试或返回列表。".to_owned()
+            } else {
+                "Could not read this matter. Retry or return to the list.".to_owned()
+            }
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn right_panel_host(
     theme: Signal<FrostTheme>,
@@ -3771,6 +3887,8 @@ pub(super) fn right_panel_host(
                 let bots_for_name = snap.bots.clone();
                 let b_task = bridge.clone();
                 let detail_sig = fields.map(|f| f.matter_detail(&matter_id));
+                let scoped_err_key = crate::state::reads::matter_detail_key(&ws_owned, &matter_id);
+                let scoped_err_sig = fields.map(|f| f.matter_detail_error(&scoped_err_key));
                 if let Some(ref sig) = detail_sig
                     && sig.with_untracked(|d| d.as_ref().is_none_or(|d| d.workspace_id != ws_owned))
                 {
@@ -3939,6 +4057,44 @@ pub(super) fn right_panel_host(
                         let back_mid = matter_id.clone();
                         let pal = theme.get().palette();
                         let zh = locale.is_zh();
+                        let err_msg = scoped_err_sig
+                            .and_then(|value| value.get())
+                            .or_else(|| {
+                                fields.and_then(|f| {
+                                    f.live.with(|s| {
+                                        crate::state::reads::matter_detail_error_for_ref(
+                                            s, &ws_owned, &matter_id,
+                                        )
+                                    })
+                                })
+                            })
+                            .or_else(|| offline_matter_detail_error(fields, zh));
+                        let body = if let Some(err) = err_msg {
+                            matter_detail_error_body(
+                                theme,
+                                zh,
+                                err,
+                                b_task.clone(),
+                                ws_owned.clone(),
+                                matter_id.clone(),
+                            )
+                        } else {
+                            view()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .child(super::controls::spinner(16., pal.graphite_soft))
+                                .child(
+                                    text(if zh {
+                                        "正在载入线程记录…"
+                                    } else {
+                                        "Loading thread transcript…"
+                                    })
+                                    .text_size(px(FONT_SIZE_META))
+                                    .text_color(pal.graphite_soft),
+                                )
+                        };
                         super::surface_effects::inspector(theme)
                             .test_id("task-workspace-loading")
                             .flex_1()
@@ -3972,23 +4128,7 @@ pub(super) fn right_panel_host(
                                         .test_id("task-workspace-loading-back"),
                                     ),
                             )
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(8.0))
-                                    .child(super::controls::spinner(16., pal.graphite_soft))
-                                    .child(
-                                        text(if zh {
-                                            "正在载入线程记录…"
-                                        } else {
-                                            "Loading thread transcript…"
-                                        })
-                                        .text_size(px(FONT_SIZE_META))
-                                        .text_color(pal.graphite_soft),
-                                    ),
-                            )
+                            .child(body)
                     }));
             }
         }
@@ -3998,9 +4138,10 @@ pub(super) fn right_panel_host(
         RightPanelRoute::MatterDetail(ref matter_id) => {
             if let Some(fields) = fields {
                 let detail_sig = fields.matter_detail(matter_id);
-                let detail_err_sig = fields.matter_detail_error(matter_id);
-                let mid_owned = matter_id.clone();
                 let ws_owned = active_ws_id.to_owned();
+                let scoped_err_key = crate::state::reads::matter_detail_key(&ws_owned, matter_id);
+                let scoped_err_sig = fields.matter_detail_error(&scoped_err_key);
+                let mid_owned = matter_id.clone();
                 let b_owned = bridge.clone();
                 let proj_fallback = active_projection.clone();
                 return view()
@@ -4014,8 +4155,16 @@ pub(super) fn right_panel_host(
                         }
                     })
                     .child(dynamic(move || {
-                        if let Some(detail) =
-                            detail_sig.get().filter(|d| d.workspace_id == ws_owned)
+                        if let Some(detail) = detail_sig
+                            .get()
+                            .filter(|d| d.workspace_id == ws_owned)
+                            .or_else(|| {
+                                fields.live.with(|s| {
+                                    crate::state::reads::matter_detail_for_ref(
+                                        s, &ws_owned, &mid_owned,
+                                    )
+                                })
+                            })
                         {
                             let cbs = build_matter_detail_callbacks(
                                 &detail,
@@ -4029,12 +4178,19 @@ pub(super) fn right_panel_host(
                             );
                             return matter_detail_card(theme, locale, &detail, airspace, cbs);
                         }
-                        if let Some(err_msg) = detail_err_sig.get() {
+                        if let Some(err_msg) = scoped_err_sig
+                            .get()
+                            .or_else(|| {
+                                fields.live.with(|s| {
+                                    crate::state::reads::matter_detail_error_for_ref(
+                                        s, &ws_owned, &mid_owned,
+                                    )
+                                })
+                            })
+                            .or_else(|| offline_matter_detail_error(Some(fields), locale.is_zh()))
+                        {
                             let pal = theme.get().palette();
                             let zh = locale.is_zh();
-                            let b_retry = b_owned.clone();
-                            let ws_retry = ws_owned.clone();
-                            let mid_retry = mid_owned.clone();
                             return crate::ui::surface_effects::inspector(theme)
                                 .test_id("matter-detail-inline-error")
                                 .flex_1()
@@ -4075,42 +4231,14 @@ pub(super) fn right_panel_host(
                                         ),
                                     ),
                                 )
-                                .child(
-                                    view()
-                                        .flex_1()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(12.0))
-                                        .px(px(12.0))
-                                        .child(peer_icon(
-                                            PeerIconName::Warning,
-                                            22.0,
-                                            pal.graphite_mute,
-                                        ))
-                                        .child(
-                                            text(err_msg)
-                                                .text_size(px(crate::ui::theme::FONT_SIZE_BODY))
-                                                .text_color(pal.graphite_base)
-                                                .text_center(),
-                                        )
-                                        .child(
-                                            crate::ui::controls::secondary_button(
-                                                theme,
-                                                if zh { "重新加载" } else { "Retry" },
-                                                Some(PeerIconName::Refresh),
-                                                move || {
-                                                    b_retry.send_worker_command(
-                                                        AppCommand::LoadMatterDetail {
-                                                            workspace_id: ws_retry.clone(),
-                                                            matter_id: mid_retry.clone(),
-                                                        },
-                                                    );
-                                                },
-                                            )
-                                            .test_id("matter-detail-retry"),
-                                        ),
-                                );
+                                .child(matter_detail_error_body(
+                                    theme,
+                                    zh,
+                                    err_msg,
+                                    b_owned.clone(),
+                                    ws_owned.clone(),
+                                    mid_owned.clone(),
+                                ));
                         }
                         let b_open_m = b_owned.clone();
                         let ws_open_m = ws_owned.clone();
@@ -4149,17 +4277,15 @@ pub(super) fn right_panel_host(
                         )
                     }));
             }
-            if let Some(detail) = snap
-                .matter_details
-                .get(matter_id)
-                .filter(|d| d.workspace_id == active_ws_id)
+            if let Some(detail) =
+                crate::state::reads::matter_detail_for_ref(snap, active_ws_id, matter_id)
             {
                 return matter_detail_card(
                     theme,
                     locale,
-                    detail,
+                    &detail,
                     airspace,
-                    detail_callbacks(detail),
+                    detail_callbacks(&detail),
                 );
             }
         }
@@ -5644,11 +5770,12 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     let ws = "ws-r45h-queue-edit".to_owned();
     let conv = "conv-r45h-queue-edit".to_owned();
 
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     let owner = crate::ui::queue_fixture::owner::QueueOwner::new(&ws, &conv);
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     let conv = owner.logical.clone();
     let mut snap = RuntimeSnapshot {
+        generation: 1,
         ready: true,
         connected: true,
         locale: "zh-CN".into(),
@@ -5738,11 +5865,15 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     snap.access_revisions.insert(ws.clone(), 1);
     snap.access_policies
         .insert(ws.clone(), crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     owner.mount(&mut snap);
-    #[cfg(not(feature = "local-acceptance"))]
+    assert!(snap.capture_input_source(&ws).is_some());
+    bridge.update_snapshot(|s| *s = snap.clone());
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    owner.attach_view(&bridge);
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
     let _inbox = bridge.test_worker();
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     let mut project = {
         let mut inbox = bridge.test_worker();
         let b = bridge.clone();
@@ -5767,8 +5898,6 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
             assert_eq!(sends, 1);
         }
     };
-    assert!(snap.capture_input_source(&ws).is_some());
-    bridge.update_snapshot(|s| *s = snap.clone());
 
     static TEST_BRIDGE_R45H_Q: std::sync::Mutex<Option<Arc<RuntimeBridge>>> =
         std::sync::Mutex::new(None);
@@ -5817,7 +5946,7 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     .unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
     app.press("id:composer-send").unwrap();
-    #[cfg(feature = "local-acceptance")]
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     project();
     app.wait_for("排队消息").unwrap();
 
@@ -5842,8 +5971,10 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
 
     // Step 2: Repeat `✎` Edit -> advance ACP tool step (54 -> 55 -> 56 -> 57, zero replyText) -> re-send 3 consecutive times!
     for round in 1..=3u32 {
+        app.wait_for("id:queued-row-0-edit").unwrap();
         app.press("id:queued-row-0-edit").unwrap();
-        app.wait(std::time::Duration::from_millis(60)).unwrap();
+        app.wait_for_gone("id:queued-messages-tray", std::time::Duration::from_secs(1))
+            .unwrap();
         assert!(
             !has_id(&app, "id:queued-messages-tray"),
             "round {round}: tray must clear after clicking ✎"
@@ -5881,7 +6012,7 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
         } else {
             app.press_key("Enter").unwrap();
         }
-        #[cfg(feature = "local-acceptance")]
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
         project();
         app.wait_for("排队消息").unwrap();
         app.wait(std::time::Duration::from_millis(40)).unwrap();
@@ -5935,6 +6066,7 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv.clone());
 
     let mut snap = RuntimeSnapshot {
+        generation: 1,
         ready: true,
         connected: true,
         locale: "zh-CN".into(),
@@ -5948,6 +6080,7 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
         logical_conversation_id: conv.clone(),
         ..Default::default()
     });
+    snap.edits.source.attachment = 1;
     snap.bots[0].profile.registration_id = Some(core.registration.clone());
     let (access, revision) = core.read_policy_before_mount(&ws);
     assert_eq!(access, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
@@ -6045,6 +6178,20 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     assert!(has_id(&app, "id:composer-send"));
     assert!(!has_id(&app, "id:composer-stop"));
 
+    app.press("id:queued-messages-resume").unwrap();
+    app.wait(std::time::Duration::from_millis(40)).unwrap();
+    let stopped = bridge.worker_queues.get(&qkey);
+    assert_eq!(stopped.state_revision, 10);
+    assert!(stopped.is_paused() && stopped.has_authoritative_projection());
+    let items = stopped.items;
+    // Attach after the offline click. Mount hydration must not mask a lost gap read.
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    let reader = core.attach_list_view(&bridge);
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
+    let reader = {
+        core.attach(&bridge);
+        core.rpc.clone()
+    };
     let project = |core: &crate::ui::queue_fixture::QueueCore, rev, policy, items| {
         let delta = QueueDeltaNotification {
             workspace_id: ws.clone(),
@@ -6064,21 +6211,13 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
         };
         core.rt
             .block_on(crate::state::dispatch_test_notification(
-                &core.rpc,
+                &reader,
                 &bridge,
                 peer_contract::registry::WORKER_QUEUE_DELTA,
                 serde_json::to_value(delta).unwrap(),
             ))
             .unwrap();
     };
-    app.press("id:queued-messages-resume").unwrap();
-    app.wait(std::time::Duration::from_millis(40)).unwrap();
-    let stopped = bridge.worker_queues.get(&qkey);
-    assert_eq!(stopped.state_revision, 10);
-    assert!(stopped.is_paused() && stopped.has_authoritative_projection());
-    let items = stopped.items;
-    // Attach after the offline click. Mount hydration must not mask a lost gap read.
-    core.attach(&bridge);
     // A click, lost response, legacy snapshot or conflicting same revision cannot grant resume.
     for rev in [0, 9, 10] {
         project(&core, rev, QueueDrainPolicyWire::Auto, vec![]);
@@ -6110,6 +6249,8 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     eprintln!("complete queue restored at revision 11 with the original item");
     app.wait_for("智能体完成工作后发送").unwrap();
     assert!(!has_id(&app, "id:queued-messages-resume"));
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    core.stage_failure(&ws);
     project(
         &core,
         12,
@@ -6121,7 +6262,11 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     app.press("id:queued-row-0-delete").unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
     assert_eq!(bridge.worker_queues.get(&qkey).items, items);
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    core.stage_empty_list(&ws);
     project(&core, 13, QueueDrainPolicyWire::Auto, vec![]);
+    app.wait_for_gone("id:queued-messages-tray", std::time::Duration::from_secs(1))
+        .unwrap();
     let after_del = bridge.worker_queues.get(&qkey);
     assert!(after_del.items.is_empty());
     assert_eq!(after_del.drain_policy, QueueDrainPolicyWire::Auto);
@@ -6168,7 +6313,7 @@ fn r46_background_empty_matter_changed_never_sets_global_command_error_and_user_
         },
     );
     snap.matter_detail_errors.insert(
-        missing_mid.clone(),
+        crate::state::reads::matter_detail_key(&ws, &missing_mid),
         "无法读取该任务书，请点击重试或返回列表。".into(),
     );
     bridge.update_snapshot(|s| *s = snap.clone());
@@ -6804,7 +6949,38 @@ fn r46_g4_header_bot_settings_merged_into_left_capsule_and_deduped_from_right() 
         "G4 header-island-right must have 1 glass backdrop + 3 controls (Blocks, WorkPanel, PanelRight), no duplicate Settings"
     );
 
+    // Test the painted state too. Fitting inside a pill does not prove
+    // that the pointer highlight follows its ends.
+    let inset = (left_island.size.height.0 - trigger.size.height.0) / 2.;
+    assert!((trigger.origin.x.0 - left_island.origin.x.0 - inset).abs() < 0.5);
+    assert!((left_island.size.width.0 - trigger.size.width.0 - 2. * inset).abs() < 0.5);
+    for selector in [
+        "id:header-bot-settings-trigger",
+        "label:能力与工具",
+        "id:work-panel-toggle",
+        "label:资源与文件",
+    ] {
+        let bounds = app.screen().layout(selector).unwrap().unwrap().bounds;
+        let rest = app.screen().view_style(selector).unwrap().unwrap();
+        app.hover(selector).unwrap();
+        app.wait(Duration::from_millis(160)).unwrap();
+        let hover = app.screen().view_style(selector).unwrap().unwrap();
+        assert_ne!(rest.background_color, hover.background_color, "{selector}");
+        assert_eq!(app.screen().layout(selector).unwrap().unwrap().bounds, bounds);
+        assert!(
+            hover
+                .corner_radii
+                .iter()
+                .all(|r| r.0 >= bounds.size.height.0 / 2.),
+            "{selector} needs circular ends at height {:?}, got radii {:?}",
+            bounds.size.height, hover.corner_radii,
+        );
+    }
+
     // Clicking `[🐱 大皮 >]` opens the Bot Settings drawer!
     app.press("id:header-bot-settings-trigger").unwrap();
     app.wait_for("身份与工作目录").unwrap();
 }
+
+#[cfg(test)]
+mod first_read_tests;

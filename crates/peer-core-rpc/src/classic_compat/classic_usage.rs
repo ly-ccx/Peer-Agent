@@ -165,7 +165,7 @@ pub async fn handle_channel_budget(ctx: &ServerContext, params: Value) -> Result
     })
 }
 
-pub fn handle_save_channel_budget(
+pub async fn handle_save_channel_budget(
     ctx: &ServerContext,
     params: Value,
     cancel: &peer_runtime::CancellationToken,
@@ -173,7 +173,7 @@ pub fn handle_save_channel_budget(
 ) -> Result<Value, RpcError> {
     let update: ChannelBudgetUpdate = serde_json::from_value(params)
         .map_err(|_| RpcError::invalid_params("Invalid channel budget update"))?;
-    let (saved, _) = ctx.dedicated_directory_edit(cancel, deadline, |snap| {
+    let (saved, changed) = ctx.dedicated_directory_edit(crate::server::DedicatedEdit::ChannelBudget, cancel, deadline, |snap| {
         peer_store::channel_budget::plan_channel_budget(
             snap,
             &update.group_id,
@@ -182,6 +182,11 @@ pub fn handle_save_channel_budget(
         )
         .map_err(|err| RpcError::invalid_params(err.code()))
     })?;
+    // This commit also invalidates all directory conditions. Publish the
+    // invalidation only after the original transaction has been read back.
+    if changed {
+        super::classic_llm::notify_providers_changed(ctx, "channel_budget", None).await;
+    }
     let revision = saved.source_revision;
     Ok(serde_json::json!({ "revision": revision }))
 }

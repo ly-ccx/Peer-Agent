@@ -290,7 +290,7 @@ fn preferences_flush_on_navigation_and_save_on_change() {
             on_remove_provider_model: Rc::new(|_, _| {}),
             on_set_default_provider_model: Rc::new(|_, _, _, _| {}),
             on_fetch_provider_models: Rc::new(|_, _| {}),
-            on_start_oauth: Rc::new(|_, _| {}),
+            on_start_oauth: Rc::new(|_, _, _, _| {}),
             on_submit_oauth_code: Rc::new(|_, _| {}),
             on_cancel_oauth: Rc::new(|_| {}),
             on_save_budget: Rc::new(|_, _, _, _, _| {}),
@@ -501,6 +501,35 @@ fn oauth_prompt_loop_and_adr142_isolated_billing_calibration_gates() {
     assert!(!app.shows("保存预算"));
     app.press("ChatGPT / Codex 订阅").unwrap();
     assert!(!app.shows("确认并启动校准视图") && !app.shows("写回校准基线") && !app.shows("CNY"));
+    assert!(app.press("新增渠道").is_err());
+    assert!(!app.shows("请输入首个模型标识，再保存渠道。"));
+
+    // Keep the original creation checks on a separate fixture that actually
+    // advertises Create. Read-only and existing-channel builds cannot create.
+    #[component]
+    fn ProvidersWithCreateRoot() -> impl IntoElement {
+        let mut snapshot = wave4_snapshot();
+        snapshot.edits.catalog = Some(Arc::new(peer_desktop_nsh::rpc::directory::Catalog {
+            scope: "isolated".into(),
+            actions: vec![peer_contract::directory::Action::Create],
+            create: "fixture-create".into(),
+            groups: vec![],
+            disabled: Default::default(),
+            unverified: Default::default(),
+        }));
+        peer_shell(ShellProps {
+            initial_theme: FrostTheme::Paper,
+            initial_snapshot: Some(snapshot),
+            initial_view_mode: ShellViewMode::SettingsCenter,
+            initial_settings_section: SettingsSection::Providers,
+            webview_available_override: Some(false),
+            subscribe_bridge: false,
+            ..ShellProps::default()
+        })
+    }
+    let root = nsh_testing::windowed_root::<ProvidersWithCreateRoot>();
+    let mut app = nsh_testing::Headless::start(desktop_config(root, Os::Linux)).unwrap();
+    app.first_render().unwrap();
     app.press("新增渠道").unwrap();
     app.wait_for("请输入首个模型标识，再保存渠道。").unwrap();
     assert!(!app.shows("添加模型") && !app.shows("拉取目录") && !app.shows("保存预算"));
@@ -1046,16 +1075,15 @@ async fn real_peer_native_stdio_wave4_settings_providers_usage_skills_mcp_automa
         return;
     };
 
-    let unique = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let isolated_home = std::env::temp_dir().join(format!("peer-nsh-wave4-e2e-home-{unique}"));
-    std::fs::create_dir_all(&isolated_home).expect("create isolated home");
+    // Keep the daemon socket below the macOS sockaddr_un path limit.
+    let isolated = tempfile::tempdir().unwrap();
+    let isolated_home = isolated.path().to_owned();
+    // Directory reads must not manufacture a missing model configuration.
+    std::fs::write(
+        isolated_home.join("llm-providers.json"),
+        r#"{"version":2,"channels":[],"models":[]}"#,
+    )
+    .unwrap();
 
     let host_notifs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let notifs_clone = Arc::clone(&host_notifs);
@@ -1208,8 +1236,8 @@ async fn real_peer_native_stdio_wave4_settings_providers_usage_skills_mcp_automa
     assert!(serde_json::json!(&diag).is_object());
     assert!(!diag.server_version.is_empty());
 
-    let _ = client.shutdown(true).await;
-    let _ = std::fs::remove_dir_all(&isolated_home);
+    client.shutdown(true).await.unwrap();
+    isolated.close().expect("remove test home");
 }
 
 // Isolated UI fixtures only. Production state comes from Core notifications.

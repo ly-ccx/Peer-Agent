@@ -9,6 +9,20 @@ impl BotDirectory {
         now: i64,
     ) -> Result<(BotRowProjection, Vec<Value>), ProjectError> {
         profile.active_conversation_id = facts.logical.clone();
+        if facts.history_unavailable {
+            let mut item = project_bot_list_item(profile, None, &[], &[], None);
+            item.logical_conversation_id = facts.logical;
+            item.state.agent_status =
+                Some(peer_contract::common::BotListItem::HISTORY_UNAVAILABLE.into());
+            return Ok((
+                BotRowProjection {
+                    item,
+                    attention: vec![],
+                    titles: vec![],
+                },
+                vec![],
+            ));
+        }
         let preview = last_summary_message(&facts.messages);
         let mut row = self.project_row_with_preview(
             profile,

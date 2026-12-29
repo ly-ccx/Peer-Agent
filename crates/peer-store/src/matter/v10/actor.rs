@@ -24,7 +24,7 @@ use rusqlite::OpenFlags;
 use rusqlite::{Connection, OptionalExtension, params};
 mod directory;
 pub mod send_record;
-pub use directory::{DirectoryEntry, DirectoryReader};
+pub use directory::{DirectoryDetails, DirectoryEntry, DirectoryReader};
 mod readers;
 pub(in crate::matter) use readers::{HeldPool, Loan, RoPool, RoutedPool};
 use std::{
