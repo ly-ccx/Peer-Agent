@@ -21,7 +21,14 @@ fn r06_permission_and_mailbox_circuit_breaker() {
         ..R
     };
     k.settle_run(op("settle"), history, evidence()).unwrap();
-    assert_eq!(snap(&k, &l).matters.last().unwrap().number, 58);
+    // The fixture uses one timestamp. Active matters break ties by
+    // descending number, so verify both the full order and the target.
+    let matters = snap(&k, &l).matters;
+    assert_eq!(
+        matters.iter().map(|m| m.number).collect::<Vec<_>>(),
+        (1..=58).rev().collect::<Vec<_>>()
+    );
+    assert_eq!(matters[0].matter_id, history.matter);
     let base = AuthorizationRequest {
         principal_workspace_id: "w",
         principal_bot_id: "bot",
