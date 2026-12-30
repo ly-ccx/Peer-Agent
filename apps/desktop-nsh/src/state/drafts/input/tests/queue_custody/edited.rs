@@ -160,7 +160,8 @@ fn exercise(exit: Exit, replace_image: bool) {
         let state = b.worker_queues.get(&target);
         assert!(state.has_authoritative_projection());
         let mut book = b.drafts.lock().unwrap();
-        assert_eq!(book.receipt(src, id, true), Some(false));
+        // Only the list has arrived. There is no direct submit payload.
+        assert_eq!(book.receipt(src, id, None), Some(false));
         assert!(!book.queued_receipt(src, id, &state, rev));
     }
     check(&app);

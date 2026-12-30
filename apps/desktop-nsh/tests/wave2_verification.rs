@@ -79,21 +79,31 @@ fn desktop_config(root: nsh_core::element::Root, os: Os) -> nsh_engine::EngineCo
     config
 }
 
+fn fixture_message(id: String, role: ConversationRole, content: String) -> ConversationMessage {
+    let mut message = ConversationMessage::default();
+    message.id = id;
+    message.role = role;
+    message.content = content;
+    message
+}
+
 fn build_synthetic_messages(count: usize) -> Vec<ConversationMessage> {
     (0..count)
-        .map(|i| ConversationMessage {
-            id: format!("m-{i:05}"),
-            turn_id: Some(format!("t-{i:05}")),
-            input_id: None,
-            role: if i % 2 == 0 {
+        .map(|i| {
+            let role = if i % 2 == 0 {
                 ConversationRole::User
             } else {
                 ConversationRole::Assistant
-            },
-            content: format!("第 {i} 条消息：验证万级会话列表滚动与局部更新。"),
-            timestamp_label: format!("{:02}:{:02}", (i / 60) % 24, i % 60),
-            time_divider: (i % 500 == 0).then(|| format!("时间分段 #{i}")),
-            ..ConversationMessage::default()
+            };
+            let mut message = fixture_message(
+                format!("m-{i:05}"),
+                role,
+                format!("第 {i} 条消息：验证万级会话列表滚动与局部更新。"),
+            );
+            message.turn_id = Some(format!("t-{i:05}"));
+            message.timestamp_label = format!("{:02}:{:02}", (i / 60) % 24, i % 60);
+            message.time_divider = (i % 500 == 0).then(|| format!("时间分段 #{i}"));
+            message
         })
         .collect()
 }
@@ -175,13 +185,15 @@ fn conversation_stream_markdown_katex_code_and_high_priority_control_stop() {
                 elapsed_label: Some("0.4s".to_owned()),
                 finished: false,
             }),
-            messages: vec![ConversationMessage {
-                id: "m-live-1".to_owned(),
-                turn_id: Some("turn-live-9".to_owned()),
-                role: ConversationRole::Assistant,
-                content: live_md.to_owned(),
-                streaming: true,
-                ..ConversationMessage::default()
+            messages: vec![{
+                let mut message = fixture_message(
+                    "m-live-1".to_owned(),
+                    ConversationRole::Assistant,
+                    live_md.to_owned(),
+                );
+                message.turn_id = Some("turn-live-9".to_owned());
+                message.streaming = true;
+                message
             }]
             .into(),
             ..ConversationThreadState::default()
@@ -273,12 +285,14 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
                 finished: false,
                 ..LiveTurnStreamState::default()
             }),
-            messages: vec![ConversationMessage {
-                id: "m-q1".to_owned(),
-                role: ConversationRole::Assistant,
-                streaming: true,
-                content: String::new(),
-                quiet_steps: vec![
+            messages: vec![{
+                let mut message = fixture_message(
+                    "m-q1".to_owned(),
+                    ConversationRole::Assistant,
+                    String::new(),
+                );
+                message.streaming = true;
+                message.quiet_steps = vec![
                     QuietStepItem {
                         trace: Default::default(),
                         id: "q-1".to_owned(),
@@ -297,9 +311,9 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
                         status: QuietStepStatus::Failed,
                         duration_ms: Some(95),
                     },
-                ],
-                quiet_elapsed_label: Some("0.1s".to_owned()),
-                ..ConversationMessage::default()
+                ];
+                message.quiet_elapsed_label = Some("0.1s".to_owned());
+                message
             }]
             .into(),
             ..ConversationThreadState::default()
@@ -387,11 +401,12 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
         let on_prepend = Rc::new(move || {
             messages.update(|rows| {
                 let mut older: Vec<ConversationMessage> = (0..25)
-                    .map(|k| ConversationMessage {
-                        id: format!("older-{k:02}"),
-                        role: ConversationRole::User,
-                        content: format!("更早历史记录 #{k}"),
-                        ..ConversationMessage::default()
+                    .map(|k| {
+                        fixture_message(
+                            format!("older-{k:02}"),
+                            ConversationRole::User,
+                            format!("更早历史记录 #{k}"),
+                        )
                     })
                     .collect();
                 older.append(&mut rows.take_rows());
@@ -443,6 +458,7 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
                 highlighted,
                 list_ref,
                 airspace,
+                Rc::new(|| {}),
                 Rc::new(|| {}),
                 row_cbs,
             ))
@@ -882,7 +898,11 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                     instance_id: Some("codex-local".to_owned()),
                     acp_product_id: None,
                     admitted: true,
-                    supported_efforts: vec!["medium".to_owned(), "max".to_owned()],
+                    supported_efforts: vec![
+                        "medium".to_owned(),
+                        "xhigh".to_owned(),
+                        "max".to_owned(),
+                    ],
                     models: vec![RuntimeModelOption {
                         supports_fast_mode: false,
                         id: "dyn-codex-ultra".to_owned(),
@@ -890,7 +910,11 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
                         label: "Dynamic Codex Ultra".to_owned(),
                         provider_label: Some("Codex".to_owned()),
                         model_slug: Some("dyn-codex-ultra".to_owned()),
-                        supported_efforts: vec!["medium".to_owned(), "max".to_owned()],
+                        supported_efforts: vec![
+                            "medium".to_owned(),
+                            "xhigh".to_owned(),
+                            "max".to_owned(),
+                        ],
                         default_effort: Some("medium".to_owned()),
                         is_default: true,
                     }],
@@ -1003,12 +1027,15 @@ fn composer_dynamic_runtime_switch_narrow_layout_attachments_quote_and_predictio
         .expect("capsule updated in-place to Dynamic Codex Ultra");
 
     assert!(app.shows("执行引擎"));
-    app.press("极高").unwrap();
-    app.wait_for("Dynamic Codex Ultra · 极高").unwrap();
-    assert!(
-        app.shows("· 极高"),
-        "selected effort must appear on the resting trigger"
-    );
+    for effort in ["极高", "最高"] {
+        app.press(effort).unwrap();
+        app.wait_for(&format!("Dynamic Codex Ultra · {effort}"))
+            .unwrap();
+        assert!(
+            app.shows(&format!("· {effort}")),
+            "selected effort must appear on the resting trigger"
+        );
+    }
     app.press_key("Escape").unwrap();
     assert!(!app.shows("执行引擎"));
     // Remove quote chip cleanly.

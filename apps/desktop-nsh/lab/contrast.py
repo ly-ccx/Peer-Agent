@@ -323,7 +323,8 @@ def audit_shot(path: Path, kind: str, theme: str) -> dict:
             "file": path.name, "sha256": sha256, "width": width, "height": height,
             "theme": theme, "kind": kind,
             "brain": audit_selected_segment(rgb, width, height, (1750, 134, 1838, 180), palette),
-            "allowEdit": audit_switch(rgb, width, height, (2400, 660), True, palette),
+            # The current roster row centers the switch at (1200, 343) pt.
+            "allowEdit": audit_switch(rgb, width, height, (2400, 686), True, palette),
             "passed": True,
         }
 
