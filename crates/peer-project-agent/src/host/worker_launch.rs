@@ -291,9 +291,9 @@ impl NativeProjectHost {
         } else if !cancel.is_cancelled() && self.holds_lease(workspace_id) {
             let _ = self.ensure_lease(workspace_id);
             // The episode and its run-lease guard have returned. Only inspect
-            // the exact reader we launched; never dispatch or repeat work.
-            if run_res.is_err()
-                && let Some(plan) = launched.as_ref()
+            // the exact attempt we launched. A normal result is already
+            // excluded by the store, even if the transport reported failure.
+            if let Some(plan) = launched.as_ref()
                 && plan["delegationOrigin"]["matterId"].is_string()
                 && lease_epoch
                     .as_deref()

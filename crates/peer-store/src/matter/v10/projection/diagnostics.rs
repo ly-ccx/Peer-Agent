@@ -7,6 +7,7 @@ use peer_protocol::projection::{CauseCode, FailureStage, FailureSubjectV1, Failu
 pub enum ConfirmedRejection {
     ReasoningEffort,
     AcpCommand,
+    AcpTool,
 }
 
 fn candidate(a: &AttemptRecord) -> Option<ConfirmedRejection> {
@@ -24,7 +25,7 @@ fn candidate(a: &AttemptRecord) -> Option<ConfirmedRejection> {
     }
 }
 
-fn confirmed_command(a: &AttemptRecord, receipt: &Value, end: &Value) -> bool {
+fn confirmed_denial(a: &AttemptRecord, receipt: &Value, end: &Value) -> bool {
     let denial = &receipt["denial"];
     let meta = &end["meta"];
     let interruption = &meta["externalInterruption"];
@@ -51,9 +52,6 @@ fn confirmed_command(a: &AttemptRecord, receipt: &Value, end: &Value) -> bool {
         && matches!(&f.subject, FailureSubjectV1::Attempt{attempt_id} if attempt_id == &a.attempt_id)
         && receipt["processStopped"] == true
         && receipt["transportClosed"] == true
-        && denial["denialReasonCode"] == "protected_command_denied"
-        && denial["deniedTool"] == "command"
-        && denial["deniedTargetCategory"] == "command_policy"
         && meta["diagnostic"] == *denial
         && meta["externalFailureCode"] == "acp_permission_interrupted"
         && interruption["engine"] == "acp"
@@ -135,10 +133,12 @@ fn confirmed(
                     WHERE s.logical_conversation_id=i.logical_conversation_id AND s.generation=i.generation
                     AND s.attempt_id=?5 AND s.turn_id=?6 AND s.phase='closed')))",
     )?;
-    for (a, turn, rejection) in candidates {
+    for (a, turn, mut rejection) in candidates {
         let receipt_id = match rejection {
             ConfirmedRejection::ReasoningEffort => format!("provider-failure-{turn}"),
-            ConfirmedRejection::AcpCommand => format!("acp-closed:{turn}"),
+            ConfirmedRejection::AcpCommand | ConfirmedRejection::AcpTool => {
+                format!("acp-closed:{turn}")
+            }
         };
         let matched = query
             .query_row(
@@ -182,7 +182,37 @@ fn confirmed(
                                     && end["meta"]["modelRejected"] == true
                                     && end["rounds"].as_array().is_some_and(Vec::is_empty)
                             }
-                            ConfirmedRejection::AcpCommand => confirmed_command(a, &receipt, &end),
+                            ConfirmedRejection::AcpCommand | ConfirmedRejection::AcpTool => {
+                                let denial = &receipt["denial"];
+                                if !confirmed_denial(a, &receipt, &end) {
+                                    false
+                                } else if denial["denialReasonCode"] == "protected_command_denied"
+                                    && denial["deniedTool"] == "command"
+                                    && denial["deniedTargetCategory"] == "command_policy"
+                                {
+                                    true
+                                } else if denial["denialReasonCode"] == "runtime_policy_denied"
+                                    && denial["deniedTargetCategory"] == "runtime_policy"
+                                    && denial["deniedTool"] == "command"
+                                    && denial["deniedToolName"] == "call_mcp_tool"
+                                    && end["rounds"]
+                                        .as_array()
+                                        .and_then(|rounds| rounds.last())
+                                        .and_then(|r| r["toolCalls"].as_array())
+                                        .and_then(|steps| steps.last())
+                                        .is_some_and(|s| {
+                                            s["effectStatus"] == "denied"
+                                                && s["result"]["denial"] == *denial
+                                        })
+                                {
+                                    // Old execute-wrapped MCP denials were flattened to ENGINE_ERROR.
+                                    // Explain the verified refusal without minting a command retry.
+                                    rejection = ConfirmedRejection::AcpTool;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         })
                 },
             )

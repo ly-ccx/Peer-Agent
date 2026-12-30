@@ -1244,7 +1244,10 @@ pub(super) fn failure_parts(
         && !expl.unknown
         && !matches!(
             fail.cause_code.as_str(),
-            "acp_command_denied" | "acp_execution_stopped" | "model_effort_rejected"
+            "acp_command_denied"
+                | "acp_tool_denied"
+                | "acp_execution_stopped"
+                | "model_effort_rejected"
         )
     {
         expl.detail = if zh {

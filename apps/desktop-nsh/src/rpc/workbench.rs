@@ -335,6 +335,8 @@ pub struct ExpandedCanvasArtifact {
 /// Lightweight single-panel controlled Preview state (ADR 166 D3 — zero multi-tab browser).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ControlledPreviewState {
+    /// Identity of a complete local HTML read. This is not an execution flag.
+    pub html_open: Option<u64>,
     pub title: String,
     pub html_content: String,
     pub summary_fallback: String,

@@ -106,6 +106,9 @@ pub(super) fn interrupted_state(
     diagnostic: &mut Value,
 ) -> Result<&'static str> {
     let pending = may_have_pending_write(db, attempt)?;
-    diagnostic["retryable"] = json!(!pending && diagnostic["causeCode"] != "TIMELINE_FAILED");
+    let denied =
+        diagnostic["failureStage"] == "acp_turn" && diagnostic["causeCode"] == "ADMISSION_DENIED";
+    diagnostic["retryable"] =
+        json!(!pending && !denied && diagnostic["causeCode"] != "TIMELINE_FAILED");
     Ok(if pending { "effect_unknown" } else { "failed" })
 }

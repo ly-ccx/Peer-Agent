@@ -169,6 +169,31 @@ pub fn workbench_surface_view(
 
     let ws_cloned = workspace.clone();
     let cbs = callbacks.clone();
+    let local = use_context::<crate::ui::action_feedback::LocalLink>();
+    let open_file: Rc<dyn Fn(String)> = {
+        let open = callbacks.on_open_file.clone();
+        Rc::new(move |path| {
+            if crate::state::workspace_link::local_html(&path)
+                && let Some(link) = &local
+            {
+                // A tree row is a literal path, not a Markdown URL.
+                let url = reqwest::Url::from_file_path(&path)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| {
+                        path.replace('%', "%25")
+                            .replace('#', "%23")
+                            .replace('?', "%3F")
+                    });
+                return (link.0)(url);
+            }
+            let from_files = active_tab.get_untracked() == WorkbenchTabId::Files;
+            open(path);
+            if from_files {
+                doc_mode.set(DocumentViewMode::Source);
+                active_tab.set(WorkbenchTabId::Documents);
+            }
+        })
+    };
 
     let main_pane = dynamic(move || {
         // Pending ExternalPreviewGate strictly blocks rendering unapproved outside-workspace files!
@@ -202,14 +227,7 @@ pub fn workbench_surface_view(
                 collapsed_dirs,
                 selected_file,
                 cbs.on_load_dir.clone(),
-                {
-                    let open = Rc::clone(&cbs.on_open_file);
-                    Rc::new(move |path| {
-                        open(path);
-                        doc_mode.set(DocumentViewMode::Source);
-                        active_tab.set(WorkbenchTabId::Documents);
-                    })
-                },
+                open_file.clone(),
                 set_sel,
             ),
             WorkbenchTabId::Documents => {
@@ -270,7 +288,7 @@ pub fn workbench_surface_view(
                                         collapsed_dirs,
                                         selected_file,
                                         cbs.on_load_dir.clone(),
-                                        Rc::clone(&cbs.on_open_file),
+                                        open_file.clone(),
                                         Rc::clone(&set_sel),
                                     )),
                             )
@@ -288,7 +306,7 @@ pub fn workbench_surface_view(
                         collapsed_dirs,
                         selected_file,
                         cbs.on_load_dir.clone(),
-                        cbs.on_open_file.clone(),
+                        open_file.clone(),
                         set_sel,
                     )
                 }

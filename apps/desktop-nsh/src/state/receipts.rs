@@ -36,7 +36,7 @@ fn confirmed_acp_stop(a: &TurnAttemptProjection) -> bool {
         && matches!(&f.subject,FailureSubjectV1::Attempt{attempt_id} if attempt_id == &a.attempt_id)
 }
 
-fn command_denial(a: &TurnAttemptProjection) -> bool {
+fn permission_denial(a: &TurnAttemptProjection) -> bool {
     confirmed_acp_stop(a)
         && a.failure.as_ref().is_some_and(|failure| {
             let f = failure.fields();
@@ -317,7 +317,10 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     let diag = a.failure.as_ref().map(|f| f.fields());
                     let zh = s.locale.starts_with("zh");
                     let code = match diag {
-                        Some(_) if command_denial(a) => "acp_command_denied",
+                        Some(_) if permission_denial(a) && retry_action(p, a).is_some() => {
+                            "acp_command_denied"
+                        }
+                        Some(_) if permission_denial(a) => "acp_tool_denied",
                         Some(d)
                             if d.cause_code
                                 == peer_contract::projection::CauseCode::ExecutionInterrupted

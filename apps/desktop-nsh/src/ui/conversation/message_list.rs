@@ -13,7 +13,7 @@ use nsh_core::{
 };
 
 use crate::{
-    rpc::{ConversationMessage, ConversationRole, DeliveryReceiptState},
+    rpc::{ConversationMessage, ConversationRole},
     ui::{
         airspace::OverlayAirspaceCoordinator,
         conversation::reply_bubble::{
@@ -65,7 +65,6 @@ pub fn virtualized_message_list(
     strings: UiStrings,
     bot_name: String,
     messages: Signal<crate::state::History<ConversationMessage>>,
-    busy: Signal<bool>,
     show_processing: Memo<bool>,
     processing_brand: Memo<(Option<String>, Option<String>)>,
     has_older: Signal<bool>,
@@ -211,14 +210,6 @@ pub fn virtualized_message_list(
                             ConversationRole::Assistant => author.clone(),
                             ConversationRole::System => String::new(),
                         };
-                    }
-                    // A local worker has accepted this follow-up. Only project
-                    // the queue label here until Core returns its own receipt.
-                    if row.delivery_state == DeliveryReceiptState::Sending
-                        && row.input_id.as_deref() == Some(&row.id)
-                        && busy.get()
-                    {
-                        row.delivery_state = DeliveryReceiptState::Queued;
                     }
                     Some(row)
                 })

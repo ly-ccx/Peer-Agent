@@ -968,6 +968,58 @@ pub fn reset_drain_policy_if_empty(
     read_scheduler_slot(db, scope, target_kind, target_id)
 }
 
+/// A reconciled, indexed answer can outlive its final scheduler callback.
+/// Both records must still point to this exact closed turn. The write
+/// transaction also protects the slot and head versions during this check.
+pub(in crate::matter) fn release_answered_turn(
+    db: &Connection,
+    scope: &str,
+    logical: &str,
+    turn: &str,
+    now: i64,
+) -> Result<()> {
+    if !super::has_v11_schema(db)? || !super::has_scheduler_slots_table(db)? {
+        return Ok(());
+    }
+    let kind = DeliveryTargetKind::MainChat;
+    let slot = read_scheduler_slot(db, scope, kind, logical)?;
+    if slot.slot_phase != ExecutionSlotPhase::StreamingOrTools
+        || slot.active_turn_id.as_deref() != Some(turn)
+        || slot.drain_policy != QueueDrainPolicy::Auto
+        || slot.pause_reason.is_some()
+        || !can_advance(db, scope, logical)?
+        || has_claim(db, scope, logical)?
+        || has_unclaimed_dual_retention(db, scope, logical)?
+    {
+        return Ok(());
+    }
+    let Some(head) = get_delivery_head(db, scope, kind, logical)? else {
+        return Ok(());
+    };
+    if head.state != DeliveryHeadState::Running
+        || head.active_turn_id.as_deref() != Some(turn)
+        || head.pending_approval
+    {
+        return Ok(());
+    }
+    set_slot_phase(
+        db,
+        scope,
+        kind,
+        logical,
+        ExecutionSlotPhase::Idle,
+        None,
+        Some(false),
+        None,
+        None,
+        slot.owner_epoch.as_deref(),
+        head.engine_kind,
+        head.supports_mid_turn_steer,
+        now,
+    )?;
+    Ok(())
+}
+
 /// Called only in the transaction that recorded an exact attempt proof or
 /// owner decision. No queue admission, replay or implicit continuation.
 pub(crate) fn settle_attempt_blocker(
@@ -1159,6 +1211,17 @@ pub fn finalize_and_advance(
     }
     // EffectUnknown always halts auto-drain behind explicit recovery gate.
     if let FinalizeTurnDisposition::EffectUnknown { code } = &cmd.disposition {
+        // A delayed finalizer can arrive after the timeline writer confirmed
+        // that exact reply. It must not re-block this or a successor turn.
+        if main && let Some(id)=code.strip_prefix("effect_unknown:")
+            && db.prepare("SELECT 1 FROM turn_attempts a JOIN effect_proofs e ON e.attempt_id=a.attempt_id
+                AND e.confirmed=1 AND e.evidence_ref=a.timeline_message_id AND e.operation_ref=a.idempotency_key
+                JOIN logical_conversations l USING(logical_conversation_id)
+                WHERE a.attempt_id=? AND a.logical_conversation_id=? AND l.workspace_id=? AND a.state='answered'")?
+                .exists(params![id,cmd.target_id,cmd.scope])? {
+            return Ok(FinalizeAndAdvanceOutcome::Idle{slot:existing,
+                head:get_delivery_head(db,&cmd.scope,cmd.target_kind,&cmd.target_id)?});
+        }
         let slot = set_slot_phase(
             db,
             &cmd.scope,

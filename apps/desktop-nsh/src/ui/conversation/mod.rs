@@ -810,7 +810,6 @@ pub fn bot_conversation_view(
                 strings,
                 bot.display_name().to_owned(),
                 messages_sig,
-                busy,
                 show_processing,
                 processing_brand,
                 has_older_sig,

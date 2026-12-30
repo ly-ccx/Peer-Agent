@@ -4,12 +4,14 @@
 //! - Zero host RPC bridge exposed to page scripts;
 //! - Ephemeral incognito store (`incognito(true)`) + empty navigation allowlist
 //!   (`allow_navigation(Vec::<String>::new())`);
-//! - Fresh 128-bit OS CSPRNG CSP nonce per render (`default-src 'none'`);
+//! - Fresh 128-bit OS CSPRNG CSP nonce for the static viewer (`default-src 'none'`);
 //! - `#[serde(deny_unknown_fields)]` strict message schema with 128-byte cap;
 //! - 512 KiB maximum offline HTML document budget;
 //! - Automatic Airspace suspension when any native popover/modal is open.
 
 #![forbid(unsafe_code)]
+
+pub(super) mod interactive;
 
 use crate::{
     state::RuntimeBridge,

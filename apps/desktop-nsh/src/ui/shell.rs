@@ -439,6 +439,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let highlighted_matter_id = signal(Option::<String>::None);
     let links_bridge = bridge.clone();
     let link_generation = signal(0u64);
+    let live_html = super::workbench::preview_view::LocalHtmlSession(signal(None));
+    provide_context(live_html);
     let local_link = super::action_feedback::LocalLink(Rc::new(move |raw| {
         let sel = selection.get_untracked();
         let snap = links_bridge.snapshot();
@@ -648,9 +650,11 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 }
             }
         }
+        let route = right_route.get_untracked();
+        let active_task = task_workspace.get_untracked();
+        let tab_at_click = workbench_tab.get_untracked();
+        let panel_at_click = work_panel_open.get_untracked();
         let _job = spawn(async move {
-            let route = right_route.get_untracked();
-            let active_task = task_workspace.get_untracked();
             let run = match &active_task {
                 Some(TaskWorkspaceTarget::MatterRun {
                     matter_id,
@@ -666,12 +670,16 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             let result = b
                 .open_link_file(ws, root, raw, run, || {
                     link_generation.try_get() == Some(gen_id)
+                        && workbench_tab.try_get() == Some(tab_at_click)
+                        && work_panel_open.try_get() == Some(panel_at_click)
                         && selection.try_get() == Some(sel.clone())
                         && right_route.try_get() == Some(route.clone())
                         && task_workspace.try_get() == Some(active_task.clone())
                 })
                 .await;
             if link_generation.try_get() != Some(gen_id)
+                || workbench_tab.try_get() != Some(tab_at_click)
+                || work_panel_open.try_get() != Some(panel_at_click)
                 || selection.try_get() != Some(sel)
                 || right_route.try_get() != Some(route)
                 || task_workspace.try_get() != Some(active_task)
@@ -698,6 +706,10 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             right_route.set(RightPanelRoute::Workbench(tab));
             work_panel_open.set(true);
             wide.set(true);
+            live_html.0.set(match result {
+                Ok(crate::state::workspace_link::Destination::LocalHtml(id)) => Some(id),
+                _ => None,
+            });
         });
     }));
     provide_context(local_link.clone());
@@ -794,6 +806,17 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let capture_popover_mode = signal(props.initial_capture_popover);
     let airspace = OverlayAirspaceCoordinator::new();
     provide_context(airspace);
+    effect(move || {
+        let _ = selection.get();
+        live_html.0.set(None);
+    });
+    live_html.expire_when_hidden(move || {
+        work_panel_open.get()
+            && matches!(right_route.get(), RightPanelRoute::Workbench(_))
+            && workbench_tab.get() == WorkbenchTabId::Preview
+            && task_workspace.get().is_none()
+            && !airspace.is_active()
+    });
     let checkout = super::checkout::mount(airspace, fields);
     let last_wake = signal(0u32);
     let web_ref = element_ref();

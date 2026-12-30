@@ -96,6 +96,38 @@ pub fn redact_diagnostic_text(raw: &str) -> String {
     }
 }
 
+/// Use the run's bound directory only. Missing metadata, conflicting locations
+/// and an unreadable directory are not evidence of a deleted worktree.
+pub(super) fn worktree_exists(resource: &Value, isolation: &str) -> Option<bool> {
+    if isolation != "worktree" {
+        return None;
+    }
+    let binding = &resource["deliveryBinding"];
+    let mut path = None;
+    for value in [
+        &binding["worktreePath"],
+        &binding["executionRoot"],
+        &resource["git"]["worktreePath"],
+        &resource["worktreePath"],
+        &resource["executionRoot"],
+    ] {
+        if value.is_null() {
+            continue;
+        }
+        let candidate = Path::new(value.as_str()?);
+        if !candidate.is_absolute() || path.is_some_and(|p| p != candidate) {
+            return None;
+        }
+        path = Some(candidate);
+    }
+    match fs::symlink_metadata(path?) {
+        Ok(meta) if meta.is_symlink() => None,
+        Ok(meta) => Some(meta.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// Recursively redacts every string value inside a JSON payload.
 pub fn redact_json_value(value: Value) -> Value {
     match value {
@@ -238,6 +270,27 @@ pub fn read_workspace_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_snapshot_reads_bound_and_legacy_paths_without_guessing() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let check = |value: Value| worktree_exists(&value, "worktree");
+        let bound = json!({"deliveryBinding":{"worktreePath":root, "executionRoot":root}});
+        assert_eq!(check(bound.clone()), Some(true));
+        assert_eq!(worktree_exists(&bound, "none"), None);
+        assert_eq!(check(json!({"git":{"worktreePath":root}})), Some(true));
+        assert_eq!(check(json!({"executionRoot":root})), Some(true));
+        let absent = root.join("removed");
+        assert_eq!(check(json!({"worktreePath":absent})), Some(false));
+        assert_eq!(
+            check(json!({"deliveryBinding":{"worktreePath":root},"git":{"worktreePath":absent}})),
+            None
+        );
+        assert_eq!(check(json!({"worktreePath":"."})), None);
+        assert_eq!(check(json!({})), None);
+    }
 
     #[test]
     fn redacts_api_keys_and_tokens_while_preserving_git_stderr() {

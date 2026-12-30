@@ -148,7 +148,7 @@ fn workbench_live_matter_plan_uses_localized_projection_without_a_directory_refr
 #[test]
 fn workbench_preview_open_shares_tab_row_wide_and_compact() {
     let mut app = project_tools();
-    assert!(!app.shows("id:preview-open"));
+    assert!(!app.screen().matches("id:preview-open").unwrap());
     app.press("预览").unwrap();
     assert!(app.shows("demo.html"));
     for w in [980., 352., 280.] {
@@ -179,14 +179,122 @@ fn workbench_preview_open_shares_tab_row_wide_and_compact() {
 }
 
 #[component]
+fn LocalDocumentPreview() -> impl IntoElement {
+    provide_context(PanelWidth(signal(true)));
+    let theme = signal(FrostTheme::Paper);
+    let tab = signal(WorkbenchTabId::Preview);
+    let state = signal(RuntimeSnapshot::default());
+    let airspace = OverlayAirspaceCoordinator::new();
+    let session = preview_view::LocalHtmlSession(signal(None));
+    session
+        .expire_when_hidden(move || tab.get() == WorkbenchTabId::Preview && !airspace.is_active());
+    provide_context(session);
+    let ws = WorkbenchWorkspaceState {
+        controlled_preview: Some(ControlledPreviewState {
+            title: "demo.html".into(),
+            mounted: true,
+            html_open: Some(7),
+            html_content: "<button onclick='this.disabled=true'>Go</button>".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let click = |id: &'static str, f: Rc<dyn Fn()>| {
+        view().test_id(id).on_press(move || f()).child(text(id))
+    };
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .gap(px(10.))
+                .child(click("explicit", Rc::new(move || session.0.set(Some(7)))))
+                .child(click("old", Rc::new(move || session.0.set(Some(6)))))
+                .child(click(
+                    "hide",
+                    Rc::new(move || airspace.set_open("dialog", true)),
+                ))
+                .child(click(
+                    "reveal",
+                    Rc::new(move || airspace.set_open("dialog", false)),
+                ))
+                .child(click(
+                    "refresh",
+                    Rc::new(move || {
+                        state.update(|s| {
+                            s.projections.insert("local".into(), projection(true));
+                        })
+                    }),
+                )),
+        )
+        .child(workbench_surface_view(
+            theme,
+            Locale::ZhCn,
+            &ws,
+            tab,
+            signal(DocumentViewMode::Preview),
+            signal(DiffDisplayMode::Unified),
+            None,
+            false,
+            airspace,
+            Some(true),
+            build_workbench_callbacks(RuntimeBridge::new_isolated(), "local".into(), Some(state)),
+        ))
+}
+
+#[test]
+fn local_html_needs_a_current_click_and_expires_on_leave_or_occlusion() {
+    let root = nsh_testing::windowed_root::<LocalDocumentPreview>()
+        .capabilities_json(crate::ui::canvas::CANVAS_CAPABILITIES_JSON);
+    let mut config = nsh_engine::EngineConfig::new(root);
+    config.environment.os = Os::MacOs;
+    config.environment.reduce_motion = true;
+    config.viewport = Size::new(px(980.), px(710.));
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let web = "id:workbench-preview-webview";
+    assert!(app.shows("静态预览") && app.screen().matches(web).unwrap());
+    app.press("id:old").unwrap();
+    assert!(app.shows("静态预览"));
+    app.press("id:explicit").unwrap();
+    assert!(app.shows("离线交互"));
+    let document = |app: &Headless| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.test_id.as_deref() == Some("workbench-preview-webview"))
+            .unwrap()
+            .id
+    };
+    let node = document(&app);
+    app.press("id:refresh").unwrap();
+    assert_eq!(node, document(&app));
+    app.press("id:hide").unwrap();
+    assert!(!app.screen().matches(web).unwrap());
+    app.press("id:reveal").unwrap();
+    assert!(app.shows("静态预览") && app.screen().matches(web).unwrap());
+    app.press("id:explicit").unwrap();
+    assert!(app.shows("离线交互"));
+    app.press("文件").unwrap();
+    assert!(!app.screen().matches(web).unwrap());
+    app.press("预览").unwrap();
+    assert!(app.shows("静态预览") && app.screen().matches(web).unwrap());
+}
+
+#[component]
 fn SourcePreview() -> impl IntoElement {
+    let path = "src/timeline.rs";
+    let mut source = "fn main() { let 名字 = \"原文\"; }\n".to_string();
+    source.push_str(&"// 中文注释 \u{1f600}\n".repeat(1261));
+    code_preview_fixture(path, source)
+}
+
+fn code_preview_fixture(path: &str, source: String) -> impl IntoElement {
     let theme = signal(FrostTheme::Obsidian);
     let tab = signal(WorkbenchTabId::Documents);
     let mode = signal(DocumentViewMode::Preview);
     let lang = Locale::ZhCn;
-    let path = "src/timeline.rs";
-    let mut source = "fn main() { let 名字 = \"原文\"; }\n".to_string();
-    source.push_str(&"// 中文注释 \u{1f600}\n".repeat(1261));
     let mut draft =
         crate::rpc::ResourceEditDraftState::open("draft", "here", path, "v1", source.clone());
     draft.draft_text = "fn dirty_draft() {}".into();
@@ -194,7 +302,7 @@ fn SourcePreview() -> impl IntoElement {
         active_document: Some(crate::rpc::WorkbenchDocumentState {
             path: path.into(),
             language: crate::rpc::detect_language_from_path(path).into(),
-            display_name: "timeline.rs".into(),
+            display_name: path.rsplit('/').next().unwrap().into(),
             content: source,
             ..Default::default()
         }),
@@ -269,4 +377,70 @@ fn workbench_code_preview_uses_the_readonly_editor_without_replacing_an_open_dra
             );
         }
     }
+}
+
+fn compact_poses() -> String {
+    format!(
+        r#"{{"duration":4.0,"poses":[{}0],"end":"原文"}}"#,
+        "0.903259,-0.011,0.01309,0.001745,".repeat(12_400)
+    )
+}
+
+#[component]
+fn JsonPreview() -> impl IntoElement {
+    code_preview_fixture("data/poses.json", compact_poses())
+}
+
+#[test]
+fn compact_json_preview_wraps_to_the_viewport_without_rewriting_the_document() {
+    let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<JsonPreview>());
+    config.environment.os = Os::MacOs;
+    config.environment.reduce_motion = true;
+    config.viewport = Size::new(px(1240.), px(760.));
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.wait_for("id:wb-readonly-preview").unwrap();
+    let mut row_chars = usize::MAX;
+    for width in [1240., 880.] {
+        app.set_viewport(Size::new(px(width), px(760.))).unwrap();
+        app.wait(std::time::Duration::from_millis(180)).unwrap();
+        let screen = app.screen();
+        let visible = screen.texts();
+        let preview: Vec<_> = visible.iter().filter(|s| s.contains("0.903259")).collect();
+        assert_eq!(visible.iter().filter(|s| **s == "1").count(), 1);
+        assert!(
+            !visible.contains(&"2"),
+            "soft wraps do not invent source lines"
+        );
+        assert!(
+            visible.len() < 600,
+            "only visible rows and overscan should mount"
+        );
+        let widest = preview.iter().map(|s| s.len()).max().unwrap_or(0);
+        assert!(widest < row_chars, "rows must reflow as the window narrows");
+        row_chars = widest;
+        assert!(
+            preview.len() >= 3,
+            "long JSON should have multiple visual rows"
+        );
+        let first = visible
+            .into_iter()
+            .find(|s| s.contains("duration"))
+            .unwrap()
+            .to_owned();
+        app.press(&format!("text:{first}")).unwrap();
+        app.press_keys(&["mod+down"]).unwrap();
+        app.wait(std::time::Duration::from_millis(180)).unwrap();
+        assert!(
+            app.screen().texts().join("").contains("原文\"}"),
+            "the final byte must be reachable after wrapping"
+        );
+        app.press_keys(&["mod+up"]).unwrap();
+        app.wait(std::time::Duration::from_millis(180)).unwrap();
+    }
+    app.press_keys(&["mod+a", "mod+c"]).unwrap();
+    assert!(
+        app.screen().clipboard() == Some(compact_poses().as_str()),
+        "copy must preserve original bytes"
+    );
 }

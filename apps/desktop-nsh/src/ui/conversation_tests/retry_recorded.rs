@@ -21,7 +21,12 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
                 f["subject"]["attemptId"] = json!("other");
             }
         }
-        "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" => {
+        "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" | "tool_denied" => {
+            if variant == "tool_denied" {
+                view["actions"] = json!([]);
+                view["attempts"][0]["actionIds"] = json!([]);
+                view["attempts"][0]["retryable"] = json!(false);
+            }
             let a = &mut view["attempts"][0];
             let f = &mut a["failure"];
             f["failureStage"] = json!("acp_turn");
@@ -188,6 +193,25 @@ fn assert_one_row(app: &Headless, action: &str) {
     assert!(
         primary.origin.x.0 + primary.size.width.0 <= details.origin.x.0,
         "{primary:?} {details:?}"
+    );
+}
+
+#[test]
+fn denied_tool_explains_an_interrupted_reply_without_showing_a_command_retry() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, _b, _) = screen("tool_denied");
+    app.wait_for("工具未获授权，回复中断").unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for(
+        "本轮已停止，不会自动重发。此前的操作可能已生效。你可以让助手只继续未完成的步骤。",
+    )
+    .unwrap();
+    assert!(!has_node(&app, "retry-recorded-input"));
+    app.press("id:复制诊断信息").unwrap();
+    app.wait_for("id:已复制").unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("causeCode=acp_tool_denied\ndiagnosticId=diag-1")
     );
 }
 

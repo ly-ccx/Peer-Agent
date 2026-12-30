@@ -103,7 +103,7 @@ impl RecordedRetry {
             attempt: a,
         } = RecordedTarget::capture(s, ws, input, row, diagnostic)?;
         (a.retryable
-            && (a.failure.as_ref()?.fields().retryable || command_denial(a))
+            && (a.failure.as_ref()?.fields().retryable || permission_denial(a))
             && retry(p, a)?.action_id == format!("retry_attempt-{}", a.attempt_id))
         .then_some(Self(target))
     }

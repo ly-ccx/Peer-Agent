@@ -706,7 +706,7 @@ impl MatterKernelV10 {
                 //    (extending lease to cover the wake attempt) and keep `matter_results`
                 //    in `running` until the wake turn actually commits its reply or valid
                 //    `NO_REPLY` quiet settlement! Never prematurely ack before wake runs!
-                let extended_until = f.now.saturating_add(180_000);
+                let extended_until = f.now.saturating_add(PARENT_WAKE_TTL_MS);
                 one(db.execute(
                     "UPDATE worker_mailbox
                      SET lease_until=?1, version=version+1
@@ -1200,6 +1200,51 @@ impl MatterKernelV10 {
     }
 }
 
+const PARENT_WAKE_TTL_MS: i64 = 180_000;
+
+// A parent wake is a foreground attempt, not an independent clock. Read
+// only the original handoff. A heartbeat can extend it, never relaunch it.
+pub(super) fn renew_parent_wake(tx: &Connection, f: Fence, attempt: &str) -> Result<()> {
+    let row: Option<(String,String,String,String,String)> = tx.query_row(
+        "SELECT a.logical_conversation_id,a.input_id,a.fingerprint,t.payload_json,t.payload_digest
+         FROM turn_attempts a JOIN timeline_outbox t ON t.deterministic_message_id=a.input_ref
+           AND t.target_logical_conversation_id=a.logical_conversation_id
+         WHERE a.attempt_id=?1 AND a.attempt_kind='foreground' AND a.parent_attempt_id IS NULL
+           AND t.entity_kind='input' AND t.purpose='input' AND t.payload_json->>'surface'='autonomous_wake'",
+        [attempt],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let Some((logical, input, fp, raw, digest)) = row else {
+        return Ok(());
+    };
+    if hash(raw.as_bytes()) != digest {
+        return Err(Error::DigestConflict);
+    }
+    let p: Value = serde_json::from_str(&raw)?;
+    if p.get("sourceMailboxRunId").is_none() && p.get("sourceResultId").is_none() {
+        return Ok(());
+    }
+    if p["input"] != input || hash(p["text"].as_str().ok_or(Error::Fenced)?.as_bytes()) != fp {
+        return Err(Error::DigestConflict);
+    }
+    validate_wake_lease(tx, f, &logical, &p)?;
+    one(tx.execute(
+        "UPDATE worker_mailbox SET lease_until=max(lease_until,?1)
+         WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND lease_generation=?5 AND lease_owner=?6
+           AND state='leased' AND lease_until>?7 AND ack_at IS NULL",
+        params![
+            f.now
+                .checked_add(PARENT_WAKE_TTL_MS)
+                .ok_or(Error::Invalid)?,
+            p["sourceMailboxRunId"].as_str(),
+            p["sourceMailboxEpoch"].as_i64(),
+            p["sourceMailboxSeq"].as_i64(),
+            p["sourceLeaseGeneration"].as_i64(),
+            f.owner,
+            f.now
+        ],
+    )?)?;
+    Ok(())
+}
+
 // Validate on the same IMMEDIATE transaction as the terminal attempt,
 // result and mailbox writes. A successor or a pending mail is not an ack.
 fn validate_wake_lease(tx: &Connection, f: Fence, logical: &str, p: &Value) -> Result<()> {
@@ -1208,9 +1253,13 @@ fn validate_wake_lease(tx: &Connection, f: Fence, logical: &str, p: &Value) -> R
         WHERE r.workspace_id=?1 AND m.logical_conversation_id=?2 AND r.result_id=?3
         AND r.version=?4 AND r.finalization_status='running' AND b.kind='settled' AND b.state='leased'
         AND b.run_id=?5 AND b.epoch=?6 AND b.seq=?7 AND b.lease_generation=?8
-        AND b.lease_owner=?9 AND b.lease_until>?10 AND b.matter_id=?11")?.exists(params![
+        AND b.lease_owner=?9 AND b.lease_until>?10 AND b.matter_id=?11 AND b.ack_at IS NULL
+        AND b.payload_json->>'result'=r.result_id AND r.evidence_digest=?12 AND r.run_id=?13
+        AND r.brief_revision=m.brief_revision AND m.active_run_id=r.run_id
+        AND coalesce(m.cancel_json->>'settling',0)=0")?.exists(params![
         f.workspace,logical,p["sourceResultId"].as_str(),p["sourceResultVersion"].as_i64(),p["sourceMailboxRunId"].as_str(),
-        p["sourceMailboxEpoch"].as_i64(),p["sourceMailboxSeq"].as_i64(),p["sourceLeaseGeneration"].as_i64(),f.owner,f.now,p["sourceMatterId"].as_str()])?{
+        p["sourceMailboxEpoch"].as_i64(),p["sourceMailboxSeq"].as_i64(),p["sourceLeaseGeneration"].as_i64(),f.owner,f.now,p["sourceMatterId"].as_str(),
+        p["sourceEvidenceDigest"].as_str(),p["sourceRunId"].as_str()])?{
         return Err(Error::Fenced)
     }
     Ok(())

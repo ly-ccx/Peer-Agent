@@ -272,6 +272,9 @@ impl AcpApprovalBridge {
     }
 }
 
+#[path = "acp_execute_mcp.rs"]
+mod execute_mcp;
+
 enum AcpClass {
     Read,
     Search,
@@ -366,7 +369,20 @@ impl AcpApprovalBridge {
             ApprovalContext, ApprovalVerdict, SandboxBackend, access_tier,
         };
         let tool = &request.tool;
-        let (class, mcp_read) = classify(tool);
+        // Some ACP engines use execute as a transport envelope. Resolve an
+        // external MCP request before shell admission, never from its label.
+        let (class, mcp_read) = match execute_mcp::classify(workspace, tool) {
+            Ok(true) => (AcpClass::Mcp, false),
+            Ok(false) => classify(tool),
+            Err(reason) => {
+                return AcpAdmission::Deny(permission_denial(
+                    workspace,
+                    tool,
+                    &AcpClass::Mcp,
+                    reason,
+                ));
+            }
+        };
         let deny = |reason| AcpAdmission::Deny(permission_denial(workspace, tool, &class, reason));
         let deny_by_mode = || {
             deny(
@@ -402,6 +418,9 @@ impl AcpApprovalBridge {
         ctx.verified_read_roots = self.effective_verified_read_roots();
         ctx.sandbox_backend = SandboxBackend::None;
         let command = crate::harness::managed_cli::acp_raw_command(tool);
+        if matches!(class, AcpClass::Execute) && command.is_none_or(|cmd| cmd.trim().is_empty()) {
+            return deny("missing_command");
+        }
         if command.is_some() && !matches!(class, AcpClass::Execute) {
             return deny_by_mode();
         }
@@ -474,7 +493,7 @@ impl AcpApprovalBridge {
         let id = super::safe_id(&tool["toolCallId"]).unwrap_or_else(|| "acp-tool".into());
         let verdict = evaluate_acp_verdict(&ctx, &class, mcp_read, in_workspace, tool);
         if let ApprovalVerdict::Deny { code, .. } = verdict {
-            return if code == "protected_command_denied" {
+            return if matches!(code, "protected_command_denied" | "invalid_cwd") {
                 deny(code)
             } else {
                 deny_by_mode()
@@ -2071,6 +2090,84 @@ mod tests {
             admit_acp_tool(&workspace, &escape, grant),
             AcpAdmission::Deny(_)
         ));
+    }
+
+    #[test]
+    fn execute_envelope_uses_mcp_policy_only_for_one_complete_external_call() {
+        use RuntimePermissionTranslator::{Ask, FullAccess, ReadOnly};
+        let (_dir, root) = workspace();
+        let call = json!({"toolCallId":"m1","kind":"execute","title":"call_mcp_tool",
+            "rawInput":{"serverName":"chrome-devtools","toolName":"get_page","arguments":{"url":"https://example.invalid/"}}});
+        let admit = |v: &Value, mode: RuntimePermissionTranslator| {
+            admit_acp_tool(
+                &root,
+                &permission(v.clone(), &["allow_once", "reject_once"]),
+                mode.generic_acp(),
+            )
+        };
+        assert!(matches!(admit(&call, FullAccess), AcpAdmission::Allow));
+        assert!(matches!(admit(&call, Ask), AcpAdmission::Ask { .. }));
+        assert!(matches!(admit(&call,ReadOnly),AcpAdmission::Deny(d) if d.denied_tool=="mcp"));
+        assert!(matches!(
+            admit_acp_tool(
+                &root,
+                &permission(call.clone(), &["allow_always", "reject_once"]),
+                FullAccess.generic_acp()
+            ),
+            AcpAdmission::Deny(_)
+        ));
+        for (pointer, value) in [
+            ("/rawInput", json!({})),
+            ("/rawInput/serverName", json!("peer_control_01abcd")),
+            (
+                "/rawInput/toolName",
+                json!("mcp__peer_control__matter_dispatch"),
+            ),
+            ("/rawInput/arguments", json!(null)),
+            ("/rawInput/arguments", json!({"command":"ls"})),
+            (
+                "/rawInput/arguments",
+                json!({"options":[{"filePath":".env"}]}),
+            ),
+            (
+                "/rawInput/arguments",
+                json!({"url":"file:///tmp/other-root"}),
+            ),
+            (
+                "/rawInput/arguments",
+                json!({"nested":{"authorization":"not-a-real-value"}}),
+            ),
+            ("/title", json!("run_command")),
+        ] {
+            let mut conflicting = call.clone();
+            *conflicting.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                matches!(admit(&conflicting,FullAccess),AcpAdmission::Deny(d) if d.denied_tool=="mcp"),
+                "{pointer}"
+            );
+        }
+        for key in [
+            "command",
+            "args",
+            "locations",
+            "edits",
+            "content",
+            "cwd",
+            "url",
+        ] {
+            let mut conflicting = call.clone();
+            conflicting[key] = json!("unexpected");
+            assert!(
+                matches!(admit(&conflicting, FullAccess), AcpAdmission::Deny(_)),
+                "{key}"
+            );
+        }
+        let mut shell = json!({"toolCallId":"c1","kind":"execute","title":"run_command","rawInput":{"CommandLine":"echo ok"}});
+        assert!(matches!(admit(&shell, FullAccess), AcpAdmission::Allow));
+        shell["rawInput"]["cwd"] = json!("");
+        assert!(
+            matches!(admit(&shell,FullAccess),AcpAdmission::Deny(d) if d.denial_reason_code=="invalid_cwd")
+        );
     }
 
     fn permission(tool: Value, kinds: &[&str]) -> AcpPermission {

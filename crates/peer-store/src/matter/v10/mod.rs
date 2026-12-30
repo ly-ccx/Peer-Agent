@@ -729,11 +729,7 @@ impl MatterKernelV10 {
                 if let Some(raw_res) = resource_json
                     && let Ok(res_val) = serde_json::from_str::<Value>(&raw_res)
                 {
-                    let wt_path = res_val["worktreePath"]
-                        .as_str()
-                        .or_else(|| res_val["executionRoot"].as_str())
-                        .map(str::to_owned);
-                    let exists = wt_path.as_deref().is_some_and(|p| Path::new(p).exists());
+                    let exists = super::diagnostics::worktree_exists(&res_val, &isolation);
                     worktrees.push(json!({
                         "runId": run_id,
                         "cleanupState": cleanup_state,

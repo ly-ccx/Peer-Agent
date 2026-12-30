@@ -406,7 +406,8 @@ impl NativeProjectHost {
                 db::Error::Conflict if question.is_some() => ProjectError::code("QUESTION_CLOSED"),
                 db::Error::OperationConflict => ProjectError::code("INPUT_THREAD_CONFLICT"),
                 _ => super::foreground::error(e),
-            })?;
+            })?
+            .ok_or_else(|| ProjectError::code(peer_contract::delivery_receipt::DIRECT_BUSY))?;
         load(&fg.kernel)?.ok_or_else(|| ProjectError::code("INPUT_QUEUE_UNAVAILABLE"))
     }
 

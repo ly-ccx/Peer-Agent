@@ -6549,6 +6549,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
         }],
         preview_path:None,
         controlled_preview: Some(ControlledPreviewState {
+            html_open: None,
             title: "受控单面板预览".to_owned(),
             html_content: "<section style='padding:12px'><h3>Peer Preview</h3><p>Incognito single-pane preview.</p></section>".to_owned(),
             summary_fallback: "单面板受控预览就绪（incognito · 零宿主全量桥）。".to_owned(),

@@ -72,7 +72,7 @@ pub(super) fn diagnose_unknown(db: &Connection, id: &str, cause: CauseCode) -> R
         .map_err(|_| Error::Invalid)?;
     let mut d = json!(f);
     let state = foreground_effects::interrupted_state(db, id, &mut d)?;
-    db.execute("UPDATE turn_attempts SET state=?,retryable=?,failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=? WHERE attempt_id=? AND state='effect_unknown' AND diagnostic_json IS NULL",params![state,state=="failed",d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),id])?;
+    db.execute("UPDATE turn_attempts SET state=?,retryable=?,failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=? WHERE attempt_id=? AND state='effect_unknown' AND diagnostic_json IS NULL",params![state,d["retryable"].as_bool().unwrap_or(false),d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),id])?;
     Ok(())
 }
 

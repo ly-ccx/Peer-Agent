@@ -77,15 +77,19 @@ fn pending_artifact(db: &Connection, c: ForegroundExecution) -> Result<bool> {
 impl MatterKernelV10 {
     /// Confirms only that local execution stopped. It cannot settle external effects.
     pub fn foreground_stopped(&self, logical: &str, turn: &str) -> Result<bool> {
-        let raw:Option<String>=self.db.query_row("SELECT s.coordination_json FROM foreground_execution_state s
+        confirmed_stopped(&self.db, logical, turn)
+    }
+}
+
+pub(super) fn confirmed_stopped(db: &Connection, logical: &str, turn: &str) -> Result<bool> {
+    let raw:Option<String>=db.query_row("SELECT s.coordination_json FROM foreground_execution_state s
         JOIN turn_attempts a USING(logical_conversation_id,attempt_id)
         WHERE s.logical_conversation_id=? AND s.turn_id=? AND a.model_turn_id=s.turn_id
         AND a.attempt_kind='foreground' AND s.phase='closed' AND NOT EXISTS
          (SELECT 1 FROM foreground_artifacts t WHERE t.attempt_id=a.attempt_id AND t.commit_state IN ('pending','pending_revoked'))",params![logical,turn],|r|r.get(0)).optional()?;
-        let Some(raw) = raw else { return Ok(false) };
-        let run: Run = serde_json::from_str(&raw)?;
-        Ok(run.identity.stream_id == turn && closed(&run))
-    }
+    let Some(raw) = raw else { return Ok(false) };
+    let run: Run = serde_json::from_str(&raw)?;
+    Ok(run.identity.stream_id == turn && closed(&run))
 }
 pub(super) fn stopped(db: &Connection, c: ForegroundExecution) -> Result<bool> {
     if pending_artifact(db, c)? {

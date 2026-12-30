@@ -154,6 +154,10 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "消息已送达，执行中断",
             "Message delivered. Execution stopped.",
         ),
+        "acp_tool_denied" => (
+            "工具未获授权，回复中断",
+            "Tool access denied. Reply interrupted.",
+        ),
         "acp_command_denied" => (
             "命令被拦截，回复中断",
             "Command blocked. Reply interrupted.",
@@ -293,6 +297,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "引擎已停止，未完成回复。请先核对过程记录，避免重复已执行的操作。"
         } else {
             "The engine stopped before finishing its reply. Check the activity to avoid repeating completed actions."
+        }
+    } else if key == "acp_tool_denied" {
+        if zh {
+            "本轮已停止，不会自动重发。此前的操作可能已生效。你可以让助手只继续未完成的步骤。"
+        } else {
+            "This turn stopped and won’t be sent again automatically. Earlier actions may have taken effect. You can ask the assistant to continue only the unfinished steps."
         }
     } else if key == "acp_command_denied" {
         if zh {

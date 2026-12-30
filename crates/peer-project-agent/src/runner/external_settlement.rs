@@ -27,6 +27,7 @@ pub(super) struct TurnContent {
     pub(super) turn_amounts: Option<peer_protocol::UsageAmounts>,
     pub(super) engine_progress: bool,
     pub(super) permission_denied: bool,
+    pub(super) acp_boundary: peer_runtime::harness::AcpReplyBoundary,
     pub(super) acp_denial: Option<peer_runtime::harness::AcpPermissionDenial>,
     pub(super) acp_setup_timing: Option<(i64, i64)>,
     pub(super) acp_timeout: Option<peer_runtime::harness::AcpTimeout>,
@@ -52,6 +53,20 @@ impl TurnContent {
             "id":format!("effect:{key}:{kind}"),"externalToolKey":key,"capabilityId":if terminal {""}else{cap},"terminal":terminal})).is_err();
     }
 
+    // Keep the signed no-output command and managed worktree recovery
+    // records compatible with existing databases. No successful prior step.
+    pub(super) fn has_legacy_denial_receipt(&self) -> bool {
+        self.reply.is_empty()
+            && self.streamed.is_empty()
+            && self.acp_denial.as_ref().is_some_and(|d| {
+                matches!(
+                    d.denial_reason_code,
+                    "protected_command_denied" | "managed_worktree_write_denied"
+                ) && matches!(self.steps.as_slice(),[step] if step["result"]["status"]=="denied"
+                    && step["result"]["denial"]==json!(d))
+            })
+    }
+
     pub(super) fn record_interruption(
         &mut self,
         id: &str,
@@ -68,6 +83,9 @@ impl TurnContent {
         };
         let cause = match code {
             "HistoricalSourceUnavailable" => C::TimelineFailed,
+            "acp_permission_interrupted" if engine == "acp" && stopped == Some(true) => {
+                C::AdmissionDenied
+            }
             "runtime_control_http_unavailable" => C::RuntimeControlHttpUnavailable,
             "runtime_control_discovery_timeout" => C::RuntimeControlDiscoveryTimeout,
             "runtime_control_empty"
@@ -432,7 +450,9 @@ impl ProjectAgentRunner {
             .model_trace
             .observe_output(OutputVisibility::Public, delta);
         let available = MAX_REPLY_BYTES.saturating_sub(content.streamed.len());
-        content.streamed.push_str(clip_utf8_bytes(delta, available));
+        let admitted = clip_utf8_bytes(delta, available);
+        content.acp_boundary.public_text(admitted);
+        content.streamed.push_str(admitted);
         self.publish_stream_frame(workspace, content);
     }
 
@@ -941,7 +961,7 @@ pub(super) fn classify_acp_interruption(
     if content.permission_denied {
         return ProjectError::new(
             "acp_permission_interrupted",
-            "工具未获权限，这一轮被中断。已完成的步骤已保留，可以继续尝试。 / A tool was not permitted, so this turn stopped. Completed steps were kept; you can continue.",
+            "工具未获授权，回复中断。已完成的操作可能已生效。 / A tool was denied. Earlier actions may have taken effect.",
         );
     }
     if reply_empty || error.code == "empty_model_response" {

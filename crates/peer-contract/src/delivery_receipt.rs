@@ -105,6 +105,10 @@ pub struct ScopedInputRequest {
     pub input: crate::conversation::SubmitInputRequest,
 }
 
+/// Scoped response for a new direct-only input rejected before handoff.
+/// Never infer this from a generic conflict, timeout, or the UI's busy flag.
+pub const DIRECT_BUSY: &str = "CONVERSATION_DIRECT_BUSY";
+
 pub struct ScopedInput;
 impl crate::RpcEndpoint for ScopedInput {
     const METHOD: &'static str = crate::registry::PROJECT_BOT_SUBMIT_INPUT;

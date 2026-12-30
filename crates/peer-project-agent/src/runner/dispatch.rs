@@ -812,8 +812,7 @@ impl ProjectAgentRunner {
                     && content.acp_denial.is_some()
                     && content.acp_timeout.is_none()
                     && content.acp_restore_timeout.is_none()
-                    && content.reply.is_empty()
-                    && content.streamed.is_empty();
+                    && content.acp_boundary.awaiting_reply();
                 let interrupt = cancelled || execute.is_err();
                 if interrupt {
                     approval_cancel.cancel();
@@ -844,13 +843,18 @@ impl ProjectAgentRunner {
                 // Shutdown and host drainage can outlive a heartbeat deadline.
                 watch.deadline = None;
                 watch.confirm().await.map_err(ProjectError::code)?;
-                if refusal
+                // This proof is also an input to the narrow no-output retry
+                // path. Earlier progress must never extend that permission.
+                if refusal && content.has_legacy_denial_receipt()
                     && let Some(t) = super::logical::current(opts.conversation_id)
                     && t.task.is_none()
                     && !t.input_ref.is_empty()
                 {
                     t.private(&json!({"kind":"execution_progress","turnId":t.turn,"id":format!("acp-closed:{}",t.turn),
                         "processStopped":true,"transportClosed":true,"denial":content.acp_denial}))?;
+                }
+                if refusal && !content.has_legacy_denial_receipt() {
+                    return Err(ProjectError::code("acp_permission_interrupted"));
                 }
                 Ok(())
             };

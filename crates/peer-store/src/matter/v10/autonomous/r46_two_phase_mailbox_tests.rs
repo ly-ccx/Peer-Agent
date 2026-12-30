@@ -430,3 +430,221 @@ fn unknown_effect_cannot_gain_a_retry_even_on_a_transient_error_code() {
     let (mail, result, _, _) = pair(&k);
     assert_eq!((mail.as_str(), result.as_str()), ("unknown", "unknown"));
 }
+
+#[test]
+fn live_parent_keeps_the_original_mail_until_the_real_terminal() {
+    let (_dir, mut k, l, admission) = fixture();
+    let a = handoff(&mut k, &l, &admission, 61_000, 1);
+    let start = pair(&k);
+    let claim = k
+        .claim_next_due_input(
+            Operation {
+                key: "test-start",
+                fence: fence(62_000),
+            },
+            &l,
+            182_000,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.attempt_id, a);
+    assert!(
+        k.renew_input_claim(fence(150_000), &a, claim.lease_generation, 120_000)
+            .unwrap()
+    );
+    k.transition_attempt(
+        Operation {
+            key: "test-run",
+            fence: fence(151_000),
+        },
+        &a,
+        claim.version,
+        Transition::Running("turn".into()),
+    )
+    .unwrap();
+    let execution = |now| ForegroundExecution {
+        fence: fence(now),
+        bot: "bot-r46",
+        logical: &l,
+        generation: admission.generation,
+        attempt: &a,
+        turn: "turn",
+        lease_generation: claim.lease_generation,
+    };
+    for now in [245_000, 330_000, 415_000] {
+        k.heartbeat_foreground(execution(now)).unwrap();
+        assert_eq!(recovery::expire_mail(&k.db, fence(now), 16).unwrap(), 0);
+        assert_eq!(pair(&k), start, "no version churn or premature ack");
+    }
+    let tx = k.db.unchecked_transaction().unwrap();
+    tx.execute(
+        "UPDATE turn_attempts SET state='answered' WHERE attempt_id=?",
+        [&a],
+    )
+    .unwrap();
+    finish_parent_wake(&tx, execution(416_000), true).unwrap();
+    tx.commit().unwrap();
+    assert!(
+        k.db.prepare(
+            "SELECT 1 FROM worker_mailbox b JOIN matter_results r USING(run_id,epoch)
+        WHERE b.state='acked' AND b.ack_at=416000 AND r.finalization_status='no_reply'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap()
+    );
+}
+
+#[test]
+fn a_renewal_cannot_resurrect_expired_or_reassigned_parent_mail() {
+    for change in [
+        "lease_until=64000",
+        "lease_owner='other'",
+        "lease_generation=lease_generation+1",
+    ] {
+        let (_dir, mut k, l, admission) = fixture();
+        let a = handoff(&mut k, &l, &admission, 61_000, 1);
+        let claim = k
+            .claim_next_due_input(
+                Operation {
+                    key: "test-start",
+                    fence: fence(62_000),
+                },
+                &l,
+                182_000,
+            )
+            .unwrap()
+            .unwrap();
+        k.db.execute(
+            &format!("UPDATE worker_mailbox SET {change} WHERE kind='settled'"),
+            [],
+        )
+        .unwrap();
+        let before = pair(&k);
+        assert!(matches!(
+            k.renew_input_claim(fence(64_000), &a, claim.lease_generation, 120_000),
+            Err(Error::Fenced)
+        ));
+        assert_eq!(pair(&k), before);
+        assert!(
+            k.db.prepare("SELECT 1 FROM turn_attempts WHERE attempt_id=? AND lease_until=182000")
+                .unwrap()
+                .exists([&a])
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn expired_wake_relinks_exact_stopped_answer_in_both_commit_orders() -> Result<()> {
+    for index_first in [true, false] {
+        let (_dir, mut k, l, admission) = fixture();
+        let run = Run {
+            matter: "m-r46",
+            run: "r-r46",
+            epoch: 0,
+            version: 2,
+        };
+        let result: String = k.db.query_row(
+            "SELECT result_id FROM matter_results WHERE run_id='r-r46'",
+            [],
+            |r| r.get(0),
+        )?;
+        let op = |key, now| Operation {
+            key,
+            fence: fence(now),
+        };
+        k.record_verification(
+            op("proof", 30_000),
+            run,
+            &result,
+            1,
+            "passed",
+            &json!({"proof":"review"}),
+        )?;
+        let id = handoff(&mut k, &l, &admission, 61_000, 1);
+        let claim = k
+            .claim_next_due_input(op("claim", 62_000), &l, 500_000)?
+            .unwrap();
+        k.transition_attempt(
+            op("start", 63_000),
+            &id,
+            claim.version,
+            Transition::Running("turn"),
+        )?;
+        while k.commit_next_timeline_item(fence(64_000), &l)?.is_some() {}
+        let exec = ForegroundExecution {
+            fence: fence(65_000),
+            bot: "bot-r46",
+            logical: &l,
+            generation: 0,
+            attempt: &id,
+            turn: "turn",
+            lease_generation: claim.lease_generation,
+        };
+        let reply = k.seal_foreground_reply(
+            exec,
+            &json!({"kind":"agent_reply","role":"assistant","content":"Report delivered."}),
+        )?;
+        // The foreground stopped after sealing. Its lease still covers the
+        // notification expiry, with no subsequent heartbeat.
+        let at = "2026-12-30T00:00:00Z";
+        let owner =
+            json!({"bootId":"boot","pid":123,"pidStart":"started","hostId":"host","acquiredAt":at});
+        let state = json!({"schemaVersion":1,"identity":{"kind":"conversation","conversationId":l,"streamId":"turn"},
+            "engine":"peer-native","owner":owner,"revision":3,"phase":"stopped","pendingTools":[],"handles":[],
+            "usage":null,"unknownUsage":false,"attribution":{"id":"turn","workspaceId":"ws-r46","role":"project_agent"},
+            "usageCommitted":true,"stop":{"owner":owner,"observedAt":at,"runnerIdle":true,"admissionClosed":true,"handlesEnded":true},"updatedAt":at});
+        k.db.execute(
+            "INSERT INTO foreground_execution_state VALUES(?,0,1,?,'turn',3,'closed',?)",
+            params![l, id, state.to_string()],
+        )?;
+        assert!(k.foreground_stopped(&l, "turn")?);
+        k.reclaim_expired_leases_batch(op("expire", 242_000), 32)?;
+        assert!(
+            k.db.prepare(
+                "SELECT 1 FROM worker_mailbox b JOIN matter_results r USING(matter_id,run_id,epoch)
+            WHERE b.run_id='r-r46' AND b.kind='settled' AND b.state='unknown' AND b.ack_at IS NULL
+            AND r.finalization_status='unknown' AND r.timeline_delivery_status='none'"
+            )?
+            .exists([])?
+        );
+        if index_first {
+            while k.commit_next_timeline_item(fence(243_000), &l)?.is_some() {}
+            assert!(!k.restore_after_wake_answer(fence(243_000), "bot-r46", &l, &reply)?);
+        }
+        k.transition_attempt(
+            op("closed", 244_000),
+            &id,
+            claim.version + 2,
+            Transition::EffectUnknown,
+        )?;
+        if !index_first {
+            assert!(
+                k.restore_confirmed_reports(fence(245_000), "bot-r46", &l)?
+                    .is_empty()
+            );
+            while k.commit_next_timeline_item(fence(246_000), &l)?.is_some() {}
+        }
+        let f = fence(247_000);
+        k.db.execute_batch("SAVEPOINT changed")?;
+        k.db.execute(
+            "UPDATE worker_mailbox SET lease_generation=lease_generation+1",
+            [],
+        )?;
+        assert!(!k.restore_after_wake_answer(f, "bot-r46", &l, &reply)?);
+        k.db.execute_batch("ROLLBACK TO changed; RELEASE changed")?;
+        assert!(k.restore_after_wake_answer(f, "bot-r46", &l, &reply)?);
+        let delivered = |k: &MatterKernelV10| -> Result<(i64, i64)> {
+            Ok(k.db.query_row("SELECT b.version,r.version FROM worker_mailbox b JOIN matter_results r USING(matter_id,run_id,epoch)
+                WHERE b.kind='settled' AND b.run_id='r-r46' AND b.attempts=1 AND b.ack_at IS NOT NULL
+                AND b.state='acked' AND r.finalization_status='completed' AND r.timeline_delivery_status='acked'
+                AND r.timeline_message_id=?1 AND r.finalization_reply_message_id=?1", [&reply], |row|Ok((row.get(0)?,row.get(1)?)))?)
+        };
+        let after = delivered(&k)?;
+        assert!(!k.foreground_effect_unknown(&l, &id)?);
+        assert!(k.restore_confirmed_reports(f, "bot-r46", &l)?.is_empty());
+        assert_eq!(delivered(&k)?, after);
+    }
+    Ok(())
+}

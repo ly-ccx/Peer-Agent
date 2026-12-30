@@ -1324,6 +1324,15 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
     let input = match input_result {
         Ok(i) => i,
         Err(err) => {
+            if err.code == peer_contract::delivery_receipt::DIRECT_BUSY
+                && ctx.input_negotiated()
+                && surface == "desktop"
+                && conversation_id.is_some()
+                && params["registrationId"].is_string()
+                && params["inputId"] == input_id
+            {
+                return Ok(json!({"ok":false, "inputId":input_id, "code":err.code}));
+            }
             if err.code == "QUESTION_CLOSED" {
                 ctx.project_host.emit_changed(vec![workspace_id.to_owned()]);
                 ctx.project_host

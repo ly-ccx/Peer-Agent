@@ -240,6 +240,7 @@ impl MatterKernelV10 {
                 .optional()?;
             if let Some(claim) = &item {
                 retry_lineage::check(db, &claim.attempt_id, retry_lineage::Point::Claim)?;
+                autonomous::renew_parent_wake(db, f, &claim.attempt_id)?;
             }
             Ok(serde_json::to_string(&item)?)
         })?;
@@ -263,7 +264,7 @@ impl MatterKernelV10 {
             for id in ids {
                 let mut d=external_exit::fallback_diagnostic(&id,true)?;
                 let state=foreground_effects::interrupted_state(db,&id,&mut d)?;
-                one(db.execute("UPDATE turn_attempts SET state=?,retryable=?,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=?,failure_stage=?,failure_cause_code=?,user_safe_message=?,diagnostic_json=? WHERE attempt_id=?",params![state,state=="failed",f.now,d["failureStage"].as_str(),d["causeCode"].as_str(),d["userSafeMessage"].as_str(),d.to_string(),id])?)?;
+                one(db.execute("UPDATE turn_attempts SET state=?,retryable=?,lease_owner=NULL,lease_until=NULL,version=version+1,updated_at=?,failure_stage=?,failure_cause_code=?,user_safe_message=?,diagnostic_json=? WHERE attempt_id=?",params![state,d["retryable"].as_bool().unwrap_or(false),f.now,d["failureStage"].as_str(),d["causeCode"].as_str(),d["userSafeMessage"].as_str(),d.to_string(),id])?)?;
             }
             left -= inputs;
             let runs = expire_runs(db,f,left)?;

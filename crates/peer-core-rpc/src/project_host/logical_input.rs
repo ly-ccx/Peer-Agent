@@ -392,7 +392,23 @@ impl Turn {
         // reconciliation failure after the ordinary foreground cleanup.
         let mut recovery_error = None;
         let is_auto_wake = self.was_autonomous_wake || self.a.input_id.starts_with("auto-wake:");
-        if is_auto_wake && !self.turn_still_active {
+        let restored = if is_auto_wake && !self.turn_still_active && effect_unknown_code.is_some() {
+            match k.restore_confirmed_reports(self.fence(now), &self.item.bot_id, &logical) {
+                Ok(changed) => {
+                    !changed.is_empty()
+                        && !k.foreground_effect_unknown(&logical, &self.a.attempt_id)?
+                }
+                Err(err) => {
+                    recovery_error = Some(err);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if restored {
+            self.rt.notify_due_work_and_wake(&ws);
+        } else if is_auto_wake && !self.turn_still_active {
             let wake_err_code: Option<String> = effect_unknown_code
                 .clone()
                 .or_else(|| failed_code.clone())
@@ -446,7 +462,9 @@ impl Turn {
         if !still_active {
             let steer_interrupt = self.rt.take_steer_interrupt(&ws);
             let user_stopped = self.rt.take_user_stopped(&ws);
-            let disposition = if let Some(code) = effect_unknown_code {
+            let disposition = if restored {
+                peer_store::matter::v11::FinalizeTurnDisposition::Completed
+            } else if let Some(code) = effect_unknown_code {
                 peer_store::matter::v11::FinalizeTurnDisposition::EffectUnknown { code }
             } else if steer_interrupt {
                 peer_store::matter::v11::FinalizeTurnDisposition::Completed

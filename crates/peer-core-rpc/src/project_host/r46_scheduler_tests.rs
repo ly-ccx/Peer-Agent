@@ -301,6 +301,34 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
         .await
         .expect("Turn 1 must enter mock server");
 
+    // A quoted follow-up is direct-only. A busy writer must give a
+    // scoped negative receipt, not claim the text has entered the tray.
+    {
+        let k = MatterKernelV10::open_live_readonly(&home).unwrap();
+        let snap = k
+            .read_bot_projection_snapshot(&ws, &bot_id, &logical, None, 32)
+            .unwrap();
+        let parent = &snap
+            .attempts
+            .iter()
+            .find(|a| a.input_id == "r46-t1")
+            .unwrap()
+            .input_ref;
+        let response=rpc_call(&engine,"project.bot.submitInput",json!({
+            "workspaceId": ws, "surface":"desktop", "registrationId":bot_id, "conversationId":logical,
+            "inputId":"r46-busy-quote","text":"quoted follow-up", "quoteRefs":[parent,"turn one question"]
+        })).await;
+        assert_eq!(
+            response["result"],
+            json!({"ok":false,"code":peer_contract::delivery_receipt::DIRECT_BUSY,"inputId":"r46-busy-quote"}),
+            "{response}"
+        );
+        let snap = k
+            .read_bot_projection_snapshot(&ws, &bot_id, &logical, None, 32)
+            .unwrap();
+        assert!(!snap.attempts.iter().any(|a| a.input_id == "r46-busy-quote"));
+    }
+
     // 2. While Turn 1 is active, send both messages through the current desktop contract.
     let q1 = rpc_call(
         &engine,

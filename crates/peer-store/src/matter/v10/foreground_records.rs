@@ -73,6 +73,7 @@ impl MatterKernelV10 {
             }
             return Ok(false);
         }
+        autonomous::renew_parent_wake(&tx, f, attempt)?;
         one(tx.execute("UPDATE workspace_writer SET lease_until=max(lease_until,?) WHERE workspace_id=? AND owner=? AND generation=?",
         params![f.now.checked_add(15_000).ok_or(Error::Invalid)?,f.workspace,f.owner,f.generation])?)?;
         tx.commit()?;
@@ -88,6 +89,7 @@ impl MatterKernelV10 {
         c.check(&tx, false)
             .or_else(|_| c.check_state(&tx, false, "parked"))?;
         one(tx.execute("UPDATE turn_attempts SET lease_until=max(lease_until,?) WHERE attempt_id=? AND lease_generation=? AND state IN ('running','parked') AND timeline_message_id IS NULL",params![until,c.attempt,c.lease_generation])?)?;
+        autonomous::renew_parent_wake(&tx, c.fence, c.attempt)?;
         tx.commit()?;
         Ok(())
     }

@@ -183,6 +183,27 @@ pub enum AcpDeniedTargetCategory {
     RuntimePolicy,
 }
 
+/// An end_turn after a denied permission may follow progress written
+/// *before* the denial. Only subsequent public output can finish that reply.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AcpReplyBoundary {
+    awaiting_reply: bool,
+}
+
+impl AcpReplyBoundary {
+    pub fn denied(&mut self) {
+        self.awaiting_reply = true;
+    }
+    pub fn public_text(&mut self, text: &str) {
+        if self.awaiting_reply && !text.trim().is_empty() {
+            self.awaiting_reply = false;
+        }
+    }
+    pub fn awaiting_reply(&self) -> bool {
+        self.awaiting_reply
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AcpPermission {
     rpc_id: Value,

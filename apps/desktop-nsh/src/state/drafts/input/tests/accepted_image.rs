@@ -195,3 +195,182 @@ fn photo_readback(quoted: bool) {
     app.type_text(EDIT, "下一条").unwrap();
     assert_eq!(b.drafts.lock().unwrap().read(&key).unwrap().text, "下一条");
 }
+
+#[test]
+fn direct_busy_is_not_a_queue_receipt_and_only_releases_the_exact_editor_handoff() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (rpc, mut wire) = rt.block_on(view_reader(true, &[]));
+    let b = bridge();
+    let _context = rt.enter();
+    b.attach_reader(&rpc);
+    b.update_snapshot(|s| {
+        s.conversations
+            .get_mut("w")
+            .unwrap()
+            .messages
+            .push(ConversationMessage {
+                id: "parent".into(),
+                role: ConversationRole::Assistant,
+                content: "上轮结论".into(),
+                ..Default::default()
+            });
+        s.edits.source = crate::state_wave4::edits::Source::of(&rpc, s);
+    });
+    let mut app = shell(&b);
+    let mut inbox = b.test_worker();
+    b.update_snapshot(|s| {
+        merge_bot_activity(
+            s,
+            BotActivityNotification::from_params(&json!({
+                "workspaceId":"w","status":"active","activity":{
+                    "turnId":"previous","conversationId":"L","revision":1,
+                    "phase":"responding","replyText":"","replyTo":[]}
+            }))
+            .unwrap(),
+        );
+    });
+    app.wait_for("id:composer-stop").unwrap();
+    app.press("引用回复").unwrap();
+    app.wait_for("移除引用").unwrap();
+    let key = b.drafts.lock().unwrap().active.clone().unwrap().key;
+    app.type_text(EDIT, "保留这条引用").unwrap();
+    app.press_key("Enter").unwrap();
+    let cmd = one(&mut inbox);
+    let (id, source, _) = parts(&cmd);
+    let request = |cmd: &AppCommand| {
+        let mut input = text_only(cmd);
+        let AppCommand::SendBotMessage { quote: Some(q), .. } = cmd else {
+            panic!("lost quote")
+        };
+        assert_eq!(q.message_id, "parent");
+        input.quote_refs = vec![q.message_id.clone(), q.excerpt.clone()];
+        input
+    };
+    let input = request(&cmd);
+    assert!(send_check::claim(&b, &cmd));
+    app.wait_for("发送中").unwrap();
+    assert!(!app.screen().matches("排队中").unwrap());
+    let busy = |input_id: &str| {
+        serde_json::from_value(json!({
+            "ok":false,"inputId":input_id,"code":peer_contract::delivery_receipt::DIRECT_BUSY
+        }))
+        .unwrap()
+    };
+    assert_eq!(
+        rt.block_on(send_check::publish(
+            &b,
+            &rpc,
+            source,
+            &input,
+            &busy("other"),
+            true
+        )),
+        None
+    );
+    assert!(b.drafts.lock().unwrap().awaiting_bot("w", id));
+    assert_eq!(
+        rt.block_on(send_check::publish(
+            &b,
+            &rpc,
+            source,
+            &input,
+            &busy(id),
+            true
+        )),
+        Some(false)
+    );
+    assert!(
+        !b.snapshot().conversations["w"]
+            .messages
+            .iter()
+            .any(|m| m.id == id)
+    );
+    assert!(b.snapshot().chat_error.unwrap().1.contains("没有发出"));
+    assert!(!b.drafts.lock().unwrap().awaiting_bot("w", id));
+    app.wait_for_gone("发送中", std::time::Duration::from_secs(1))
+        .unwrap();
+    app.wait_for("移除引用").unwrap();
+    assert_eq!(
+        b.drafts.lock().unwrap().read(&key).unwrap().text,
+        input.text
+    );
+    assert!(drain(&mut inbox).is_empty());
+    // Releasing the previous turn never sends the draft. Only a second click does.
+    b.update_snapshot(|s| {
+        merge_bot_activity(
+            s,
+            BotActivityNotification::from_params(&json!({
+                "workspaceId":"w","status":"idle","activity":{
+                    "turnId":"previous","conversationId":"L","revision":2,
+                    "phase":"done","replyText":"","replyTo":[]}
+            }))
+            .unwrap(),
+        );
+    });
+    app.wait_for_gone("id:composer-stop", std::time::Duration::from_secs(1))
+        .unwrap();
+    assert!(drain(&mut inbox).is_empty());
+    app.press("id:composer-send").unwrap();
+    let retry = one(&mut inbox);
+    let (new_id, new_source, _) = parts(&retry);
+    assert_ne!(new_id, id);
+    let sent = request(&retry);
+    assert_eq!(sent.quote_refs, input.quote_refs);
+    assert_eq!(sent.text, input.text);
+    assert!(send_check::claim(&b, &retry));
+    let accepted = serde_json::from_value(json!({"ok":true,"inputId":new_id})).unwrap();
+    rt.block_on(async {
+        let replies = async {
+            loop {
+                let mut line = String::new();
+                wire.read_line(&mut line).await.unwrap();
+                let q: Value = serde_json::from_str(&line).unwrap();
+                let reading = q["method"] == "project.bot.readConversation";
+                let answer = if reading {
+                    json!({"ok":true,"logicalConversationId":"L","messages":[{"id":"new-input",
+                    "inputId":new_id,"role":"user","kind":"user_input","content":sent.text,
+                    "quoteRefs":sent.quote_refs,"attachments":[]}]})
+                } else {
+                    assert_eq!(q["method"], "worker.queue.list");
+                    json!({"ok":true,"items":[],"stateRevision":0})
+                };
+                let reply = json!({"jsonrpc":"2.0","id":q["id"],"result":answer});
+                wire.write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                if reading {
+                    break;
+                }
+            }
+        };
+        let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(7), async {
+            tokio::join!(
+                send_check::publish(&b, &rpc, new_source, &sent, &accepted, false),
+                replies
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, Some(false));
+    });
+    app.wait_for("给 w 发消息，Enter 发送，Shift+Enter 换行…")
+        .unwrap();
+    assert!(b.snapshot().draft_epoch > 0, "readback not accepted");
+    app.wait_for_gone("移除引用", std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(
+        b.drafts
+            .lock()
+            .unwrap()
+            .read(&key)
+            .unwrap_or_default()
+            .text
+            .is_empty()
+    );
+    assert!(drain(&mut inbox).is_empty());
+}

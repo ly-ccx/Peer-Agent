@@ -184,9 +184,13 @@ impl Dispatcher for LiveDispatcher {
                         return Err(VNextError::PermissionDenied);
                     }
                     match k.commit_next_timeline_item(f, &item.key) {
-                        Ok(Some(_)) => {
+                        Ok(Some(message)) => {
                             rt.clear_delivery_blocker(&workspace, &[InputDeliveryStage::Commit]);
                             rt.emit_conversation_changed(&workspace, Some(&item.key));
+                            if k.restore_after_wake_answer(f, &item.bot_id, &item.key, &message)? {
+                                rt.emit_changed(vec![workspace.clone()]);
+                                rt.notify_due_work_and_wake(&workspace);
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => {

@@ -284,7 +284,7 @@ impl MatterKernelV10 {
         version: i64,
         next: Transition,
     ) -> Result<String> {
-        self.move_attempt(op, attempt, version, next, None)
+        self.move_attempt(op, attempt, version, next, None, false)
     }
     pub fn has_skip_receipt(
         &self,
@@ -384,15 +384,16 @@ impl MatterKernelV10 {
         {
             return Err(Error::Invalid);
         }
-        self.move_attempt(op, attempt, version, next, Some(proof))
+        self.move_attempt(op, attempt, version, next, Some(proof), false)
     }
-    fn move_attempt(
+    pub(super) fn move_attempt(
         &mut self,
         op: Operation,
         attempt: &str,
         version: i64,
         next: Transition,
         proof: Option<Reconciliation>,
+        require_report: bool,
     ) -> Result<String> {
         self.write_tx(
             op,
@@ -501,7 +502,8 @@ impl MatterKernelV10 {
                 )?)?;
                 if state=="effect_unknown" && proof.is_some() && to!="effect_unknown" {
                     if to=="answered" {
-                        autonomous::confirmed::link(db, op.fence, &bot, &l, Some(attempt))?;
+                        let linked=autonomous::confirmed::link(db, op.fence, &bot, &l, Some(attempt))?;
+                    if require_report && linked.len()!=1 {return Err(Error::Conflict)}
                     }
                     super::super::v11::scheduler::settle_attempt_blocker(db,op.fence.workspace,&l,attempt,op.fence.now)?;
                 }

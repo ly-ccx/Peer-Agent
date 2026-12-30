@@ -32,6 +32,9 @@ pub(super) fn interrupt_reader(
     Ok(Some(result))
 }
 
+mod released_write;
+pub use released_write::ReleasedWriteProof;
+
 pub struct UnconfirmedWorker {
     pub matter: String,
     pub revision: i64,
@@ -43,14 +46,25 @@ pub struct UnconfirmedWorker {
     pub read_only: bool,
     pub isolation: String,
     pub binding: Option<String>,
+    pub prior_report: Option<(i64, crate::WrittenArtifact)>,
     // The original token, run version and checkpoint version must still match
-    // when the writer commits a released reader's recovery.
+    // when the writer commits recovery, even after a workspace handoff.
     release: Option<(i64, i64, i64)>,
+    write_window: Option<(i64, i64)>,
 }
 
 impl UnconfirmedWorker {
     pub fn released_reader(&self) -> bool {
-        self.release.is_some()
+        self.read_only && self.release.is_some()
+    }
+    pub fn can_register_write_at(&self, end: i64) -> bool {
+        self.write_window
+            .is_some_and(|(start, release)| (start..=release).contains(&end))
+    }
+    pub fn released_write_token(&self) -> Option<i64> {
+        self.release
+            .filter(|_| !self.read_only)
+            .map(|(token, ..)| token)
     }
 }
 
@@ -246,14 +260,20 @@ impl MatterKernelV10 {
         let mut query = self.db.prepare(
             "SELECT m.matter_id,m.revision,r.run_id,r.session_id,r.epoch,
             c.plan_id,c.resume_json,r.execution_mode='read_only',r.isolation,x.resource_json,
-            r.state,lease.fencing_token,r.version,c.version
+            r.state,lease.fencing_token,r.version,c.version,
+            CASE WHEN r.execution_mode='write' AND r.delivery_contract='code_patch' AND r.isolation='worktree'
+            AND r.state='running' AND x.worktree_cleanup_state='live' THEN r.started_at END,
+            CAST(lease.updated_at AS INTEGER),a.version,a.relative_path,a.bytes,a.sha256
           FROM matters m JOIN authorized_run_slots r USING(scope,matter_id)
           JOIN worker_plan_heads h USING(run_id) JOIN worker_checkpoints c USING(run_id,plan_id)
           LEFT JOIN run_resources x USING(run_id)
+          LEFT JOIN matter_artifacts a ON a.matter_id=m.matter_id AND a.run_id=r.session_id AND a.kind='report'
+            AND a.version=(SELECT MAX(v.version) FROM matter_artifacts v
+                           WHERE v.matter_id=m.matter_id AND v.run_id=r.session_id AND v.kind='report')
           LEFT JOIN matter_run_leases lease ON lease.run_id=r.run_id AND lease.matter_id=m.matter_id AND lease.follow_up_epoch=r.epoch
           WHERE m.scope=? AND m.owner_bot_id=? AND m.logical_conversation_id=? AND m.status='in_progress'
           AND m.active_run_id=r.run_id AND (r.state='effect_unknown' OR
-              (r.state='running' AND r.execution_mode='read_only' AND r.started_at IS NOT NULL
+              (r.state='running' AND r.started_at IS NOT NULL
                AND r.ended_at IS NULL AND m.waiting_json IS NULL AND coalesce(m.cancel_json->>'settling',0)=0
                AND r.brief_revision=m.brief_revision AND lease.state='released'))
           AND (r.started_at IS NOT NULL OR r.execution_mode='read_only') AND NOT EXISTS(SELECT 1 FROM matter_results WHERE run_id=r.run_id)
@@ -272,6 +292,18 @@ impl MatterKernelV10 {
                 read_only: row.get(7)?,
                 isolation: row.get(8)?,
                 binding: row.get(9)?,
+                prior_report: match row.get::<_, Option<i64>>(16)? {
+                    Some(v) => Some((
+                        v,
+                        crate::WrittenArtifact {
+                            relative_path: row.get(17)?,
+                            bytes: row.get(18)?,
+                            sha256: row.get(19)?,
+                        },
+                    )),
+                    None => None,
+                },
+                write_window: row.get::<_, Option<i64>>(14)?.zip(row.get(15)?),
                 release: if row.get::<_, String>(10)? == "running" {
                     Some((row.get(11)?, row.get(12)?, row.get(13)?))
                 } else {
@@ -283,11 +315,49 @@ impl MatterKernelV10 {
     }
 }
 
+fn register_report(
+    db: &Connection,
+    f: Fence,
+    r: Run,
+    session: &str,
+    a: &crate::WrittenArtifact,
+) -> Result<Value> {
+    let Run {
+        matter, run, epoch, ..
+    } = r;
+    let previous: i64 = db.query_row(
+        "SELECT coalesce(MAX(version),0) FROM matter_artifacts WHERE matter_id=? AND run_id=? AND kind='report'",
+        params![matter,session], |row|row.get(0)
+    )?;
+    let version = previous.checked_add(1).ok_or(Error::Conflict)?;
+    if previous > epoch
+        || a.relative_path != format!("runs/{session}/report.v{version}.md")
+        || a.bytes == 0
+        || a.sha256.len() != 64
+    {
+        return Err(Error::Conflict);
+    }
+    db.execute("INSERT INTO matter_artifacts(matter_id,kind,run_id,version,relative_path,sha256,bytes,created_at) VALUES(?,'report',?,?,?,?,?,?)",
+        params![matter,session,version,a.relative_path,a.sha256,a.bytes,crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?])?;
+    let refs = json!([format!("artifact:sha256:{}", a.sha256)]);
+    one(db.execute(
+        "UPDATE worker_checkpoints
+         SET progress_json=json_set(progress_json,'$.evidenceRefs',json(?)),version=version+1,updated_at=?
+         WHERE run_id=? AND plan_id=(SELECT plan_id FROM worker_plan_heads WHERE run_id=?)",
+        params![refs.to_string(),f.now,run,run],
+    )?)?;
+    Ok(refs)
+}
+
 pub enum WorkerResolution<'a> {
     RecoveredReport(&'a crate::WrittenArtifact),
     ReleasedReader {
         candidate: &'a UnconfirmedWorker,
         report: Option<&'a crate::WrittenArtifact>,
+    },
+    ReleasedWriter {
+        candidate: &'a UnconfirmedWorker,
+        proof: Option<&'a ReleasedWriteProof>,
     },
     InterruptedReader,
     CleanCheckout,
@@ -305,10 +375,19 @@ impl MatterActor {
         resolution: WorkerResolution<'_>,
     ) -> Result<String> {
         let f = op.fence;
-        let released = if let WorkerResolution::ReleasedReader { candidate, .. } = &resolution {
-            Some(*candidate)
-        } else {
-            None
+        let (released, write_proof) = match &resolution {
+            WorkerResolution::ReleasedReader { candidate, .. } if candidate.released_reader() => {
+                (Some(*candidate), None)
+            }
+            WorkerResolution::ReleasedWriter { candidate, proof }
+                if candidate.released_write_token().is_some() =>
+            {
+                (Some(*candidate), *proof)
+            }
+            WorkerResolution::ReleasedReader { .. } | WorkerResolution::ReleasedWriter { .. } => {
+                return Err(Error::Conflict);
+            }
+            _ => (None, None),
         };
         let (reason, report) = match resolution {
             WorkerResolution::ReleasedReader { report, .. } => (
@@ -319,12 +398,26 @@ impl MatterActor {
                 },
                 report,
             ),
+            WorkerResolution::ReleasedWriter { proof, .. } => {
+                ("released_writer", proof.map(|p| &p.report))
+            }
             WorkerResolution::RecoveredReport(artifact) => ("recovered_report", Some(artifact)),
             WorkerResolution::InterruptedReader => ("interrupted_reader", None),
             WorkerResolution::CleanCheckout => ("clean_checkout", None),
             WorkerResolution::OwnerAcknowledged => ("owner_reconciled", None),
         };
-        let fingerprint = (bot, logical, revision, reason, report.map(|a| &a.sha256));
+        let old = (bot, logical, revision, reason, report.map(|a| &a.sha256));
+        // Preserve the canonical replay key of pre-existing reconciliations.
+        let fingerprint = match released.filter(|c| !c.read_only) {
+            Some(c) => json!([
+                old,
+                c.run,
+                c.epoch,
+                c.release,
+                write_proof.map(|p| (&p.candidate_digest, &p.head, p.ended_at))
+            ]),
+            None => json!(old),
+        };
         let apply = |db: &Connection| -> Result<String> {
             super::super::erasure::check_pending(db).map_err(|_| Error::Fenced)?;
             let mut blocked = db.prepare(
@@ -335,7 +428,7 @@ impl MatterActor {
                 return Err(Error::Fenced);
             }
             let confirmed = matches!(resolution, WorkerResolution::OwnerAcknowledged);
-            // A released lease cannot expire a second time. Only a reader with
+            // A released lease cannot expire a second time. Only a worker with
             // the original authorized slot can leave running via this path.
             let state = if let Some(c) = released {
                 let (token, run_version, checkpoint_version) = c.release.ok_or(Error::Conflict)?;
@@ -347,9 +440,9 @@ impl MatterActor {
                        AND r.version=? AND ck.plan_id=? AND ck.version=? AND ck.resume_json=?
                        AND b.follow_up_epoch=r.epoch AND b.fencing_token=? AND b.state='released'
                        AND r.state='running' AND r.started_at IS NOT NULL AND r.ended_at IS NULL
-                       AND m.waiting_json IS NULL AND coalesce(m.cancel_json->>'settling',0)=0 AND r.execution_mode='read_only'
+                       AND m.waiting_json IS NULL AND coalesce(m.cancel_json->>'settling',0)=0 AND (r.execution_mode='read_only')=?
                        AND m.active_run_id=r.run_id AND r.brief_revision=m.brief_revision"
-                )?.exists(params![f.workspace,matter,c.run,c.session,c.epoch,run_version,c.plan,checkpoint_version,c.resume,token])? {
+                )?.exists(params![f.workspace,matter,c.run,c.session,c.epoch,run_version,c.plan,checkpoint_version,c.resume,token,c.read_only])? {
                     return Err(Error::Conflict);
                 }
                 "running"
@@ -378,29 +471,24 @@ impl MatterActor {
             {
                 return Err(Error::Conflict);
             }
+            // Once an already released writer is marked unknown, a later
+            // clean tree cannot disprove its effects or stand in for delivery.
+            if matches!(resolution, WorkerResolution::CleanCheckout)
+                && db.prepare("SELECT 1 FROM matter_run_leases WHERE run_id=?1 AND follow_up_epoch=?2 AND state='released'
+                    UNION ALL SELECT 1 FROM matter_delivery_candidates WHERE scope=?3 AND run_id=?4 AND epoch=?2 AND kind='explicit'")?
+                    .exists(params![run,epoch,f.workspace,session])? { return Err(Error::Conflict); }
             let r = Run {
                 matter,
                 run: &run,
                 epoch,
                 version,
             };
+            if let Some(c) = released.filter(|c| !c.read_only) {
+                return released_write::reconcile(db, op, r, c, write_proof);
+            }
             let mut review = json!({"failureReasonCode":reason});
             let (outcome, digest) = if let Some(a) = report {
-                if a.relative_path != format!("runs/{session}/report.md")
-                    || a.bytes == 0
-                    || a.sha256.len() != 64
-                {
-                    return Err(Error::Invalid);
-                }
-                db.execute("INSERT INTO matter_artifacts(matter_id,kind,run_id,version,relative_path,sha256,bytes,created_at) VALUES(?,'report',?,?,?,?,?,?)",
-                        params![matter,session,epoch+1,a.relative_path,a.sha256,a.bytes,crate::lease::stamp(f.now).map_err(|_|Error::Invalid)?])?;
-                let refs = json!([format!("artifact:sha256:{}", a.sha256)]);
-                one(db.execute(
-                        "UPDATE worker_checkpoints
-                         SET progress_json=json_set(progress_json,'$.evidenceRefs',json(?)),version=version+1,updated_at=?
-                         WHERE run_id=? AND plan_id=(SELECT plan_id FROM worker_plan_heads WHERE run_id=?)",
-                        params![refs.to_string(),f.now,run,run],
-                    )?)?;
+                let refs = register_report(db, f, r, &session, a)?;
                 review = json!({"recovery":"matched_terminal_report"});
                 (
                     "completed",

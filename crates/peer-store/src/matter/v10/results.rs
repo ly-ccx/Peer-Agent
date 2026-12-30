@@ -317,10 +317,26 @@ impl Run<'_> {
         verification: &str,
         state: &str,
     ) -> Result<String> {
+        self.finish_released_at(db, op, digest, outcome, verification, state, op.fence.now)
+    }
+
+    // Only the immutable execution end can be historical. Mail, CAS, and
+    // follow-up reconciliation must use the current writer's clock.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_released_at(
+        self,
+        db: &Connection,
+        op: Operation,
+        digest: &str,
+        outcome: &str,
+        verification: &str,
+        state: &str,
+        ended_at: i64,
+    ) -> Result<String> {
         let r = self;
         let f = op.fence;
         one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND version=?
-              AND state=?", params![f.now, r.run, r.version, state])?)?;
+              AND state=?", params![ended_at, r.run, r.version, state])?)?;
         let queue = if r.epoch > 0 {
             super::worker_redispatch::handoff::close(db, r.run, f.now, outcome == "cancelled")?
         } else {

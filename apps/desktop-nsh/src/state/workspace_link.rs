@@ -8,6 +8,7 @@ use std::path::Path;
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub(crate) enum Destination {
     Preview,
+    LocalHtml(u64),
     Image,
     Document,
     Directory,
@@ -220,6 +221,13 @@ fn reason(v: &serde_json::Value) -> &'static str {
         _ => "暂时无法读取这个位置，请稍后重试。",
     }
 }
+pub(crate) fn local_html(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+}
+
 fn parse(raw: &str, workspace_id: &str) -> Result<(String, Destination), &'static str> {
     if workspace_id.is_empty() {
         return Err(UNBOUND);
@@ -309,7 +317,7 @@ enum Target {
 }
 
 enum Loaded {
-    File(String, String),
+    File(String, String, bool),
     Directory(super::workbench::DirectoryListing),
 }
 
@@ -569,7 +577,11 @@ impl RuntimeBridge {
                     }
                     res.content.ok_or("文件格式不支持。")?
                 };
-                if kind == Destination::Preview {
+                // Never fetch siblings on behalf of a document that can run scripts.
+                // Check the clicked name AND the actual target (including symlinks).
+                let html =
+                    kind == Destination::Preview && local_html(&relative) && local_html(&path);
+                if kind == Destination::Preview && !html {
                     content = embed(&rpc, &scope, &path, content).await;
                 }
                 if kind != Destination::Document
@@ -577,7 +589,7 @@ impl RuntimeBridge {
                 {
                     return Err("文件超过离线预览大小限制。");
                 }
-                Ok(Loaded::File(path, content))
+                Ok(Loaded::File(path, content, html))
             })
             .await
             .map_err(|_| "文件读取中断。")??;
@@ -600,13 +612,13 @@ impl RuntimeBridge {
                 applied = Err("请先保存或关闭当前编辑草稿。");
                 return;
             }
-            let (path, content) = match loaded {
+            let (path, content, html) = match loaded {
                 Loaded::Directory(listing) => {
                     listing.show(w);
                     applied = Ok(Destination::Directory);
                     return;
                 }
-                Loaded::File(path, content) => (path, content),
+                Loaded::File(path, content, html) => (path, content, html),
             };
             let display_name = path.rsplit('/').next().unwrap_or_default().to_owned();
             if kind == Destination::Document {
@@ -621,13 +633,24 @@ impl RuntimeBridge {
                     ..Default::default()
                 });
             } else {
+                // Correlate one successful read with one live click. A snapshot on
+                // its own (including a restored or detached window) stays static.
+                static NEXT_OPEN: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let html_open =
+                    html.then(|| NEXT_OPEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 w.controlled_preview = Some(ControlledPreviewState {
+                    html_open,
                     title: display_name,
                     html_content: content,
                     summary_fallback: "无法加载预览，可用外部编辑器打开。".into(),
                     mounted: true,
                 });
                 w.preview_path = Some(path);
+                if let Some(id) = html_open {
+                    applied = Ok(Destination::LocalHtml(id));
+                    return;
+                }
             }
             applied = Ok(kind);
         });
@@ -852,11 +875,36 @@ async fn r30_project_bot_main_chat_opens_real_core_documents_without_cached_rost
     ] {
         let report = dir.join("leg-check/comparison.html");
         std::fs::create_dir_all(report.parent().unwrap()).unwrap();
-        std::fs::write(&report, "<p>preview</p>").unwrap();
-        assert_eq!(
-            open("leg-check/comparison.html".into()).await,
-            Ok(Destination::Preview)
+        let source = r#"<img src="local.png"><button onclick="change()">test</button>"#;
+        std::fs::write(&report, source).unwrap();
+        let Ok(Destination::LocalHtml(first)) = open("leg-check/comparison.html".into()).await
+        else {
+            panic!("a complete HTML file should be eligible for this click");
+        };
+        assert!(
+            bridge
+                .open_link_file(
+                    ws.clone(),
+                    String::new(),
+                    "leg-check/comparison.html".into(),
+                    None,
+                    || false
+                )
+                .await
+                .is_err()
         );
+        let snap = bridge.snapshot();
+        let preview = snap.workbench_workspaces[&ws]
+            .controlled_preview
+            .as_ref()
+            .unwrap();
+        assert_eq!(preview.html_open, Some(first));
+        assert_eq!(preview.html_content, source);
+        let Ok(Destination::LocalHtml(second)) = open("leg-check/comparison.html".into()).await
+        else {
+            panic!("a new click should re-read the file");
+        };
+        assert_ne!(first, second);
         assert_eq!(
             bridge.snapshot().workbench_workspaces[&ws]
                 .preview_path

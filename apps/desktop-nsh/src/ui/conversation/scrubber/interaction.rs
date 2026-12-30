@@ -109,7 +109,6 @@ fn ScrubberHarness() -> impl IntoElement {
             strings,
             "Bot".into(),
             messages,
-            signal(false),
             computed(|| false),
             computed(|| (None, None)),
             signal(false),

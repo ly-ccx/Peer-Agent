@@ -292,9 +292,7 @@ pub(super) fn withheld(
         if let Some(c) = s.conversations.get_mut(ws)
             && source.is_none_or(|src| src.logical == c.logical_conversation_id)
         {
-            c.messages
-                .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
-            c.local_failed_anchors.remove(id);
+            remove_local_echo(c, id);
         }
         s.command_error = Some(unsupported(s.locale.starts_with("zh")).into());
     });
@@ -406,7 +404,7 @@ pub(super) mod original;
 
 // Called only after the original command has a queue decision. A tray
 // projection does not itself acknowledge a pending conversation message.
-pub(super) fn project_queued(conv: &mut ConversationThreadState, id: &str) {
+pub(super) fn remove_local_echo(conv: &mut ConversationThreadState, id: &str) {
     conv.local_failed_anchors.remove(id);
     conv.messages
         .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
@@ -421,8 +419,40 @@ pub(super) async fn publish(
     host_active: bool,
 ) -> Option<bool> {
     let id = input.input_id.as_str();
-    let queued = accepted(reply, id)?;
     let ws = &source.origin.workspace;
+    // Busy is conclusive only for this exact scoped handoff. In particular, a
+    // stale client, a different input, or an ambiguous failure keeps custody.
+    if !reply.ok
+        && reply.code.as_deref() == Some(peer_contract::delivery_receipt::DIRECT_BUSY)
+        && reply.input_id.as_deref() == Some(id)
+        && reply.status.is_none()
+        && reply.turn_id.is_none()
+        && source.binding.is_some()
+        && &input.workspace_id == ws
+    {
+        let mut handled = false;
+        bridge.update_snapshot(|s| {
+            if !admissible(bridge, rpc, s, source, ws, id)
+                || !bridge.drafts.lock().is_ok_and(|mut book| {
+                    book.withheld(ws, id, Some(source), drafts::Phase::Consuming)
+                })
+            {
+                return;
+            }
+            if let Some(conv) = s.conversations.get_mut(ws) {
+                remove_local_echo(conv, id);
+            }
+            let message = if s.locale.starts_with("zh") {
+                "上一轮仍在回复，这条消息没有发出。草稿已保留，可在回复结束后发送。"
+            } else {
+                "Your message wasn’t sent. Your draft is saved. Send it after the current reply finishes."
+            };
+            s.chat_error = Some((delivery::Scope::bot(s, ws), message.into()));
+            handled = true;
+        });
+        return handled.then_some(false);
+    }
+    let queued = accepted(reply, id)?;
     let current = || bridge.snapshot.lock().is_ok_and(|s| admissible(bridge, rpc, &s, source, ws, id));
     // The queue and the conversation hold different originals. An optimistic
     // echo, an acknowledgement, or a thumbnail cannot transfer a draft.
@@ -457,7 +487,7 @@ pub(super) async fn publish(
             return;
         };
         if queued {
-            project_queued(conv, id);
+            remove_local_echo(conv, id);
             return;
         }
         conv.local_failed_anchors.remove(id);

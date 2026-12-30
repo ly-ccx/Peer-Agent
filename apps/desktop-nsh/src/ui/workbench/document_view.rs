@@ -251,6 +251,7 @@ pub fn workbench_document_view(
                 .value(Some(active_text.into()))
                 .language(Some(lang.into()))
                 .read_only(read_only)
+                .soft_wrap(preview)
                 .line_numbers(true)
                 .on_change(move |val: &SharedString| {
                     if !read_only {

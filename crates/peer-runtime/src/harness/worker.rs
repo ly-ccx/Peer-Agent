@@ -691,7 +691,7 @@ impl WorkerTransport<'_> {
                     AcpEvent::Completed { reason } => {
                         let (reason, completion) = acp_terminal(
                             &reason,
-                            acp_collector.saw_permission_denied(),
+                            acp_collector.reply.awaiting_reply(),
                             episode.cancel.is_cancelled(),
                         );
                         (episode.observe)(WorkerObservation::ProtocolTerminal(reason));
@@ -999,21 +999,22 @@ impl CodexFactCollector {
 
 #[derive(Default)]
 struct AcpFactCollector {
+    reply: super::AcpReplyBoundary,
     tools: BTreeMap<String, Value>,
     denied_ids: BTreeSet<String>,
     synthetic_denials: u64,
 }
 
 impl AcpFactCollector {
-    fn saw_permission_denied(&self) -> bool {
-        !self.denied_ids.is_empty()
-    }
-
     fn observe(&mut self, event: AcpEvent, observe: &mut dyn FnMut(WorkerObservation)) {
         match event {
-            AcpEvent::Text(text) => observe(WorkerObservation::Text(text)),
+            AcpEvent::Text(text) => {
+                self.reply.public_text(&text);
+                observe(WorkerObservation::Text(text))
+            }
             AcpEvent::Thought(text) => observe(WorkerObservation::Thinking(text)),
             AcpEvent::PermissionDenied { id, denial } => {
+                self.reply.denied();
                 observe(WorkerObservation::PermissionDenied {
                     id: id.clone(),
                     denial: denial.clone(),
@@ -1893,9 +1894,11 @@ fn acp_terminal(
     cancel_requested: bool,
 ) -> (&'static str, WorkerCompletion) {
     let failure = match reason {
+        "end_turn" | "cancelled" if cancel_requested => {
+            return ("cancelled", WorkerCompletion::Cancelled);
+        }
+        "end_turn" | "cancelled" if permission_denied => "permission_denied",
         "end_turn" => return ("end_turn", WorkerCompletion::Completed),
-        "cancelled" if permission_denied => "permission_denied",
-        "cancelled" if cancel_requested => return ("cancelled", WorkerCompletion::Cancelled),
         "cancelled" => {
             return (
                 "engine_interrupted",
@@ -1910,7 +1913,59 @@ fn acp_terminal(
     (failure, WorkerCompletion::Failed)
 }
 #[test]
+fn acp_worker_needs_public_text_after_the_last_denial() {
+    let denial = |id: &str| AcpEvent::PermissionDenied {
+        id: Some(id.to_owned()),
+        denial: super::AcpPermissionDenial {
+            denial_reason_code: "runtime_policy_denied",
+            denied_tool: "command",
+            denied_tool_name: Some("call_mcp_tool".into()),
+            denied_target_category: None,
+            denied_target_summary: None,
+        },
+    };
+    let mut collector = AcpFactCollector::default();
+    let mut facts = 0;
+    let mut observe = |event| {
+        if matches!(event, WorkerObservation::ToolFact(_)) {
+            facts += 1;
+        }
+    };
+    for event in [
+        AcpEvent::Text("checking the local file".into()),
+        denial("first"),
+        AcpEvent::Thought("will report".into()),
+        AcpEvent::Text("   ".into()),
+        AcpEvent::Tool {
+            id: "first".into(),
+            update: serde_json::json!({"status":"failed"}),
+        },
+    ] {
+        collector.observe(event, &mut observe);
+    }
+    let terminal =
+        |c: &AcpFactCollector| acp_terminal("end_turn", c.reply.awaiting_reply(), false).1;
+    assert!(matches!(terminal(&collector), WorkerCompletion::Failed));
+    collector.observe(
+        AcpEvent::Text("the operation was denied".into()),
+        &mut observe,
+    );
+    assert!(matches!(terminal(&collector), WorkerCompletion::Completed));
+    collector.observe(denial("second"), &mut observe);
+    assert!(matches!(terminal(&collector), WorkerCompletion::Failed));
+    assert_eq!(facts, 2);
+}
+
+#[test]
 fn only_end_turn_can_publish() {
+    assert!(matches!(
+        acp_terminal("end_turn", true, false),
+        ("permission_denied", WorkerCompletion::Failed)
+    ));
+    assert!(matches!(
+        acp_terminal("cancelled", true, true).1,
+        WorkerCompletion::Cancelled
+    ));
     for reason in [
         "max_tokens",
         "max_turn_requests",

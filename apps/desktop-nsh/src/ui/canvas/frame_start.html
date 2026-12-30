@@ -1,0 +1,32 @@
+<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta http-equiv="x-dns-prefetch-control" content="off">
+<script>
+(() => {
+  // Runs inside the opaque guest only. No channel to the outer document.
+  for (const name of ["RTCPeerConnection", "webkitRTCPeerConnection", "WebTransport"]) {
+    if (name in window) Object.defineProperty(window, name, {value: undefined, configurable: false, writable: false});
+  }
+  // The browser normally resolves #links against the *embedding* URL in
+  // srcdoc. Keep them in the document and leave custom handlers in charge.
+  window.addEventListener("click", event => {
+    const target = event.composedPath().find(node => node instanceof HTMLAnchorElement);
+    if (!target || event.defaultPrevented) return;
+    const href = target.getAttribute("href");
+    if (href == null) return;
+    event.preventDefault();
+    if (!href.startsWith("#")) return;
+    let id = href.slice(1);
+    try { id = decodeURIComponent(id); } catch {}
+    const dest = document.getElementById(id) || document.getElementsByName(id)[0];
+    if (dest) dest.scrollIntoView();
+    else if (!id || id.toLowerCase() === "top") window.scrollTo(0, 0);
+  });
+  // This viewer never imports a second file by picker or drag and drop.
+  const block = event => { event.preventDefault(); event.stopImmediatePropagation(); };
+  for (const kind of ["dragenter", "dragover", "drop"]) window.addEventListener(kind, block, true);
+  window.addEventListener("click", event => {
+    if (event.composedPath().some(node => node instanceof HTMLInputElement && node.type === "file")) block(event);
+  }, true);
+  document.currentScript.remove();
+})();
+</script>

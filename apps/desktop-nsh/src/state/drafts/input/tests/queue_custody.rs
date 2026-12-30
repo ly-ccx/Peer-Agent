@@ -512,7 +512,7 @@ impl crate::ui::queue_fixture::owner::QueueOwner {
         assert_eq!(read(), answer);
         b.update_snapshot(|s| {
             assert!(src.matches(s, ws));
-            send_check::project_queued(s.conversations.get_mut(ws).unwrap(), id);
+            send_check::remove_local_echo(s.conversations.get_mut(ws).unwrap(), id);
         });
         let list = self.list(&QueueListRequest {
             workspace_id: ws.clone(),

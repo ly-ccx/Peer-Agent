@@ -911,6 +911,7 @@ enum AcpFixture {
     ManagedEdit,
     SearchOutput,
     ProtectedCommand,
+    WrappedMcp(&'static str),
     #[cfg(all(
         feature = "local-daily",
         target_os = "macos",
@@ -928,6 +929,14 @@ enum AcpFixture {
     not(feature = "local-acceptance")
 ))]
 mod retry_message;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_wrapped_mcp_checks_actual_dispatch_and_last_denial_before_delivery() {
+    for variant in ["complete", "denied", "explained", "denied_again"] {
+        exercise_acp_approval(AcpFixture::WrappedMcp(variant)).await;
+    }
+}
 
 #[cfg(unix)]
 async fn exercise_acp_approval(case: AcpFixture) {
@@ -948,7 +957,9 @@ async fn exercise_acp_approval(case: AcpFixture) {
     let output = home
         .path()
         .join(".gemini/antigravity-cli/brain/example/.system_generated/steps/18/output.txt");
-    if case == AcpFixture::SearchOutput {
+    if let AcpFixture::WrappedMcp(variant) = case {
+        fs::write(home.path().join("wrapped-mcp"), variant).unwrap();
+    } else if case == AcpFixture::SearchOutput {
         fs::create_dir_all(output.parent().unwrap()).unwrap();
         fs::write(&output, "alpha\nbeta").unwrap();
     } else if case != AcpFixture::ManagedEdit {
@@ -1025,6 +1036,15 @@ for raw in sys.stdin:
             command = 'rg -n "alpha|beta" "' + str(output) + '" | head -n 60' if output.is_file() else 'cat .env'
             call = {"toolCallId": "step-20", "kind": "execute", "title": "Run command",
                     "name": "run_command", "rawInput": {"CommandLine": command}, "status": "pending"}
+        wrapped = (home / "wrapped-mcp").read_text() if (home / "wrapped-mcp").exists() else None
+        if wrapped:
+            update("agent_message_chunk",content={"type":"text","text":"Checking the page."})
+            update("tool_call",toolCallId="previous",kind="execute",title="simulate",status="pending",rawInput={"command":"echo ok"})
+            update("tool_call_update",toolCallId="previous",status="completed",rawOutput={"exitCode":0})
+            raw = {"serverName":"example","arguments":{}}
+            if wrapped == "complete":
+                raw["toolName"]="take_screenshot"
+            call = {"toolCallId":"wrapped", "kind":"execute","title":"call_mcp_tool","status":"pending","rawInput":raw}
         update("tool_call", **call)
         emit(id="review-write", method="session/request_permission", params={
             "sessionId": session, "toolCall": call, "options": [
@@ -1032,7 +1052,24 @@ for raw in sys.stdin:
                 {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
             ]
         })
-    elif id_ == "review-write":
+    elif id_ in ("review-write","review-again"):
+        if wrapped:
+            choice=frame["result"]["outcome"]["optionId"]
+            with (home/"decisions").open("a") as out: out.write(choice+" ")
+            update("tool_call_update",toolCallId=call["toolCallId"],status="completed" if choice=="accept" else "failed")
+            if id_=="review-write" and wrapped!="denied":
+                update("agent_message_chunk",content={"type":"text","text":"Page checked." if choice=="accept" else "Verification denied."})
+                if wrapped=="denied_again":
+                    call["toolCallId"]="second"
+                    update("tool_call",**call)
+                    emit(id="review-again",method="session/request_permission",params={"sessionId":session,"toolCall":call,
+                        "options":[{"optionId":"accept","name":"Accept","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]})
+                    continue
+            else:
+                update("agent_thought_chunk",content={"type":"text","text":"internal"})
+                update("agent_message_chunk",content={"type":"text","text":"  "})
+            reply(prompt,stopReason="end_turn")
+            continue
         if output.is_file():
             assert frame["result"]["outcome"]["optionId"] == "accept", frame
             assert output.read_text().splitlines() == ["alpha","beta"]
@@ -1169,10 +1206,9 @@ for raw in sys.stdin:
     schedule(&engine, &[workspace]);
     wait_terminal(home.path(), "denied-input").await;
     let (state, original, retryable) = attempt(home.path(), "denied-input");
-    if case == AcpFixture::SearchOutput {
-        assert_eq!(state, "answered");
+    let wait_reply = || async {
         // Delivery can follow the attempt's terminal transition.
-        let reply = timeout(DEADLINE, async {
+        timeout(DEADLINE, async {
             loop {
                 if let Some(reply) = runtime
                     .host
@@ -1185,7 +1221,61 @@ for raw in sys.stdin:
             }
         })
         .await
-        .expect("the reply must be committed to the original input");
+        .expect("the reply must be committed to the original input")
+    };
+    if let AcpFixture::WrappedMcp(variant) = case {
+        let decisions = fs::read_to_string(home.path().join("decisions")).unwrap();
+        assert_eq!(
+            decisions,
+            match variant {
+                "complete" => "accept ",
+                "denied_again" => "deny deny ",
+                _ => "deny ",
+            },
+            "{variant}"
+        );
+        if matches!(variant, "complete" | "explained") {
+            assert_eq!(state, "answered", "{variant}");
+            let reply = wait_reply().await;
+            assert!(
+                reply["content"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(if variant == "complete" {
+                        "Page checked."
+                    } else {
+                        "Verification denied."
+                    })
+            );
+        } else {
+            assert_eq!(state, "failed", "{variant}");
+            assert_eq!(retryable, 0);
+            let db =
+                rusqlite::Connection::open(home.path().join(peer_store::matter::MATTER_DATABASE))
+                    .unwrap();
+            let cause: String = db
+                .query_row(
+                    "SELECT failure_cause_code FROM turn_attempts WHERE input_id='denied-input'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cause, "ADMISSION_DENIED");
+            assert!(!history().iter().any(|row| row["kind"] == "agent_reply"));
+            assert!(
+                runtime
+                    .host
+                    .retry_turn(workspace, original.as_ref().unwrap())
+                    .is_err()
+            );
+        }
+        assert_eq!(fs::read_to_string(&prompt_log).unwrap(), "user\n");
+        engine.shutdown_and_drain().await;
+        return;
+    }
+    if case == AcpFixture::SearchOutput {
+        assert_eq!(state, "answered");
+        let reply = wait_reply().await;
         assert_eq!(reply["content"], "Found both fixture lines.");
     }
     let before = history();

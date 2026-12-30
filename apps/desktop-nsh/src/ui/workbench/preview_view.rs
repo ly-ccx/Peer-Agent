@@ -15,7 +15,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{View, WebNavigation, scroll, web_view_html},
+    element::{View, scroll, web_view_html},
     geometry::px,
     prelude::*,
 };
@@ -25,7 +25,7 @@ use crate::{
     state::RuntimeBridge,
     ui::{
         airspace::OverlayAirspaceCoordinator,
-        canvas::{build_inline_canvas_html, parse_canvas_message},
+        canvas::{build_inline_canvas_html, interactive},
         controls::{neutral_badge, raised_section_card},
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
@@ -33,6 +33,25 @@ use crate::{
         workbench::openui_view::openui_results_view,
     },
 };
+
+/// Per-window presentation intent. Never serialized or reconstructed from a
+/// workbench snapshot. Only the matching local read may use this live click.
+#[derive(Clone, Copy)]
+pub(in crate::ui) struct LocalHtmlSession(pub Signal<Option<u64>>);
+
+impl LocalHtmlSession {
+    pub(in crate::ui) fn expire_when_hidden(self, visible: impl Fn() -> bool + 'static) {
+        effect(move || {
+            if self.0.get().is_some() && !visible() {
+                self.0.set(None);
+            }
+        });
+    }
+}
+
+fn interactive_read(preview: Option<&ControlledPreviewState>, live: Option<u64>) -> Option<u64> {
+    live.filter(|id| preview.is_some_and(|p| p.mounted && p.html_open == Some(*id)))
+}
 
 /// Resolves which preview surface should render given Airspace occlusion & OS WebView support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +101,8 @@ pub fn workbench_preview_view(
             .text_color(p.graphite_soft),
         );
     }
-    let web_ref = element_ref();
+    let session = use_context::<LocalHtmlSession>();
+    let live = interactive_read(preview, session.and_then(|s| s.0.get()));
     let embedded_capture = RuntimeBridge::global().is_embedded_capture();
     let wv_avail = signal(webview_available_override.unwrap_or(false));
 
@@ -94,6 +114,9 @@ pub fn workbench_preview_view(
     }
 
     let preview_cloned = preview.cloned();
+    let interactive_page =
+        live.map(|id| interactive::build(preview.map_or("", |p| p.html_content.as_str()), id));
+    let too_large = interactive_page.as_ref().is_some_and(Result::is_err);
     let single = has_content && openui_results.is_empty();
     let load_failed = signal(false);
     let preview_card =
@@ -131,14 +154,32 @@ pub fn workbench_preview_view(
                                 .text_color(p.graphite_base),
                             ),
                     )
-                    .child(neutral_badge(
-                        theme,
-                        if strings.locale.is_zh() {
-                            "离线预览"
-                        } else {
-                            "Offline preview"
-                        },
-                    )),
+                    .child(dynamic(move || {
+                        let running = live.is_some()
+                            && wv_avail.get()
+                            && !load_failed.get()
+                            && !airspace.is_active()
+                            && !embedded_capture;
+                        if running && too_large {
+                            return neutral_badge(
+                                theme,
+                                if strings.locale.is_zh() {
+                                    "超出预览限制"
+                                } else {
+                                    "Preview too large"
+                                },
+                            );
+                        }
+                        neutral_badge(
+                            theme,
+                            match (strings.locale.is_zh(), running) {
+                                (true, true) => "离线交互",
+                                (false, true) => "Offline interactive",
+                                (true, false) => "静态预览",
+                                (false, false) => "Static preview",
+                            },
+                        )
+                    })),
             )
             .child(dynamic(move || {
                 let pal = theme.get().palette();
@@ -200,7 +241,10 @@ pub fn workbench_preview_view(
                             .as_ref()
                             .map(|pr| pr.html_content.as_str())
                             .unwrap_or_default();
-                        match build_inline_canvas_html(raw_html, dark) {
+                        let page = interactive_page
+                            .clone()
+                            .unwrap_or_else(|| build_inline_canvas_html(raw_html, dark));
+                        match page {
                             Ok(html) => view()
                                 .w_full()
                                 .min_h_0()
@@ -208,13 +252,9 @@ pub fn workbench_preview_view(
                                 .when(!single, |v| v.h(px(488.)))
                                 .child(
                                     web_view_html(html, None)
+                                        .test_id("workbench-preview-webview")
                                         .incognito(true)
                                         .allow_navigation(Vec::<String>::new())
-                                        .element_ref(&web_ref)
-                                        .on_load(|_: &WebNavigation| {})
-                                        .on_message(|raw: &str| {
-                                            let _ = parse_canvas_message(raw);
-                                        })
                                         .on_error(move |_: &str| {
                                             let _ = load_failed.try_set(true);
                                         })
@@ -264,6 +304,21 @@ pub fn workbench_preview_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_snapshot_without_the_original_live_click_is_static() {
+        let mut p = ControlledPreviewState {
+            html_open: Some(42),
+            mounted: true,
+            ..Default::default()
+        };
+        assert_eq!(interactive_read(Some(&p), Some(42)), Some(42));
+        assert_eq!(interactive_read(Some(&p), None), None);
+        assert_eq!(interactive_read(Some(&p), Some(43)), None);
+        p.mounted = false;
+        assert_eq!(interactive_read(Some(&p), Some(42)), None);
+        assert_eq!(interactive_read(None, Some(42)), None);
+    }
 
     #[test]
     fn controlled_preview_suspends_on_airspace_and_falls_back_without_webkitgtk() {

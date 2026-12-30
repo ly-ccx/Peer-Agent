@@ -67,6 +67,7 @@ impl ProjectAgentRunner {
                         Some(&denial),
                     );
                 }
+                content.acp_boundary.denied();
                 content.acp_denial = Some(denial);
             }
             AcpEvent::Tool { id, update } => {

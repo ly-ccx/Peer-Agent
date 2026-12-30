@@ -132,17 +132,20 @@ impl MatterKernelV10 {
         claim: Option<&WorkerDeliveryRow>,
     ) -> Result<String> {
         self.admit_delivery_observed(request, message, claim, |_| {})
+            .and_then(|id| id.ok_or(Error::Conflict))
     }
 
     /// Observe a *new* direct commit inside the actor loan, before another
     /// claim can run. Replays and queue handoffs never signal a fresh send.
+    /// None is the direct-only busy refusal for a *new* key, after checking
+    /// both forms of custody. No other conflict has this meaning.
     pub fn admit_delivery_observed(
         &mut self,
         request: ForegroundSubmission<'_>,
         message: Option<&Value>,
         claim: Option<&WorkerDeliveryRow>,
         on_direct: impl FnOnce(&str),
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -164,10 +167,15 @@ impl MatterKernelV10 {
         match outcome {
             MainChatAdmissionOutcome::AdmittedDirect { attempt_id, .. } => {
                 on_direct(&attempt_id);
-                Ok(attempt_id)
+                Ok(Some(attempt_id))
             }
-            MainChatAdmissionOutcome::HandedOffClaim { attempt_id, .. } => Ok(attempt_id),
-            MainChatAdmissionOutcome::ReplayedOrdinary(receipt) => Ok(receipt.attempt_id),
+            MainChatAdmissionOutcome::HandedOffClaim { attempt_id, .. } => Ok(Some(attempt_id)),
+            MainChatAdmissionOutcome::ReplayedOrdinary(receipt) => Ok(Some(receipt.attempt_id)),
+            MainChatAdmissionOutcome::Conflict(MainChatConflictKind::BusyDirectDisallowed)
+                if claim.is_none() =>
+            {
+                Ok(None)
+            }
             MainChatAdmissionOutcome::Blocked { .. } => Err(Error::Conflict),
             MainChatAdmissionOutcome::Conflict(
                 MainChatConflictKind::CrossScopeKeyCollision

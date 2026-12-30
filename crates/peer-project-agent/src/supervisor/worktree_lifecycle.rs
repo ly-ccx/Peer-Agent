@@ -214,7 +214,7 @@ impl SessionSupervisor {
         Ok(false)
     }
 
-    fn has_live_host_execution(&self, plan: &Value) -> bool {
+    pub(crate) fn has_live_host_execution(&self, plan: &Value) -> bool {
         self.has_live_episode(plan)
             || self.verifying_sessions.lock().map_or(true, |active| {
                 plan["delegationOrigin"]["sessionId"]

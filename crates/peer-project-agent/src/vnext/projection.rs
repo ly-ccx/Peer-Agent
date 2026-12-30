@@ -2034,7 +2034,7 @@ fn attempt_failure(
             CauseCode::Unknown,
         ) => CauseCode::ModelMismatch,
         (
-            Some(db::ConfirmedRejection::AcpCommand),
+            Some(db::ConfirmedRejection::AcpCommand | db::ConfirmedRejection::AcpTool),
             FailureStage::AcpTurn,
             CauseCode::EngineError,
         ) if fields.stop_confirmed == Some(true) => CauseCode::AdmissionDenied,

@@ -4,8 +4,8 @@ mod acp;
 mod pool;
 pub use acp::{
     AcpApprovalBridge, AcpDeniedTargetCategory, AcpEvent, AcpLease, AcpOpened, AcpPermissionDenial,
-    AcpTimeout, GenericAcpClientDriver, acp_permission_denied_text, acp_tool_error, acp_tool_input,
-    acp_tool_name, acp_tool_terminal,
+    AcpReplyBoundary, AcpTimeout, GenericAcpClientDriver, acp_permission_denied_text,
+    acp_tool_error, acp_tool_input, acp_tool_name, acp_tool_terminal,
 };
 #[cfg(test)]
 pub(crate) use acp::{acp_test_admit, acp_test_evaluate};
