@@ -53,6 +53,16 @@ fn dispatch_status(row: &Value, confirmed: bool) -> (&'static str, bool) {
 }
 
 type Submit = Rc<dyn Fn(Value, Value)>;
+
+fn confirmed(s: &RosterState) -> bool {
+    !s.unconfirmed && s.data["registrationId"].is_string() && s.data["revision"].is_u64()
+}
+
+// Preserve compare-and-set against the revision the author actually saw.
+// Only explicit review rebases the draft to a newer revision.
+fn can_submit(s: &RosterState, base: &Value) -> bool {
+    confirmed(s) && s.data["registrationId"] == base["registrationId"] && base["revision"].is_u64()
+}
 #[derive(Clone, Copy)]
 struct Draft {
     open: Signal<bool>,
@@ -88,6 +98,7 @@ impl Draft {
         catalog: RuntimeCatalogState,
         airspace: OverlayAirspaceCoordinator,
         submit: Submit,
+        may_save: Memo<bool>,
     ) -> View {
         provide_context(crate::ui::controls::RosterForm);
         let anchor = signal(nsh_core::element::element_ref());
@@ -210,7 +221,12 @@ impl Draft {
             .child(secondary_button(theme, "取消", None, move || {
                 self.open.set(false)
             }))
-            .child(secondary_button(theme, "保存", None, save));
+            .child(
+                crate::ui::controls::PeerButton::secondary(theme, "保存")
+                    .disabled_when(move || !may_save.get())
+                    .on_press(save)
+                    .build(),
+            );
         v.child(recessed_input(
             theme,
             move || self.name.get(),
@@ -311,6 +327,12 @@ pub(super) fn card(
             }
         }
     });
+    let writable = computed(move || pending.with(Option::is_none) && live.with(confirmed));
+    let may_save = computed(move || {
+        pending.with(Option::is_none) && live.with(|s| draft.base.with(|base| can_submit(s, base)))
+    });
+    let may_start =
+        computed(move || writable.get() && !draft.open.get() && draft.remove.with(Option::is_none));
     let submit: Submit = Rc::new(move |base, edit| {
         if pending.get_untracked().is_some() {
             return;
@@ -320,12 +342,7 @@ pub(super) fn card(
                 (sender.0)(AppCommand::BotRoster(ws.clone(), None));
                 return;
             }
-            if !live.with_untracked(|s| {
-                !s.unconfirmed
-                    && base["registrationId"].is_string()
-                    && base["revision"].is_u64()
-                    && s.data["registrationId"] == base["registrationId"]
-            }) {
+            if !live.with_untracked(|s| can_submit(s, &base)) {
                 return;
             }
             let op = format!(
@@ -386,10 +403,9 @@ pub(super) fn card(
                                 .height(28.0)
                                 .padding_x(10.0)
                                 .icon_leading(PeerIconName::Plus, 11.0)
+                                .disabled_when(move || !may_start.get())
                                 .on_press(move || {
-                                    if !draft.open.get_untracked()
-                                        && live.get_untracked().data["revision"].is_u64()
-                                    {
+                                    if may_start.get_untracked() {
                                         draft.start(
                                             &Value::Null,
                                             &add_catalog,
@@ -438,7 +454,8 @@ pub(super) fn card(
                             }
                         }),
                     )
-                    .label("允许对话修改点名册"),
+                    .label("允许对话修改点名册")
+                    .disabled(move || !writable.get()),
                 ),
         )
         .child(when(
@@ -450,29 +467,37 @@ pub(super) fn card(
                     form_catalog.clone(),
                     airspace,
                     form_submit.clone(),
+                    may_save,
                 )
             },
         ))
         .child(dynamic(move || {
-            let RosterState {
-                data,
-                error,
-                unconfirmed,
-                ..
-            } = live.get();
+            let state = live.get();
+            let needs_read = !confirmed(&state);
+            let RosterState { data, error, unconfirmed, .. } = state;
             let catalog = surface
                 .map(|s| s.catalog.get())
                 .unwrap_or_else(|| catalog.clone());
             let mut col = view().w_full().flex_col().gap(px(8.));
-            if let Some(e) = error.as_ref() {
+            if error.is_some() || needs_read {
                 let retry = submit.clone();
                 col = col
-                    .child(text(e.clone()).text_size(px(12.)).text_color(p.state_warn))
+                    .child(text(error.clone().unwrap_or_else(|| {
+                        if draft.open.get() {
+                            "点名册尚未确认，草稿已保留。请重新读取后核对。".into()
+                        } else if unconfirmed {
+                            "上次修改的结果尚未确认，请重新读取点名册。".into()
+                        } else {
+                            "尚未确认点名册，请重新读取。".into()
+                        }
+                    }))
+                        .text_size(px(12.)).text_color(p.state_warn))
                     .child(secondary_button(theme, "重新读取", None, move || {
                         retry(Value::Null, Value::Null)
-                    }));
+                    }).disabled(move || pending.with(Option::is_some)));
             }
             if draft.open.get()
+                && data["registrationId"].is_string()
                 && draft
                     .base
                     .with(|b| b["registrationId"] != data["registrationId"])
@@ -482,7 +507,7 @@ pub(super) fn card(
                         .text_size(px(12.))
                         .text_color(p.state_warn),
                 );
-            } else if draft.open.get() && draft.base.with(|b| b["revision"] != data["revision"]) {
+            } else if draft.open.get() && !needs_read && draft.base.with(|b| b["revision"] != data["revision"]) {
                 col = col.child(secondary_button(
                     theme,
                     "已核对新值，保留草稿",
@@ -496,13 +521,6 @@ pub(super) fn card(
                         }
                     },
                 ));
-            }
-            if data.is_null() && error.is_none() {
-                col = col.child(
-                    text("尚未确认")
-                        .text_size(px(12.))
-                        .text_color(p.graphite_soft),
-                );
             }
             if data["items"].as_array().is_some_and(Vec::is_empty) {
                 col = col.child(
@@ -569,25 +587,27 @@ pub(super) fn card(
                                 draft.base.get_untracked(),
                                 json!({"action":"remove","id":target}),
                             )
-                        }))
+                        }).disabled(move || !may_save.get()))
                 } else {
                     let target = id.clone();
                     footer
                         .child(
                             secondary_button(theme, "编辑", None, move || {
-                                if !draft.open.get_untracked() {
+                                if may_start.get_untracked() {
                                     draft.start(&current, &cat, edit_base.clone())
                                 }
                             })
+                            .disabled(move || !may_start.get())
                             .h(px(24.)),
                         )
                         .child(
                             secondary_button(theme, "移除", None, move || {
-                                if !draft.open.get_untracked() {
+                                if may_start.get_untracked() {
                                     draft.base.set(remove_base.clone());
                                     draft.remove.set(Some(target.clone()))
                                 }
                             })
+                            .disabled(move || !may_start.get())
                             .h(px(24.)),
                         )
                 };

@@ -67,29 +67,31 @@ pub(crate) fn preparing_reply_indicator(
     };
     let capture_shimmer_preview = crate::ui::surface_effects::capture()
         && std::env::var("PEER_NSH_CAPTURE_SHIMMER").as_deref() == Ok("1");
-    let animate_shimmer = !crate::ui::motion::reduced() && !crate::ui::surface_effects::capture();
+    let animate = computed(move || {
+        !crate::ui::surface_effects::capture()
+            && crate::ui::controls::motion_visible()
+            && nsh_core::element::desktop::window_state().is_none_or(|w| w.focused)
+            && !crate::ui::motion::reduced()
+    });
     let phase = signal(if capture_shimmer_preview {
         0.5_f32
     } else {
         0.0_f32
     });
-    if animate_shimmer {
-        effect(move || {
-            if !crate::ui::controls::motion_visible() {
-                phase.set(0.0);
-                return;
-            }
-            let start = std::time::Instant::now();
-            let task = set_interval(std::time::Duration::from_millis(40), move || {
-                let cycle = (start.elapsed().as_secs_f32() / 2.2).fract();
-                phase.set(cycle);
-            });
-            cleanup(move || task.cancel());
+    effect(move || {
+        if !animate.get() {
+            return;
+        }
+        let start = nsh_core::time::now();
+        phase.set(0.);
+        crate::ui::motion::display_frames(move |at| {
+            phase.set((at.saturating_duration_since(start).as_secs_f32() / 2.2).fract());
+            true
         });
-    }
+    });
     let icon_view = view()
         .opacity(move || {
-            if !animate_shimmer {
+            if !animate.get() {
                 1.0
             } else {
                 0.72 + 0.24 * (phase.get() * std::f32::consts::TAU).cos()
@@ -101,31 +103,33 @@ pub(crate) fn preparing_reply_indicator(
             14.,
             theme.get().is_dark(),
         ));
-    let label_view = if animate_shimmer || capture_shimmer_preview {
-        // Restrained monochrome metallic sheen strictly from WCAG AA theme tokens
-        // (`graphite_mute` <-> `graphite_base`; RGB spread <= 6, zero blue/rainbow).
-        let base_ink = p.graphite_mute;
-        let sheen_ink = p.graphite_base;
-        let center = move || (phase.get() * 1.5 - 0.25).clamp(0.0, 1.0);
-        text(label)
-            .test_id("thinking-shimmer-text")
-            .text_size(px(FONT_SIZE_MICRO))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(nsh_core::color::transparent_black())
-            .bg_linear_to_r()
-            .gradient_from(base_ink)
-            .gradient_from_position(move || percentage((center() - 0.28).clamp(0.0, 1.0)))
-            .gradient_via(sheen_ink)
-            .gradient_via_position(move || percentage(center()))
-            .gradient_to(base_ink)
-            .gradient_to_position(move || percentage((center() + 0.28).clamp(0.0, 1.0)))
-            .bg_clip_text()
-    } else {
-        text(label)
-            .test_id("thinking-static-text")
-            .text_size(px(FONT_SIZE_MICRO))
-            .text_color(p.graphite_soft)
-    };
+    let label_view = dynamic(move || {
+        if animate.get() || capture_shimmer_preview {
+            // Restrained monochrome metallic sheen strictly from WCAG AA theme tokens
+            // (`graphite_mute` <-> `graphite_base`; RGB spread <= 6, zero blue/rainbow).
+            let base_ink = p.graphite_mute;
+            let sheen_ink = p.graphite_base;
+            let center = move || (phase.get() * 1.5 - 0.25).clamp(0.0, 1.0);
+            text(label)
+                .test_id("thinking-shimmer-text")
+                .text_size(px(FONT_SIZE_MICRO))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(nsh_core::color::transparent_black())
+                .bg_linear_to_r()
+                .gradient_from(base_ink)
+                .gradient_from_position(move || percentage((center() - 0.28).clamp(0.0, 1.0)))
+                .gradient_via(sheen_ink)
+                .gradient_via_position(move || percentage(center()))
+                .gradient_to(base_ink)
+                .gradient_to_position(move || percentage((center() + 0.28).clamp(0.0, 1.0)))
+                .bg_clip_text()
+        } else {
+            text(label)
+                .test_id("thinking-static-text")
+                .text_size(px(FONT_SIZE_MICRO))
+                .text_color(p.graphite_soft)
+        }
+    });
     view()
         .test_id("conversation-processing-slot")
         .flex_row()
@@ -843,6 +847,9 @@ mod shimmer_tests {
             cfg.environment.os = nsh_core::platform::Os::MacOs;
             cfg.environment.os_version = (26, 0);
             cfg.environment.reduce_motion = reduced_motion;
+            // Freeze display frames while inspecting the first committed style.
+            // An active shimmer need never grant a 40ms gap between updates.
+            cfg.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
             let mut app = nsh_testing::Headless::start(cfg).unwrap();
             let mut styles = std::collections::HashMap::new();
             let mut batch = app.next_batch(Duration::from_secs(2));

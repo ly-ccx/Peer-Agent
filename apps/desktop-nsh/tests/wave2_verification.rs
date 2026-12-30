@@ -1309,6 +1309,8 @@ fn wave2_shell_renders_conversation_decision_card_mermaid_and_composer_in_both_t
         }
 
         // Open Group Editor modal via sidebar create-group button (`新建群聊`).
+        app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+            .expect("startup overlay released the controls");
         app.press("新建群聊").expect("open group editor");
         app.wait_for("新建多人群聊")
             .expect("group editor modal opened");

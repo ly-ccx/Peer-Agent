@@ -1632,8 +1632,26 @@ fn roster_drawer_keeps_drafts_and_scopes_edits_to_the_displayed_revision() {
     app.press("id:bot-drawer >> 取消").unwrap();
     app.press("id:bot-drawer >> 编辑 >> nth=0").unwrap();
     app.wait_for("保存").unwrap();
+    bridge.update_snapshot(|s| {
+        let state = s.subagent_rosters.get_mut(&ws).unwrap();
+        state.data["revision"] = json!(2);
+        state.unconfirmed = true;
+    });
+    app.wait_for("id:bot-drawer >> 重新读取").unwrap();
+    assert!(!app.shows("已核对新值，保留草稿"));
+    assert!(app.press("id:bot-drawer >> 保存").is_err());
+    while let Ok(command) = worker.try_recv() {
+        assert!(!matches!(command, AppCommand::BotRoster(_, Some(_))));
+    }
+    app.press("id:bot-drawer >> 重新读取").unwrap();
+    assert!(
+        std::iter::from_fn(|| worker.try_recv().ok())
+            .any(|cmd| matches!(cmd, AppCommand::BotRoster(target, None) if target == ws))
+    );
+    bridge.update_snapshot(|s| s.subagent_rosters.get_mut(&ws).unwrap().unconfirmed = false);
     update(2, "更新画面", None);
     app.wait_for("更新画面").unwrap();
+    app.wait_for("已核对新值，保留草稿").unwrap();
     assert!(app.shows("保存") && !app.shows("其他专属"));
     app.press("id:bot-drawer >> 保存").unwrap();
     let mut next = || loop {

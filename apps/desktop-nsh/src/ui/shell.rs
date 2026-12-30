@@ -1715,34 +1715,8 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
     let editor_bridge = bridge.clone();
     let boot = super::startup::Startup::new(snapshot);
     let boot_overlay = boot.overlay(theme, snapshot, bridge.clone());
-    // A freshly opened drawer may have no focused child to bubble Escape.
-    // Keep its shortcut local to the interactive layer and let IME/fields
-    // receive their own key events.
-    effect(move || {
-        if drawer_motion.interactive.get()
-            && boot.finished.get()
-            && !recording_shortcut.get()
-            && !search_open.get()
-            && !usage_modal_open.get()
-            && !onboarding_open.get()
-            && !automations_open.get()
-            && !capabilities_open.get()
-            && view_mode.get() == ShellViewMode::Main
-        {
-            on_key_with(
-                "escape",
-                KeyOptions {
-                    when: nsh_core::keymap::When::NotEditing,
-                    ..Default::default()
-                },
-                move |_| {
-                    if !checkout.dismiss() {
-                        bot_drawer_open.set(false);
-                    }
-                },
-            );
-        }
-    });
+    // Blocking panels own Escape and focus restoration in their native dialog.
+    // A window-level shortcut here would close the drawer under a nested picker.
     // The conversation overlays unmount in Settings. Keep the data reads owned by the shell.
     let refresh = bridge.clone();
     effect(move || {
@@ -1864,7 +1838,12 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
             if ev.is_composing {
                 return;
             }
-            if ev.key.as_str() == "Escape" {
+            // A raw root event may also reach NSH's back dispatcher. Let the
+            // top dialog consume it once, without dismissing its parent here.
+            if ev.key.as_str() == "Escape"
+                && !ev.default_prevented
+                && !airspace.has_overlay_other_than(&[OVERLAY_FIRST_RUN_ONBOARDING, OVERLAY_SETTINGS_CENTER])
+            {
                 if view_mode.get_untracked() == ShellViewMode::Onboarding {
                     let (reentry, return_mode) = snapshot
                         .with_untracked(|s| (s.onboarding_reentry, s.onboarding_return_mode));
@@ -1877,22 +1856,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                     }
                     return;
                 }
-                if checkout.dismiss() {
-                    return;
-                }
-                if search_open.get_untracked() {
-                    search_open.set(false);
-                } else if usage_modal_open.get_untracked() {
-                    usage_modal_open.set(false);
-                } else if onboarding_open.get_untracked() {
-                    onboarding_open.set(false);
-                } else if automations_open.get_untracked() {
-                    automations_open.set(false);
-                } else if capabilities_open.get_untracked() {
-                    capabilities_open.set(false);
-                } else if bot_drawer_open.get_untracked() {
-                    bot_drawer_open.set(false);
-                } else if scrubber_lens.active() {
+                if scrubber_lens.active() {
                     scrubber_lens.dismiss();
                 } else if notice_bus.current().with_untracked(Option::is_some) {
                     notice_bus.clear();
@@ -4706,6 +4670,8 @@ fn r45f_chat_matter_link_click_opens_detail_with_zero_error_toast() {
     app.set_viewport(nsh_core::geometry::size(px(1280.0), px(860.0)))
         .unwrap();
     app.wait_for("重新启动修复工作").unwrap();
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     // Click `matter:<uuid>` link directly via real TextView link hit-test!
     app.press("重新启动修复工作").unwrap();
     app.wait_for("#88 承接 #86 修复失败消息排序和移除").unwrap();
@@ -4902,6 +4868,8 @@ fn r45f_flow_error_banner_close_button_unclipped_and_clickable() {
     let mut app = nsh_testing::Headless::start(cfg).unwrap();
     app.set_viewport(nsh_core::geometry::size(px(1100.0), px(760.0)))
         .unwrap();
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.wait(std::time::Duration::from_millis(60)).unwrap();
 
     // Inject raw RPC jargon error into command_error!
@@ -5335,6 +5303,8 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
     cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
     let mut app = nsh_testing::Headless::start(cfg).unwrap();
     app.first_render().unwrap();
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.wait_for("问 1：请先梳理主聊防乱序链路").unwrap();
 
     let has_id = |app: &nsh_testing::Headless, id: &str| {
@@ -5436,10 +5406,16 @@ fn r45g_mainchat_queue_tray_anti_reordering_edit_delete_send_now_and_zero_remoun
     app.press("id:queued-row-1-edit").unwrap();
     app.wait_for("id:queue-draft-blocked").unwrap();
     assert_eq!(bridge.worker_queues.get(&qkey), before);
-    assert_eq!(app.screen().input_text("id:message-editor").unwrap(), Some("草稿不丢"));
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("草稿不丢")
+    );
     app.press("id:queued-row-2-delete").unwrap();
     assert_eq!(bridge.worker_queues.get(&qkey), before);
-    assert_eq!(app.screen().input_text("id:message-editor").unwrap(), Some("草稿不丢"));
+    assert_eq!(
+        app.screen().input_text("id:message-editor").unwrap(),
+        Some("草稿不丢")
+    );
 
     // Send Now must not synthesize an ordinary send or acceptance before a receipt.
     app.press("id:queued-row-0-send-now").unwrap();
@@ -5948,6 +5924,8 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
     let mut app = nsh_testing::Headless::start(cfg).unwrap();
     app.first_render().unwrap();
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.wait_for("继续清理一下任务书").unwrap();
 
     let has_id = |app: &nsh_testing::Headless, id: &str| {
@@ -5964,9 +5942,30 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
     .unwrap();
     app.wait(std::time::Duration::from_millis(40)).unwrap();
     app.press("id:composer-send").unwrap();
-    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
-    project();
-    app.wait_for("排队消息").unwrap();
+    // The queue and editor are separate subscribers. Require the original
+    // draft before every handoff and both projections after its receipt.
+    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
+    let mut project = || {};
+    let check_handoff = |app: &mut nsh_testing::Headless, project: &mut dyn FnMut()| {
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        assert_eq!(
+            app.screen().input_text("id:message-editor").unwrap(),
+            Some("这个隐藏吧，或者合并到左侧的机器人的名称那里")
+        );
+        project();
+        app.wait_for("排队消息").unwrap();
+        app.wait_until(
+            "verified custody clears this draft",
+            std::time::Duration::from_secs(1),
+            |screen| matches!(screen.input_text("id:message-editor"), Ok(Some(""))),
+        )
+        .unwrap();
+        assert_eq!(
+            app.screen().input_text("id:message-editor").unwrap(),
+            Some("")
+        );
+    };
+    check_handoff(&mut app, &mut project);
 
     // Assert landed in tray with thumbnail intact, local_path stripped (inline data_url kept), and 0 bubbles in display_rows!
     assert!(has_id(&app, "id:queued-messages-tray"));
@@ -5997,6 +5996,16 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
             !has_id(&app, "id:queued-messages-tray"),
             "round {round}: tray must clear after clicking ✎"
         );
+        // A queue notification can retire the row before the editor's
+        // withdraw callback runs. Assert both effects, in either order.
+        app.wait_until(
+            "withdrawal restores the message to its original editor",
+            std::time::Duration::from_secs(1),
+            |screen| {
+                matches!(screen.input_text("id:message-editor"), Ok(Some(text)) if !text.is_empty())
+            },
+        )
+        .unwrap();
         let restored = app
             .screen()
             .input_text("id:message-editor")
@@ -6004,7 +6013,7 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
             .unwrap_or_default()
             .to_owned();
         assert!(
-            restored.contains("这个隐藏吧，或者合并到左侧的机器人的名称那里"),
+            restored == "这个隐藏吧，或者合并到左侧的机器人的名称那里",
             "round {round}: draft must restore text, got {restored:?}"
         );
 
@@ -6030,10 +6039,7 @@ fn r45h_queue_tray_edit_with_image_attachment_and_resend_during_tool_steps_stays
         } else {
             app.press_key("Enter").unwrap();
         }
-        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
-        project();
-        app.wait_for("排队消息").unwrap();
-        app.wait(std::time::Duration::from_millis(40)).unwrap();
+        check_handoff(&mut app, &mut project);
 
         assert!(
             has_id(&app, "id:queued-messages-tray"),
@@ -6188,6 +6194,8 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
     cfg.viewport = nsh_core::geometry::Size::new(px(1200.0), px(820.0));
     let mut app = nsh_testing::Headless::start(cfg).unwrap();
     app.first_render().unwrap();
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup must release the resume control before the first press");
     let has_id =
         |app: &nsh_testing::Headless, sel: &str| app.screen().layout(sel).ok().flatten().is_some();
     app.wait_for("已停止 · 排队消息已暂停").unwrap();
@@ -6718,7 +6726,11 @@ fn r46_g1_g3_runtime_picker_open_zero_composer_shrink_and_6pt_above_trigger() {
         std::time::Duration::from_secs(2),
     )
     .unwrap();
-    assert!(!app.screen().matches("id:message-editor-occluded-mirror").unwrap());
+    assert!(
+        !app.screen()
+            .matches("id:message-editor-occluded-mirror")
+            .unwrap()
+    );
     assert_eq!(
         app.screen().input_text("id:message-editor").unwrap(),
         Some(draft)
@@ -6984,14 +6996,18 @@ fn r46_g4_header_bot_settings_merged_into_left_capsule_and_deduped_from_right() 
         app.wait(Duration::from_millis(160)).unwrap();
         let hover = app.screen().view_style(selector).unwrap().unwrap();
         assert_ne!(rest.background_color, hover.background_color, "{selector}");
-        assert_eq!(app.screen().layout(selector).unwrap().unwrap().bounds, bounds);
+        assert_eq!(
+            app.screen().layout(selector).unwrap().unwrap().bounds,
+            bounds
+        );
         assert!(
             hover
                 .corner_radii
                 .iter()
                 .all(|r| r.0 >= bounds.size.height.0 / 2.),
             "{selector} needs circular ends at height {:?}, got radii {:?}",
-            bounds.size.height, hover.corner_radii,
+            bounds.size.height,
+            hover.corner_radii,
         );
     }
 

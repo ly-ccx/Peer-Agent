@@ -100,9 +100,26 @@ impl Resident {
         })
     }
 
+    pub fn select_quote(&self, quote: &QuoteReference) -> bool {
+        if let Some(point) = self.point() {
+            return self.bridge.select_quote(point, quote);
+        }
+        self.fields
+            .live
+            .with_untracked(|s| self.bridge.stage_quote(&self.editor, s, quote))
+    }
+
     pub fn has_quote(&self, quote: &QuoteReference) -> bool {
-        self.point()
-            .is_some_and(|point| self.bridge.selected_quote(&point, quote))
+        if let Some(point) = self.point() {
+            return self.bridge.selected_quote(&point, quote);
+        }
+        self.pending_quote(quote)
+    }
+
+    pub fn pending_quote(&self, quote: &QuoteReference) -> bool {
+        self.fields
+            .live
+            .with(|s| self.bridge.pending_quote(&self.editor, s, quote))
     }
 
     pub fn point(&self) -> Option<crate::state::drafts::EditPoint> {

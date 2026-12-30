@@ -1,17 +1,19 @@
 //! Cached RGBA sprites. Only image placement and opacity change during flow.
 use super::theme::FrostTheme;
+use nsh_core::time::{Instant, now};
 use nsh_core::{
     color::Hsla,
-    element::{ImageSrc, View, image},
+    element::{AnimatedValue, Animation, Easing, ImageSrc, Timing, View, animated_value, image},
     geometry::Percentage as Fr,
     prelude::*,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const STYLES: [&str; 4] = ["bot", "sky", "frost", "none"];
 // The concept's “soft 70%” scales the pigment, never the opaque paper.
 // The same coefficient applies to still light and to all breathing layers.
 const SOFT_INK: f32 = 0.68;
+const IDLE_AFTER: Duration = Duration::from_secs(20);
 type Palette = (bool, u32, usize);
 type Sprites = [ImageSrc; 4];
 #[derive(Clone, Copy)]
@@ -19,23 +21,28 @@ pub struct Ambient {
     pub prefs: Signal<(usize, bool)>,
     last: Signal<Instant>,
     previous: Signal<Option<(Palette, Sprites)>>,
-    phase: Signal<f32>,
+    phase: Signal<f64>,
+    idle: Signal<bool>,
 }
 impl Ambient {
     pub fn new(prefs: (usize, bool)) -> Self {
         Self {
             prefs: signal(prefs),
-            last: signal(Instant::now()),
+            last: signal(now()),
+            idle: signal(false),
             previous: signal(None),
             phase: signal(0.),
         }
     }
     pub fn wake(self) {
-        self.last.set(Instant::now());
+        self.last.set(now());
+        if self.idle.get_untracked() {
+            self.idle.set(false);
+        }
     }
 }
 fn moving(prefs: (usize, bool), active: bool, reduced: bool, idle: Duration, busy: bool) -> bool {
-    prefs.0 != 3 && prefs.1 && active && !reduced && (busy || idle < Duration::from_secs(20))
+    prefs.0 != 3 && prefs.1 && active && !reduced && (busy || idle < IDLE_AFTER)
 }
 fn palette((dark, rgb, style): Palette) -> [Hsla; 4] {
     let hue = match style {
@@ -98,7 +105,60 @@ fn bake(key: Palette) -> Sprites {
     let colors = palette(key);
     std::array::from_fn(|i| sprite(colors[i], i as u32))
 }
-fn clouds(key: Palette, sprites: Sprites, empty: bool, phase: Signal<f32>) -> View {
+// A shared elapsed time survives focus pauses and changes of speed. The five
+// native loops use bounded, normalized positions, including after long runs.
+type Clocks = [AnimatedValue; 5];
+fn period(i: usize) -> f64 {
+    24. + 2. * i as f64
+}
+fn position(elapsed: f64, i: usize) -> f32 {
+    (elapsed / period(i)).fract() as f32
+}
+fn orbit(i: usize) -> ([f32; 65], [f32; 65], [f32; 65]) {
+    // At most 0.044pt error on the longest axis. Interpolate across a
+    // closed circle so wrapping the clock introduces no visible seam.
+    let t = std::array::from_fn(|n| n as f32 / 64.);
+    let xy = t.map(|u| (std::f32::consts::TAU * u.fract() + 2.1 * i as f32).sin_cos());
+    (t, xy.map(|v| v.0), xy.map(|v| v.1))
+}
+
+fn drive(ctx: Ambient, clocks: Clocks, busy: bool) {
+    let start = now();
+    let elapsed = ctx.phase.get_untracked();
+    let speed = if busy { 1.7 } else { 1. };
+    for (i, clock) in clocks.into_iter().enumerate() {
+        let from = position(elapsed, i);
+        clock.set(from);
+        // Only the decorative drift has a lower frame-rate preference.
+        let timing =
+            Timing::new((period(i) * 1000. / speed) as f32, Easing::Linear).frame_rate(30.);
+        let anim = Animation::timing(&clock, from + 1., timing).looped(None);
+        drop(anim.start());
+        cleanup(move || anim.stop());
+    }
+    cleanup(move || {
+        ctx.phase
+            .try_set(elapsed + now().saturating_duration_since(start).as_secs_f64() * speed);
+    });
+    if !busy {
+        // A single sleep follows the idle deadline. Pointer movement does
+        // not restart animation graphs or continuously allocate new timers.
+        let job = spawn(async move {
+            loop {
+                let since = now().saturating_duration_since(ctx.last.get_untracked());
+                let remaining = IDLE_AFTER.saturating_sub(since);
+                if remaining.is_zero() {
+                    ctx.idle.set(true);
+                    break;
+                }
+                nsh_core::element::timer(remaining).await;
+            }
+        });
+        cleanup(move || job.cancel());
+    }
+}
+
+fn clouds(key: Palette, sprites: Sprites, empty: bool, clocks: Clocks) -> View {
     let mut layer = view().absolute().inset_0();
     // Keep the color behind the centered welcome screen. With history,
     // anchor the strongest color at the window floor, independent of the dock.
@@ -119,8 +179,11 @@ fn clouds(key: Palette, sprites: Sprites, empty: bool, phase: Signal<f32>) -> Vi
             strength
         };
         let src = sprites[if i == 4 { 2 } else { i }].clone();
-        // Keep layout geometry (left/top/w/h) static so the 75ms phase tick
-        // drives GPU-only transform + opacity with zero Taffy relayout churn.
+        // Layout stays fixed. Only the native transform and opacity graph moves.
+        let (t, sin, cos) = orbit(i);
+        let phase = clocks[i].modulo(1.);
+        let a = phase.interpolate(&t, &sin);
+        let b = phase.interpolate(&t, &cos);
         let base_left = Fr(x - w * 0.5);
         let base_top = Fr(y - h * 0.5);
         let base_w = Fr(w);
@@ -134,20 +197,11 @@ fn clouds(key: Palette, sprites: Sprites, empty: bool, phase: Signal<f32>) -> Vi
                 .w(base_w)
                 .h(base_h)
                 .origin_center()
-                .style_with(move |s| {
-                    let theta = phase.get() * std::f32::consts::TAU / (24. + 2. * i as f32)
-                        + 2.1 * i as f32;
-                    let (a, b) = theta.sin_cos();
-                    let sx = 1. + 0.081 * a;
-                    let sy = 1. + 0.065 * b;
-                    let tx = 36. * b;
-                    let ty = 22. * a;
-                    s.translate_x(nsh_core::geometry::px(tx))
-                        .translate_y(nsh_core::geometry::px(ty))
-                        .scale_x(sx)
-                        .scale_y(sy)
-                        .opacity(SOFT_INK * strength * (0.91 + 0.09 * b))
-                }),
+                .bind_translate_x(&b.mul(36.))
+                .bind_translate_y(&a.mul(22.))
+                .bind_transform(nsh_core::TransformKind::ScaleX, &a.mul(0.081).add(1.))
+                .bind_transform(nsh_core::TransformKind::ScaleY, &b.mul(0.065).add(1.))
+                .bind_opacity(&b.mul(0.09).add(0.91).mul(SOFT_INK * strength)),
         );
     }
     layer
@@ -162,42 +216,29 @@ pub fn stage(
         return view().absolute();
     };
     let rgb = u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or_default();
-    let idle = signal(false);
+    let elapsed = ctx.phase.get_untracked();
+    let clocks: Clocks = std::array::from_fn(|i| animated_value(position(elapsed, i)));
     ctx.wake();
-    effect(move || {
-        let _ = ctx.last.get();
-        idle.set(false);
-    });
     let active = computed(move || {
         nsh_core::element::desktop::window_state()
             .is_some_and(|w| w.visible && w.focused && !w.minimized)
             && !super::motion::reduced()
     });
     effect(move || {
-        let enabled = moving(
+        let running = busy.get();
+        if moving(
             ctx.prefs.get(),
             active.get(),
             false,
-            if idle.get() {
-                Duration::from_secs(20)
+            if ctx.idle.get() {
+                IDLE_AFTER
             } else {
                 Duration::ZERO
             },
-            busy.get(),
-        );
-        if !enabled {
-            return;
+            running,
+        ) {
+            drive(ctx, clocks, running);
         }
-        let timer = set_interval(Duration::from_millis(75), move || {
-            let running = busy.get_untracked();
-            if !running && ctx.last.get_untracked().elapsed() >= Duration::from_secs(20) {
-                idle.set(true);
-                return;
-            }
-            ctx.phase
-                .update(|p| *p += if running { 0.1275 } else { 0.075 });
-        });
-        cleanup(move || timer.cancel());
     });
     view()
         .absolute()
@@ -221,38 +262,32 @@ pub fn stage(
                     sprites
                 }
             };
-            let current = clouds(key, sprites, empty.get(), ctx.phase);
+            let current = clouds(key, sprites, empty.get(), clocks);
             if let Some((old, prior)) = prev.filter(|(k, _)| *k != key)
                 && flow
                 && active.get_untracked()
             {
-                let start = Instant::now();
-                let mix = signal(0f32);
-                let job = set_interval(Duration::from_millis(75), move || {
-                    mix.set((start.elapsed().as_secs_f32() / 0.525).min(1.))
-                });
-                let job = std::cell::RefCell::new(Some(job));
+                let mix = animated_value(0.);
+                let ended = signal(false);
                 effect(move || {
-                    if (mix.get() >= 1. || !active.get())
-                        && let Some(timer) = job.borrow_mut().take()
-                    {
-                        timer.cancel();
+                    if ended.get_untracked() {
+                        return;
+                    }
+                    if active.get() {
+                        super::motion::run(mix, 1., 525., Easing::Linear, move || ended.set(true));
+                    } else {
                         mix.set(1.);
+                        ended.set(true);
                     }
                 });
+                let background = clouds(old, prior, empty.get(), clocks)
+                    .bind_opacity(&mix.mul(-1.).add(1.))
+                    .style_with(move |s| if ended.get() { s.hidden() } else { s });
                 return view()
                     .absolute()
                     .inset_0()
-                    .child(
-                        clouds(old, prior, empty.get(), ctx.phase).style_with(move |s| {
-                            if mix.get() >= 1. {
-                                s.hidden()
-                            } else {
-                                s.opacity(1. - mix.get())
-                            }
-                        }),
-                    )
-                    .child(current.style_with(move |s| s.opacity(mix.get())));
+                    .child(background)
+                    .child(current.bind_opacity(&mix));
             }
             current
         }))
@@ -281,4 +316,63 @@ fn motion_limits() {
             }
         }
     }
+}
+
+#[test]
+fn closed_orbits_match_the_original_trajectory() {
+    for i in 0..5 {
+        let (t, sin, cos) = orbit(i);
+        assert_eq!((sin[0], cos[0]), (sin[64], cos[64]));
+        for n in 0..64 {
+            let u = (t[n] + t[n + 1]) * 0.5;
+            let (a, b) = (u * std::f32::consts::TAU + 2.1 * i as f32).sin_cos();
+            assert!((a - (sin[n] + sin[n + 1]) * 0.5).abs() * 22. < 0.027);
+            assert!((b - (cos[n] + cos[n + 1]) * 0.5).abs() * 36. < 0.044);
+            assert_eq!(position(period(i) * (9999. + u as f64), i), u);
+        }
+    }
+}
+
+#[test]
+fn drift_pauses_at_the_sampled_phase_and_sleeps_after_the_last_wake() {
+    #[component]
+    fn AmbientHost() -> impl IntoElement {
+        let ctx = Ambient::new((0, true));
+        let clocks: Clocks = std::array::from_fn(|_| animated_value(0.));
+        effect(move || {
+            if !nsh_core::element::reduce_motion() && !ctx.idle.get() {
+                drive(ctx, clocks, false);
+            }
+        });
+        view()
+            .child(view().bind_translate_x(&clocks[0]).child(text("orb")))
+            .child(view().on_press(move || ctx.wake()).child(text("wake")))
+            .child(text(move || {
+                format!("{} {:.1}", ctx.idle.get(), ctx.phase.get())
+            }))
+    }
+
+    let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<AmbientHost>());
+    cfg.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    cfg.environment.reduce_motion = false;
+    let mut app = nsh_testing::Headless::start(cfg).unwrap();
+    app.pause_clock().unwrap();
+    app.first_render().unwrap();
+    app.run_for(Duration::from_secs(1)).unwrap();
+    app.set_environment("pause", |e| e.reduce_motion = true)
+        .unwrap();
+    assert!(app.shows("false 1.0"), "{:?}", app.screen().texts());
+    app.fast_forward(Duration::from_secs(5)).unwrap();
+    app.set_environment("resume", |e| e.reduce_motion = false)
+        .unwrap();
+    app.press("wake").unwrap();
+    app.fast_forward(Duration::from_secs(18)).unwrap();
+    assert!(app.shows("false 1.0"));
+    app.fast_forward(Duration::from_secs(2)).unwrap();
+    assert!(app.shows("true 21.0"), "{:?}", app.screen().texts());
+    app.press("wake").unwrap();
+    app.run_for(Duration::from_millis(500)).unwrap();
+    app.set_environment("pause again", |e| e.reduce_motion = true)
+        .unwrap();
+    assert!(app.shows("false 21.5"), "{:?}", app.screen().texts());
 }

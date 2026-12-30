@@ -84,6 +84,7 @@ fn wave4_snapshot() -> RuntimeSnapshot {
     snap.locale = "zh-CN".to_owned();
     snap.ready = true;
     apply_wave4_verification_fixture(&mut snap);
+    peer_desktop_nsh::ui::settings::prepare_frozen_preference_controls(&mut snap);
     snap
 }
 
@@ -160,6 +161,8 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).expect("start Headless");
     app.first_render().expect("first render settings center");
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
 
     for &(sec, marker) in section_expectations {
         if sec != SettingsSection::General {
@@ -178,9 +181,42 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
     // Cross-platform OS mount check (Windows & Linux) on Runtimes master-detail full-width view
     #[component]
     fn RuntimesCrossOsRoot() -> impl IntoElement {
+        use peer_contract::directory::{Action, Conditions, DirectoryGroup, DirectoryRow};
+        // The full provider menu requires a current directory that actually
+        // offers RemoveGroup. Keep this capability in the disconnected fixture.
+        let mut snapshot = wave4_snapshot();
+        let provider = &snapshot.providers[0];
+        snapshot.edits.catalog = Some(Arc::new(peer_desktop_nsh::rpc::directory::Catalog {
+            scope: "wave4-provider-menu".into(),
+            actions: vec![Action::RemoveGroup],
+            create: String::new(),
+            disabled: Default::default(),
+            unverified: Default::default(),
+            groups: vec![DirectoryGroup {
+                id: provider.group_id.clone(),
+                name: provider.name.clone(),
+                channel_id: provider.channel_id.clone(),
+                base_url: provider.base_url.clone(),
+                auth_method: provider.auth_method.clone(),
+                conditions: Conditions {
+                    complete: Some("wave4-current".into()),
+                    ..Default::default()
+                },
+                rows: provider
+                    .model_entries
+                    .iter()
+                    .map(|m| DirectoryRow {
+                        id: m.id.clone(),
+                        model: m.model.clone(),
+                        is_default: m.is_default,
+                        conditions: Conditions::default(),
+                    })
+                    .collect(),
+            }],
+        }));
         peer_shell(ShellProps {
             initial_theme: FrostTheme::Obsidian,
-            initial_snapshot: Some(wave4_snapshot()),
+            initial_snapshot: Some(snapshot),
             initial_view_mode: ShellViewMode::SettingsCenter,
             initial_settings_section: SettingsSection::Runtimes,
             subscribe_bridge: false,
@@ -192,6 +228,9 @@ fn settings_center_all_11_sections_3_aliases_and_full_width_layout_invariants() 
         let mut cross_app = nsh_testing::Headless::start(desktop_config(r, os))
             .unwrap_or_else(|e| panic!("start Headless on {os:?}: {e}"));
         cross_app.first_render().expect("first render");
+        cross_app
+            .wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+            .expect("startup overlay released the controls");
         cross_app
             .wait_for("执行引擎")
             .unwrap_or_else(|e| panic!("runtimes must render on {os:?}: {e}"));
@@ -494,6 +533,8 @@ fn oauth_prompt_loop_and_adr142_isolated_billing_calibration_gates() {
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::Linux)).expect("start Headless");
     app.first_render().expect("first render providers");
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.wait_for("当前订阅不支持设置本机预算。").unwrap();
     assert!(!app.shows("保存预算"));
     app.press("智谱 GLM 编码套餐").unwrap();

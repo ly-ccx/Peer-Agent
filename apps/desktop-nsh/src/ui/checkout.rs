@@ -622,21 +622,24 @@ pub(super) fn overlay(
         })
         .build()
         .test_id("owner-confirm");
-        Some(view().absolute().inset_0().pointer_events(move||presence.pointer()).accessibility_elements_hidden(move||!presence.interactive.get())
-        .child(
-            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || {
-                d.dismiss();
-            })
-            .scrim_opacity(presence.scrim)
-            .interactive_when(move || presence.interactive.get())
-            .build(),
-        )
+        let title = if record {
+            tr("仅解除历史保护记录？", "Clear the protection record?")
+        } else {
+            tr("确认删除工作目录？", "Delete this worktree?")
+        };
+        Some(crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || {
+            d.dismiss();
+        })
+        .scrim_opacity(presence.scrim)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(title)
+        .auto_focus(false)
         .items_center()
         .justify_center()
         .child(
             crate::ui::controls::peer_overlay_content(
                 presence.bind(view()).test_id("owner-dialog").w(px(548.)).rounded(px(super::theme::RADIUS_POPOVER)).p(px(24.)).flex_col().gap(px(16.)).bg(p.paper_raised)
-                .child(text(if record{tr("仅解除历史保护记录？","Clear the protection record?")}else{tr("确认删除工作目录？","Delete this worktree?")}).text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(p.graphite_base))
+                .child(text(title).text_size(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(p.graphite_base))
                 .child(summary)
                 .child(text(if record {tr("未能核实磁盘目录归属。仅清理 Peer 内的历史保护记录，不删除磁盘上的任何文件。请确认没有残留进程。","Ownership could not be verified. Only the Peer protection record will be cleared. No files will be deleted. Confirm no processes remain.")}else{tr("此确认仅作用于当前目录，不会放宽助手自动删除受保护目录的安全规则。请确认该目录下没有你手动启动的残留进程。","This applies only to this directory. Automatic cleanup remains protected. Confirm that no processes you started here are still running.")}).text_color(p.graphite_soft).text_size(px(13.)).w_full())
                 .when(changed,|v|v.child(frost_checkbox(theme,d.dirty,if unverified {tr("已知晓目录状态无法核验且删除后不可恢复","I understand that this directory cannot be verified and deletion is permanent.")}else{tr("我已知晓未提交改动或未合入提交将被永久删除","I understand that uncommitted changes and unmerged commits will be lost.")}).test_id("owner-dirty")))

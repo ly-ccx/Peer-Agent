@@ -5,7 +5,7 @@ use crate::{
     rpc::{RuntimeBinding, RuntimeCatalogState, worker_conversation::RunKey},
     state::RuntimeBridge,
     ui::{
-        airspace::{OverlayAirspaceCoordinator, OVERLAY_RUNTIME_CAPSULE},
+        airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
         composer::runtime_capsule::{
             effort_control, roster_summary, runtime_panel, unique_effort_segments,
         },
@@ -304,6 +304,7 @@ fn render(
             anchor,
             open,
             airspace,
+            strings.runtime_effort_heading,
             (width, 78.),
             move |popup, _, _| {
                 let fact = choice.fact;

@@ -1295,14 +1295,13 @@ pub fn shortcuts_settings_view(
             })
         }))
         .child(dynamic(move || {
-            let active_rec = recording_id.get();
             let list = draft.with(|d| d.shortcuts.clone());
             nsh_core::element::untracked(|| {
-            let mut card = settings_section_card(
+            let mut card = crate::ui::controls::settings_section_card_with_hint(
                 theme,
                 if zh { "全局与协作快捷键" } else { "Global & Workspace Bindings" },
-                Some(
-                    if active_rec.is_some() {
+                Some(move || -> SharedString {
+                    if recording_id.get().is_some() {
                         if zh {
                             "请按下新组合键，按 Esc 取消。"
                         } else {
@@ -1313,8 +1312,8 @@ pub fn shortcuts_settings_view(
                     } else {
                         "All shortcuts apply across the desktop shell with automatic conflict checks."
                     }
-                    .to_owned(),
-                ),
+                    .into()
+                }),
             );
 
             for sc in list {

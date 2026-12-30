@@ -1191,6 +1191,11 @@ impl RuntimeBridge {
             f(&mut guard);
             reads::changed(&before, &mut guard);
             self.worker_queues.invalidate(&before, &guard);
+            if before.input_origins != guard.input_origins
+                && let Ok(mut drafts) = self.drafts.lock()
+            {
+                drafts.resolve_quotes(&before, &guard);
+            }
             subagent_roster::reconcile(&mut guard, &before);
             // Hydration and unrelated preference saves can finish after a selection.
             if let Some((_, choice)) = guard.pending_locale.clone() {

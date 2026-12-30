@@ -10,7 +10,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{AnyElement, input, overlay, scroll},
+    element::{AnyElement, element_ref, input, on_key_with, scroll},
     geometry::px,
     prelude::*,
 };
@@ -19,7 +19,10 @@ use crate::{
     rpc::{GlobalSearchCategory, GlobalSearchHit, SettingsSection, resolve_settings_section},
     state::RuntimeSnapshot,
     ui::{
-        controls::{icon_button, neutral_badge},
+        controls::{
+            field_keys::{choice_arrows, focused_keys},
+            icon_button, neutral_badge,
+        },
         i18n::Locale,
         icons::{PeerIconName, peer_icon},
         theme::{
@@ -341,6 +344,34 @@ pub fn global_search_modal_overlay(
     let close_x = Rc::clone(&on_close);
     let close_key = Rc::clone(&on_close);
     let jump_key = Rc::clone(&on_jump);
+    let field = element_ref();
+    let hits = computed(move || {
+        let query = query_sig.get();
+        snapshot.with(|s| build_global_search_hits(s, &query, Locale::from_code(&s.locale)))
+    });
+    focused_keys(
+        field,
+        move || presence.interactive.get(),
+        move |options| {
+            let count = hits.with(Vec::len);
+            if count == 0 {
+                return;
+            }
+            choice_arrows(options, active_idx, count);
+            let jump = Rc::clone(&jump_key);
+            let close = Rc::clone(&close_key);
+            on_key_with("enter", options, move |_| {
+                let action = hits.with_untracked(|rows| {
+                    rows.get(active_idx.get_untracked().min(rows.len().saturating_sub(1)))
+                        .and_then(hit_to_jump_action)
+                });
+                if let Some(action) = action {
+                    jump(action);
+                    close();
+                }
+            });
+        },
+    );
     let jump_click = Rc::clone(&on_jump);
     let close_click = Rc::clone(&on_close);
 
@@ -352,40 +383,6 @@ pub fn global_search_modal_overlay(
         .p(px(14.0))
         .flex_col()
         .gap(px(10.0))
-        .on_key_down(move |ev: &KeyEvent| {
-            if !presence.interactive.get_untracked() {
-                return;
-            }
-            let snap = snapshot.get_untracked();
-            let loc = Locale::from_code(&snap.locale);
-            let hits = build_global_search_hits(&snap, &query_sig.get_untracked(), loc);
-            match ev.key.as_str() {
-                "Escape" => close_key(),
-                "ArrowDown" => {
-                    if !hits.is_empty() {
-                        let next = (active_idx.get_untracked() + 1) % hits.len();
-                        active_idx.set(next);
-                    }
-                }
-                "ArrowUp" => {
-                    if !hits.is_empty() {
-                        let cur = active_idx.get_untracked();
-                        let prev = if cur == 0 { hits.len() - 1 } else { cur - 1 };
-                        active_idx.set(prev);
-                    }
-                }
-                "Enter" => {
-                    let idx = active_idx.get_untracked().min(hits.len().saturating_sub(1));
-                    if let Some(hit) = hits.get(idx)
-                        && let Some(act) = hit_to_jump_action(hit)
-                    {
-                        jump_key(act);
-                        close_key();
-                    }
-                }
-                _ => {}
-            }
-        })
         // Top concave search input
         .child(
             view()
@@ -400,6 +397,8 @@ pub fn global_search_modal_overlay(
                 .child(peer_icon(PeerIconName::Search, 15.0, p.graphite_soft))
                 .child(
                     input()
+                        .element_ref(&field)
+                        .auto_focus(true)
                         .flex_1()
                         .min_w_0()
                         .h(px(32.0))
@@ -445,11 +444,8 @@ pub fn global_search_modal_overlay(
                         theme.get(),
                         crate::ui::surface_effects::Panel::Search,
                     );
-                    let snap = snapshot.get();
-                    let loc = Locale::from_code(&snap.locale);
-                    let is_zh = loc.is_zh();
-                    let q = query_sig.get();
-                    let hits = build_global_search_hits(&snap, &q, loc);
+                    let is_zh = zh;
+                    let hits = hits.get();
                     let cur_idx = active_idx.get().min(hits.len().saturating_sub(1));
 
                     if hits.is_empty() {
@@ -553,24 +549,13 @@ pub fn global_search_modal_overlay(
                 .child(neutral_badge(theme, "Cmd+K")),
         );
 
-    overlay()
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .w_full()
-        .h_full()
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .pt(px(96.0))
-                .child(
-                    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
-                        .scrim_opacity(presence.scrim)
-                        .interactive_when(move || presence.interactive.get())
-                        .build(),
-                )
-                .child(presence.bind(crate::ui::controls::peer_overlay_content(palette_card))),
-        )
+    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
+        .scrim_opacity(presence.scrim)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(if zh { "全局检索" } else { "Global search" })
+        .items_center()
+        .pt(px(96.0))
+        .auto_focus(true)
+        .child(presence.bind(crate::ui::controls::peer_overlay_content(palette_card)))
         .into_element()
 }

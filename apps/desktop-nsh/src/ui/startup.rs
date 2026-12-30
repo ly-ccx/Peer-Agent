@@ -8,17 +8,16 @@ use nsh_core::{
     geometry::px,
     prelude::*,
 };
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
+#[cfg(test)]
+use std::time::Duration;
 
 #[cfg(test)]
-thread_local! { static TIMERS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+thread_local! { static DRIVERS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 
 #[cfg(test)]
 #[derive(Clone, Default)]
-pub(crate) struct StartupTimerProbe {
+pub(crate) struct StartupFrameProbe {
     pub started: Arc<std::sync::atomic::AtomicUsize>,
     pub active: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -168,7 +167,7 @@ impl Startup {
         #[cfg(test)]
         let system_reduce_override = use_context::<super::motion::SystemReduceMotionOverride>();
         #[cfg(test)]
-        let timer_probe = use_context::<StartupTimerProbe>();
+        let frame_probe = use_context::<StartupFrameProbe>();
         let error =
             computed(move || snapshot.with(|s| if s.ready { None } else { s.last_error.clone() }));
         let still = computed(move || {
@@ -180,37 +179,39 @@ impl Startup {
         });
         let size = signal((1280., 860.));
         let clock = signal((INTRO, None::<f32>));
-        let start = Instant::now();
+        let start = nsh_core::time::now();
         effect(move || {
             if self.finished.get() {
                 return;
             }
             let ready = self.ready.get();
-            if still.get() {
+            if still.get() || !super::controls::motion_visible() {
                 clock.set((INTRO, None));
                 if ready {
                     self.finished.set(true)
                 }
                 return;
             }
-            let reveal_at = (start.elapsed().as_secs_f32() * 1000.).max(INTRO);
-            let tick = move || {
-                let ms = start.elapsed().as_secs_f32() * 1000.;
+            let now = nsh_core::time::now();
+            let reveal_at = (now.duration_since(start).as_secs_f32() * 1000.).max(INTRO);
+            let tick = move |at: nsh_core::time::Instant| {
+                let ms = at.saturating_duration_since(start).as_secs_f32() * 1000.;
                 if ready && ms >= reveal_at + REVEAL {
                     self.finished.set(true);
-                    return;
+                    return false;
                 }
                 clock.set((
                     ms,
                     (ready && ms >= reveal_at).then_some((ms - reveal_at) / REVEAL),
                 ));
+                true
             };
-            tick();
-            let task = set_interval(Duration::from_millis(16), tick);
+            tick(now);
+            super::motion::display_frames(tick);
             #[cfg(test)]
-            TIMERS.set(TIMERS.get() + 1);
+            DRIVERS.set(DRIVERS.get() + 1);
             #[cfg(test)]
-            if let Some(ref probe) = timer_probe {
+            if let Some(ref probe) = frame_probe {
                 probe
                     .started
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -219,11 +220,11 @@ impl Startup {
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             #[cfg(test)]
-            let cleanup_probe = timer_probe.clone();
+            let cleanup_probe = frame_probe.clone();
+            #[cfg(test)]
             cleanup(move || {
-                task.cancel();
                 #[cfg(test)]
-                TIMERS.set(TIMERS.get() - 1);
+                DRIVERS.set(DRIVERS.get() - 1);
                 #[cfg(test)]
                 if let Some(ref probe) = cleanup_probe {
                     probe
@@ -238,100 +239,107 @@ impl Startup {
                 // A splash can have no focused view. Bind only for its lifetime
                 // so Return cannot submit the newly mounted editor behind it.
                 for key in ["enter", "escape"] {
-                    on_key_with(key, KeyOptions { when: nsh_core::keymap::When::Always, ..Default::default() }, move |_| {
-                        let _ = self.skip();
-                    });
+                    on_key_with(
+                        key,
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            // Dialogs and editors may mount under the reveal.
+                            // Until it leaves, only the splash owns dismissal.
+                            over_focused: nsh_core::keymap::OverFocused::Always,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            let _ = self.skip();
+                        },
+                    );
                 }
                 let b = bridge.clone();
                 super::controls::PeerOverlayBackdrop::transparent(move || {
                     let _ = self.skip();
                 })
-                    .interactive_when(move || !self.finished.get())
-                    .build()
-                    .test_id("boot-overlay")
-                    .w_full()
-                    .h_full()
-                    .items_center()
-                    .justify_center()
-                    .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
-                        size.set((b.size.width.0, b.size.height.0))
-                    })
-                    .child(dynamic(move || {
-                        let theme = theme.get();
+                .interactive_when(move || !self.finished.get())
+                .build()
+                .test_id("boot-overlay")
+                .w_full()
+                .h_full()
+                .items_center()
+                .justify_center()
+                .on_layout(move |b: &nsh_core::Bounds<nsh_core::Points>| {
+                    size.set((b.size.width.0, b.size.height.0))
+                })
+                .child(dynamic(move || {
+                    let theme = theme.get();
 
-                        // Clear has no extra neutral veil. The cat and label stay opaque.
-                        // Keep both silhouettes legible when AppKit flattens Clear in inactive windows.
-                        let opacity = if super::surface_effects::SurfaceEffectPolicy::current(theme)
-                            .glass()
-                        {
+                    // Clear has no extra neutral veil. The cat and label stay opaque.
+                    // Keep both silhouettes legible when AppKit flattens Clear in inactive windows.
+                    let opacity =
+                        if super::surface_effects::SurfaceEffectPolicy::current(theme).glass() {
                             if theme.is_dark() { 0.6 } else { 0.36 }
                         } else {
                             1.
                         };
-                        super::surface_effects::startup_material(theme).style_with(move |s| {
-                            s.opacity(
-                                opacity * (1. - cubic(clock.get().1.unwrap_or_default() / 0.42)),
-                            )
-                        })
-                    }))
-                    .child(
-                        canvas(move || {
-                            let (ms, t) = clock.get();
-                            paint(theme.get(), size.get(), ms, t)
-                        })
+                    super::surface_effects::startup_material(theme).style_with(move |s| {
+                        s.opacity(opacity * (1. - cubic(clock.get().1.unwrap_or_default() / 0.42)))
+                    })
+                }))
+                .child(
+                    canvas(move || {
+                        let (ms, t) = clock.get();
+                        paint(theme.get(), size.get(), ms, t)
+                    })
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .w_full()
+                    .h_full(),
+                )
+                .child(dynamic(move || {
+                    let zh = snapshot.with(|s| s.locale.starts_with("zh"));
+                    let msg = error.get();
+                    let label = msg.clone().unwrap_or_else(|| {
+                        if zh {
+                            "正在启动…".into()
+                        } else {
+                            "Starting…".into()
+                        }
+                    });
+                    let retry = b.clone();
+                    view()
                         .absolute()
-                        .top(px(0.))
                         .left(px(0.))
                         .w_full()
-                        .h_full(),
-                    )
-                    .child(dynamic(move || {
-                        let zh = snapshot.with(|s| s.locale.starts_with("zh"));
-                        let msg = error.get();
-                        let label = msg.clone().unwrap_or_else(|| {
-                            if zh {
-                                "正在启动…".into()
+                        .top(px(size.get().1 * 0.5 + 72.))
+                        .items_center()
+                        .flex_col()
+                        .gap(px(12.))
+                        .opacity(move || {
+                            if clock.with(|(_, t)| t.is_some()) {
+                                0_f32
                             } else {
-                                "Starting…".into()
+                                1_f32
                             }
-                        });
-                        let retry = b.clone();
-                        view()
-                            .absolute()
-                            .left(px(0.))
-                            .w_full()
-                            .top(px(size.get().1 * 0.5 + 72.))
-                            .items_center()
-                            .flex_col()
-                            .gap(px(12.))
-                            .opacity(move || {
-                                if clock.with(|(_, t)| t.is_some()) {
-                                    0_f32
-                                } else {
-                                    1_f32
-                                }
-                            })
-                            .child(
-                                text(label)
-                                    .text_size(px(12.))
-                                    .text_color(move || theme.get().palette().graphite_base),
-                            )
-                            .when(msg.is_some(), |v| {
-                                v.child(
-                                    primary_button(
-                                        theme,
-                                        if zh {
-                                            "重试连接"
-                                        } else {
-                                            "Retry connection"
-                                        },
-                                        None,
-                                        move || retry.start_core_worker(),
-                                    )
-                                    .self_center(),
+                        })
+                        .child(
+                            text(label)
+                                .text_size(px(12.))
+                                .text_color(move || theme.get().palette().graphite_base),
+                        )
+                        .when(msg.is_some(), |v| {
+                            v.child(
+                                primary_button(
+                                    theme,
+                                    if zh {
+                                        "重试连接"
+                                    } else {
+                                        "Retry connection"
+                                    },
+                                    None,
+                                    move || retry.start_core_worker(),
                                 )
-                            })
-                    }))
+                                .self_center(),
+                            )
+                        })
+                }))
             },
         )
     }

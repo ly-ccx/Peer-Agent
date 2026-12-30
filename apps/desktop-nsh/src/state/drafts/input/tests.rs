@@ -831,6 +831,7 @@ fn proof744_revoked_shell_masks_then_rebinds_without_replay() {
     assert!(send_check::claim(&b, &cmd));
 }
 
+mod pending_quote;
 mod queue_custody;
 
 #[cfg(any(feature = "local-daily", feature = "local-acceptance"))]

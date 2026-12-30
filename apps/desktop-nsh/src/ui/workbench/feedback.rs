@@ -84,7 +84,6 @@ pub fn selection_feedback_capsule(
             let Some(sel) = selection.get() else {
                 return view().into_element();
             };
-            let pal = theme.get().palette();
             let sel_for_submit = sel.clone();
             let inject_cb = Rc::clone(&on_inject);
 
@@ -106,19 +105,21 @@ pub fn selection_feedback_capsule(
                                 .items_center()
                                 .gap(px(6.0))
                                 .min_w_0()
-                                .child(peer_icon(PeerIconName::Quote, 13.0, pal.graphite_base))
+                                .child(peer_icon(PeerIconName::Quote, 13.0, move || {
+                                    theme.get().palette().graphite_base
+                                }))
                                 .child(
                                     text(strings.wb_feedback_pill_title)
                                         .text_size(px(FONT_SIZE_META))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.graphite_base),
+                                        .text_color(move || theme.get().palette().graphite_base),
                                 )
                                 .child(
                                     text(format!("{} · {}", sel.file_path, sel.line_range_label()))
                                         .font_family(FONT_STACK_MONO)
                                         .text_size(px(FONT_SIZE_MICRO))
                                         .truncate()
-                                        .text_color(pal.graphite_soft),
+                                        .text_color(move || theme.get().palette().graphite_soft),
                                 ),
                         )
                         .child(secondary_button(
@@ -136,13 +137,13 @@ pub fn selection_feedback_capsule(
                         .px(px(8.0))
                         .py(px(5.0))
                         .rounded(px(RADIUS_ROW))
-                        .bg(pal.paper_sunken)
+                        .bg(move || theme.get().palette().paper_sunken)
                         .child(
                             text(sel.excerpt.clone())
                                 .font_family(FONT_STACK_MONO)
                                 .text_size(px(FONT_SIZE_MICRO))
                                 .truncate()
-                                .text_color(pal.graphite_soft),
+                                .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 )
                 .child(
@@ -156,9 +157,9 @@ pub fn selection_feedback_capsule(
                                 .h(px(30.0))
                                 .px(px(9.0))
                                 .rounded(px(RADIUS_CHIP))
-                                .bg(pal.paper_sunken)
+                                .bg(move || theme.get().palette().paper_sunken)
                                 .text_size(px(FONT_SIZE_META))
-                                .text_color(pal.graphite_base)
+                                .text_color(move || theme.get().palette().graphite_base)
                                 .placeholder(strings.wb_feedback_comment_placeholder)
                                 .value(move || comment.get())
                                 .on_change(move |v: &str| comment.set(v.to_owned())),

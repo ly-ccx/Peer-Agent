@@ -33,7 +33,7 @@ pub(crate) struct Book {
     sequence: u64,
     staging: HashMap<String, u64>,
     managed: HashMap<Key, HashMap<String, send_check::ClickSource>>,
-    quotes: HashMap<Key, send_check::ClickSource>,
+    quotes: HashMap<Key, input::QuoteSelection>,
 }
 // The original operation owns its immutable material. A refusal after an
 // edit leaves that material here, without a pending lock or a send right.

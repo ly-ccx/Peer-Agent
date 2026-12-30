@@ -38,7 +38,10 @@ impl Origin {
         }
     }
 
-    pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
+    pub(super) fn registered<'a>(
+        s: &'a RuntimeSnapshot,
+        ws: &str,
+    ) -> Option<(&'a BotListItem, &'a String)> {
         let mut bots = s.bots.iter().filter(|b| b.workspace_id == ws);
         let bot = bots.next()?;
         let registration = bot.profile.registration_id.as_ref()?;
@@ -50,6 +53,11 @@ impl Origin {
         {
             return None;
         }
+        Some((bot, registration))
+    }
+
+    pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
+        let (bot, registration) = Self::registered(s, ws)?;
         Some(Self {
             workspace: ws.into(),
             registration: registration.clone(),
@@ -116,7 +124,7 @@ impl RuntimeSnapshot {
 }
 
 impl ClickSource {
-    pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
+    pub(super) fn logical_target(s: &RuntimeSnapshot, ws: &str) -> Option<String> {
         let logical = s.main_runtime_conversation_id(ws)?;
         if s.bots
             .iter()
@@ -129,6 +137,11 @@ impl ClickSource {
         }) {
             return None;
         }
+        Some(logical)
+    }
+
+    pub(crate) fn capture(s: &RuntimeSnapshot, ws: &str) -> Option<Self> {
+        let logical = Self::logical_target(s, ws)?;
         Some(Self {
             origin: Origin::capture(s, ws)?,
             logical,

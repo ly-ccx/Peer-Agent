@@ -1,11 +1,7 @@
 //! New Bot defaults in the shared engine page header.
 use std::rc::Rc;
 
-use nsh_core::{
-    element::{View, overlay},
-    geometry::px,
-    prelude::*,
-};
+use nsh_core::{element::View, geometry::px, prelude::*};
 
 use crate::{
     rpc::{ModelRoutingState, RuntimeBinding, RuntimeCatalogState},
@@ -201,16 +197,10 @@ pub fn new_bot_defaults(
                             Some((active_slot, slot.into())),
                         ))
                 };
-            overlay()
-                .w_full()
-                .h_full()
-                .on_cancel(dismiss)
-                .pointer_events(move || presence.pointer())
-                .child(
-                    crate::ui::controls::PeerOverlayBackdrop::transparent(dismiss)
-                        .interactive_when(move || presence.interactive.get())
-                        .build(),
-                )
+            crate::ui::controls::PeerOverlayBackdrop::transparent(dismiss)
+                .interactive_when(move || presence.interactive.get())
+                .dialog(if zh { "默认模型" } else { "Default models" })
+                .auto_focus(false)
                 .child(
                     presence
                         .bind(view().absolute())

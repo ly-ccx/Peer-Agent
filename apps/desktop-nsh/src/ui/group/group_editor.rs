@@ -15,7 +15,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{AnyElement, overlay, scroll},
+    element::{AnyElement, scroll},
     geometry::px,
     prelude::*,
 };
@@ -486,27 +486,14 @@ pub fn group_editor_modal(
                 )
         }));
 
-    overlay()
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .w_full()
-        .h_full()
-        .child(
-            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_backdrop())
-                .color(move || p.graphite_base.opacity(if dark { 0.45 } else { 0.18 }))
-                .scrim_opacity(presence.scrim)
-                .interactive_when(move || presence.interactive.get())
-                .build(),
-        )
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .pointer_events(nsh_core::PointerEvents::BoxNone)
-                .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card))),
-        )
+    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_backdrop())
+        .color(move || p.graphite_base.opacity(if dark { 0.45 } else { 0.18 }))
+        .scrim_opacity(presence.scrim)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(heading)
+        .items_center()
+        .justify_center()
+        .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card)))
         .into_element()
 }
 

@@ -4,9 +4,11 @@ use super::*;
 use send_check::ClickSource;
 
 mod custody;
+mod quote;
+use custody::QueueVersion;
 #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 pub(crate) use custody::complete_image;
-use custody::QueueVersion;
+pub(super) use quote::QuoteSelection;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Editor {
@@ -108,7 +110,8 @@ impl Book {
             || !self.staging.is_empty()
             || !unique_files(&draft.files)
             || needs_staging(&draft.files)
-            || (draft.quote.is_some() && self.quotes.get(&editor.key) != Some(&source))
+            || (draft.quote.is_some()
+                && !matches!(self.quotes.get(&editor.key), Some(QuoteSelection::Bound(s)) if s == &source))
             || draft.files.iter().any(|file| {
                 (file.kind == AttachmentKind::File
                     || (file.kind == AttachmentKind::Image && file.data_url.is_none()))
@@ -523,45 +526,6 @@ impl RuntimeBridge {
             return None;
         }
         self.drafts.lock().ok()?.point(editor, source)
-    }
-
-    pub(crate) fn select_quote(&self, point: EditPoint, quote: &QuoteReference) -> bool {
-        let Ok(s) = self.snapshot.lock() else {
-            return false;
-        };
-        let Ok(mut book) = self.drafts.lock() else {
-            return false;
-        };
-        let key = &point.editor.key;
-        if !point.source.matches(&s, &point.source.origin.workspace)
-            || !book.owns(&point.editor)
-            || book.revisions.get(key) != Some(&point.revision)
-            || quote.message_id.trim().is_empty()
-        {
-            return false;
-        }
-        let mut row = book.read(key).unwrap_or_default();
-        if row.quote.as_ref() == Some(quote) {
-            book.edited(key);
-        } else {
-            row.quote = Some(quote.clone());
-            book.save(key.clone(), row);
-        }
-        book.quotes.insert(key.clone(), point.source);
-        true
-    }
-
-    pub(crate) fn selected_quote(&self, point: &EditPoint, quote: &QuoteReference) -> bool {
-        let Ok(s) = self.snapshot.lock() else {
-            return false;
-        };
-        let key = &point.editor.key;
-        point.source.matches(&s, &point.source.origin.workspace)
-            && self.drafts.lock().is_ok_and(|book| {
-                book.owns(&point.editor)
-                    && book.quotes.get(key) == Some(&point.source)
-                    && book.rows.get(key).and_then(|row| row.quote.as_ref()) == Some(quote)
-            })
     }
 
     pub(crate) fn selected_image(

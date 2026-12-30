@@ -9,11 +9,7 @@
 
 use std::rc::Rc;
 
-use nsh_core::{
-    element::{AnyElement, overlay},
-    geometry::px,
-    prelude::*,
-};
+use nsh_core::{element::AnyElement, geometry::px, prelude::*};
 
 use crate::{
     rpc::{BotAvatarModel, LlmProviderRecord},
@@ -359,25 +355,12 @@ pub fn bot_onboarding_modal_overlay(
                 )),
         );
 
-    overlay()
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .on_cancel(move || (callbacks.on_close)())
-        .w_full()
-        .h_full()
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
-                        .scrim_opacity(presence.scrim)
-                        .interactive_when(move || presence.interactive.get())
-                        .build(),
-                )
-                .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card))),
-        )
+    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
+        .scrim_opacity(presence.scrim)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(if zh { "新建机器人" } else { "New bot" })
+        .items_center()
+        .justify_center()
+        .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card)))
         .into_element()
 }

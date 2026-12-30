@@ -136,6 +136,30 @@ fn drain_coalesced_updates(
     }
 }
 
+/// Retry only the mounted run's serialized reader. Closing the run drops
+/// the receiver, so a stale control cannot refresh a replacement session.
+#[derive(Clone)]
+pub(super) struct SessionReload {
+    reader: tokio::sync::mpsc::Sender<bool>,
+    pub reading: Signal<bool>,
+}
+
+impl SessionReload {
+    pub(super) fn mount() -> (Self, tokio::sync::mpsc::Receiver<bool>) {
+        let (reader, inbox) = tokio::sync::mpsc::channel(1);
+        let reload = Self {
+            reader,
+            reading: signal(false),
+        };
+        provide_context(reload.clone());
+        (reload, inbox)
+    }
+
+    pub fn enqueue_refresh(&self) -> bool {
+        self.reader.try_send(false).is_ok()
+    }
+}
+
 pub(super) fn live(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
@@ -160,7 +184,11 @@ pub(super) fn live(
     #[cfg(not(test))]
     let transcript = signal(bridge.worker_cached(&key));
     let live_warning = signal(None::<String>);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(1);
+    let (reload, mut rx) = SessionReload::mount();
+    let SessionReload {
+        reader: tx,
+        reading,
+    } = reload;
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     cleanup(move || {
         let _ = stop.send(());
@@ -187,6 +215,9 @@ pub(super) fn live(
             let mut only_tail = false;
             let mut cid = key.expected.clone();
             let mut last_owner: Option<(u64, String)> = None;
+            // Only the initial read and user-initiated reloads replace the
+            // refresh affordance. A background resync must not steal focus.
+            let _ = reading.try_set(true);
             loop {
                 let (ready, connected, reconnecting, owner) = bridge.worker_connection_state(&key);
                 match worker_loop_gate(ready, connected, reconnecting, &owner) {
@@ -343,10 +374,25 @@ pub(super) fn live(
                         before = None;
                     }
                 }
+                if reading.try_get() == Some(true) {
+                    reading.try_set(false);
+                }
                 loop {
                     tokio::select! {
                     _=&mut stopped=>return,
-                    cmd=rx.recv()=>match cmd{Some(older)=>{only_tail=false;if older{before=transcript.try_get().and_then(|v|v.cursor);if before.is_none(){continue}}break},None=>return},
+                    cmd = rx.recv() => match cmd {
+                        Some(older) => {
+                            only_tail = false;
+                            if older {
+                                before = transcript.try_get().and_then(|v| v.cursor);
+                                if before.is_none() { continue; }
+                            } else if !reading.try_set(true) {
+                                return;
+                            }
+                            break;
+                        }
+                        None => return,
+                    },
                     // Retain the 3s fallback while connected and active until Core proves
                     // four-engine terminal/lifecycle stream event completeness (R2).
                     _=nsh_core::element::timer(std::time::Duration::from_secs(3)), if bridge.snapshot().connected && session.try_get().is_some_and(|s|matches!(s["status"].as_str(),Some("running"|"executing"|"starting"|"queued")))=>{only_tail=false;break},

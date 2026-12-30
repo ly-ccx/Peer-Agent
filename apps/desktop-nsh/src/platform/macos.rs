@@ -870,6 +870,7 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             apply_wave3_verification_fixture(&mut scene);
         } else if is_wave4 {
             apply_wave4_verification_fixture(&mut scene);
+            crate::ui::settings::prepare_frozen_preference_controls(&mut scene);
         } else {
             apply_wave5_verification_fixture(&mut scene);
         }
@@ -1637,8 +1638,21 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
             } else {
                 "浅色 Paper"
             };
-            assert!(composer_capture::operate(&view, &window, label), "{label}");
+            // Connection does not imply settings.readForEdit has landed.
+            // Wait for the native control, then measure a single activation.
+            let until = Instant::now() + Duration::from_secs(10);
+            while !composer_capture::has_control(&view, label) {
+                assert!(
+                    Instant::now() < until,
+                    "missing preference control: {label}"
+                );
+                pump_run_loop(&app, Duration::from_millis(16));
+            }
             let before = Instant::now();
+            assert!(
+                composer_capture::operate(&view, &window, label),
+                "control did not accept the press: {label}"
+            );
             let dark = |v: &NSView| v.effectiveAppearance().name().to_string().contains("Dark");
             // Wait solely for the first NSH transaction to cross the render thread.
             let content = view.subviews().objectAtIndex(0);
@@ -2043,7 +2057,13 @@ fn run_silent_capture(capture_dir: &Path) -> ExitCode {
         }
 
         let out_path = capture_dir.join(spec.file);
-        let (w, h) = match autoreleasepool(|_| capture_retina_png(&view, spec.theme, &out_path)) {
+        let backdrop = if follow && crate::platform::system_dark(false) != (spec.key == "explicit")
+        {
+            FrostTheme::Obsidian
+        } else {
+            spec.theme
+        };
+        let (w, h) = match autoreleasepool(|_| capture_retina_png(&view, backdrop, &out_path)) {
             Ok(dims) => dims,
             Err(err) => {
                 eprintln!("{} capture failed: {err}", spec.key);

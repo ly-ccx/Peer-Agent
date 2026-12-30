@@ -6,6 +6,9 @@
 
 use std::rc::Rc;
 mod channel;
+mod readiness;
+#[doc(hidden)]
+pub use readiness::prepare_frozen_preference_controls;
 mod session;
 
 use nsh_core::{
@@ -640,6 +643,12 @@ pub fn settings_center_view(
             }
         });
     }
+    // Depend on the transition into/out of readiness, not every update to
+    // the settings snapshot. In particular, a focused recorder stays mounted.
+    let loading = computed(move || {
+        let section = active_section.get();
+        fields.live.with(|s| readiness::status(s, section))
+    });
     let error_strip = dynamic(move || {
         let raw_error = fields.error.get();
         let current_sec = active_section.get();
@@ -971,6 +980,9 @@ pub fn settings_center_view(
                             let locale = Locale::from_code(&snap.locale);
                             let zh = locale.is_zh();
 
+                            if let Some(status) = loading.get() {
+                                return readiness::notice(theme, zh, status);
+                            }
                             match sec {
                                 SettingsSection::General => nsh_core::element::untracked(|| {
                                     general_settings_view(

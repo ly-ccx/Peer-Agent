@@ -12,7 +12,7 @@ use nsh_base::collapsible;
 use nsh_core::{
     PointerEvents,
     color::Hsla,
-    element::{AnimatedValue, ElementRef, LayoutTransition, Spring, View, overlay},
+    element::{AnimatedValue, Dialog, ElementRef, LayoutTransition, ModalAnimation, Spring, View},
     prelude::*,
 };
 
@@ -171,30 +171,65 @@ impl PeerOverlayBackdrop {
         layer.on_press(move || dismiss())
     }
 
-    /// Convenience host combining the backdrop with a centered, click-absorbing modal card.
-    pub fn wrap_modal(self, content: impl IntoElement) -> nsh_core::element::Overlay {
-        let dismiss_esc = Rc::clone(&self.on_dismiss);
+    /// A blocking surface owns one native focus scope, including its backdrop.
+    /// NSH restores the previous responder after the last exit frame. Presence
+    /// owns the animation, so a platform slide would animate the card twice.
+    pub(crate) fn dialog(self, title: impl IntoReactive<SharedString>) -> Dialog {
+        // The newest live dialog owns Escape, even when the root responder
+        // holds focus. NSH consumes the key before macOS forwards it again,
+        // and suppresses bindings during marked-text composition.
+        let escape = Rc::clone(&self.on_dismiss);
+        let open = self.interactive.clone();
+        effect(move || {
+            if open.as_ref().is_none_or(|active| active()) {
+                let dismiss = Rc::clone(&escape);
+                nsh_core::element::on_key_with(
+                    "escape",
+                    nsh_core::element::KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        ..Default::default()
+                    },
+                    move |_| dismiss(),
+                );
+            }
+        });
+        let cancel = Rc::clone(&self.on_dismiss);
         let interactive = self.interactive.clone();
-        let interactive_at = self.interactive.clone();
-        let mut host = overlay()
+        let mut host = nsh_base::dialog()
+            .label(title)
+            .animation(ModalAnimation::None)
             .w_full()
             .h_full()
-            .items_center()
-            .justify_center()
-            .on_cancel(move || dismiss_esc());
-        if let Some(inter) = interactive {
-            host = host.pointer_events(move || {
-                if inter() {
-                    PointerEvents::Auto
-                } else {
-                    PointerEvents::None
+            .on_cancel(move || {
+                if interactive.as_ref().is_none_or(|open| open()) {
+                    cancel();
                 }
             });
-        }
-        if let Some(inter) = interactive_at {
-            host = host.accessibility_elements_hidden(move || !inter());
+        if let Some(open) = self.interactive.clone() {
+            let active = Rc::clone(&open);
+            let visible = Rc::clone(&open);
+            host = host
+                .closing(move || !open())
+                .pointer_events(move || {
+                    if active() {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .accessibility_elements_hidden(move || !visible());
         }
         host.child(self.build())
+    }
+
+    pub(crate) fn wrap_modal(
+        self,
+        title: impl IntoReactive<SharedString>,
+        content: impl IntoElement,
+    ) -> Dialog {
+        self.dialog(title)
+            .items_center()
+            .justify_center()
             .child(peer_overlay_content(content))
     }
 }

@@ -84,6 +84,8 @@ fn first_read_gap_matter_run_loading_must_surface_load_error_and_retry() {
         "existing back-to-matter button must remain mounted"
     );
     while commands.try_recv().is_ok() {}
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.press("id:matter-detail-retry").unwrap();
     let mut reload_count = 0usize;
     while let Ok(cmd) = commands.try_recv() {

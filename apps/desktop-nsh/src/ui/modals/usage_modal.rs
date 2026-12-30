@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{AnyElement, overlay, scroll},
+    element::{AnyElement, scroll},
     geometry::px,
     prelude::*,
 };
@@ -384,25 +384,12 @@ pub fn usage_quota_modal_overlay(
         .child(nav)
         .child(body);
 
-    overlay()
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .on_cancel(move || (callbacks.on_close)())
-        .w_full()
-        .h_full()
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
-                        .scrim_opacity(presence.scrim)
-                        .interactive_when(move || presence.interactive.get())
-                        .build(),
-                )
-                .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card))),
-        )
+    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_bg())
+        .scrim_opacity(presence.scrim)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(if zh { "用量" } else { "Usage" })
+        .items_center()
+        .justify_center()
+        .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card)))
         .into_element()
 }

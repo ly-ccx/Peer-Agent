@@ -11,7 +11,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{AnyElement, View, overlay, scroll},
+    element::{AnyElement, View, scroll},
     geometry::px,
     picker::FilePickRequest,
     prelude::*,
@@ -693,26 +693,17 @@ pub fn capability_workbench_overlay(
             }
         })));
 
-    overlay()
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .on_cancel(move || (callbacks.on_close)())
-        .w_full()
-        .h_full()
-        .child(
-            view()
-                .absolute()
-                .inset_0()
-                .items_center()
-                .justify_center()
-                .child(
-                    PeerOverlayBackdrop::scrim(theme, move || close_bg())
-                        .scrim_opacity(presence.scrim)
-                        .interactive_when(move || presence.interactive.get())
-                        .build(),
-                )
-                .child(presence.bind(peer_overlay_content(modal_card))),
-        )
+    PeerOverlayBackdrop::scrim(theme, move || close_bg())
+        .scrim_opacity(presence.scrim)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(if zh {
+            "能力与工具"
+        } else {
+            "Capabilities and tools"
+        })
+        .items_center()
+        .justify_center()
+        .child(presence.bind(peer_overlay_content(modal_card)))
         .into_element()
 }
 

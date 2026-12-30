@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{ListAlignment, View, input},
+    element::{ListAlignment, View, input, on_key_with},
     geometry::px,
     prelude::*,
 };
@@ -33,7 +33,10 @@ use crate::{
         airspace::{OVERLAY_MENTION_PICKER, OverlayAirspaceCoordinator},
         cat_avatar::{AvatarCornerMarker, bot_avatar_view},
         composer::ime::ImeCompositionGuard,
-        controls::neutral_badge,
+        controls::{
+            field_keys::{choice_arrows, focused_keys},
+            neutral_badge,
+        },
         conversation::markdown::{
             provide_frost_text_view_theme, rich_markdown_view, sanitize_visible_prose,
         },
@@ -235,11 +238,23 @@ pub fn group_thread_view(
     let list_ref = element_ref();
 
     let generating = computed(move || turn.with(Option::is_some));
-    // Keep OverlayAirspaceCoordinator synchronized with the `@mention` popover state.
+    // The rendered rows, arrow navigation and submit all consume this list.
+    // None is closed. Some(empty) still offers Escape, but never steals Tab.
+    let candidates = computed(move || {
+        if mention_dismissed.get() {
+            return None;
+        }
+        let q = draft.with(|s| extract_mention_query(s))?;
+        let members: Vec<_> = member_bots.iter().collect();
+        Some(
+            filter_mention_candidates(&members, &q.query)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    });
     effect(move || {
-        let cur = draft.get();
-        let open = !mention_dismissed.get() && extract_mention_query(&cur).is_some();
-        airspace.set_open(OVERLAY_MENTION_PICKER, open);
+        airspace.set_open(OVERLAY_MENTION_PICKER, candidates.with(Option::is_some));
     });
     cleanup(move || {
         airspace.set_open(OVERLAY_MENTION_PICKER, false);
@@ -376,8 +391,6 @@ pub fn group_thread_view(
     let send_on_button = Rc::clone(&send_action);
     let stop_cb = Rc::clone(&callbacks.on_stop_turn);
 
-    let member_bots_key = member_bots.clone();
-    let member_bots_picker = member_bots.clone();
     let coord_for_picker = group.meta.coordinator_bot_id.clone();
 
     let pick_member: Rc<dyn Fn(BotListItem)> = Rc::new(move |bot: BotListItem| {
@@ -391,18 +404,27 @@ pub fn group_thread_view(
         }
     });
     let pick_member_key = Rc::clone(&pick_member);
-    let pick_member_popover = Rc::clone(&pick_member);
-
-    let mention_popover = dynamic(move || {
-        let cur = draft.get();
-        if mention_dismissed.get() {
-            return view();
+    let pick_highlighted = Rc::new(move || {
+        let bot = candidates.with_untracked(|matches| {
+            let rows = matches.as_ref()?;
+            rows.get(
+                mention_index
+                    .get_untracked()
+                    .min(rows.len().saturating_sub(1)),
+            )
+            .cloned()
+        });
+        if let Some(bot) = bot {
+            pick_member_key(bot);
+            return true;
         }
-        let Some(q) = extract_mention_query(&cur) else {
+        false
+    });
+    let mention_popover = dynamic(move || {
+        let Some(rows) = candidates.get() else {
             return view();
         };
-        let refs: Vec<&BotListItem> = member_bots_picker.iter().collect();
-        let filtered = filter_mention_candidates(&refs, &q.query);
+        let filtered: Vec<_> = rows.iter().collect();
         let sel_idx = mention_index.get();
         view().w_full().pb(px(6.0)).child(mention_picker_popover(
             theme,
@@ -411,12 +433,35 @@ pub fn group_thread_view(
             coord_for_picker.as_deref(),
             sel_idx,
             &custom_avatars_picker,
-            Rc::clone(&pick_member_popover),
+            Rc::clone(&pick_member),
         ))
     });
 
     let picker = group_images(theme, &group.meta.member_bot_ids, images);
     let editor = element_ref();
+    let choice_pick = Rc::clone(&pick_highlighted);
+    focused_keys(
+        editor,
+        move || {
+            !ime_guard.with(ImeCompositionGuard::is_composing)
+                && !airspace.has_overlay_other_than(&[OVERLAY_MENTION_PICKER])
+        },
+        move |options| {
+            let Some(count) = candidates.with(|rows| rows.as_ref().map(Vec::len)) else {
+                return;
+            };
+            on_key_with("escape", options, move |_| mention_dismissed.set(true));
+            if count > 0 {
+                choice_arrows(options, mention_index, count);
+                for key in ["tab", "enter"] {
+                    let pick = Rc::clone(&choice_pick);
+                    on_key_with(key, options, move |_| {
+                        pick();
+                    });
+                }
+            }
+        },
+    );
     let paste_warning = signal(false);
     let group_composer = view()
         .w_full()
@@ -487,74 +532,17 @@ pub fn group_thread_view(
                             mention_dismissed.set(false);
                             mention_index.set(0);
                         })
-                        .on_key_down(move |ev: &KeyEvent| {
-                            let cur = draft.get_untracked();
-                            let active_q = if mention_dismissed.get_untracked() {
-                                None
-                            } else {
-                                extract_mention_query(&cur)
-                            };
-                            if let Some(q) = active_q {
-                                let refs: Vec<&BotListItem> = member_bots_key.iter().collect();
-                                let filtered = filter_mention_candidates(&refs, &q.query);
-                                if !filtered.is_empty() {
-                                    match ev.key.as_str() {
-                                        "ArrowDown" => {
-                                            mention_index
-                                                .update(|i| *i = (*i + 1) % filtered.len());
-                                        }
-                                        "ArrowUp" => {
-                                            mention_index.update(|i| {
-                                                *i = if *i == 0 {
-                                                    filtered.len() - 1
-                                                } else {
-                                                    *i - 1
-                                                };
-                                            });
-                                        }
-                                        "Tab" => {
-                                            let idx = mention_index
-                                                .get_untracked()
-                                                .min(filtered.len().saturating_sub(1));
-                                            if let Some(bot) = filtered.get(idx) {
-                                                pick_member_key((*bot).clone());
-                                            }
-                                        }
-                                        "Escape" => {
-                                            mention_dismissed.set(true);
-                                        }
-                                        _ => {}
-                                    }
-                                } else if ev.key == "Escape" {
-                                    mention_dismissed.set(true);
-                                }
-                            }
-                        })
                         .on_submit(move |_t: &str| {
-                            // If `@mention` picker is currently open with a match, Enter picks the highlighted
-                            // Bot instead of sending an incomplete `@...` draft.
-                            let cur = draft.get_untracked();
-                            if !mention_dismissed.get_untracked()
-                                && let Some(q) = extract_mention_query(&cur)
-                            {
-                                let refs: Vec<&BotListItem> = member_bots.iter().collect();
-                                let filtered = filter_mention_candidates(&refs, &q.query);
-                                if !filtered.is_empty() {
-                                    let idx = mention_index
-                                        .get_untracked()
-                                        .min(filtered.len().saturating_sub(1));
-                                    if let Some(bot) = filtered.get(idx) {
-                                        pick_member((*bot).clone());
-                                        return;
-                                    }
-                                }
-                            }
-                            let allow = ime_guard.with_untracked(|g| {
+                            // One native Return path. A CJK commit must neither
+                            // accept a mention nor send its unfinished draft.
+                            if !ime_guard.with_untracked(|g| {
                                 g.should_submit_on_enter(false, false, now_ms())
-                            });
-                            if allow {
-                                send_on_submit();
+                            }) || airspace.has_overlay_other_than(&[OVERLAY_MENTION_PICKER])
+                                || pick_highlighted()
+                            {
+                                return;
                             }
+                            send_on_submit();
                         })
                         .label(strings.group_composer_placeholder),
                 )

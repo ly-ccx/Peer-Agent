@@ -131,19 +131,26 @@ pub(crate) fn embedded(
             let b = bridge.clone();
             crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || open.set(false))
                 .color(move || theme.get().palette().graphite_base.opacity(0.16))
-                .wrap_modal(dynamic(move || {
-                    let g = g.clone();
-                    let b = b.clone();
-                    let s = snapshot.get();
-                    fda_drag_guide_card(
-                        &s.os_permissions,
-                        theme.get(),
-                        s.locale.starts_with("zh"),
-                        true,
-                        move |a| g.dispatch(&b, a),
-                    )
-                    .w(px(FDA_GUIDE_POPUP_WIDTH))
-                }))
+                .wrap_modal(
+                    if snapshot.with_untracked(|s| s.locale.starts_with("zh")) {
+                        "完全磁盘访问权限"
+                    } else {
+                        "Full Disk Access"
+                    },
+                    dynamic(move || {
+                        let g = g.clone();
+                        let b = b.clone();
+                        let s = snapshot.get();
+                        fda_drag_guide_card(
+                            &s.os_permissions,
+                            theme.get(),
+                            s.locale.starts_with("zh"),
+                            true,
+                            move |a| g.dispatch(&b, a),
+                        )
+                        .w(px(FDA_GUIDE_POPUP_WIDTH))
+                    }),
+                )
         },
     )
 }

@@ -14,6 +14,7 @@
 pub mod async_action;
 pub mod button;
 pub mod feedback;
+pub(crate) mod field_keys;
 pub mod presence;
 pub mod row;
 #[cfg(test)]
@@ -302,6 +303,19 @@ pub fn segmented_with_palette<T: Copy + Eq + 'static>(
                                 )
                             })
                             .style_with(move |s| s.shadow(glass_pill_shadow(theme.get())))
+                            // AppKit can keep a light material when Peer overrides the
+                            // system appearance. Tint alone does not set the fill.
+                            .child(
+                                view()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded(px(RADIUS_CHIP))
+                                    .border_curve(CURVE)
+                                    .pointer_events(nsh_core::PointerEvents::None)
+                                    .bg(move || {
+                                        palette(theme.get()).segment_active_bg.opacity(0.76)
+                                    }),
+                            )
                             .into_element()
                     } else {
                         pill.bg(move || palette(theme.get()).segment_active_bg)
@@ -1175,15 +1189,21 @@ pub fn settings_section_card(
     title: impl IntoReactive<SharedString>,
     description: Option<String>,
 ) -> View {
+    settings_section_card_with_hint(theme, title, description.filter(|s| !s.trim().is_empty()))
+}
+
+pub(crate) fn settings_section_card_with_hint(
+    theme: Signal<FrostTheme>,
+    title: impl IntoReactive<SharedString>,
+    description: Option<impl IntoReactive<SharedString>>,
+) -> View {
     let mut header = view().w_full().flex_col().gap(px(3.0)).child(
         text(title)
             .text_size(px(FONT_SIZE_TITLE))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(move || theme.get().palette().graphite_base),
     );
-    if let Some(desc) = description
-        && !desc.trim().is_empty()
-    {
+    if let Some(desc) = description {
         header = header.child(
             text(desc)
                 .text_size(px(FONT_SIZE_META))

@@ -22,10 +22,10 @@ fn boot_hides_empty_shell_then_releases_clock_and_restores_split() {
     app.wait_for("正在启动…").unwrap();
     let boot = started.elapsed();
     assert!(!app.shows("尚无机器人") && !app.shows("选择一位机器人开始协作"));
-    assert!(TIMERS.get() <= 1);
+    assert!(DRIVERS.get() <= 1);
     bridge.update_snapshot(|s| s.last_error = Some("连接超时".into()));
     app.wait_for("重试连接").unwrap();
-    assert_eq!(TIMERS.get(), 0);
+    assert_eq!(DRIVERS.get(), 0);
     bridge.update_snapshot(|s| s.last_error = None);
     app.wait_for("正在启动…").unwrap();
     let retry = started.elapsed();
@@ -43,13 +43,13 @@ fn boot_hides_empty_shell_then_releases_clock_and_restores_split() {
     );
     gone.unwrap();
     app.wait_for("展开为全宽").unwrap();
-    assert_eq!(TIMERS.get(), 0);
+    assert_eq!(DRIVERS.get(), 0);
     assert!(app.shows("Peer"));
     app.press("展开为全宽").unwrap();
     app.wait_for("还原分栏").unwrap();
     app.press("还原分栏").unwrap();
     app.wait_for("展开为全宽").unwrap();
-    assert_eq!(TIMERS.get(), 0);
+    assert_eq!(DRIVERS.get(), 0);
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn first_read_positive_manual_reduce_motion_exits_splash_with_zero_timers() {
     let mut app = nsh_testing::Headless::start(config).unwrap();
     app.first_render().unwrap();
     app.wait_for("正在启动…").unwrap();
-    assert_eq!(TIMERS.get(), 0);
+    assert_eq!(DRIVERS.get(), 0);
     bridge.update_snapshot(|s| {
         apply_wave1_verification_fixture(s);
         s.connected = true;
@@ -76,7 +76,7 @@ fn first_read_positive_manual_reduce_motion_exits_splash_with_zero_timers() {
     app.wait_for_gone("正在启动…", Duration::from_secs(2))
         .unwrap();
     app.wait_for("展开为全宽").unwrap();
-    assert_eq!(TIMERS.get(), 0);
+    assert_eq!(DRIVERS.get(), 0);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn r4_boot_overlay_consumes_input_until_ready_and_never_sends_messages() {
     app.press_key("Enter").unwrap();
     app.wait_for_gone("正在启动…", Duration::from_secs(2))
         .unwrap();
-    assert_eq!(TIMERS.get(), 0);
+    assert_eq!(DRIVERS.get(), 0);
 }
 
 #[test]
@@ -150,9 +150,9 @@ fn r2_f9_engine_thread_probe_normal_motion_nonzero_and_isolated_reduce_motion_ze
     // 1. Positive control: normal motion (isolated from host OS Reduce Motion) starts real
     // interval timer on the NSH engine thread (started >= 1, active == 1), pauses on error,
     // resumes on clear, and drops to active == 0 when splash finishes.
-    static NORMAL_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupTimerProbe)>> = Mutex::new(None);
+    static NORMAL_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupFrameProbe)>> = Mutex::new(None);
     let normal_bridge = RuntimeBridge::new_isolated();
-    let normal_probe = StartupTimerProbe::default();
+    let normal_probe = StartupFrameProbe::default();
     *NORMAL_CTX.lock().unwrap() = Some((normal_bridge.clone(), normal_probe.clone()));
 
     #[component]
@@ -172,7 +172,7 @@ fn r2_f9_engine_thread_probe_normal_motion_nonzero_and_isolated_reduce_motion_ze
     app_normal.wait_for("正在启动…").unwrap();
     assert!(
         normal_probe.started.load(Ordering::SeqCst) >= 1,
-        "F9 positive control: normal motion must start a real engine-thread timer"
+        "F9 positive control: normal motion must start a real display-frame driver"
     );
     assert_eq!(
         normal_probe.active.load(Ordering::SeqCst),
@@ -201,9 +201,9 @@ fn r2_f9_engine_thread_probe_normal_motion_nonzero_and_isolated_reduce_motion_ze
 
     // 2. Isolated system reduce-motion (host-independent via SystemReduceMotionOverride(true),
     // manual reduce_motion = false): real engine-thread probe stays 0 started / 0 active.
-    static SYS_RED_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupTimerProbe)>> = Mutex::new(None);
+    static SYS_RED_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupFrameProbe)>> = Mutex::new(None);
     let sys_bridge = RuntimeBridge::new_isolated();
-    let sys_probe = StartupTimerProbe::default();
+    let sys_probe = StartupFrameProbe::default();
     *SYS_RED_CTX.lock().unwrap() = Some((sys_bridge.clone(), sys_probe.clone()));
 
     #[component]
@@ -236,9 +236,9 @@ fn r2_f9_engine_thread_probe_normal_motion_nonzero_and_isolated_reduce_motion_ze
 
     // 3. Isolated manual reduce-motion (SystemReduceMotionOverride(false), manual = true):
     // real engine-thread probe stays 0 started / 0 active and exits immediately on ready.
-    static MAN_RED_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupTimerProbe)>> = Mutex::new(None);
+    static MAN_RED_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupFrameProbe)>> = Mutex::new(None);
     let man_bridge = RuntimeBridge::new_isolated();
-    let man_probe = StartupTimerProbe::default();
+    let man_probe = StartupFrameProbe::default();
     *MAN_RED_CTX.lock().unwrap() = Some((man_bridge.clone(), man_probe.clone()));
 
     #[component]
@@ -292,10 +292,10 @@ fn r2_f9_boot_overlay_click_and_ready_enter_escape_consume_without_resend() {
     }
 
     // 1. Clicking boot-overlay before ready does not dismiss; clicking after ready skips immediately.
-    static CLICK_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupTimerProbe)>> = Mutex::new(None);
+    static CLICK_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupFrameProbe)>> = Mutex::new(None);
     let click_bridge = RuntimeBridge::new_isolated();
     let mut click_cmds = click_bridge.test_worker();
-    let click_probe = StartupTimerProbe::default();
+    let click_probe = StartupFrameProbe::default();
     *CLICK_CTX.lock().unwrap() = Some((click_bridge.clone(), click_probe.clone()));
 
     #[component]
@@ -344,11 +344,11 @@ fn r2_f9_boot_overlay_click_and_ready_enter_escape_consume_without_resend() {
     app_click.wait(Duration::from_millis(60)).unwrap();
     assert_no_message_send(&mut click_cmds);
 
-    // 2. Ready + Enter dismisses splash, consumes the key, stops timer, and never sends messages.
-    static ENTER_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupTimerProbe)>> = Mutex::new(None);
+    // 2. Ready + Enter dismisses splash, consumes the key, stops frame driver, and never sends messages.
+    static ENTER_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupFrameProbe)>> = Mutex::new(None);
     let enter_bridge = RuntimeBridge::new_isolated();
     let mut enter_cmds = enter_bridge.test_worker();
-    let enter_probe = StartupTimerProbe::default();
+    let enter_probe = StartupFrameProbe::default();
     *ENTER_CTX.lock().unwrap() = Some((enter_bridge.clone(), enter_probe.clone()));
 
     #[component]
@@ -397,9 +397,9 @@ fn r2_f9_boot_overlay_click_and_ready_enter_escape_consume_without_resend() {
 
     // 3. Ready + Escape consumes the dismiss keypress on boot.skip() so an underlying open
     // bot-drawer is NOT closed on the same keypress, while a second Escape closes it.
-    static ESC_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupTimerProbe)>> = Mutex::new(None);
+    static ESC_CTX: Mutex<Option<(Arc<RuntimeBridge>, StartupFrameProbe)>> = Mutex::new(None);
     let esc_bridge = RuntimeBridge::new_isolated();
-    let esc_probe = StartupTimerProbe::default();
+    let esc_probe = StartupFrameProbe::default();
     *ESC_CTX.lock().unwrap() = Some((esc_bridge.clone(), esc_probe.clone()));
 
     #[component]

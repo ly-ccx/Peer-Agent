@@ -1658,6 +1658,16 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
             "sessionId": run.session_id,
             "followUpEpoch": run.follow_up_epoch
         }));
+        // Model a stale epoch and the same mounted reader answering a manual
+        // request. The reader never issues a stop, even after recovery.
+        let current = session.get_untracked();
+        let (reload, mut inbox) = super::worker_stream::SessionReload::mount();
+        let _reader = spawn(async move {
+            assert_eq!(inbox.recv().await, Some(false));
+            reload.reading.set(true);
+            session.set(current);
+            reload.reading.set(false);
+        });
         let worker = &published.bots[0].active_workers[0];
         for (sid, epoch, task) in [
             (
@@ -1692,6 +1702,14 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
                 )),
                 None,
             ))
+            .child(
+                view()
+                    .test_id("worker-session-stale")
+                    .h(px(4.))
+                    .on_press(move || {
+                        session.update(|s| s["followUpEpoch"] = serde_json::json!(1))
+                    }),
+            )
             .child(
                 view()
                     .test_id("worker-stop-update")
@@ -1794,6 +1812,18 @@ fn r45g_subworker_default_worker_mode_queue_tray_and_standalone_composer() {
     // update. Keep both editors and the original queue admission checks.
     use crate::state::AppCommand::StopMatterSession;
     let mut commands = bridge.test_worker();
+    app.press("id:worker-session-stale").unwrap();
+    app.wait_for("id:worker-stop-refresh").unwrap();
+    assert!(app.press("id:worker-composer-stop").is_err());
+    assert!(commands.try_recv().is_err());
+    app.press("id:worker-stop-refresh").unwrap();
+    app.wait_for_gone("id:worker-stop-notice", std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(commands.try_recv().is_err());
+    assert_eq!(
+        app.screen().input_text("id:worker-draft").unwrap(),
+        Some("补充检查边界条件。")
+    );
     app.press("id:worker-composer-stop").unwrap();
     let StopMatterSession(workspace, matter, route) = commands.try_recv().unwrap() else {
         panic!("expected stop for the displayed worker");

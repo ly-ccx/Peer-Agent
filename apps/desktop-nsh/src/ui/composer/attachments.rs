@@ -413,7 +413,9 @@ pub(super) fn stage_local_attachments(
                 Ok(file) => bridge.sample_upload(&stage, file).await,
                 Err(_) => None,
             };
-            let Some(mut list) = attachments.try_get() else { return };
+            let Some(mut list) = attachments.try_get() else {
+                return;
+            };
             if !bridge.stage_current(&stage) || staging_slot(&mut list, &original).is_none() {
                 return;
             }
@@ -637,6 +639,7 @@ pub(crate) fn thumbnail(
                 )),
         );
     }
+    let preview_title = a.name.clone();
     Some(tile.child(when(
         move || preview.get(),
         move || {
@@ -648,6 +651,7 @@ pub(crate) fn thumbnail(
             let close = move || preview.set(false);
             crate::ui::controls::PeerOverlayBackdrop::scrim(theme, close)
                 .wrap_modal(
+                    preview_title.clone(),
                     view()
                         .w_full()
                         .h_full()
@@ -972,9 +976,13 @@ mod draftguard {
 
     fn piece(id: &str, text: &str) -> ComposerAttachmentPayload {
         ComposerAttachmentPayload {
-            id: id.into(), name: "same.txt".into(), mime_type: "text/plain".into(),
-            size_bytes: peer_contract::AttachmentByteSize(Some(1)), text: Some(text.into()),
-            kind: AttachmentKind::Text, ..Default::default()
+            id: id.into(),
+            name: "same.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: peer_contract::AttachmentByteSize(Some(1)),
+            text: Some(text.into()),
+            kind: AttachmentKind::Text,
+            ..Default::default()
         }
     }
 
@@ -1009,6 +1017,9 @@ mod draftguard {
         let mut files = vec![changed.clone()];
         assert!(staging_slot(&mut files, &original).is_none());
         assert_eq!(files, [changed.clone()]);
-        assert_eq!(staging_slot(&mut files, &changed).as_deref(), Some(&changed));
+        assert_eq!(
+            staging_slot(&mut files, &changed).as_deref(),
+            Some(&changed)
+        );
     }
 }

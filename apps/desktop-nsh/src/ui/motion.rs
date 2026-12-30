@@ -121,7 +121,15 @@ pub fn reduced() -> bool {
         super::surface_effects::capture(),
     )
 }
-fn run(
+/// Canvas shapes and gradient positions have no animated property binding.
+/// Sample them on display frames, using the engine's own monotonic time (also
+/// in a manual test clock). A hidden, replaced or completed view owns no pump.
+pub(super) fn display_frames(mut sample: impl FnMut(nsh_core::time::Instant) -> bool + 'static) {
+    let job = spawn(async move { while sample(nsh_core::element::next_frame().await) {} });
+    cleanup(move || job.cancel());
+}
+
+pub(super) fn run(
     value: AnimatedValue,
     target: f32,
     ms: f32,
@@ -332,6 +340,47 @@ pub(super) fn first_content(phase: Memo<super::first_read::Phase>) -> AnimatedVa
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn display_frame_loop_follows_the_host_and_retires_with_its_owner() {
+        #[component]
+        fn ManualFrames() -> impl IntoElement {
+            let count = signal(0u32);
+            effect(move || {
+                if !nsh_core::element::reduce_motion() {
+                    display_frames(move |_| {
+                        count.update(|n| *n += 1);
+                        count.get_untracked() < 6
+                    });
+                }
+            });
+            text(move || format!("samples {}", count.get()))
+        }
+
+        let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<ManualFrames>());
+        cfg.clock = nsh_engine::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        cfg.environment.reduce_motion = false;
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.pause_clock().unwrap();
+        app.first_render().unwrap();
+        let tick = Duration::from_nanos(8_333_333);
+        for n in 1..=3 {
+            app.run_for(tick).unwrap();
+            assert!(
+                app.shows(&format!("samples {n}")),
+                "{:?}",
+                app.screen().texts()
+            );
+        }
+        app.set_environment("reduce", |e| e.reduce_motion = true)
+            .unwrap();
+        app.run_for(Duration::from_millis(100)).unwrap();
+        assert!(app.shows("samples 3"));
+        app.set_environment("resume", |e| e.reduce_motion = false)
+            .unwrap();
+        app.run_for(Duration::from_millis(200)).unwrap();
+        assert!(app.shows("samples 6"));
+    }
 
     #[test]
     fn easing_has_exact_endpoints_and_monotonic_follow() {

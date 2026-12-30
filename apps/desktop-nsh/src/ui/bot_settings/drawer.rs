@@ -14,7 +14,7 @@ use crate::rpc::types::BotPresentation;
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{AnyElement, overlay, scroll},
+    element::{AnyElement, scroll},
     geometry::px,
     prelude::*,
 };
@@ -703,17 +703,15 @@ runtime_anchor,
         },
     );
 
-    overlay()
+    crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_backdrop())
+        .interactive_when(move || presence.interactive.get())
+        .dialog(if zh {
+            "机器人设置"
+        } else {
+            "Bot settings"
+        })
+        .auto_focus(false)
         .bind_motion(&presence.animation)
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .w_full()
-        .h_full()
-        .child(
-            crate::ui::controls::PeerOverlayBackdrop::scrim(theme, move || close_backdrop())
-                .interactive_when(move || presence.interactive.get())
-                .build(),
-        )
         .child(
             view()
                 .absolute()

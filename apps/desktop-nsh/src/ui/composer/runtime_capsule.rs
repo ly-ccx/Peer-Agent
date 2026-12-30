@@ -16,7 +16,7 @@
 use std::rc::Rc;
 
 use nsh_core::{
-    element::{AnyElement, View, overlay, scroll},
+    element::{AnyElement, View, scroll},
     geometry::px,
     prelude::*,
 };
@@ -978,6 +978,7 @@ pub fn unified_runtime_popover_overlay(
         anchor,
         popover_open,
         airspace,
+        strings.runtime_models_heading,
         (480., 336.),
         move |popup, width, list_height| {
             popover(theme, Panel::Composer)
@@ -1076,6 +1077,7 @@ pub(crate) fn runtime_panel(
     anchor: Signal<nsh_core::element::ElementRef>,
     popover_open: Signal<bool>,
     airspace: OverlayAirspaceCoordinator,
+    title: &'static str,
     size: (f32, f32),
     content: impl FnOnce(nsh_core::element::ElementRef, Signal<f32>, Memo<f32>) -> View,
 ) -> AnyElement {
@@ -1123,17 +1125,10 @@ pub(crate) fn runtime_panel(
         (space - 116.).clamp(32., 237.)
     });
     let static_popover = content(popup, width, list_height);
-    overlay()
-        .w_full()
-        .h_full()
-        .pointer_events(move || presence.pointer())
-        .accessibility_elements_hidden(move || !presence.interactive.get())
-        .on_cancel(dismiss)
-        .child(
-            crate::ui::controls::PeerOverlayBackdrop::transparent(dismiss)
-                .interactive_when(move || presence.interactive.get())
-                .build(),
-        )
+    crate::ui::controls::PeerOverlayBackdrop::transparent(dismiss)
+        .interactive_when(move || presence.interactive.get())
+        .dialog(title)
+        .auto_focus(false)
         .child(
             presence
                 .bind(view().absolute())

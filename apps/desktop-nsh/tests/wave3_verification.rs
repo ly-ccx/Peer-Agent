@@ -901,6 +901,8 @@ fn resource_edit_conflict_rejection_selection_feedback_and_external_preview_gate
     let mut app =
         nsh_testing::Headless::start(desktop_config(root, Os::MacOs)).expect("start headless");
     app.first_render().expect("first render");
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.press("id:matter-back")
         .expect("return to chat from matter detail");
     app.wait_for("id:composer-quote")

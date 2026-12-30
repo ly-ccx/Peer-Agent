@@ -1,8 +1,9 @@
 use super::*;
-#[cfg(feature = "local-acceptance")]
-mod images;
 #[cfg(test)]
 mod detail_tests;
+#[cfg(feature = "local-acceptance")]
+mod images;
+mod session_stop;
 mod submission;
 use crate::{
     rpc::{MatterDetailSnapshot, MatterRunItem},
@@ -463,6 +464,16 @@ pub(super) fn composer(
             bridge.clone(),
         )
     });
+    let availability =
+        session_stop::available(status, readable, run.as_ref().map(|r| (r.0.clone(), r.3)));
+    let stop_notice = session_stop::notice(
+        theme,
+        zh,
+        availability,
+        stopping,
+        ws.clone(),
+        bridge.clone(),
+    );
     let actions = dynamic(move || {
         let is_active = status.is_some_and(|s| s.get().is_active());
         let stop_action = stop_action.clone();
@@ -483,13 +494,8 @@ pub(super) fn composer(
             actions = actions.child(
                 crate::ui::controls::peer_pressable(theme, "停止子 Agent", move || {
                     if !stopping.get_untracked()
-                        && readable.get_untracked()
-                        && status.is_some_and(|s| s.get_untracked().can_stop)
-                        && let Some((target, route, _, session)) = &key_stop
-                        && let Ok(current) = serde_json::from_value::<
-                            peer_contract::responses::WorkerSessionView,
-                        >(session.get_untracked())
-                        && target.verified_session(&current).is_some()
+                        && availability.get_untracked() == session_stop::Availability::Ready
+                        && let Some((_, route, _, _)) = &key_stop
                         && stop_action.begin(None).is_some()
                     {
                         b_stop.send_worker_command(AppCommand::StopMatterSession(
@@ -510,7 +516,9 @@ pub(super) fn composer(
                 })
                 .items_center()
                 .justify_center()
-                .disabled(move || stopping.get())
+                .disabled(move || {
+                    stopping.get() || availability.get() != session_stop::Availability::Ready
+                })
                 .hover(|s| s.opacity(0.88))
                 .active(move |s| {
                     let s = s.opacity(0.80);
@@ -616,6 +624,7 @@ pub(super) fn composer(
         (body, field)
     };
     let body = body
+        .child(stop_notice)
         .child(
             field
                 .w_full()

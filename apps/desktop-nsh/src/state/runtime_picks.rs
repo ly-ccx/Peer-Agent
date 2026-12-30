@@ -376,6 +376,8 @@ mod tests {
             config.viewport = Size::new(px(1280.), px(860.));
             let mut app = nsh_testing::Headless::start(config).unwrap();
             app.first_render().unwrap();
+            app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+                .expect("startup must release the controls before the first press");
             let anchor = if settings {
                 app.press("id:engine-defaults-trigger").unwrap();
                 app.wait_for("默认与限流备选").unwrap();

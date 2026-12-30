@@ -96,8 +96,9 @@ fn feedback(
         Action::Copy(_) => (Icon::Copy, if zh { "已复制" } else { "Copied" }),
         Action::Quote(..) => (Icon::Quote, if zh { "已引用" } else { "Quoted" }),
     };
+    let quoting = matches!(action, Action::Quote(..));
     let owner = match use_context::<crate::state::drafts::Key>() {
-        Some(crate::state::drafts::Key::Bot(ws, _)) if matches!(action, Action::Quote(..)) => {
+        Some(crate::state::drafts::Key::Bot(ws, _)) if quoting => {
             crate::ui::drafts::Resident::current(&ws)
         }
         _ => None,
@@ -118,14 +119,12 @@ fn feedback(
         }
         let alpha = opacity;
         alpha.set(1.);
+        let mut selected = false;
         let write = match &action {
             Action::Quote(q, submit) => {
                 let quote = q();
                 submit(quote.clone());
-                if owner.as_ref().is_some_and(|owner| !owner.has_quote(&quote)) {
-                    state.set(None);
-                    return;
-                }
+                selected = owner.as_ref().is_none_or(|owner| owner.has_quote(&quote));
                 None
             }
             Action::Copy(content) => {
@@ -135,7 +134,7 @@ fn feedback(
         };
         task.replace(Some(spawn(async move {
             let ok = match write {
-                None => true,
+                None => selected,
                 Some((answer, expected)) => match answer.await {
                     ClipboardWrite::Written => true,
                     ClipboardWrite::Requested => clipboard_text().await == expected,
@@ -178,6 +177,13 @@ fn feedback(
             match state.get() {
                 None => label,
                 Some(true) => success,
+                Some(false) if quoting => {
+                    if zh {
+                        "会话已变化，请重新引用"
+                    } else {
+                        "Conversation changed. Quote again."
+                    }
+                }
                 Some(false) => {
                     if zh {
                         "复制失败"

@@ -18,7 +18,7 @@ use std::{
 };
 
 use nsh_core::{
-    element::{View, input},
+    element::{View, input, on_key_with},
     geometry::px,
     prelude::*,
 };
@@ -30,7 +30,7 @@ use crate::{
         WorkspaceAccessLevel,
     },
     ui::{
-        airspace::{OVERLAY_RUNTIME_CAPSULE, OverlayAirspaceCoordinator},
+        airspace::OverlayAirspaceCoordinator,
         composer::{
             attachments::{
                 MAX_ATTACHMENT_BYTES, attachment_error_message, attachments_from_drop_uris_checked,
@@ -42,10 +42,10 @@ use crate::{
             runtime_capsule::{unified_runtime_capsule_trigger, unified_runtime_popover_overlay},
             worktree_pill::{access_scope_trigger, worktree_baseline_trigger},
         },
-        controls::icon_button,
+        controls::{field_keys::focused_keys, icon_button},
         i18n::UiStrings,
         icons::{PeerIconName, peer_icon},
-        theme::{FONT_SIZE_BODY, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL},
+        theme::{FONT_SIZE_BODY, FONT_SIZE_META, FONT_SIZE_MICRO, FrostTheme, RADIUS_PILL},
     },
 };
 
@@ -344,7 +344,10 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 ..Default::default()
             };
             if let Some(key) = &draft_key
-                && !bridge_send.drafts.lock().is_ok_and(|book| !book.blocked(key, &value))
+                && !bridge_send
+                    .drafts
+                    .lock()
+                    .is_ok_and(|book| !book.blocked(key, &value))
             {
                 attachment_notice.set(Some(if strings.locale.is_zh() {
                     "未发送。请先核对之前的消息，当前草稿未改动。"
@@ -398,6 +401,89 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
     let cancel_pred_change = Rc::clone(&callbacks.on_cancel_prediction);
     let cancel_pred_key = Rc::clone(&callbacks.on_cancel_prediction);
     let cid_key = composer_instance_id.clone();
+    focused_keys(
+        editor,
+        move || {
+            !airspace.is_active()
+                && !composing.get()
+                && pred_state.with(|ps| ps.preview_text().is_some_and(|s| !s.is_empty()))
+        },
+        move |options| {
+            on_key_with("tab", options, move |_| {
+                let mut accepted = None;
+                let cur = draft.get_untracked();
+                pred_state.update(|ps| accepted = ps.accept(&cur));
+                if let Some(next_text) = accepted {
+                    draft.set(next_text);
+                }
+            });
+            let cancel = Rc::clone(&cancel_pred_key);
+            let cid = cid_key.clone();
+            on_key_with("escape", options, move |_| {
+                pred_state.update(GhostPredictionState::dismiss);
+                cancel(cid.clone());
+            });
+        },
+    );
+
+    // While access metadata loads, expose only the quote deliberately picked
+    // for this conversation. Never unmask an older draft or its attachments.
+    let pending_owner = crate::ui::drafts::Resident::current(&workspace_id);
+    let pending_locate = Rc::clone(&callbacks.on_locate_quote);
+    let waiting_quote = dynamic(move || {
+        if visible.get() {
+            return None;
+        }
+        let current = pending_owner.as_ref()?;
+        let q = quote.get()?;
+        if !current.pending_quote(&q) {
+            return None;
+        }
+        let zh = strings.locale.is_zh();
+        let owner = current.clone();
+        Some(
+            dock_card(theme, signal(false))
+                .test_id("pending-quote")
+                .child(composer_quote_bar(
+                    theme,
+                    strings,
+                    &q,
+                    Rc::clone(&pending_locate),
+                    Rc::new(move || quote.set(None)),
+                ))
+                .child(
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(if zh {
+                                "引用已保留，正在读取会话权限"
+                            } else {
+                                "Quote kept. Checking conversation access."
+                            })
+                            .flex_1()
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(move || theme.get().palette().graphite_soft),
+                        )
+                        .child(crate::ui::controls::secondary_button(
+                            theme,
+                            if zh { "重新读取" } else { "Refresh" },
+                            None,
+                            move || {
+                                if owner.pending_quote(&q) {
+                                    owner.bridge.send_worker_command(
+                                        crate::state::AppCommand::ReadAccess(
+                                            owner.workspace.clone(),
+                                        ),
+                                    );
+                                }
+                            },
+                        )),
+                ),
+        )
+    });
 
     let card = dock_card(theme, dragging_files)
         .test_id("composer-card")
@@ -615,26 +701,6 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                                     quote_message_id: quote_id,
                                 });
                             });
-                        }
-                    })
-                    .on_key_down(move |ev: &KeyEvent| {
-                        if composing.get_untracked() {
-                            return;
-                        }
-                        if ev.key == "Tab" {
-                            let mut accepted = None;
-                            let cur = draft.get_untracked();
-                            pred_state.update(|ps| {
-                                accepted = ps.accept(&cur);
-                            });
-                            if let Some(next_text) = accepted {
-                                draft.set(next_text);
-                            }
-                        } else if ev.key == "Escape" {
-                            pred_state.update(GhostPredictionState::dismiss);
-                            cancel_pred_key(cid_key.clone());
-                            runtime_popover_open.set(false);
-                            airspace.set_open(OVERLAY_RUNTIME_CAPSULE, false);
                         }
                     })
                     .on_submit(move |_text: &str| {
@@ -1064,10 +1130,17 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
         .w_full()
         .flex_shrink_0()
         .flex_col()
-        .style_with(move |s| if visible.get() { s } else { s.hidden() })
-        .child(queue_tray)
-        .child(card)
-        .child(view().absolute().w_full().h(px(0.)).child(runtime_pop))
+        .child(waiting_quote)
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .flex_col()
+                .style_with(move |s| if visible.get() { s } else { s.hidden() })
+                .child(queue_tray)
+                .child(card)
+                .child(view().absolute().w_full().h(px(0.)).child(runtime_pop)),
+        )
 }
 
 #[cfg(test)]

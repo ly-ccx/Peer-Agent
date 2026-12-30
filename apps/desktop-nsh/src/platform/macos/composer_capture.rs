@@ -101,6 +101,20 @@ pub(super) fn prepare(snapshot: &mut crate::state::RuntimeSnapshot, images: bool
     }
 }
 
+/// Observe availability without performing a press or changing focus.
+pub(super) fn has_control(view: &NSView, label: &str) -> bool {
+    if view
+        .accessibilityLabel()
+        .is_some_and(|s| s.to_string() == label)
+    {
+        return true;
+    }
+    let children = view.subviews();
+    (0..children.len())
+        .rev()
+        .any(|i| has_control(&children.objectAtIndex(i), label))
+}
+
 pub(super) fn operate(view: &NSView, window: &NSWindow, target: &str) -> bool {
     if matches!(target, "focus" | "queue-draft" | "multiline-draft") {
         if let Some(editor) = view.downcast_ref::<NSTextView>()
