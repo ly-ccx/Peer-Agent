@@ -583,7 +583,7 @@ pub fn multi_window_app_view(
         let _np_task = spawn(async move {
             loop {
                 press_bridge.send_ui_command(AppCommand::HandleNotificationClick(
-                    next_notification_press().await,
+                    next_notification_press().await.id,
                 ));
             }
         });

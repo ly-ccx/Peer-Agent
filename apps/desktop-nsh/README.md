@@ -1,7 +1,7 @@
 # Peer Desktop NSH (`apps/desktop-nsh`)
 
 Pure-Rust native desktop shell for Peer Agent (`ADR 166` / `v0.2.0-rc.1`), built on
-`longbridge/nsh 0.11.x` with `js` disabled (zero QuickJS, zero Chromium, zero Electron)
+`longbridge/nsh 0.12.x` with `js` disabled (zero QuickJS, zero Chromium, zero Electron)
 and connected directly in-process to `peer_core_rpc::LocalCoreClient`.
 
 ## Architecture
@@ -16,7 +16,7 @@ and connected directly in-process to `peer_core_rpc::LocalCoreClient`.
 
 ## Updating NSH
 
-The desktop manifest accepts compatible updates from `0.11.1`. Refresh the NSH
+The desktop manifest accepts compatible updates from `0.12.0`. Refresh the NSH
 family together and review `apps/desktop-nsh/Cargo.lock` before the locked build.
 
 ```bash

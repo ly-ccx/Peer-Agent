@@ -1106,8 +1106,9 @@ fn composer_cjk_ime_composition_guard_blocks_enter_during_preedit_in_headless() 
     app.first_render().expect("first render");
 
     let sel = "给 Peer 发消息，Enter 发送，Shift+Enter 换行…";
-    // Start CJK IME preedit composition and immediately hit Return (Enter to commit candidate).
+    // Headless commits the current marked text on Return. Supply the IME's selected candidate.
     app.compose(sel, "nihao").expect("start CJK IME preedit");
+    app.compose(sel, "你好").expect("select CJK candidate");
     app.submit(sel)
         .expect("Enter during/ending IME composition");
     let count_during_ime = SENT_TEXTS.lock().map(|g| g.len()).unwrap_or(99);
@@ -1116,10 +1117,11 @@ fn composer_cjk_ime_composition_guard_blocks_enter_during_preedit_in_headless() 
         "Enter during or immediately ending CJK IME composition MUST NEVER submit"
     );
 
-    // Wait past the NSTextInputClient post-composition guard, then commit text & press Enter.
+    assert_eq!(app.screen().input_text(sel).unwrap(), Some("你好"));
+    // Wait past the NSTextInputClient post-composition guard, then type the suffix.
     std::thread::sleep(Duration::from_millis(80));
-    app.type_text(sel, "你好，验证 IME 护栏")
-        .expect("type committed CJK text");
+    app.type_text(sel, "，验证 IME 护栏")
+        .expect("append to committed CJK text");
     app.submit(sel).expect("intentional Enter submits");
 
     let sent = SENT_TEXTS.lock().map(|g| g.clone()).unwrap_or_default();

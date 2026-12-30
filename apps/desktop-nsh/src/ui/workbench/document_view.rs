@@ -10,7 +10,7 @@
 
 use std::rc::Rc;
 
-use nsh_base::editor::{EditorSelection, editor};
+use nsh_base::editor::{EditorChange, EditorSelection, editor};
 use nsh_core::{
     element::{View, scroll},
     geometry::px,
@@ -253,9 +253,9 @@ pub fn workbench_document_view(
                 .read_only(read_only)
                 .soft_wrap(preview)
                 .line_numbers(true)
-                .on_change(move |val: &SharedString| {
+                .on_change(move |change: &EditorChange| {
                     if !read_only {
-                        edit_change_cb(val.to_string());
+                        edit_change_cb(change.value.to_string());
                     }
                 })
                 .on_selection_change(move |sels: &Vec<EditorSelection>| {

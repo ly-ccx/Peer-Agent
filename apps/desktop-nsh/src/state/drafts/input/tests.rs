@@ -704,20 +704,45 @@ fn proof744_unclaimed_command_keeps_original_scope_after_switch() {
 
 #[test]
 fn proof744_ime_command_preserves_text() {
+    assert_ime_send(
+        Some("你好"),
+        "你好",
+        "，验证 IME 护栏",
+        "你好，验证 IME 护栏",
+    );
+}
+
+#[test]
+fn proof744_ime_return_can_commit_raw_pinyin() {
+    assert_ime_send(None, "nihao", "，验证 IME 护栏", "nihao，验证 IME 护栏");
+}
+
+#[test]
+fn proof744_ime_cancel_discards_only_preedit() {
+    assert_ime_send(Some(""), "", "你好，验证 IME 护栏", "你好，验证 IME 护栏");
+}
+
+fn assert_ime_send(candidate: Option<&str>, committed: &str, typed: &str, expected: &str) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let b = bridge();
     let mut app = shell(&b);
     let mut rx = b.test_worker();
     app.compose(EDIT, "nihao").unwrap();
-    app.submit(EDIT).unwrap();
+    // Return commits the current marked text. An empty update cancels composition.
+    if let Some(selection) = candidate {
+        app.compose(EDIT, selection).unwrap();
+    }
+    if candidate != Some("") {
+        app.submit(EDIT).unwrap();
+    }
     assert!(drain(&mut rx).is_empty());
     assert!(b.drafts.lock().unwrap().submissions.is_empty());
+    assert_eq!(app.screen().input_text(EDIT).unwrap(), Some(committed));
     std::thread::sleep(std::time::Duration::from_millis(80));
-    let text = "你好，验证 IME 护栏";
-    app.type_text(EDIT, text).unwrap();
+    app.type_text(EDIT, typed).unwrap();
     app.submit(EDIT).unwrap();
     let command = one(&mut rx);
-    assert_eq!(parts(&command).2, text);
+    assert_eq!(parts(&command).2, expected);
     assert!(send_check::claim(&b, &command));
     assert!(!send_check::claim(&b, &command));
     assert!(drain(&mut rx).is_empty());

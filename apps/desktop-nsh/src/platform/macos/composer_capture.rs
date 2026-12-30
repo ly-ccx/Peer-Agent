@@ -5,6 +5,9 @@ use crate::ui::composer::attachments::attachments_from_paste;
 use platform::objc2_app_kit::{NSAccessibility, NSTextView};
 
 pub(super) fn prepare(snapshot: &mut crate::state::RuntimeSnapshot, images: bool, dir: &Path) {
+    // Retain the isolated Core's identity across fixture changes. A local path
+    // thumbnail requires the same registered editor and access as a real draft.
+    let global = snapshot.bots.iter().find(|b| b.is_global()).cloned();
     apply_wave2_verification_fixture(snapshot);
     let engines = &mut snapshot.runtime_catalog.engines;
     let codex = &mut engines[1];
@@ -47,13 +50,12 @@ pub(super) fn prepare(snapshot: &mut crate::state::RuntimeSnapshot, images: bool
             ..Default::default()
         }),
     );
-    let ws = &snapshot
-        .bots
-        .iter()
-        .find(|b| b.is_global())
-        .unwrap()
-        .workspace_id;
-    let thread = snapshot.conversations.get_mut(ws).unwrap();
+    let bot = snapshot.bots.iter_mut().find(|b| b.is_global()).unwrap();
+    if let Some(live) = global.filter(|live| live.workspace_id == bot.workspace_id) {
+        bot.bot_id = live.bot_id;
+        bot.profile.registration_id = live.profile.registration_id;
+    }
+    let thread = snapshot.conversations.get_mut(&bot.workspace_id).unwrap();
     thread.active_runtime = Some(RuntimeBinding {
         kind: "codex".into(),
         instance_id: Some("local:codex".into()),
@@ -66,6 +68,10 @@ pub(super) fn prepare(snapshot: &mut crate::state::RuntimeSnapshot, images: bool
     thread.needs_you_banner = None;
     thread.messages.clear();
     if images {
+        // The picker owns an empty draft. Mount the attachment fixture as a
+        // separate conversation so restoring that draft cannot hide the images.
+        bot.logical_conversation_id = "capture-composer-images".into();
+        thread.logical_conversation_id = bot.logical_conversation_id.clone();
         let rgba: Vec<u8> = (0..640 * 360)
             .flat_map(|i| {
                 if i % 640 < 320 {

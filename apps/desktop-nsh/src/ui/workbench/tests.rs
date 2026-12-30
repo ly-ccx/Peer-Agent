@@ -291,6 +291,16 @@ fn SourcePreview() -> impl IntoElement {
 }
 
 fn code_preview_fixture(path: &str, source: String) -> impl IntoElement {
+    code_document_fixture(path, source, |_| {
+        panic!("opening a view must never issue edits")
+    })
+}
+
+fn code_document_fixture(
+    path: &str,
+    source: String,
+    on_edit: impl Fn(String) + 'static,
+) -> impl IntoElement {
     let theme = signal(FrostTheme::Obsidian);
     let tab = signal(WorkbenchTabId::Documents);
     let mode = signal(DocumentViewMode::Preview);
@@ -310,7 +320,7 @@ fn code_preview_fixture(path: &str, source: String) -> impl IntoElement {
         ..Default::default()
     };
     let mut cbs = build_workbench_callbacks(RuntimeBridge::new_isolated(), "here".into(), None);
-    cbs.on_edit_change = Rc::new(move |_| panic!("opening a view must never issue edits"));
+    cbs.on_edit_change = Rc::new(on_edit);
     workbench_surface_view(
         theme,
         lang,
@@ -377,6 +387,36 @@ fn workbench_code_preview_uses_the_readonly_editor_without_replacing_an_open_dra
             );
         }
     }
+}
+
+#[component]
+fn EditableSource() -> impl IntoElement {
+    let received = signal(String::new());
+    view()
+        .flex_1()
+        .flex_col()
+        .child(code_document_fixture(
+            "src/lib.rs",
+            "fn original() {}".into(),
+            move |value| {
+                received.set(value);
+            },
+        ))
+        .child(text(move || format!("edit: {}", received.get())))
+}
+
+#[test]
+fn source_editor_returns_the_complete_draft_after_a_unicode_edit() {
+    let mut config = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<EditableSource>());
+    config.environment.os = Os::MacOs;
+    config.environment.reduce_motion = true;
+    config.viewport = Size::new(px(1100.), px(620.));
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app.press("源码").unwrap();
+    app.wait_for("id:wb-source-editor").unwrap();
+    app.type_text("id:wb-source-editor", "中文").unwrap();
+    assert!(app.shows("edit: 中文fn dirty_draft() {}"));
 }
 
 fn compact_poses() -> String {
