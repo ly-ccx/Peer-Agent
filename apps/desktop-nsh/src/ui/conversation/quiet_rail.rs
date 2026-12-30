@@ -106,15 +106,17 @@ fn three_step_summary_and_children_use_five_states() {
     }
 }
 
+#[test]
+fn r46_recheck_measured_duration() {
+    assert_eq!(format_step_duration(None), "");
+    assert_eq!(format_step_duration(Some(157_721)), "2m37.7s");
+    assert_eq!(format_step_duration(Some(59_999)), "1m00.0s");
+    assert_eq!(format_step_duration(Some(3_599_999)), "1h00m00.0s");
+}
+
 fn format_step_duration(ms: Option<u64>) -> String {
-    let Some(ms) = ms else {
-        return String::new();
-    };
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    }
+    ms.map(crate::ui::runtime_fields::format_elapsed_ms)
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy)]
@@ -171,21 +173,29 @@ pub fn quiet_orchestration_rail(
     let id = msg.id.clone();
     let turn_id = msg.turn_id.clone();
     let follow = msg.streaming;
-    let mut label = summary(strings, steps);
-    if let Some(elapsed) = msg.quiet_elapsed_label.clone().or_else(|| {
-        msg.details
-            .duration
-            .or(msg.details.timing.total)
-            .map(|ms| format_step_duration(Some(ms)))
-    }) {
-        let head = strings.quiet_steps_summary(steps.len(), 0);
-        label = label.replacen(&head, &format!("{head} · {elapsed}"), 1);
-    }
+    let base = summary(strings, steps);
+    let head = strings.quiet_steps_summary(steps.len(), 0);
+    let label = msg
+        .details
+        .timing
+        .total
+        .or(msg.details.duration)
+        .map(|ms| format_step_duration(Some(ms)))
+        .or_else(|| msg.quiet_elapsed_label.clone())
+        .map_or_else(
+            || base.clone(),
+            |elapsed| base.replacen(&head, &format!("{head} · {elapsed}"), 1),
+        );
     let tone = message_tone(msg);
     let mut row = view().w_full().flex_col();
     if !steps.is_empty()
         && let Some(inspector) = use_context::<Inspector>()
     {
+        let clock = msg
+            .details
+            .timing
+            .live_origin(follow)
+            .map(crate::ui::runtime_fields::run_elapsed);
         let selected_id = id.clone();
         let id_press = id.clone();
         row = row.child(
@@ -214,9 +224,12 @@ pub fn quiet_orchestration_rail(
             })
             .child(status_dot(tone, 6., None, p))
             .child(
-                text(label)
-                    .text_size(px(FONT_SIZE_META))
-                    .text_color(p.graphite_soft),
+                text(move || match clock {
+                    Some(clock) => base.replacen(&head, &format!("{head} · {}", clock.get()), 1),
+                    None => label.clone(),
+                })
+                .text_size(px(FONT_SIZE_META))
+                .text_color(p.graphite_soft),
             )
             .child(
                 text(strings.view_process_trace)

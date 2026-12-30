@@ -1973,6 +1973,70 @@ fn task_transport_correlates_native_terminal_without_a_chat_write() -> Result<()
 }
 
 #[test]
+fn r46_historical_worker_intervals_prove_each_epoch_without_replaying() -> Result<()> {
+    let (_dir, k) = preparation_fixture()?;
+    let worker = host_write(&k.db);
+    let identity = |turn: &str| json!({"runId":"plan","attemptId":turn,"turnId":turn,"runtimeInstanceId":"engine"});
+    let checkpoint = |turn: &str| WorkerCheckpoint {
+        plan_id: "plan".into(),
+        version: 0,
+        resume: json!({"workerConversationId":"session","initialAttemptId":turn,"runtimeAdmission":{"identity":identity(turn)}}),
+        progress: json!({"phase":"queued"}),
+    };
+    let run = json!({"sessionId":"session","planId":"plan","attemptNo":1,"briefRevision":1,"state":"queued","executionMode":"write","isolation":"worktree","git":{"worktreePath":"/fixture"},"executionContract":{"executionMode":"write","deliveryContract":"code_patch","isolation":"worktree"}});
+    let first = worker.begin_worker_preparation(prepare_request()).unwrap();
+    let id = worker
+        .reserve_prepared_worker(first, &run, &checkpoint("first"))
+        .unwrap();
+    k.db.execute(
+        "UPDATE matter_runs SET state='settled',started_at=100,ended_at=300 WHERE run_id=?",
+        [id],
+    )?;
+    let next = worker
+        .begin_worker_preparation(DispatchPreparation {
+            epoch: 1,
+            operation: "next",
+            ..prepare_request()
+        })
+        .unwrap();
+    let second = worker
+        .reserve_prepared_worker(next, &run, &checkpoint("second"))
+        .unwrap();
+    let mut other = identity("first");
+    other["runtimeInstanceId"] = json!("swapped");
+    let read = |conversation: &str| {
+        crate::matter::MatterQuery::historical_worker_intervals(
+            "session",
+            conversation,
+            vec![
+                identity("second"),
+                identity("first"),
+                other.clone(),
+                identity("missing"),
+            ],
+        )
+        .in_snapshot(&worker.read)
+        .unwrap()
+    };
+    assert_eq!(read("other"), vec![None; 4]);
+    assert_eq!(read("session"), vec![None, Some((100, 300)), None, None]);
+    k.db.execute(
+        "UPDATE matter_runs SET state='settled',started_at=500,ended_at=1200 WHERE run_id=?",
+        [&second],
+    )?;
+    assert_eq!(
+        read("session"),
+        vec![Some((500, 1200)), Some((100, 300)), None, None]
+    );
+    k.db.execute(
+        "UPDATE worker_checkpoints SET resume_json=? WHERE run_id=?",
+        params![checkpoint("first").resume.to_string(), second],
+    )?;
+    assert_eq!(read("session"), vec![None; 4]);
+    Ok(())
+}
+
+#[test]
 fn explicit_followup_swaps_only_the_current_checkpoint() -> Result<()> {
     let (_dir, mut k) = preparation_fixture()?;
     let mut checkpoint = WorkerCheckpoint {

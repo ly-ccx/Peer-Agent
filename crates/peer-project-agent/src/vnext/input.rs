@@ -361,7 +361,10 @@ impl NativeProjectHost {
         w: &str,
         bot: &str,
     ) -> Result<(BotProfile, u64), CauseCode> {
-        input_principal(self.data_home(), w, bot)
+        input_principal(self.data_home(), w, bot).map_err(|e| match e {
+            PrincipalRead::Rejected(code) => code,
+            PrincipalRead::Busy => CauseCode::AdmissionDenied,
+        })
     }
     pub(crate) fn provider_identity(
         &self,
@@ -485,11 +488,24 @@ impl NativeProjectHost {
     }
 }
 
+// At initial admission any unavailable principal is a refusal. A running turn
+// can hold its current operation while the *same* principal is re-read.
+#[derive(Debug)]
+pub(crate) enum PrincipalRead {
+    Rejected(CauseCode),
+    Busy,
+}
+impl From<CauseCode> for PrincipalRead {
+    fn from(code: CauseCode) -> Self {
+        Self::Rejected(code)
+    }
+}
+
 fn input_principal(
     home: &std::path::Path,
     w: &str,
     bot: &str,
-) -> Result<(BotProfile, u64), CauseCode> {
+) -> Result<(BotProfile, u64), PrincipalRead> {
     let profile = crate::BotProfileStore::new(home)
         .read_strict(w)
         .map_err(|_| CauseCode::ProfileMissing)?
@@ -497,11 +513,16 @@ fn input_principal(
         .ok_or(CauseCode::AdmissionDenied)?;
     let policy = PolicyStore::new(home)
         .read_existing(w)
-        .map_err(|_| CauseCode::AdmissionDenied)?;
+        .map_err(|e| match e {
+            peer_store::StoreError::LockBusy | peer_store::StoreError::VersionChanged => {
+                PrincipalRead::Busy
+            }
+            _ => PrincipalRead::Rejected(CauseCode::AdmissionDenied),
+        })?;
     if profile.agent_conversation_id.as_ref() != Some(&policy.conversation_id)
         || policy.workspace_id != w
     {
-        return Err(CauseCode::AdmissionDenied);
+        return Err(CauseCode::AdmissionDenied.into());
     }
     Ok((profile, policy.revision))
 }
@@ -587,10 +608,10 @@ pub(crate) fn check_task_account(
     revision: u64,
     digest: &str,
     binding: &RuntimeBinding,
-) -> Result<(), CauseCode> {
+) -> Result<(), PrincipalRead> {
     let (profile, policy) = input_principal(home, w, bot)?;
     if policy != revision || !identity_matches(home, &profile, binding, digest)? {
-        return Err(CauseCode::AdmissionDenied);
+        return Err(CauseCode::AdmissionDenied.into());
     }
     Ok(())
 }

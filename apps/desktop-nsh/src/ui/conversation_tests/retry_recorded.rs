@@ -11,6 +11,16 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
         "rail":[],"actions":[{"subject":{"attemptId":"a"},"version":2,"actionId":"retry_attempt-a","kind":"retry_attempt",
         "enabled":true,"display":{"zh":"","en":""},"target":"","priority":0}],"tombstones":[],"resetRequired":false});
     match variant {
+        "interrupted" | "interrupted_unconfirmed" | "interrupted_wrong" => {
+            let f = &mut view["attempts"][0]["failure"];
+            f["failureStage"] = json!("acp_turn");
+            f["causeCode"] = json!("EXECUTION_INTERRUPTED");
+            f["userSafeMessage"] = json!("执行中断");
+            f["stopConfirmed"] = json!(variant != "interrupted_unconfirmed");
+            if variant == "interrupted_wrong" {
+                f["subject"]["attemptId"] = json!("other");
+            }
+        }
         "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" => {
             let a = &mut view["attempts"][0];
             let f = &mut a["failure"];
@@ -352,4 +362,31 @@ fn missing_original_explains_the_problem_without_an_unsafe_action() {
         .unwrap();
     assert!(!has_node(&app, "retry-recorded-input"));
     assert!(b.recorded_retry(&ws, "u", "input-u", "diag-1").is_none());
+}
+
+#[test]
+fn r46_interruption_requires_an_owned_stop_and_preserves_the_diagnostic() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for variant in [
+        "interrupted",
+        "interrupted_unconfirmed",
+        "interrupted_wrong",
+    ] {
+        let (mut app, bridge, _) = screen(variant);
+        let mut rx = bridge.test_worker();
+        if variant == "interrupted" {
+            app.wait_for("消息已送达，执行中断").unwrap();
+            app.press("id:failure-details").unwrap();
+            app.wait_for("引擎已停止，请先核对已执行的操作。重试会带上原文、附件和直接引用的消息，可能产生费用。").unwrap();
+            app.press("id:复制诊断信息").unwrap();
+            app.wait_for("id:已复制").unwrap();
+            assert_eq!(
+                app.screen().clipboard(),
+                Some("causeCode=execution_interrupted\ndiagnosticId=diag-1")
+            );
+        } else {
+            app.wait_for("回复已中断，请先核对记录。").unwrap();
+        }
+        assert!(rx.try_recv().is_err());
+    }
 }

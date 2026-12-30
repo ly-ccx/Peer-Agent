@@ -53,7 +53,7 @@ pub struct PeerButton {
     icon: Option<(PeerIconName, f32)>,
     show_label: bool,
     disabled: Rc<dyn Fn() -> bool>,
-    busy: Rc<dyn Fn() -> bool>,
+    busy: Option<Rc<dyn Fn() -> bool>>,
     selected: Rc<dyn Fn() -> bool>,
     expanded: Option<Rc<dyn Fn() -> Option<bool>>>,
     has_popup: bool,
@@ -118,7 +118,7 @@ impl PeerButton {
             icon: None,
             show_label,
             disabled: Rc::new(|| false),
-            busy: Rc::new(|| false),
+            busy: None,
             selected: Rc::new(|| false),
             expanded: None,
             has_popup: false,
@@ -152,7 +152,7 @@ impl PeerButton {
     }
 
     pub fn busy_when(mut self, f: impl Fn() -> bool + 'static) -> Self {
-        self.busy = Rc::new(f);
+        self.busy = Some(Rc::new(f));
         self
     }
 
@@ -206,7 +206,12 @@ impl PeerButton {
         let variant = self.variant;
         let label_text = self.label;
         let disabled = self.disabled;
-        let busy = self.busy;
+        let spinner = self.busy.as_ref().map(|active| {
+            let active = Rc::clone(active);
+            super::async_action::delayed_spinner_visible(move || active())
+        });
+        let busy = self.busy.unwrap_or_else(|| Rc::new(|| false));
+        let busy_for_press = Rc::clone(&busy);
         let selected = self.selected;
         let expanded = self.expanded;
         let has_popup = self.has_popup;
@@ -380,7 +385,7 @@ impl PeerButton {
 
         if let Some(handler) = self.on_press {
             btn = btn.on_press(move || {
-                if !disabled_for_press() {
+                if !disabled_for_press() && !busy_for_press() {
                     handler();
                 }
             });
@@ -400,13 +405,18 @@ impl PeerButton {
                         }
                     }
                 };
-                peer_icon(icon_name, icon_size, color)
+                peer_icon(icon_name, icon_size, color).when_some(spinner, |v, show| {
+                    v.opacity(move || if show.get() { 0.0_f32 } else { 1.0_f32 })
+                })
             }));
         }
 
         if self.show_label {
             btn = btn.child(
                 text(label_text)
+                    .when_some(spinner, |v, show| {
+                        v.opacity(move || if show.get() { 0.0_f32 } else { 1.0_f32 })
+                    })
                     .text_size(px(FONT_SIZE_META))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(move || {
@@ -422,7 +432,30 @@ impl PeerButton {
             );
         }
 
-        btn
+        // Keep the label in flow. An empty spinner sibling adds a flex gap even at rest.
+        btn.when_some(spinner, |v, show| {
+            v.relative().child(when(
+                move || show.get(),
+                move || {
+                    view()
+                        .test_id("button-busy-indicator")
+                        .absolute()
+                        .inset_0()
+                        .items_center()
+                        .justify_center()
+                        .child(super::spinner(12.5, move || {
+                            let p = theme.get().palette();
+                            match variant {
+                                PeerButtonVariant::Primary | PeerButtonVariant::Danger => {
+                                    p.keycap_fg
+                                }
+                                _ => p.graphite_soft,
+                            }
+                        }))
+                        .into_element()
+                },
+            ))
+        })
     }
 }
 

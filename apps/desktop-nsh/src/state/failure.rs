@@ -150,6 +150,10 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "登录未通过，请检查账号设置。",
             "Check your sign-in settings.",
         ),
+        "acp_execution_stopped" => (
+            "消息已送达，执行中断",
+            "Message delivered. Execution stopped.",
+        ),
         "acp_command_denied" => (
             "命令被拦截，回复中断",
             "Command blocked. Reply interrupted.",
@@ -284,6 +288,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
         } else {
             "The message and its context exceeded the request limit. Shorten the message or send it in parts."
         }
+    } else if key == "acp_execution_stopped" {
+        if zh {
+            "引擎已停止，未完成回复。请先核对过程记录，避免重复已执行的操作。"
+        } else {
+            "The engine stopped before finishing its reply. Check the activity to avoid repeating completed actions."
+        }
     } else if key == "acp_command_denied" {
         if zh {
             "引擎已收到消息。本机权限拦下了一条命令，引擎未返回正文。请核对执行记录和原消息。"
@@ -355,7 +365,13 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
     } else {
         "Review completed actions and your message before resending."
     };
-    let mut copy = format!("causeCode={}", if known { &key } else { "unknown" });
+    // The extra stop proof only affects presentation. Keep the recorded cause in copied diagnostics.
+    let cause = match key.as_str() {
+        "acp_execution_stopped" => "execution_interrupted",
+        _ if known => &key,
+        _ => "unknown",
+    };
+    let mut copy = format!("causeCode={cause}");
     let id = diagnostic.strip_prefix("diag-").unwrap_or(diagnostic);
     let uuid = id.len() == 36
         && id.bytes().enumerate().all(|(i, c)| {

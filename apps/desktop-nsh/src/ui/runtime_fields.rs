@@ -14,6 +14,11 @@ use crate::{
 use nsh_core::prelude::*;
 use std::collections::HashMap;
 
+mod elapsed;
+pub(super) use elapsed::{format_elapsed_ms, format_elapsed_sec, run_elapsed};
+#[cfg(test)]
+mod elapsed_tests;
+
 pub(crate) static FIRST_READY_PUBLISHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(crate) static FRAME_REMOUNT_COUNT: std::sync::atomic::AtomicU64 =
@@ -55,7 +60,7 @@ pub(super) struct RuntimeFields {
     matter_elapsed: Stored<HashMap<String, Signal<String>>>,
     bot_active_workers:
         Stored<HashMap<String, Signal<Vec<peer_contract::common::ActiveWorkerRow>>>>,
-    worker_elapsed: Stored<HashMap<String, Signal<String>>>,
+    worker_clocks: Signal<HashMap<String, elapsed::Anchor>>,
     matter_by_id: Stored<HashMap<String, Signal<Option<MatterProjectionItem>>>>,
     bot_rows_by_ws: Stored<HashMap<String, Signal<Option<BotListItem>>>>,
     decision_by_gate: Stored<HashMap<String, Signal<Option<DecisionGateCardModel>>>>,
@@ -119,22 +124,6 @@ fn bindings(s: &RuntimeSnapshot) -> HashMap<String, Option<RuntimeBinding>> {
 }
 // Keep transcript data, live sub-worker lists, and ticking elapsed labels out of
 // the sidebar layout dependency graph (Item #735).
-pub(super) fn format_elapsed_sec(secs: u64) -> String {
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        let m = secs / 60;
-        let rem = secs % 60;
-        if rem == 0 {
-            format!("{m}m")
-        } else {
-            format!("{m}m{rem:02}s")
-        }
-    } else {
-        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
-    }
-}
-
 pub(super) fn active_worker_route_key(
     ws_id: &str,
     w: &peer_contract::common::ActiveWorkerRow,
@@ -302,7 +291,7 @@ impl RuntimeFields {
         }
         let mut bot_map = HashMap::new();
         let mut active_workers_map = HashMap::new();
-        let mut worker_elapsed_map = HashMap::new();
+        let worker_clocks = owned_signal(owner, elapsed::anchors(s, &HashMap::new()));
         for bot in &next_roster.bots {
             bot_map.insert(
                 bot.workspace_id.clone(),
@@ -312,11 +301,6 @@ impl RuntimeFields {
                 bot.workspace_id.clone(),
                 owned_signal(owner, bot.active_workers.clone()),
             );
-            for w in &bot.active_workers {
-                let rk = active_worker_route_key(&bot.workspace_id, w);
-                worker_elapsed_map
-                    .insert(rk, owned_signal(owner, format_elapsed_sec(w.elapsed_sec)));
-            }
         }
         let mut gate_map = HashMap::new();
         for (gid, gate) in collect_decision_gates(s) {
@@ -354,7 +338,7 @@ impl RuntimeFields {
             matter_detail_errors: stored(detail_err_map),
             matter_elapsed: stored(elapsed_map),
             bot_active_workers: stored(active_workers_map),
-            worker_elapsed: stored(worker_elapsed_map),
+            worker_clocks,
             matter_by_id: stored(matter_map),
             bot_rows_by_ws: stored(bot_map),
             decision_by_gate: stored(gate_map),
@@ -406,12 +390,11 @@ impl RuntimeFields {
         })
     }
     pub fn worker_elapsed(self, route_key: &str, initial_sec: u64) -> Signal<String> {
-        let owner = self.owner;
-        self.worker_elapsed.with(|map| {
-            *map.entry(route_key.to_owned())
-                .or_insert_with(|| owned_signal(owner, format_elapsed_sec(initial_sec)))
-        })
+        let key = route_key.to_owned();
+        let anchor = computed(move || self.worker_clocks.with(|map| map.get(&key).copied()));
+        elapsed::label(move || anchor.get(), initial_sec)
     }
+
     #[cfg(test)]
     pub fn matter_item(self, matter_id: &str) -> Signal<Option<MatterProjectionItem>> {
         let owner = self.owner;
@@ -632,21 +615,12 @@ impl RuntimeFields {
                 }
             }
         });
-        self.worker_elapsed.with(|map| {
-            for bot in &latest.bots {
-                for w in &bot.active_workers {
-                    let rk = active_worker_route_key(&bot.workspace_id, w);
-                    let next = format_elapsed_sec(w.elapsed_sec);
-                    if let Some(sig) = map.get(&rk) {
-                        if sig.with_untracked(|old| old != &next) {
-                            sig.set(next);
-                        }
-                    } else {
-                        map.insert(rk, owned_signal(owner, next));
-                    }
-                }
-            }
-        });
+        let clocks = self
+            .worker_clocks
+            .with_untracked(|prev| elapsed::anchors(&latest, prev));
+        if self.worker_clocks.with_untracked(|old| *old != clocks) {
+            self.worker_clocks.set(clocks);
+        }
         self.matter_elapsed.with(|map| {
             for p in latest.projections.values() {
                 for item in &p.items {

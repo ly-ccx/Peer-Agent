@@ -1,9 +1,7 @@
 use crate::{
     state::{AppCommand, RuntimeBridge, approvals::Submission, delivery::APPROVAL_UNCONFIRMED},
     ui::{
-        controls::{
-            PeerButton, delayed_spinner, ghost_button, peer_collapse_with_header, secondary_button,
-        },
+        controls::{PeerButton, peer_collapse, secondary_button},
         i18n::UiStrings,
         icons::PeerIconName,
         runtime_fields::RuntimeFields,
@@ -193,7 +191,13 @@ pub(crate) fn approval_card(
     ws: &str,
     row: &crate::state::approvals::Pending,
 ) -> nsh_core::element::View {
-    let mut actions = view().flex_row().flex_wrap().gap(px(6.));
+    let mut actions = view()
+        .flex_row()
+        .flex_wrap()
+        .max_w_full()
+        .flex_grow(1.)
+        .justify_end()
+        .gap(px(6.));
     let zh = strings.locale.is_zh();
     let review = if row.obligation {
         serde_json::Value::Null
@@ -228,6 +232,10 @@ pub(crate) fn approval_card(
     let group = &review["groupReview"];
     let is_group = !row.obligation && group["version"] == 1;
     let mut tech_detail: Option<String> = None;
+    // ACP may mediate a command under a file capability. Describe the requested
+    // operation, never infer an edit or an execution result from its grant category.
+    let args = &review["arguments"];
+    let command = args["type"] == "acpCommand";
     let (title, mut summary) = if row.obligation {
         format_obligation_copy(row, zh)
     } else {
@@ -305,7 +313,30 @@ pub(crate) fn approval_card(
             tech_detail =
                 Some(serde_json::to_string_pretty(&review).unwrap_or_else(|_| row.review.clone()));
             let mut parts = Vec::new();
-            if let Some(op) = review["operation"]
+            if command {
+                tech_detail = Some(format!(
+                    "{}\n{}",
+                    row.title,
+                    tech_detail.take().unwrap_or_default()
+                ));
+                let folder = args["cwd"]
+                    .as_str()
+                    .and_then(|s| std::path::Path::new(s).file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| {
+                        !s.is_empty() && s.len() <= 120 && !s.chars().any(char::is_control)
+                    });
+                parts.push(match (zh, folder) {
+                    (true, Some(dir)) => format!("工作目录为 {dir}。请在技术详情中核对完整命令。"),
+                    (false, Some(dir)) => {
+                        format!("Working folder is {dir}. Review the full command in the details.")
+                    }
+                    (true, None) => "允许前请在技术详情中核对完整命令。".into(),
+                    (false, None) => {
+                        "Review the full command in the details before allowing it.".into()
+                    }
+                });
+            } else if let Some(op) = review["operation"]
                 .as_str()
                 .or_else(|| review["action"].as_str())
             {
@@ -348,6 +379,14 @@ pub(crate) fn approval_card(
                 "{action}   ·   {}",
                 group["title"].as_str().unwrap_or_default()
             )
+        } else if command {
+            if zh { "运行命令" } else { "Run a command" }.into()
+        } else if row.title == "local.file.edit"
+            && !cleanup
+            && !write
+            && args["type"] != "acpAccess"
+        {
+            if zh { "编辑文件" } else { "Edit a file" }.into()
         } else if cleanup && zh {
             "移入废纸篓".into()
         } else if write && zh {
@@ -389,7 +428,8 @@ pub(crate) fn approval_card(
     });
     let busy = computed(move || submission.get().is_some_and(|state| state.busy()));
     let disabled = computed(move || !submission.get().is_some_and(|state| state.enabled()));
-    for decision in &row.actions {
+    let selected = signal(None::<usize>);
+    for (index, decision) in row.actions.iter().enumerate() {
         if can_remember && decision == "allow_always" {
             continue;
         }
@@ -423,6 +463,7 @@ pub(crate) fn approval_card(
                 action.clone()
             };
             let (b, mut row, action, id) = (b.clone(), row.clone(), action.clone(), id.clone());
+            selected.set(Some(index));
             row.submission = state;
             spawn(async move {
                 let path = if row.upload && action == "allow_once" {
@@ -441,13 +482,7 @@ pub(crate) fn approval_card(
                 });
             });
         };
-        let p_btn = theme.get().palette();
         let is_primary = matches!(decision.as_str(), "allow_once" | "confirm");
-        let spinner_fg = if is_primary {
-            p_btn.keycap_fg
-        } else {
-            p_btn.graphite_soft
-        };
         actions = actions.child(
             if is_primary {
                 PeerButton::primary(theme, label)
@@ -455,15 +490,46 @@ pub(crate) fn approval_card(
                 PeerButton::secondary(theme, label)
             }
             .disabled_when(move || disabled.get())
-            .busy_when(move || busy.get())
+            .busy_when(move || busy.get() && selected.get() == Some(index))
             .on_press(click)
-            .build()
-            .child(delayed_spinner(move || busy.get(), 12.5, spinner_fg)),
+            .build(),
         );
     }
     let p = theme.get().palette();
     let tech_open = signal(false);
-    view().child(
+    let footer = view()
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .when(tech_detail.is_some(), |footer| {
+            footer.child(dynamic(move || {
+                let opened = tech_open.get();
+                let label = match (zh, opened) {
+                    (true, false) => "查看技术详情",
+                    (true, true) => "收起技术详情",
+                    (false, false) => "Technical details",
+                    (false, true) => "Hide technical details",
+                };
+                PeerButton::ghost(theme, label)
+                    .height(28.)
+                    .padding_x(0.)
+                    .icon_leading(
+                        if opened {
+                            PeerIconName::ChevronDown
+                        } else {
+                            PeerIconName::ChevronRight
+                        },
+                        13.,
+                    )
+                    .expanded_when(move || Some(tech_open.get()))
+                    .on_press(move || tech_open.update(|v| *v = !*v))
+                    .build()
+            }))
+        })
+        .child(actions);
+    view().w_full().child(
         crate::ui::surface_effects::sheet(theme)
             .w_full()
             .flex_col()
@@ -489,19 +555,8 @@ pub(crate) fn approval_card(
                     .text_color(p.graphite_soft),
             )
             .when_some(tech_detail, |card, raw_detail| {
-                let header = ghost_button(
-                    theme,
-                    if zh {
-                        "查看技术详情"
-                    } else {
-                        "Technical details"
-                    },
-                    Some(PeerIconName::ChevronRight),
-                    move || tech_open.update(|v| *v = !*v),
-                );
-                card.child(peer_collapse_with_header(
+                card.child(peer_collapse(
                     move || tech_open.get(),
-                    header,
                     move || {
                         view()
                             .w_full()
@@ -537,7 +592,7 @@ pub(crate) fn approval_card(
                     }
                     .to_owned(),
                     Submission::Denied => strings.denied_label.to_owned(),
-                    Submission::Rejected(reason) => reason,
+                    Submission::Rejected(reason) | Submission::Stale(reason) => reason,
                     _ => return None,
                 };
                 Some(
@@ -546,7 +601,7 @@ pub(crate) fn approval_card(
                         .text_color(p.graphite_base),
                 )
             }))
-            .child(actions),
+            .child(footer),
     )
 }
 
@@ -639,3 +694,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod layout_tests;

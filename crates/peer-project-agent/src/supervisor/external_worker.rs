@@ -18,7 +18,8 @@ use peer_runtime::{
     harness::{
         HarnessRole, HarnessTranscript, admit_worker_instance,
         worker::{
-            WorkerBridge, WorkerCompletion, WorkerEpisode, WorkerObservation, WorkerTransport,
+            WorkerBridge, WorkerClockEvent, WorkerCompletion, WorkerEpisode, WorkerObservation,
+            WorkerTransport,
         },
     },
     manifest::RuntimeInstanceStore,
@@ -499,7 +500,12 @@ impl SessionSupervisor {
         let mut last_phase_notify = None::<std::time::Instant>;
         let (stream_tx, stream_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerStreamEvent>();
         let mut stream_prepared_tools = HashSet::<String>::new();
-        let mut transcript_builder = ExternalTranscriptBuilder::new();
+        let run_start = lease_run
+            .as_deref()
+            .filter(|id| Some(*id) == plan["checkpointRun"].as_str())
+            .and_then(|_| plan["sessionExecution"]["startedAt"].as_str())
+            .and_then(crate::parse_iso_ms);
+        let mut transcript_builder = ExternalTranscriptBuilder::new(run_start);
         let ir_kernel = std::sync::Mutex::new(WorkerTurnKernel::new(&frozen, Some(cwd)));
         let publish = |event: WorkerEvent<'_>| {
             if owns() && !local_cancel.is_cancelled() {
@@ -631,6 +637,10 @@ impl SessionSupervisor {
         let (mut result, ()) = tokio::join!(
             async {
                 let mut observe = |event| match event {
+                    WorkerObservation::Timing(event) => {
+                        transcript_builder.clock(event);
+                        transcript_builder.publish_clock(&stream_tx, None);
+                    }
                     WorkerObservation::Text(text) => {
                         if let Ok(mut k) = ir_kernel.lock() {
                             k.text(&text);
@@ -748,7 +758,7 @@ impl SessionSupervisor {
                                 peer_runtime::model::RequestPhase::ExecutingTool,
                             );
                             if stream_prepared_tools.insert(id.clone()) {
-                                transcript_builder.tool_prepared(&id, &clipped_name, &args);
+                                transcript_builder.tool_prepared(&id, &clipped_name, &args, true);
                                 let _ = stream_tx.send(WorkerStreamEvent::ToolPrepared {
                                     id: id.clone(),
                                     tool: clipped_name.clone(),
@@ -760,7 +770,7 @@ impl SessionSupervisor {
                                 k.tool_finished(&id, &clipped_name, raw_state);
                             }
                             if stream_prepared_tools.insert(id.clone()) {
-                                transcript_builder.tool_prepared(&id, &clipped_name, &args);
+                                transcript_builder.tool_prepared(&id, &clipped_name, &args, false);
                                 let _ = stream_tx.send(WorkerStreamEvent::ToolPrepared {
                                     id: id.clone(),
                                     tool: clipped_name.clone(),
@@ -784,6 +794,7 @@ impl SessionSupervisor {
                                 },
                             );
                         }
+                        transcript_builder.publish_clock(&stream_tx, Some(&id));
                         publish(WorkerEvent::Tool {
                             step_id: &step,
                             name: &clipped_name,
@@ -839,6 +850,7 @@ impl SessionSupervisor {
                                 &fact.tool_call_id,
                                 &clipped_tool,
                                 &args,
+                                false,
                             );
                             let _ = stream_tx.send(WorkerStreamEvent::ToolPrepared {
                                 id: fact.tool_call_id.clone(),
@@ -863,9 +875,10 @@ impl SessionSupervisor {
                         }
                         transcript_builder.tool_settled(&fact.tool_call_id, &settled);
                         let _ = stream_tx.send(WorkerStreamEvent::ToolSettled {
-                            id: fact.tool_call_id,
+                            id: fact.tool_call_id.clone(),
                             result: settled,
                         });
+                        transcript_builder.publish_clock(&stream_tx, Some(&fact.tool_call_id));
                         last_phase_notify = Some(std::time::Instant::now());
                         peer_runtime::model::notify_phase(
                             peer_runtime::model::RequestPhase::Streaming {
@@ -904,6 +917,10 @@ impl SessionSupervisor {
                         None,
                     )))
                     .await;
+                // A cancellation or lease failure can drop a driver before its
+                // normal teardown path. Close once; never replay the driver.
+                transcript_builder.clock(WorkerClockEvent::Settled);
+                transcript_builder.publish_clock(&stream_tx, None);
                 drop(stream_tx);
                 res
             },

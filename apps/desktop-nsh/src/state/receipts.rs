@@ -22,8 +22,8 @@ fn current_attempts(p: &ProjectionSnapshot) -> impl Iterator<Item = &TurnAttempt
     })
 }
 
-fn command_denial(a: &TurnAttemptProjection) -> bool {
-    use peer_contract::projection::{CauseCode, FailureStage, FailureSubjectV1};
+fn confirmed_acp_stop(a: &TurnAttemptProjection) -> bool {
+    use peer_contract::projection::{FailureStage, FailureSubjectV1};
     let Some(failure) = &a.failure else {
         return false;
     };
@@ -32,10 +32,16 @@ fn command_denial(a: &TurnAttemptProjection) -> bool {
         && a.message_id.is_none()
         && a.superseded_by_attempt_id.is_none()
         && f.failure_stage == FailureStage::AcpTurn
-        && f.cause_code == CauseCode::AdmissionDenied
         && f.stop_confirmed == Some(true)
-        && !f.retryable
-        && matches!(&f.subject, FailureSubjectV1::Attempt { attempt_id } if attempt_id == &a.attempt_id)
+        && matches!(&f.subject,FailureSubjectV1::Attempt{attempt_id} if attempt_id == &a.attempt_id)
+}
+
+fn command_denial(a: &TurnAttemptProjection) -> bool {
+    confirmed_acp_stop(a)
+        && a.failure.as_ref().is_some_and(|failure| {
+            let f = failure.fields();
+            f.cause_code == peer_contract::projection::CauseCode::AdmissionDenied && !f.retryable
+        })
 }
 
 fn retry<'a>(
@@ -312,6 +318,13 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     let zh = s.locale.starts_with("zh");
                     let code = match diag {
                         Some(_) if command_denial(a) => "acp_command_denied",
+                        Some(d)
+                            if d.cause_code
+                                == peer_contract::projection::CauseCode::ExecutionInterrupted
+                                && confirmed_acp_stop(a) =>
+                        {
+                            "acp_execution_stopped"
+                        }
                         Some(d)
                             if d.cause_code
                                 == peer_contract::projection::CauseCode::ModelMismatch

@@ -613,12 +613,6 @@ pub enum AppCommand {
         action: String,
         path: Option<String>,
     },
-    DecideToolApproval {
-        workspace_id: String,
-        approval_id: String,
-        is_obligation: bool,
-        decision: String,
-    },
     ActHandoff {
         workspace_id: String,
         handoff_id: String,
@@ -741,7 +735,7 @@ pub enum AppCommand {
         matter_id: String,
         operation_id: String,
     },
-    LoadDirectory(String, String),
+    LoadDirectory(workbench::DirectoryTarget, String),
     LoadPage(String, String),
     OpenWorkspaceFile {
         workspace_id: String,
@@ -2279,32 +2273,6 @@ impl RuntimeBridge {
                                     Some(AppCommand::ResolveApproval{id,row,action,path})=>{
                                         approvals::decide(&rpc,&bridge,&id,row,action,path).await;
                                     }
-                                    Some(AppCommand::DecideToolApproval {
-                                        workspace_id,
-                                        approval_id,
-                                        is_obligation,
-                                        decision,
-                                    }) => {
-                                        if is_obligation {
-                                            delivery::Scope::bot(&bridge.snapshot(),&workspace_id).check(&bridge,rpc
-                                                .decide_obligation(&DecideObligationRequest {
-                                                    workspace_id: workspace_id.clone(),
-                                                    grant_id: approval_id,
-                                                    decision,
-                                                })
-                                                .await);
-                                        } else {
-                                            delivery::Scope::bot(&bridge.snapshot(),&workspace_id).check(&bridge,rpc
-                                                .decide_approval(&DecideApprovalRequest {
-                                                    workspace_id: workspace_id.clone(),
-                                                    approval_id,
-                                                    decision,
-                                                    duration: None,
-                                                })
-                                                .await);
-                                        }
-                                        hydrate_conversation_window(&rpc, &bridge, &workspace_id, None).await;
-                                    }
                                     Some(AppCommand::ActHandoff {
                                         workspace_id,
                                         handoff_id,
@@ -2866,10 +2834,10 @@ impl RuntimeBridge {
  hydrate_single_projection(&rpc,&bridge,&workspace_id).await;
                                         hydrate_matter_detail(&rpc, &bridge, &workspace_id, &matter_id, HydrationOrigin::BackgroundSync).await;
                                     }
-                                    Some(AppCommand::LoadDirectory(ws,path))=>{
+                                    Some(AppCommand::LoadDirectory(target,path))=>{
                                         let rpc_c = rpc.clone();
                                         let bridge_c = Arc::clone(&bridge);
-                                        tokio::spawn(async move { workbench::load(&rpc_c,&bridge_c,&ws,&path).await; });
+                                        tokio::spawn(async move { workbench::load(&rpc_c,&bridge_c,&target,&path).await; });
                                     }
                                     Some(AppCommand::LoadPage(ws,id))=>{
                                         let rpc_c = rpc.clone();
@@ -6348,6 +6316,7 @@ pub fn apply_wave3_verification_fixture(snapshot: &mut RuntimeSnapshot) {
     );
 
     let ws_state = WorkbenchWorkspaceState {
+        linked_directory: None,
         workspace_root: "/Users/workspace/Peer-Agent".to_owned(),
         plan_title: "任务书 #593 执行计划".to_owned(),
         plan_goal: "交付右栏三区单焦点详情、全量工作台标签与独立多开资源窗。".to_owned(),

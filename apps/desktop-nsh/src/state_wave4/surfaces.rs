@@ -252,7 +252,7 @@ pub(super) async fn handle(rpc: &PeerRpcClient, b: &Arc<RuntimeBridge>, cmd: &Ap
                 b.update_snapshot(|s| {
                     s.workbench_workspaces.remove(id);
                 });
-                b.send_worker_command(AppCommand::LoadDirectory(id.clone(), ".".into()));
+                b.request_directory(id, None);
                 Ok(())
             } else {
                 Err("目录未更改，请检查文件夹是否存在、已绑定或仍有任务运行。")

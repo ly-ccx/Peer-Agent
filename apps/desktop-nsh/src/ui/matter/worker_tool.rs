@@ -213,12 +213,7 @@ pub(super) fn message(m: &Value) -> crate::rpc::ConversationMessage {
         } else if s["type"] == "tool-call" || s["type"] == "thinking" {
             let mut item = step(s, i, msg.streaming);
             if s["type"] == "thinking" {
-                if let Some(span) = msg.details.timing.tools.remove(&item.id)
-                    && m["modelSpans"].is_null()
-                    && m["traceModelSpans"].is_null()
-                {
-                    msg.details.timing.model.push(span);
-                }
+                // Thinking segments identify rows, never measured model spans.
                 item.result_summary = safe(s["content"].as_str().unwrap_or_default(), 16384);
             }
             msg.quiet_steps.push(item);
@@ -230,4 +225,40 @@ pub(super) fn message(m: &Value) -> crate::rpc::ConversationMessage {
 fn tool_summary_never_dumps_all_arguments() {
     let s = serde_json::json!({"tool":"read_file","args":{"path":"src/main.rs","secret":"ignore"}});
     assert_eq!(summary(&s), "读取文件  src/main.rs");
+}
+
+#[cfg(test)]
+mod worker_timing_tests {
+    use super::message;
+    use crate::state::worker_transcript::Transcript;
+    use peer_contract::responses::ClassicChatReattachResult;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn r46_worker_timing_survives_typed_reattach_and_same_turn_merge() {
+        let t0 = 1_798_611_000_307u64;
+        let live: ClassicChatReattachResult = serde_json::from_value(json!({
+            "streamId":"worker-t", "turnId":"t", "assistantMessageId":"worker-t",
+            "startedAt":t0+500, "streamRevision":5, "isStreaming":true,
+            "workerTiming":{"startedAtMs":t0,"modelSpans":[
+                {"id":0,"timingSource":"engine_events","startedAtMs":t0+1000,"endedAtMs":t0+5000,"durationMs":4000},
+                {"id":1,"timingSource":"engine_events","startedAtMs":t0+673100,"inProgress":true,"durationMs":0}
+            ]},
+            "segments":[{"type":"thinking","content":"fixture"},
+                {"type":"tool-call","tool":"test","toolCallId":"a","startedAtMs":t0+5000,
+                "endedAtMs":t0+673100, "durationMs":668100, "result":"done"}]
+        })).unwrap();
+        let mut state = Transcript::default();
+        state.apply(json!({"window":[{"id":"early","role":"assistant","turnId":"t",
+            "segments":[{"type":"tool-call","toolCallId":"prior","tool":"test","result":"done"}]}]}), to_value(live).unwrap(),false);
+        let rows = state.turns();
+        let msg = message(rows.last().unwrap());
+        let clock = &msg.details.timing;
+        assert!(msg.streaming);
+        assert_eq!(clock.origin, Some(t0));
+        assert_eq!(clock.tools["a"].start, Some(t0 + 5000));
+        assert_eq!(clock.tools["a"].end, Some(t0 + 673100));
+        assert_eq!(clock.model.len(), 2);
+        assert!(clock.model[1].running);
+    }
 }

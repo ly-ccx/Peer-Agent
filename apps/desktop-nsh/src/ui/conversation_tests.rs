@@ -1731,7 +1731,7 @@ fn dense_waterfall_keeps_a_single_pair_of_tracks() {
                 tools.origin.y
             );
         }
-        assert!(app.shows("98.2s") && app.shows("196.4s"));
+        assert!(app.shows("1m38.2s") && app.shows("3m16.4s") && app.shows("未记录"));
     }
 }
 
@@ -2836,7 +2836,7 @@ fn r21_committed_reply_fences_late_activity_and_unfinished_tool() {
     app.wait_for("已完成").unwrap();
     app.wait_for("id:composer-send").unwrap();
     assert!(!has_node(&app, "composer-stop") && !app.shows("运行中"));
-    assert!(app.screen().texts().iter().any(|t| t.contains("514.3s")));
+    assert!(app.screen().texts().iter().any(|t| t.contains("8m34.3s")));
     let snap = b.presentation_snapshot();
     let c = &snap.conversations[&ws];
     assert!(c.live_turn.as_ref().is_none_or(|t| t.finished));

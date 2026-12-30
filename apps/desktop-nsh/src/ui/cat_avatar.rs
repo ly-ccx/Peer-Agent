@@ -403,6 +403,72 @@ impl CatBgTheme {
     }
 }
 
+/// Color names are accessible labels and hover text, not button captions.
+pub(super) fn cat_theme_swatches(
+    theme: Signal<super::theme::FrostTheme>,
+    zh: bool,
+    selected: CatBgTheme,
+    on_select: impl Fn(CatBgTheme) + 'static,
+) -> View {
+    let on_select = std::rc::Rc::new(on_select);
+    let p = theme.get().palette();
+    let mut colors = view()
+        .w_full()
+        .min_w_0()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.));
+    for (index, &color) in CatBgTheme::ALL.iter().enumerate() {
+        let active = selected == color;
+        let press = on_select.clone();
+        let label = color.label(zh);
+        let chip = view()
+            .w(px(24.))
+            .h(px(24.))
+            .rounded(px(RADIUS_PILL))
+            .items_center()
+            .justify_center()
+            .bg(color.swatch_hsla())
+            .when(active, |v| {
+                v.outline(px(2.))
+                    .outline_offset(px(1.))
+                    .outline_color(p.focus_ring)
+                    .child(
+                        peer_icon(PeerIconName::Check, 13., p.qr_bg).test_id("cat-color-selected"),
+                    )
+            });
+        colors = colors.child(
+            super::controls::peer_pressable(theme, label, move || press(color))
+                .test_id(&format!("cat-color-{index}"))
+                .accessibility_state(nsh_core::AccessibilityState {
+                    selected: active,
+                    ..Default::default()
+                })
+                .w(px(28.))
+                .h(px(28.))
+                .flex_shrink_0()
+                .rounded(px(RADIUS_PILL))
+                .items_center()
+                .justify_center()
+                .child(chip)
+                .tooltip(
+                    view()
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(super::theme::RADIUS_SM))
+                        .bg(move || theme.get().palette().paper_raised)
+                        .child(
+                            text(label)
+                                .text_size(px(super::theme::FONT_SIZE_META))
+                                .text_color(move || theme.get().palette().graphite_base),
+                        ),
+                ),
+        );
+    }
+    colors
+}
+
 /// All 5 portrait expressions (`botAvatarState.ts` + `BotAvatar.tsx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CatMood {
@@ -653,15 +719,11 @@ impl BotAvatarSpec {
             .iter()
             .position(|&c| c == self.coat)
             .unwrap_or(0);
-        let theme_idx = CatBgTheme::ALL
-            .iter()
-            .position(|&t| t == self.theme)
-            .unwrap_or(0);
         let head_idx = (step * 3 + 1) % CatHeadAccessory::ALL.len();
         let neck_idx = (step * 5 + 2) % CatNeckAccessory::ALL.len();
         Self {
             coat: CatCoat::ALL[(coat_idx + 1 + (step % 7)) % CatCoat::ALL.len()],
-            theme: CatBgTheme::ALL[(theme_idx + 1 + ((step * 2) % 7)) % CatBgTheme::ALL.len()],
+            theme: self.theme,
             head: CatHeadAccessory::ALL[head_idx],
             neck: CatNeckAccessory::ALL[neck_idx],
         }

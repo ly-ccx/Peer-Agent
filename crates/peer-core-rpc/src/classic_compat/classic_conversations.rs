@@ -502,6 +502,10 @@ pub fn handle_get(ctx: &ServerContext, params_val: Value) -> Result<Value, RpcEr
         .map_err(map_store_error)?;
     if let Some(ref mut value) = page {
         project_conversation_window_page(&ctx.config.data_home, value);
+        peer_project_agent::SessionSupervisor::project_worker_history_times(
+            &ctx.config.data_home,
+            value,
+        );
     }
     Ok(page.unwrap_or(Value::Null))
 }

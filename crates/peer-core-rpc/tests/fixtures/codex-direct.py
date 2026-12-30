@@ -31,7 +31,28 @@ if args[:3] == ["app-server", "generate-json-schema", "--out"]:
     sys.exit(0)
 assert args[:2] == ["app-server", "--stdio"]
 control_endpoint = None
-if len(args) > 2:
+# The current managed CLI passes a read-only profile with a private
+# control directory. Validate the exact launch, not just the -c count.
+spool = None
+if args[2:4] == ["-c", 'default_permissions="peer"']:
+    socket = Path(os.environ["PEER_CONTROL_SOCKET"])
+    assert socket.is_absolute() and socket.name == "c.sock" and socket.is_socket()
+    spool = socket.parent
+    alias = os.environ["PEER_CLI_BIN"]
+    assert alias == os.environ["PEER_CLI_COMMAND"] and Path(alias).is_absolute()
+    shell = {
+        "PEER_CONTROL_SOCKET": str(socket),
+        "PEER_CLI_BIN": alias, "PEER_CLI_COMMAND": alias,
+        "PEER_AGENT_HOME": str(Path.cwd() / ".peer-managed-unavailable"),
+    }
+    if "PEER_WORKER_SCRATCH_DIR" in os.environ:
+        shell["PEER_WORKER_SCRATCH_DIR"] = os.environ["PEER_WORKER_SCRATCH_DIR"]
+    env_args = ", ".join(k + " = " + json.dumps(v, ensure_ascii=False) for k, v in shell.items())
+    assert args[4:] == [
+        "-c", 'permissions.peer.filesystem={ "/" = "read", ' + json.dumps(str(spool), ensure_ascii=False) + ' = "write" }',
+        "-c", "shell_environment_policy.set={ " + env_args + " }",
+    ]
+elif len(args) > 2:
     assert len(args) == 8 and args[2] == args[4] == args[6] == "-c"
     assert args[3].startswith("mcp_servers.peer_control.url=")
     assert args[5] == 'mcp_servers.peer_control.bearer_token_env_var="PEER_CONTROL_MCP_TOKEN"'
@@ -142,8 +163,15 @@ for line in sys.stdin:
         assert params["cwd"] == os.getcwd()
         assert params["approvalPolicy"] == "on-request"
         assert params["approvalsReviewer"] == "user"
-        assert params["sandbox"] in ("read-only", "workspace-write")
-        sandbox = params["sandbox"]
+        if spool is not None:
+            assert "sandbox" not in params
+            sandbox = "read-only"
+            effective = {"type": "workspaceWrite", "writableRoots": [str(spool)],
+                         "excludeTmpdirEnvVar": True, "excludeSlashTmp": True, "networkAccess": False}
+        else:
+            sandbox = params["sandbox"]
+            assert sandbox in ("read-only", "workspace-write")
+            effective = {"type": "readOnly" if sandbox == "read-only" else "workspaceWrite"}
         trace = Path.cwd() / "fixture-thread-requests"
         saved_id = trace.read_text().splitlines()[-1].split()[-1] if trace.exists() else None
         if method == "thread/resume":
@@ -160,7 +188,7 @@ for line in sys.stdin:
                 print(method, thread, file=trace_file)
         reply(request, {"thread": {"id": thread}, "model": params.get("model", "gpt-5.5"),
             "cwd": params["cwd"], "approvalPolicy": "on-request", "approvalsReviewer": "user",
-            "sandbox": {"type": "readOnly" if params["sandbox"] == "read-only" else "workspaceWrite"}})
+            "sandbox": effective})
     elif method == "turn/start":
         turn = str(uuid.uuid4())
         identity = {"threadId": thread, "turnId": turn}

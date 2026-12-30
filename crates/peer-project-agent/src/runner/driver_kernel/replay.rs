@@ -301,8 +301,12 @@ async fn matrix(m: &RuntimeManifest) {
             }
             7 => {
                 let token = CancellationToken::new();
-                let mut watch =
-                    crate::runner::dispatch::TurnWatch::new(guard(), &token, &|| true, None);
+                let mut watch = crate::runner::dispatch::TurnWatch::new(
+                    guard(),
+                    &token,
+                    &|| peer_runtime::harness::AuthorityCheck::Valid,
+                    None,
+                );
                 token.cancel();
                 let code = watch
                     .drive(std::future::ready(Ok(())), None)
@@ -332,8 +336,12 @@ async fn matrix(m: &RuntimeManifest) {
             8 => {
                 let token = CancellationToken::new();
                 let at = tokio::time::Instant::now() + Duration::from_millis(2);
-                let mut watch =
-                    crate::runner::dispatch::TurnWatch::new(guard(), &token, &|| true, Some(at));
+                let mut watch = crate::runner::dispatch::TurnWatch::new(
+                    guard(),
+                    &token,
+                    &|| peer_runtime::harness::AuthorityCheck::Valid,
+                    Some(at),
+                );
                 let code = watch
                     .drive::<()>(std::future::pending(), watch.deadline)
                     .await

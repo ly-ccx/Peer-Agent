@@ -186,7 +186,9 @@ impl IsolatedRequest<'_> {
             WorkerObservation::Text(text) if response.len().saturating_add(text.len()) <= 65536 => {
                 response.push_str(&text)
             }
-            WorkerObservation::Thinking(_) | WorkerObservation::ProtocolTerminal(_) => {}
+            WorkerObservation::Timing(_)
+            | WorkerObservation::Thinking(_)
+            | WorkerObservation::ProtocolTerminal(_) => {}
             _ => {
                 invalid = true;
                 cancel.cancel()

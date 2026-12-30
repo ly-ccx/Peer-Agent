@@ -1,6 +1,7 @@
 //! Exercise the same receiver and biased select used by external transports.
+use super::dispatch::TurnWatch;
 use super::*;
-use peer_runtime::harness::AuthorityGuard;
+use peer_runtime::harness::{AuthorityCheck, AuthorityGuard};
 use peer_store::{HostIdentity, HostLeaseStore, HostSurface, PolicyStore};
 use std::{future::poll_fn, sync::atomic::AtomicUsize};
 use tokio::time::{Instant as Clock, timeout};
@@ -32,7 +33,7 @@ async fn w4_idle_and_parent_cancellation() {
         let token = cancel.child_token();
         let polls = polls.clone();
         jobs.spawn(async move {
-            let mut watch = TurnWatch::new(guard, &token, &|| true, None);
+            let mut watch = TurnWatch::new(guard, &token, &|| AuthorityCheck::Valid, None);
             let drive = watch.drive::<()>(std::future::pending(), None);
             tokio::pin!(drive);
             poll_fn(|cx| {
@@ -90,7 +91,14 @@ async fn w4_policy_commit_revokes_and_blocks_next_dispatch() {
     let admitted = || access.snapshot().ok() == Some((FullLocal, 2));
     let guard = AuthorityGuard::subscribe(home.path(), w, &admitted).unwrap();
     let token = CancellationToken::new();
-    let mut watch = TurnWatch::new(guard, &token, &admitted, None);
+    let check = || {
+        if admitted() {
+            AuthorityCheck::Valid
+        } else {
+            AuthorityCheck::DowngradedOrReplaced("runtime_authority_changed")
+        }
+    };
+    let mut watch = TurnWatch::new(guard, &token, &check, None);
     let mut started = None;
     let revoke = async {
         tokio::task::yield_now().await;
@@ -109,10 +117,7 @@ async fn w4_policy_commit_revokes_and_blocks_next_dispatch() {
     let elapsed = started.unwrap().elapsed();
     assert_eq!(out.unwrap(), Err("runtime_authority_changed"));
     assert!(AuthorityGuard::subscribe(home.path(), w, &admitted).is_err());
-    assert_eq!(
-        super::acp::check_open_authority(&token, admitted),
-        Err("runtime_authority_changed")
-    );
+    assert_eq!(watch.confirm().await, Err("runtime_authority_changed"));
     eprintln!(
         "W4 policy_write_to_block_us={} synchronous_denial=true",
         elapsed.as_micros()
@@ -141,7 +146,14 @@ async fn w4_mixed_guard_races() {
         let finished = finished.clone();
         jobs.spawn(async move {
             let admitted = || kind != 1 || !revoked.load(Ordering::SeqCst);
-            let mut watch = TurnWatch::new(guard, &token, &admitted, None);
+            let check = || {
+                if admitted() {
+                    AuthorityCheck::Valid
+                } else {
+                    AuthorityCheck::DowngradedOrReplaced("runtime_authority_changed")
+                }
+            };
+            let mut watch = TurnWatch::new(guard, &token, &check, None);
             ready.wait().await;
             let end = (kind == 2).then(|| Clock::now() + Duration::from_millis(25));
             let result = watch
@@ -294,45 +306,6 @@ async fn w4_cross_process_policy_change_with_open_wal() {
     assert!(guard.revalidate(&admitted).is_err());
     drop(reader);
 }
-// The approval clock is paused only where the protocol permits it.
-pub(super) struct TurnWatch<'a> {
-    guard: peer_runtime::harness::AuthorityGuard,
-    cancel: &'a CancellationToken,
-    pub(super) admitted: &'a (dyn Fn() -> bool + Sync),
-}
-impl<'a> TurnWatch<'a> {
-    pub(super) fn new(
-        guard: peer_runtime::harness::AuthorityGuard,
-        cancel: &'a CancellationToken,
-        admitted: &'a (dyn Fn() -> bool + Sync),
-        _deadline: Option<tokio::time::Instant>,
-    ) -> Self {
-        Self {
-            cancel,
-            admitted,
-            guard,
-        }
-    }
-    pub(super) async fn drive<T>(
-        &mut self,
-        operation: impl std::future::Future<Output = Result<T, &'static str>>,
-        limit: Option<tokio::time::Instant>,
-    ) -> Result<T, &'static str> {
-        let timeout = async {
-            match limit {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err("CANCELLED"),
-            _ = self.guard.revoked(self.admitted) => Err("runtime_authority_changed"),
-            _ = timeout => Err("runtime_turn_timeout"),
-            result = operation => result,
-        }
-    }
-}
 
 #[tokio::test]
 async fn r43_authority_guard_6_case_matrix() {
@@ -425,4 +398,130 @@ async fn r43_authority_guard_6_case_matrix() {
         .await
         .expect("foreign host.lease takeover must fail closed promptly");
     assert_eq!(reason3, "host_lease_takeover");
+}
+
+// Use the production foreground transport with an actual lease notification.
+// A transient read failure must not turn one in-flight operation into two.
+#[tokio::test]
+async fn r46_recheck_keeps_one_inflight_read_until_verified() {
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+    let (entry, _) = host.bind_workspace(ws.path(), Some("test")).unwrap();
+    let w = &entry.workspace_id;
+    host.ensure_lease(w).unwrap();
+    let _bound_access = crate::verifier::delegated_access(home.path(), w).unwrap();
+    let policy = PolicyStore::new(home.path());
+    let token = CancellationToken::new();
+    let checks = AtomicUsize::new(0);
+    let guard = AuthorityGuard::subscribe(home.path(), w, &|| true).unwrap();
+    let check = || {
+        if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+            AuthorityCheck::TransientError("authority_check_unavailable")
+        } else {
+            AuthorityCheck::Valid
+        }
+    };
+    let mut watch = super::dispatch::TurnWatch::new(guard, &token, &check, None);
+    let starts = AtomicUsize::new(0);
+    let operation = async {
+        starts.fetch_add(1, Ordering::SeqCst);
+        // Commit publishes synchronously. The virtual clock must not race the OS file watcher.
+        policy
+            .update_existing(w, 1, peer_protocol::LocalAccessLevel::FullLocal, &now_iso())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        Ok(42u32)
+    };
+    let result = timeout(Duration::from_secs(3), watch.drive(operation, None))
+        .await
+        .unwrap();
+    assert_eq!(result, Ok(42));
+    assert!(checks.load(Ordering::SeqCst) >= 2);
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn r46_recheck_interruption_retains_reason_after_tools() {
+    use super::external_settlement::{TurnContent, classify_acp_interruption};
+    let content = TurnContent {
+        engine_progress: true,
+        ..Default::default()
+    };
+    for code in [
+        "runtime_authority_changed",
+        "authority_check_unavailable",
+        "policy_revoked",
+        "host_lease_takeover",
+        "watcher_lost",
+    ] {
+        for empty in [true, false] {
+            let error = classify_acp_interruption(ProjectError::code(code), &content, empty);
+            assert_eq!(error.code, code);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn r46_recheck_busy_deadline_cancellation_and_revocation_do_not_repoll() {
+    for (case, expected) in [
+        ("busy", "authority_check_unavailable"),
+        ("revoked", "policy_revoked"),
+        ("cancel", "CANCELLED"),
+        ("expired", "runtime_turn_timeout"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let host = crate::NativeProjectHost::new(home.path(), "test", Some(1)).unwrap();
+        let (entry, _) = host.bind_workspace(ws.path(), Some("test")).unwrap();
+        let w = &entry.workspace_id;
+        host.ensure_lease(w).unwrap();
+        let _bound_access = crate::verifier::delegated_access(home.path(), w).unwrap();
+        let policy = PolicyStore::new(home.path());
+        let guard = AuthorityGuard::subscribe(home.path(), w, &|| true).unwrap();
+        let cancel = CancellationToken::new();
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            let n = checks.fetch_add(1, Ordering::SeqCst);
+            if case == "revoked" && n > 0 {
+                AuthorityCheck::DowngradedOrReplaced("policy_revoked")
+            } else {
+                AuthorityCheck::TransientError("authority_check_unavailable")
+            }
+        };
+        let mut watch = TurnWatch::new(guard, &cancel, &check, None);
+        let polls = AtomicUsize::new(0);
+        let op = async {
+            // Commit publishes synchronously. The virtual clock must not race the OS file watcher.
+            policy
+                .update_existing(w, 1, peer_protocol::LocalAccessLevel::FullLocal, &now_iso())
+                .unwrap();
+            polls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            polls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let start = Clock::now();
+        let limit = (case == "expired").then(|| start + Duration::from_millis(60));
+        let stop = async {
+            if case == "cancel" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                cancel.cancel();
+            }
+        };
+        let (outcome, ()) = tokio::join!(watch.drive(op, limit), stop);
+        assert_eq!(outcome, Err(expected), "{case}");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "driver advanced under uncertainty: {case}"
+        );
+        assert!(checks.load(Ordering::SeqCst) > 0);
+        if case == "busy" {
+            assert!(start.elapsed() >= Duration::from_secs(10));
+            assert!(start.elapsed() < Duration::from_secs(11));
+        } else {
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
 }

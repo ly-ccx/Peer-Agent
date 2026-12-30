@@ -17,7 +17,7 @@ struct OpenSpan {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum OutputVisibility {
+pub(crate) enum OutputVisibility {
     Private,
     Public,
 }
@@ -38,7 +38,7 @@ impl OpenSpan {
 }
 
 #[derive(Default)]
-pub(super) struct ExternalModelTrace {
+pub(crate) struct ExternalModelTrace {
     clock: Option<Clock>,
     finished_at_ms: Option<i64>,
     tools: HashSet<String>,
@@ -49,7 +49,7 @@ pub(super) struct ExternalModelTrace {
 }
 
 impl ExternalModelTrace {
-    pub(super) fn dispatch(&mut self) -> i64 {
+    pub(crate) fn dispatch(&mut self) -> i64 {
         let monotonic = Instant::now();
         let started_at_ms = system_time_ms();
         self.begin(Clock {
@@ -65,7 +65,11 @@ impl ExternalModelTrace {
         self.reopen(started);
     }
 
-    pub(super) fn now_ms(&self) -> i64 {
+    pub(crate) fn dispatched_at(&self) -> Option<i64> {
+        self.clock.as_ref().map(|c| c.started_at_ms)
+    }
+
+    pub(crate) fn now_ms(&self) -> i64 {
         self.clock.as_ref().map_or_else(system_time_ms, |clock| {
             clock.started_at_ms.saturating_add(
                 i64::try_from(clock.monotonic.elapsed().as_millis()).unwrap_or(i64::MAX),
@@ -73,35 +77,35 @@ impl ExternalModelTrace {
         })
     }
 
-    pub(super) fn bounds(&self) -> Option<(i64, i64)> {
+    pub(crate) fn bounds(&self) -> Option<(i64, i64)> {
         Some((self.clock.as_ref()?.started_at_ms, self.finished_at_ms?))
     }
 
-    pub(super) fn tool_started(&mut self, id: &str, at: i64) {
+    pub(crate) fn tool_started(&mut self, id: &str, at: i64) {
         if self.tools.insert(id.to_owned()) {
             self.close(at);
         }
     }
 
-    pub(super) fn tool_finished(&mut self, id: &str, at: i64) {
+    pub(crate) fn tool_finished(&mut self, id: &str, at: i64) {
         if self.tools.remove(id) {
             self.reopen(at);
         }
     }
 
-    pub(super) fn approval_started(&mut self, at: i64) {
+    pub(crate) fn approval_started(&mut self, at: i64) {
         self.approvals += 1;
         self.close(at);
     }
 
-    pub(super) fn approval_finished(&mut self, at: i64) {
+    pub(crate) fn approval_finished(&mut self, at: i64) {
         if self.approvals > 0 {
             self.approvals -= 1;
             self.reopen(at);
         }
     }
 
-    pub(super) fn observe_output(&mut self, visibility: OutputVisibility, delta: &str) {
+    pub(crate) fn observe_output(&mut self, visibility: OutputVisibility, delta: &str) {
         if let Some(open) = &mut self.open
             && !delta.trim().is_empty()
         {
@@ -110,18 +114,18 @@ impl ExternalModelTrace {
     }
 
     /// Freeze before process cleanup so the settled turn uses the last live clock.
-    pub(super) fn settle(&mut self, at: i64) {
+    pub(crate) fn settle(&mut self, at: i64) {
         self.close(at);
         self.finished_at_ms.get_or_insert(at);
     }
 
-    pub(super) fn live_spans(&self) -> Vec<ReplyTraceModelSpan> {
+    pub(crate) fn live_spans(&self) -> Vec<ReplyTraceModelSpan> {
         let mut spans = self.closed.clone();
         spans.extend(self.open.iter().map(|open| open.project(None)));
         spans
     }
 
-    pub(super) fn settled_spans(&self) -> &[ReplyTraceModelSpan] {
+    pub(crate) fn settled_spans(&self) -> &[ReplyTraceModelSpan] {
         &self.closed
     }
 
@@ -158,7 +162,7 @@ fn system_time_ms() -> i64 {
     (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
 
-pub(super) fn wall_time_iso(ms: i64) -> String {
+pub(crate) fn wall_time_iso(ms: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .ok()
         .and_then(crate::format_iso)

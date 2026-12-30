@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Span {
+    pub engine_events: bool,
     pub start: Option<u64>,
     pub offset: Option<u64>,
     pub end: Option<u64>,
@@ -22,6 +23,12 @@ fn stamp_str(s: Option<&str>) -> Option<u64> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct TimingStep {
+    pub r#type: Option<String>,
+    pub timing_source: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "peer_contract::lenient::opt_lenient_string"
+    )]
     pub id: Option<String>,
     pub tool_call_id: Option<String>,
     pub started_at_ms: Option<u64>,
@@ -61,6 +68,7 @@ pub(crate) struct TimingMeta {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct TimingInput {
+    pub worker_timing: Option<peer_contract::reply_trace::WorkerTiming>,
     pub meta: Option<TimingMeta>,
     pub started_at_ms: Option<u64>,
     pub started_at: Option<String>,
@@ -105,6 +113,7 @@ impl Span {
             .or_else(|| stamp_str(r.finished_at))
             .or_else(|| stamp_str(r.ended_at));
         Self {
+            engine_events: false,
             start,
             end,
             offset: r.offset_ms,
@@ -131,6 +140,7 @@ impl Span {
             failed: w.failed,
             status: w.status.as_deref(),
         })
+        .with_source(w.timing_source.as_deref())
     }
 
     fn from_step(s: &TimingStep) -> Self {
@@ -147,11 +157,34 @@ impl Span {
             failed: s.failed,
             status: s.status.as_deref(),
         })
+        .with_source(s.timing_source.as_deref())
+    }
+
+    fn with_source(mut self, source: Option<&str>) -> Self {
+        self.engine_events = source == Some("engine_events");
+        self
+    }
+
+    fn model(s: &peer_contract::reply_trace::ReplyTraceModelSpan) -> Self {
+        let running = s.in_progress && s.ended_at_ms.is_none();
+        Self {
+            engine_events: matches!(
+                s.timing_source,
+                Some(peer_contract::reply_trace::ReplyTraceTimingSource::EngineEvents)
+            ),
+            start: u64::try_from(s.started_at_ms).ok(),
+            offset: None,
+            end: s.ended_at_ms.and_then(|n| u64::try_from(n).ok()),
+            duration: (!running).then_some(s.duration_ms),
+            running,
+            failed: s.failed,
+        }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TraceTiming {
+    pub settled: bool,
     pub origin: Option<u64>,
     pub total: Option<u64>,
     pub tools: BTreeMap<String, Span>,
@@ -159,6 +192,13 @@ pub(crate) struct TraceTiming {
 }
 
 impl TraceTiming {
+    // A live status can arrive without a run origin. Keep the measured
+    // duration in that case, just as we do for an already settled turn.
+    pub(crate) fn live_origin(&self, running: bool) -> Option<u64> {
+        self.origin
+            .filter(|&start| running && !self.settled && start > 0)
+    }
+
     pub(crate) fn read_input(input: &TimingInput) -> Self {
         let diag = input
             .meta
@@ -211,6 +251,17 @@ impl TraceTiming {
                 break;
             }
         }
+        if let Some(clock) = &input.worker_timing
+            && let Ok(start) = u64::try_from(clock.started_at_ms)
+        {
+            timing.origin = Some(start);
+            timing.settled = clock.ended_at_ms.is_some();
+            timing.total = clock
+                .ended_at_ms
+                .and_then(|t| u64::try_from(t).ok())
+                .and_then(|t| t.checked_sub(start));
+            timing.model = clock.model_spans.iter().map(Span::model).collect();
+        }
         let calls = input.rounds.iter().flat_map(|r| r.tool_calls.iter());
         for (i, step) in input
             .segments
@@ -219,6 +270,9 @@ impl TraceTiming {
             .chain(calls)
             .enumerate()
         {
+            if matches!(step.r#type.as_deref(), Some("thinking" | "text")) {
+                continue;
+            }
             let span = Span::from_step(step);
             if span.start.is_none() && span.duration.is_none() && span.offset.is_none() {
                 continue;
@@ -332,17 +386,7 @@ impl TraceTiming {
             .filter(|s| !s.is_empty())
             .or(act.model_spans.as_deref())
             .unwrap_or_default();
-        timing.model = model_src
-            .iter()
-            .map(|s| Span {
-                start: u64::try_from(s.started_at_ms).ok(),
-                offset: None,
-                end: s.ended_at_ms.and_then(|n| u64::try_from(n).ok()),
-                duration: Some(s.duration_ms),
-                running: s.in_progress,
-                failed: s.failed,
-            })
-            .collect();
+        timing.model = model_src.iter().map(Span::model).collect();
         for (i, seg) in act
             .segments
             .as_deref()
@@ -373,6 +417,7 @@ impl TraceTiming {
     }
 
     pub(crate) fn update(&mut self, new: &Self) {
+        self.settled |= new.settled;
         self.origin = new.origin.or(self.origin);
         self.total = new.total.or(self.total);
         if !new.model.is_empty() {

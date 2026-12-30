@@ -238,6 +238,7 @@ pub(crate) enum Submission {
     Unconfirmed,
     Denied,
     Rejected(String),
+    Stale(String),
 }
 
 impl Submission {
@@ -353,6 +354,32 @@ enum Outcome {
     Keep(Submission),
 }
 
+fn decision_error(code: &str, zh: bool) -> String {
+    let (cn, en) = match code {
+        "APPROVAL_NOT_LIVE" | "APPROVAL_STALE" | "NOT_FOUND" => (
+            "这条授权请求已失效。请核对原对话的最新状态。",
+            "This request is no longer active. Check the original conversation.",
+        ),
+        "REVISION_CONFLICT" => (
+            "权限设置已变更。请核对最新请求后再决定。",
+            "Permissions have changed. Review the latest request before deciding.",
+        ),
+        "INVALID_INPUT" => (
+            "授权信息不完整或格式不符。请重新打开对话，核对最新请求。",
+            "The decision was incomplete or invalid. Reopen the conversation to check the latest request.",
+        ),
+        "VAULT_APPROVAL_NOT_COMMITTED" => (
+            "本次授权未保存。请核对最新请求。",
+            "This decision was not saved. Check the latest request.",
+        ),
+        _ => (
+            "未能提交授权决定。请核对当前请求和对话状态。",
+            "Could not submit your decision. Check the request and conversation status.",
+        ),
+    };
+    if zh { cn } else { en }.to_owned()
+}
+
 fn classify(
     ws: &str,
     row: &Pending,
@@ -369,13 +396,17 @@ fn classify(
         return unknown;
     }
     if !reply.ok {
-        if reply.code.as_deref().is_none_or(str::is_empty) {
+        let Some(code) = reply.code.as_deref().filter(|c| !c.is_empty()) else {
             return unknown;
-        }
-        return Outcome::Keep(Submission::Rejected(delivery::rejection(
-            &json!({"code":reply.code}),
-            zh,
-        )));
+        };
+        let reason = decision_error(code, zh);
+        let state = match code {
+            "APPROVAL_NOT_LIVE" | "APPROVAL_STALE" | "NOT_FOUND" | "REVISION_CONFLICT" => {
+                Submission::Stale(reason)
+            }
+            _ => Submission::Rejected(reason),
+        };
+        return Outcome::Keep(state);
     }
     let (Some(original), Some(decision)) = (reply.approval, facts.approval) else {
         return unknown;
@@ -449,11 +480,12 @@ fn adopt(s: &mut RuntimeSnapshot, ws: &str, row: &Pending, outcome: Outcome) -> 
             true
         }
         Outcome::Keep(state) => {
-            if let Submission::Rejected(reason) = &state {
+            if let Submission::Rejected(reason) | Submission::Stale(reason) = &state {
                 s.chat_error.get_or_insert_with(|| (owner, reason.clone()));
             }
+            let reload = matches!(state, Submission::Stale(_));
             rows[i].submission = state;
-            false
+            reload
         }
     }
 }
@@ -643,7 +675,7 @@ pub(super) async fn decide(
         );
         Outcome::Keep(Submission::Unconfirmed)
     });
-    let mut removed = false;
+    let mut reload = false;
     b.update_snapshot(|s| {
         let outcome = if connected(rpc, b, s) {
             response
@@ -654,10 +686,10 @@ pub(super) async fn decide(
             .get(ws)
             .is_some_and(|c| c.logical_conversation_id == conversation)
         {
-            removed = adopt(s, ws, &row, outcome);
+            reload = adopt(s, ws, &row, outcome);
         }
     });
-    if removed {
+    if reload {
         refresh(rpc, b, ws).await;
     }
 }

@@ -372,7 +372,22 @@ pub enum ConversationEvent<'a> {
     },
     Usage(&'a UsageSnapshot),
 }
+/// Internal time coordinates for the tool segment just published. Never a
+/// separate stream event or a second source of tool completion.
+pub struct WorkerToolTime {
+    pub call_id: String,
+    pub started_at_ms: Option<i64>,
+    pub ended_at_ms: Option<i64>,
+}
+
 pub trait ConversationOutput {
+    fn worker_timing(
+        &mut self,
+        _timing: peer_protocol::reply_trace::WorkerTiming,
+        _tool: Option<WorkerToolTime>,
+    ) {
+    }
+
     /// Optionally associate the live stream with the stable persisted assistant
     /// message ID and turn ID before `ConversationEvent::Started`.
     fn bind_message(&mut self, _assistant_message_id: &str, _turn_id: Option<&str>) {}

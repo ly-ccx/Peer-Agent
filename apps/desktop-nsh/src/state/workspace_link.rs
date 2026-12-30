@@ -10,6 +10,7 @@ pub(crate) enum Destination {
     Preview,
     Image,
     Document,
+    Directory,
 }
 
 /// Internal in-app navigation target parsed from Markdown links pointing at
@@ -211,9 +212,12 @@ fn reason(v: &serde_json::Value) -> &'static str {
         Some("sensitive_path") => PRIVATE,
         Some("workspace_unavailable") => UNBOUND,
         Some("not_found") => "未找到文件，请检查链接。",
+        Some("not_dir" | "not_file") => "该位置不是可浏览的项目目录。",
         Some("ambiguous_path") => "多个任务中都有这个文件，请使用完整路径。",
         Some("permission_denied") => "没有权限读取此文件。",
-        _ => DENIED,
+        Some("scope_denied" | "outside_workspace") => DENIED,
+        Some("invalid_path") => "链接中的路径无效，请检查后重试。",
+        _ => "暂时无法读取这个位置，请稍后重试。",
     }
 }
 fn parse(raw: &str, workspace_id: &str) -> Result<(String, Destination), &'static str> {
@@ -298,7 +302,18 @@ impl Scope {
         json!({"workspaceLink":true,"workspaceId":self.ws,"kind":"file","path":path,"task":self.task})
     }
 }
-async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<String, &'static str> {
+enum Target {
+    File(String),
+    NotFile,
+    Missing,
+}
+
+enum Loaded {
+    File(String, String),
+    Directory(super::workbench::DirectoryListing),
+}
+
+async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<Target, &'static str> {
     let ref_input: peer_contract::params::DocumentRefInput =
         serde_json::from_value(scope.reference(path)).map_err(|_| DENIED)?;
     let res = rpc
@@ -311,8 +326,11 @@ async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<Strin
         .await
         .map_err(|_| "无法核对工作区文件。")?;
     if !res.ok {
-        let v = serde_json::to_value(&res).unwrap_or_default();
-        return Err(reason(&v));
+        return match res.status.as_deref() {
+            Some("not_file") => Ok(Target::NotFile),
+            Some("not_found") => Ok(Target::Missing),
+            _ => Err(reason(&serde_json::to_value(&res).unwrap_or_default())),
+        };
     }
     let target = res.target.ok_or(DENIED)?;
     let root = res
@@ -322,8 +340,45 @@ async fn resolve(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<Strin
     if !Path::new(&target).starts_with(&root) {
         return Err(DENIED);
     }
-    Ok(target)
+    Ok(Target::File(target))
 }
+
+// The file locator has already checked the link. Only an explicit click may
+// proceed to a separate project-directory lookup. Never list HTML resources.
+async fn directory(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<Loaded, &'static str> {
+    if scope.task.is_some() {
+        return Err("请从任务工作区中查看该目录。");
+    }
+    let root = rpc
+        .call::<peer_contract::registry::FileResolveDocument>(
+            &peer_contract::responses::DocumentRefLookupParams {
+                reference: Some(super::workbench::directory_ref(&scope.ws, ".")),
+                document_reference: None,
+            },
+        )
+        .await
+        .map_err(|_| UNBOUND)?;
+    if !root.ok || root.target != root.root {
+        return Err(UNBOUND);
+    }
+    let root = root
+        .root
+        .filter(|v| Path::new(v).is_absolute())
+        .ok_or(UNBOUND)?;
+    let requested = Path::new(&root).join(path);
+    if !requested.starts_with(&root) {
+        return Err(DENIED);
+    }
+    let listing =
+        super::workbench::read_directory(rpc, &scope.ws, requested.to_str().ok_or(DENIED)?)
+            .await
+            .map_err(|status| reason(&json!({"status":status})))?;
+    if listing.root != root {
+        return Err(DENIED);
+    }
+    Ok(Loaded::Directory(listing))
+}
+
 async fn image(rpc: &PeerRpcClient, scope: &Scope, path: &str) -> Result<String, &'static str> {
     let ref_input: peer_contract::params::DocumentRefInput =
         serde_json::from_value(scope.reference(path)).map_err(|_| "图片读取失败。")?;
@@ -371,7 +426,7 @@ async fn embed(rpc: &PeerRpcClient, scope: &Scope, path: &str, mut html: String)
         let Ok((child, Destination::Image)) = parse(&rel.to_string_lossy(), &scope.ws) else {
             continue;
         };
-        let Ok(canon) = resolve(rpc, scope, &child).await else {
+        let Ok(Target::File(canon)) = resolve(rpc, scope, &child).await else {
             continue;
         };
         let Ok(url) = image(rpc, scope, &canon).await else {
@@ -441,6 +496,8 @@ impl RuntimeBridge {
         run: Option<crate::rpc::MatterRunItem>,
         current: impl FnOnce() -> bool,
     ) -> Result<Destination, &'static str> {
+        let owner = super::workbench::DirectoryTarget::capture(&self.snapshot(), &ws)
+            .ok_or("已切换工作区。")?;
         let mut scope = Scope {
             ws: ws.clone(),
             task: None,
@@ -467,13 +524,20 @@ impl RuntimeBridge {
         let (rpc, worker) = self.read_client.get().ok_or("尚未连接工作区。")?;
         let rpc = rpc.clone();
 
-        let (path, content) = worker
+        let loaded = worker
             .spawn(async move {
-                let path = match resolve(&rpc, &scope, &relative).await {
-                    Err("未找到文件，请检查链接。") if fallback.is_some() => {
-                        resolve(&rpc, &scope, fallback.as_deref().ok_or(DENIED)?).await?
-                    }
-                    other => other?,
+                let mut request = relative.as_str();
+                let mut target = resolve(&rpc, &scope, request).await?;
+                if matches!(target, Target::Missing)
+                    && let Some(other) = fallback.as_deref()
+                {
+                    request = other;
+                    target = resolve(&rpc, &scope, request).await?;
+                }
+                let path = match target {
+                    Target::File(path) => path,
+                    Target::Missing => return Err("未找到文件，请检查链接。"),
+                    Target::NotFile => return directory(&rpc, &scope, request).await,
                 };
                 let mut content = if kind == Destination::Image {
                     let data = image(&rpc, &scope, &path).await?;
@@ -513,30 +577,37 @@ impl RuntimeBridge {
                 {
                     return Err("文件超过离线预览大小限制。");
                 }
-                Ok((path, content))
+                Ok(Loaded::File(path, content))
             })
             .await
             .map_err(|_| "文件读取中断。")??;
         if !current() {
             return Err("已切换工作区。");
         }
-        let snap = self.snapshot();
-        if !snap
-            .bots
-            .iter()
-            .any(|bot| bot.workspace_id == ws && (root.is_empty() || bot.path == root))
-        {
-            return Err(DENIED);
-        }
-        if snap
-            .workbench_workspaces
-            .get(&ws)
-            .is_some_and(|w| w.edit_draft.as_ref().is_some_and(|d| d.active))
-        {
-            return Err("请先保存或关闭当前编辑草稿。");
-        }
+        let mut applied = Err("已切换工作区。");
         self.update_snapshot(|s| {
+            if !owner.current(s)
+                || (!root.is_empty()
+                    && !s
+                        .bots
+                        .iter()
+                        .any(|b| b.workspace_id == ws && b.path == root))
+            {
+                return;
+            }
             let w = s.workbench_workspaces.entry(ws).or_default();
+            if w.edit_draft.as_ref().is_some_and(|d| d.active) {
+                applied = Err("请先保存或关闭当前编辑草稿。");
+                return;
+            }
+            let (path, content) = match loaded {
+                Loaded::Directory(listing) => {
+                    listing.show(w);
+                    applied = Ok(Destination::Directory);
+                    return;
+                }
+                Loaded::File(path, content) => (path, content),
+            };
             let display_name = path.rsplit('/').next().unwrap_or_default().to_owned();
             if kind == Destination::Document {
                 let language = detect_language_from_path(&path).to_owned();
@@ -558,8 +629,9 @@ impl RuntimeBridge {
                 });
                 w.preview_path = Some(path);
             }
+            applied = Ok(kind);
         });
-        Ok(kind)
+        applied
     }
 }
 #[test]
@@ -686,6 +758,77 @@ async fn r30_project_bot_main_chat_opens_real_core_documents_without_cached_rost
         s.conversations.insert(ws.clone(), Default::default());
     });
     let open = |raw: String| bridge.open_link_file(ws.clone(), String::new(), raw, None, || true);
+    let folder = root.join("ajian-motion");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("README"), "notes").unwrap();
+    let folder_url = reqwest::Url::from_directory_path(&folder)
+        .unwrap()
+        .to_string();
+    assert_eq!(open(folder_url.clone()).await, Ok(Destination::Directory));
+    let snap = bridge.snapshot();
+    let wb = &snap.workbench_workspaces[&ws];
+    assert_eq!(wb.workspace_root, root.to_str().unwrap());
+    assert_eq!(wb.linked_directory.as_deref(), Some("ajian-motion"));
+    assert!(wb.active_document.is_none() && wb.preview_path.is_none());
+    assert!(
+        wb.dir_entries
+            .iter()
+            .any(|entry| entry.rel_path == "ajian-motion/README")
+    );
+    assert_eq!(
+        open("ajian-motion/README".into()).await,
+        Ok(Destination::Document)
+    );
+    let nested = folder.join("空 目录.html");
+    std::fs::create_dir(&nested).unwrap();
+    let encoded = reqwest::Url::from_directory_path(&nested)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        bridge
+            .open_link_file(ws.clone(), String::new(), encoded.clone(), None, || false)
+            .await,
+        Err("已切换工作区。")
+    );
+    assert_eq!(
+        bridge.snapshot().workbench_workspaces[&ws].linked_directory,
+        wb.linked_directory
+    );
+    assert_eq!(open(encoded).await, Ok(Destination::Directory));
+    let newer = bridge.snapshot();
+    let linked = &newer.workbench_workspaces[&ws];
+    assert!(linked.dir_entries.is_empty());
+    assert_eq!(
+        linked.linked_directory.as_deref(),
+        Some("ajian-motion/空 目录.html")
+    );
+    assert_eq!(linked.active_document.as_ref().unwrap().content, "notes");
+    // A delayed refresh from a previous folder must not redirect the current one.
+    let target = super::workbench::DirectoryTarget::capture(&newer, &ws).unwrap();
+    let old = super::workbench::DirectoryTarget::capture(&snap, &ws).unwrap();
+    super::workbench::load(&rpc, &bridge, &old, ".").await;
+    assert_eq!(
+        bridge.snapshot().workbench_workspaces[&ws].linked_directory,
+        linked.linked_directory
+    );
+    super::workbench::load(&rpc, &bridge, &target, ".").await;
+    let current = bridge.snapshot();
+    assert_eq!(current.workbench_workspaces[&ws].linked_directory, None);
+    assert!(
+        current.workbench_workspaces[&ws]
+            .dir_entries
+            .iter()
+            .any(|e| e.rel_path == "ajian-motion" && e.is_dir)
+    );
+    let outside = root.with_file_name("Project Bot Two");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+    assert_eq!(open("alias".into()).await, Err(DENIED));
+    assert_eq!(open(outside.to_string_lossy().into()).await, Err(DENIED));
+    assert_eq!(
+        current.workbench_workspaces,
+        bridge.snapshot().workbench_workspaces
+    );
     let file = root.join("state_wave4.rs");
     std::fs::write(&file, "fn main() {}").unwrap();
     assert_eq!(

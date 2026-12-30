@@ -83,6 +83,7 @@ struct StreamEntry {
     assistant_message_id: String,
     turn_id: Option<String>,
     stream_failure: Option<Value>,
+    worker_timing: Option<peer_contract::reply_trace::WorkerTiming>,
     started_at_ms: i64,
     running: bool,
     terminal_status: Option<String>,
@@ -217,6 +218,7 @@ impl ClassicStreamRegistry {
                 assistant_message_id: assistant_message_id.to_owned(),
                 turn_id: None,
                 stream_failure: None,
+                worker_timing: None,
                 started_at_ms: now_epoch_ms(),
                 running: true,
                 terminal_status: None,
@@ -263,6 +265,48 @@ impl ClassicStreamRegistry {
         {
             entry.stream_failure = failure;
         }
+    }
+
+    pub(crate) fn record_worker_timing(
+        &self,
+        id: &str,
+        timing: peer_contract::reply_trace::WorkerTiming,
+        tool: Option<peer_runtime::conversation_host::WorkerToolTime>,
+    ) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let Some(entry) = inner.streams.get_mut(id).filter(|e| e.running) else {
+            return;
+        };
+        if entry.worker_timing.as_ref().is_some_and(|prev| {
+            prev.ended_at_ms.is_some() || prev.started_at_ms != timing.started_at_ms
+        }) {
+            return;
+        }
+        if let Some(tool) = tool {
+            // The regular event registered this call. Replace receive time with
+            // the driver's coordinates, including an explicitly unknown start.
+            if let Some(s) = entry
+                .segments
+                .iter_mut()
+                .rev()
+                .find(|s| s["type"] == "tool-call" && s["toolCallId"] == tool.call_id)
+            {
+                s["startedAtMs"] = json!(tool.started_at_ms);
+                s["endedAtMs"] = json!(tool.ended_at_ms);
+                s["durationMs"] = json!(
+                    tool.ended_at_ms
+                        .zip(tool.started_at_ms)
+                        .and_then(|(end, start)| end.checked_sub(start))
+                        .filter(|n| *n >= 0)
+                );
+            }
+        } else if entry.worker_timing.as_ref() == Some(&timing) {
+            return;
+        }
+        entry.worker_timing = Some(timing);
+        entry.revision += 1;
     }
 
     pub(crate) fn revision(&self, id: &str) -> Option<u64> {
@@ -786,7 +830,7 @@ impl ClassicStreamRegistry {
             })
             .collect();
 
-        json!({
+        let mut snapshot = json!({
             "streamId": entry.stream_id,
             "conversationId": entry.conversation_id,
             "assistantMessageId": entry.assistant_message_id,
@@ -804,7 +848,11 @@ impl ClassicStreamRegistry {
             "usage": entry.usage,
             "lifetimeUsage": entry.lifetime_usage,
             "pendingPermissions": pending_permissions,
-        })
+        });
+        if let Some(clock) = &entry.worker_timing {
+            snapshot["workerTiming"] = json!(clock);
+        }
+        snapshot
     }
 
     pub fn is_active(&self, conversation_id: &str) -> bool {
@@ -993,4 +1041,56 @@ mod r41_stream_identity_tests {
         assert!(snap["createdAt"].as_i64().is_some());
         assert_eq!(snap["streamFailure"]["code"], "CANCELLED");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn r46_worker_timing_reconnects_only_to_its_live_stream() {
+    use peer_contract::{reply_trace::WorkerTiming, responses::ClassicChatReattachResult};
+    use peer_runtime::conversation_host::WorkerToolTime;
+    let registry = ClassicStreamRegistry::new();
+    for id in ["one", "two"] {
+        registry
+            .register_stream(id, id, id, CancellationToken::new())
+            .unwrap();
+    }
+    registry.record_tool_prepared("one", "a", "read", "read", &json!({}));
+    registry.record_tool_settled("one", "a", "ok");
+    let mut clock = WorkerTiming {
+        started_at_ms: 10,
+        ended_at_ms: None,
+        model_spans: vec![],
+    };
+    registry.record_worker_timing(
+        "one",
+        clock.clone(),
+        Some(WorkerToolTime {
+            call_id: "a".into(),
+            started_at_ms: Some(20),
+            ended_at_ms: Some(90),
+        }),
+    );
+    let live = registry.reattach(Some("one"), None);
+    let decoded: ClassicChatReattachResult = serde_json::from_value(live.clone()).unwrap();
+    assert_eq!(decoded.worker_timing, Some(clock.clone()));
+    let tool = &decoded.segments.unwrap()[0];
+    assert_eq!(
+        (tool.started_at_ms, tool.ended_at_ms, tool.duration_ms),
+        (Some(20), Some(90), Some(70))
+    );
+    assert!(
+        registry
+            .reattach(Some("two"), None)
+            .get("workerTiming")
+            .is_none()
+    );
+    clock.ended_at_ms = Some(120);
+    registry.record_worker_timing("one", clock.clone(), None);
+    registry.finish_stream("one", "done", false, None, None);
+    let closed = registry.reattach(Some("one"), None);
+    assert!(closed["streamRevision"].as_u64() > live["streamRevision"].as_u64());
+    assert_eq!(closed["workerTiming"]["endedAtMs"], 120);
+    clock.ended_at_ms = None;
+    registry.record_worker_timing("one", clock, None);
+    assert_eq!(closed, registry.reattach(Some("one"), None));
 }

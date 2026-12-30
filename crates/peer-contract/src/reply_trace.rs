@@ -51,6 +51,18 @@ pub struct ReplyTraceModelSpan {
     pub text: Option<String>,
 }
 
+/// Optional external Worker turn clock. These spans carry engine-event
+/// boundaries only. No reasoning, transcript or tool payload belongs here.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerTiming {
+    pub started_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_spans: Vec<ReplyTraceModelSpan>,
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplyTraceSummary {

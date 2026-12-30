@@ -14,11 +14,11 @@ use nsh_core::{element::View, geometry::px, prelude::*};
 
 use crate::ui::{
     cat_avatar::{
-        AvatarCornerMarker, BotAvatarSpec, CatBgTheme, CatCoat, CatHeadAccessory, CatMood,
-        CatNeckAccessory, bot_avatar_view,
+        AvatarCornerMarker, BotAvatarSpec, CatCoat, CatHeadAccessory, CatMood, CatNeckAccessory,
+        bot_avatar_view,
     },
     controls::{neutral_badge, raised_section_card, secondary_button, segmented_control},
-    icons::{PeerIconName, peer_icon},
+    icons::PeerIconName,
     theme::{FONT_SIZE_MICRO, FONT_SIZE_TITLE, FrostTheme, RADIUS_INSET, RADIUS_PILL},
 };
 
@@ -276,51 +276,15 @@ pub fn cat_avatar_workshop_view(
         .child(dynamic(move || {
             let pal = theme.get().palette();
             let cur_bg = spec_sig.get().theme;
-            let mut swatches = view().w_full().flex_row().items_center().gap(px(8.0));
-            for &bg_opt in CatBgTheme::ALL {
-                let selected = bg_opt == cur_bg;
-                let cb = Rc::clone(&spec_cb_colors);
-                let label = bg_opt.label(zh);
-                swatches = swatches.child(
-                    crate::ui::controls::peer_pressable(theme, label, move || {
-                        let mut next = spec_sig.get_untracked();
-                        next.theme = bg_opt;
-                        custom_image_sig.set(None);
-                        spec_sig.set(next);
-                        cb(next);
-                    })
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(RADIUS_PILL))
-                    .bg(bg_opt.swatch_hsla())
-                    .items_center()
-                    .justify_center()
-                    .style_with(move |s| {
-                        if selected {
-                            s.outline(px(2.0))
-                                .outline_offset(px(2.0))
-                                .outline_color(pal.focus_ring)
-                        } else {
-                            s
-                        }
-                    })
-                    .tooltip(
-                        view()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(crate::ui::theme::RADIUS_SM))
-                            .bg(move || theme.get().palette().paper_raised)
-                            .child(
-                                text(label)
-                                    .text_size(px(crate::ui::theme::FONT_SIZE_META))
-                                    .text_color(move || theme.get().palette().graphite_base),
-                            ),
-                    )
-                    .when(selected, |v| {
-                        v.child(peer_icon(PeerIconName::Check, 13.0, pal.qr_bg))
-                    }),
-                );
-            }
+            let cb = Rc::clone(&spec_cb_colors);
+            let swatches =
+                crate::ui::cat_avatar::cat_theme_swatches(theme, zh, cur_bg, move |color| {
+                    let mut next = spec_sig.get_untracked();
+                    next.theme = color;
+                    custom_image_sig.set(None);
+                    spec_sig.set(next);
+                    cb(next);
+                });
             view()
                 .w_full()
                 .flex_col()

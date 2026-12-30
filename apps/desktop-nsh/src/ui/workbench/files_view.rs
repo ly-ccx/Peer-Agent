@@ -62,6 +62,7 @@ pub fn workbench_files_view(
     theme: Signal<FrostTheme>,
     strings: UiStrings,
     workspace_root: String,
+    linked_directory: Option<String>,
     entries: Vec<FsDirEntry>,
     filter_query: Signal<String>,
     collapsed_dirs: Signal<HashSet<String>>,
@@ -71,7 +72,18 @@ pub fn workbench_files_view(
     on_directory_feedback: Rc<dyn Fn(ActiveSelectionDraft)>,
 ) -> View {
     let p = theme.get().palette();
-    let root_for_fb = workspace_root.clone();
+    let root_for_fb = linked_directory
+        .as_ref()
+        .map_or(workspace_root.clone(), |relative| {
+            std::path::Path::new(&workspace_root)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned()
+        });
+    let base_depth = linked_directory
+        .as_deref()
+        .map_or(0, |dir| dir.split('/').count());
+    let load_root = on_load_dir.clone();
     let dir_fb_cb = Rc::clone(&on_directory_feedback);
 
     let search_row = view()
@@ -156,7 +168,7 @@ pub fn workbench_files_view(
             let is_collapsed = entry.is_dir && (!loaded || collapsed.contains(&entry.rel_path));
             let is_selected = cur_sel.as_deref() == Some(entry.rel_path.as_str())
                 || cur_sel.as_deref() == Some(entry.abs_path.as_str());
-            let indent = (entry.depth as f32) * 14.0 + 6.0;
+            let indent = (entry.depth.saturating_sub(base_depth) as f32) * 14.0 + 6.0;
             let open_cb = Rc::clone(&on_open_file);
             let rel_for_click = entry.rel_path.clone();
             let abs_for_click = entry.abs_path.clone();
@@ -252,6 +264,43 @@ pub fn workbench_files_view(
         .w_full()
         .flex_col()
         .gap(px(6.0))
+        .when_some(linked_directory, |v, path| {
+            let back = if strings.locale.is_zh() {
+                "返回项目根目录"
+            } else {
+                "Back to project root"
+            };
+            v.child(
+                view()
+                    .w_full()
+                    .min_w_0()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .child(
+                        icon_button(
+                            theme,
+                            PeerIconName::ChevronLeft,
+                            14.,
+                            28.,
+                            back,
+                            || false,
+                            move || load_root(".".into()),
+                        )
+                        .test_id("files-project-root"),
+                    )
+                    .child(peer_icon(PeerIconName::FolderOpen, 14., p.graphite_soft))
+                    .child(
+                        text(path)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(p.graphite_base)
+                            .truncate(),
+                    ),
+            )
+        })
         .child(search_row)
         .child(
             crate::ui::controls::raised_section_card(theme)
@@ -265,6 +314,56 @@ pub fn workbench_files_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[component]
+    fn LinkedFolder() -> impl IntoElement {
+        let click = signal(String::new());
+        let dir = "ajian-motion";
+        let entries = [("README", false), ("examples", true)]
+            .into_iter()
+            .map(|(leaf, is_dir)| FsDirEntry {
+                name: leaf.into(),
+                is_dir,
+                abs_path: format!("/repo/{dir}/{leaf}"),
+                rel_path: format!("{dir}/{leaf}"),
+                depth: 1,
+                git_status: None,
+            })
+            .collect();
+        view()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .child(text(move || click.get()))
+            .child(workbench_files_view(
+                signal(FrostTheme::Paper),
+                UiStrings::for_locale(crate::ui::i18n::Locale::ZhCn),
+                "/repo".into(),
+                Some(dir.into()),
+                entries,
+                signal(String::new()),
+                signal(HashSet::new()),
+                signal(None),
+                Rc::new(move |path| click.set(format!("directory {path}"))),
+                Rc::new(move |path| click.set(format!("file {path}"))),
+                Rc::new(|_| {}),
+            ))
+    }
+    #[test]
+    fn r46_folder_view_opens_child_and_returns_to_project_root() {
+        let mut cfg = nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<LinkedFolder>());
+        cfg.viewport = nsh_core::geometry::size(px(300.), px(440.));
+        let mut app = nsh_testing::Headless::start(cfg).unwrap();
+        app.wait_for("ajian-motion").unwrap();
+        for (item, result) in [
+            ("README", "file /repo/ajian-motion/README"),
+            ("examples", "directory ajian-motion/examples"),
+            ("id:files-project-root", "directory ."),
+        ] {
+            app.press(item).unwrap();
+            app.wait_for(result).unwrap();
+        }
+    }
 
     #[test]
     fn files_tree_filter_supports_collapse_and_case_insensitive_search() {

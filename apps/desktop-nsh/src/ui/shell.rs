@@ -679,6 +679,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 return;
             }
             let tab = match result {
+                Ok(crate::state::workspace_link::Destination::Directory) => WorkbenchTabId::Files,
                 Ok(crate::state::workspace_link::Destination::Document) => {
                     workbench_doc_mode.set(DocumentViewMode::Preview);
                     WorkbenchTabId::Documents
@@ -961,7 +962,7 @@ pub(crate) fn peer_shell_with_bridge(props: ShellProps, bridge: Arc<RuntimeBridg
                 && (!b.is_embedded_capture()
                     || !snapshot.with_untracked(|s| s.workbench_workspaces.contains_key(&ws)))
             {
-                b.send_worker_command(AppCommand::LoadDirectory(ws, ".".into()));
+                b.request_directory(&ws, None);
             }
         });
     }
@@ -2974,6 +2975,7 @@ fn center_paper_card(
         let ws_dec = ws_id.clone();
         let b_app = bridge.clone();
         let ws_app = ws_id.clone();
+        let offered = snap.conversations.get(&ws_app).map(|c| c.pending.clone());
         let b_ho = bridge.clone();
         let ws_ho = ws_id.clone();
         let b_check = bridge.clone();
@@ -3060,12 +3062,29 @@ fn center_paper_card(
                 ),
                 on_decide_approval: Rc::new(
                     move |approval_id: String, is_obligation: bool, decision: String| {
-                        b_app.send_worker_command(AppCommand::DecideToolApproval {
-                            workspace_id: ws_app.clone(),
-                            approval_id,
-                            is_obligation,
-                            decision,
-                        });
+                        // A historical transcript id alone is never a live decision.
+                        if let Some(row) = offered.as_ref().and_then(|rows| {
+                            rows.iter().find(|row| {
+                                row.id == approval_id
+                                    && row.obligation == is_obligation
+                                    && row.submission.enabled()
+                                    && row.actions.contains(&decision)
+                                    && !(row.upload && decision == "allow_once")
+                            })
+                        }) {
+                            b_app.send_worker_command(AppCommand::ResolveApproval {
+                                id: ws_app.clone(),
+                                row: row.clone(),
+                                action: decision,
+                                path: None,
+                            });
+                        } else {
+                            b_app.push_notice_localized(
+                                crate::ui::controls::feedback::NoticeTone::Warning,
+                                "这条记录无法直接授权。请核对当前待处理的请求。",
+                                "Check the current pending request before deciding.",
+                            );
+                        }
                     },
                 ),
                 on_act_handoff: Rc::new(move |handoff_id: String, action: String| {
@@ -3420,9 +3439,7 @@ pub fn build_workbench_callbacks(
         on_select_page: Rc::new(move |id| {
             b_page.send_worker_command(AppCommand::LoadPage(ws_page.clone(), id))
         }),
-        on_load_dir: Rc::new(move |path| {
-            b_dir.send_worker_command(AppCommand::LoadDirectory(ws_dir.clone(), path))
-        }),
+        on_load_dir: Rc::new(move |path| b_dir.request_directory(&ws_dir, Some(path))),
         on_start_edit_draft: Rc::new(move || {
             if let Some(sig) = snap_edit {
                 sig.update(|s| crate::state::apply_local_start_edit_draft(s, &ws_edit));

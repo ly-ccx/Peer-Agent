@@ -433,6 +433,16 @@ pub struct DecideApprovalRequest {
     pub decision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration: Option<String>,
+    /// Explicit vault choices bind the displayed policy and an idempotent operation.
+    /// Legacy direct decisions omit both fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_policy_revision: Option<crate::events::WireRevision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_upload_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
 }
 
 /// Request for `project.bot.decideObligation`.
@@ -527,4 +537,19 @@ impl crate::RpcEndpoint for BoundSubmit {
     const METHOD: &'static str = crate::registry::PROJECT_BOT_SUBMIT_INPUT;
     type Request = BoundSubmitRequest;
     type Response = BoundSubmitReply;
+}
+
+#[cfg(test)]
+#[test]
+fn approval_decision_round_trips_what_the_user_reviewed() {
+    use serde_json::json;
+    for request in [
+        json!({"workspaceId":"a","approvalId":"1","decision":"deny"}),
+        json!({"workspaceId":"a","approvalId":"2","decision":"allow_once","expectedPolicyRevision":"policy:1","operationId":"signed-approval","selectedUploadPath":"/project/image.png"}),
+        json!({"workspaceId":"a","approvalId":"3","decision":"allow_always","expectedPolicyRevision":2,"operationId":"local-rule","reviewDigest":"file-set"}),
+        json!({"workspaceId":"a","approvalId":"4","decision":"deny","expectedPolicyRevision":"policy:2","operationId":"signed-deny"}),
+    ] {
+        let typed: DecideApprovalRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), request);
+    }
 }

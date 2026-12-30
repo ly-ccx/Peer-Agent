@@ -349,6 +349,8 @@ pub struct WorkbenchWorkspaceState {
     pub plan_title: String,
     pub plan_goal: String,
     pub plan_items: Vec<WorkbenchPlanItem>,
+    /// Relative path of a folder opened from a citation. Never a new workspace root.
+    pub linked_directory: Option<String>,
     pub dir_entries: Vec<FsDirEntry>,
     pub active_document: Option<WorkbenchDocumentState>,
     pub git_changes: Option<GitChangesSnapshot>,

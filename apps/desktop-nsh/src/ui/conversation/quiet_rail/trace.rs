@@ -453,13 +453,34 @@ pub(super) fn body(
             }
         }
     };
-    let now = || chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let now = || nsh_core::time::unix_ms() as u64;
     let time = signal(now());
-    let live = computed(move || data.with(|d| d.as_ref().is_some_and(|d| d.running)));
+    let live_start = computed(move || {
+        data.with(|d| {
+            let d = d.as_ref()?;
+            d.timing.live_origin(d.running)
+        })
+    });
     effect(move || {
-        if live.get() {
-            let timer = set_interval(std::time::Duration::from_secs(1), move || time.set(now()));
-            cleanup(move || timer.cancel());
+        if let Some(start) = live_start.get() {
+            let wall = now();
+            let at = nsh_core::time::now();
+            time.set(wall);
+            let task = spawn(async move {
+                loop {
+                    let t = wall.saturating_add(
+                        nsh_core::time::now()
+                            .saturating_duration_since(at)
+                            .as_millis() as u64,
+                    );
+                    time.set(t);
+                    timer(std::time::Duration::from_millis(
+                        1000 - t.saturating_sub(start) % 1000,
+                    ))
+                    .await;
+                }
+            });
+            cleanup(move || task.cancel());
         }
     });
     let header = sheet(theme)
@@ -532,13 +553,25 @@ pub(super) fn body(
         )
         .child(dynamic(move || {
             let Some(d) = data.get() else { return view() };
-            let mut desc = summary(strings, &d.steps);
-            if let Some(t) = waterfall::elapsed(&d, time.get()).or(d.elapsed) {
-                desc.push_str(&format!(" · {t}"))
-            }
-            if let Some(t) = d.context {
-                desc.push_str(&format!(" · {} {t}", tr("上下文", "Context")))
-            }
+            let summary = summary(strings, &d.steps);
+            let desc = move || {
+                let mut line = summary.clone();
+                data.with(|data| {
+                    if let Some(d) = data {
+                        if let Some(t) =
+                            waterfall::elapsed(d, time.get()).or_else(|| d.elapsed.clone())
+                        {
+                            line.push_str(&format!(" · {t}"));
+                        } else {
+                            line.push_str(tr(" · 总耗时未记录", " · Time not recorded"));
+                        }
+                        if let Some(t) = d.context.as_ref() {
+                            line.push_str(&format!(" · {} {t}", tr("上下文", "Context")));
+                        }
+                    }
+                });
+                line
+            };
             let mut chips = view().flex_row().flex_wrap().gap(px(3.));
             for n in 0..4 {
                 let count = d.steps.iter().filter(|s| matches_filter(s, n)).count();
@@ -828,413 +861,4 @@ fn antigravity_titles_and_readonly_folding() {
     }
 }
 
-mod waterfall {
-    //! Per-reply relative timeline. Gaps are waiting time, not measured inference.
-    use super::*;
-    use crate::rpc::conversation::trace_timing::Span;
-    use nsh_core::geometry::relative;
-
-    #[derive(Clone, Copy, Debug)]
-    struct Bar {
-        start: u64,
-        end: u64,
-        index: usize,
-        failed: bool,
-        running: bool,
-    }
-    impl Bar {
-        fn range(self, total: u64) -> (f32, f32) {
-            (
-                self.start as f32 / total as f32,
-                (self.end - self.start) as f32 / total as f32,
-            )
-        }
-    }
-    struct Chart {
-        total: u64,
-        model: Vec<Bar>,
-        tools: Vec<Bar>,
-        estimated: bool,
-        waiting: bool,
-    }
-    fn chart(clock: &TraceTiming, steps: &[QuietStepItem], live: bool, now: u64) -> Option<Chart> {
-        let origin = clock.origin.or_else(|| {
-            clock
-                .model
-                .iter()
-                .chain(clock.tools.values())
-                .filter_map(|s| s.start)
-                .min()
-        });
-        let elapsed = if live {
-            origin.map_or(0, |t| now.saturating_sub(t))
-        } else {
-            0
-        };
-        let mut total = clock.total.unwrap_or(0).max(elapsed);
-        let mut estimated = false;
-        let mut track = |items: Vec<Span>| {
-            let sum = items
-                .iter()
-                .filter_map(|s| s.duration)
-                .fold(0u64, u64::saturating_add);
-            let gap = if items
-                .iter()
-                .all(|s| s.offset.is_none() && s.start.is_none())
-            {
-                total.saturating_sub(sum) / (items.len() as u64 + 1)
-            } else {
-                0
-            };
-            let mut cursor = 0u64;
-            let mut bars = Vec::new();
-            for (index, s) in items.into_iter().enumerate() {
-                let at = s
-                    .start
-                    .zip(origin)
-                    .map(|(a, b)| a.saturating_sub(b))
-                    .or(s.offset);
-                let end = s.end.zip(origin).map(|(a, b)| a.saturating_sub(b));
-                if at.is_none() && s.duration.is_none() && end.is_none() {
-                    continue;
-                }
-                let start = at.unwrap_or_else(|| {
-                    estimated = true;
-                    cursor.saturating_add(gap)
-                });
-                let finish = end.filter(|&e| e >= start).unwrap_or_else(|| {
-                    let base = start.saturating_add(s.duration.unwrap_or(0));
-                    if live && s.running {
-                        base.max(elapsed)
-                    } else {
-                        base
-                    }
-                });
-                cursor = cursor.max(finish);
-                total = total.max(finish);
-                bars.push(Bar {
-                    start,
-                    end: finish,
-                    index,
-                    failed: s.failed,
-                    running: s.running,
-                });
-            }
-            bars.sort_by_key(|b| b.start);
-            bars
-        };
-        let tools = track(
-            steps
-                .iter()
-                .map(|s| {
-                    let mut t = clock.tools.get(&s.id).copied().unwrap_or_default();
-                    if s.trace.model_reasoning == Some(true) {
-                        return Default::default();
-                    }
-                    t.duration = t.duration.or(s.duration_ms);
-                    t.running = s.status == QuietStepStatus::Running;
-                    t
-                })
-                .collect(),
-        );
-        let mut model = track(clock.model.clone());
-        if total == 0 && tools.is_empty() && model.is_empty() {
-            return None;
-        }
-        let waiting = model.is_empty();
-        if waiting {
-            // Union concurrent calls before taking the complement.
-            let mut start = 0;
-            for end in tools
-                .iter()
-                .map(|s| (s.start, s.end))
-                .chain([(total, total)])
-            {
-                if end.0 > start {
-                    model.push(Bar {
-                        start,
-                        end: end.0,
-                        index: model.len(),
-                        failed: false,
-                        running: false,
-                    })
-                }
-                start = start.max(end.1);
-            }
-        }
-        Some(Chart {
-            total: total.max(1),
-            model,
-            tools,
-            estimated,
-            waiting,
-        })
-    }
-
-    fn axis_label(ms: u64) -> String {
-        if ms == 0 {
-            "0s".into()
-        } else {
-            format_step_duration(Some(ms))
-        }
-    }
-    fn lane(
-        theme: Signal<FrostTheme>,
-        d: &PanelData,
-        chart: &Chart,
-        model: bool,
-        label: &str,
-        select: impl Fn(usize) + Copy + 'static,
-    ) -> View {
-        let p = theme.get().palette();
-        let bars = if model { &chart.model } else { &chart.tools };
-        let slate = if theme.get().is_dark() {
-            nsh_core::color::Rgba {
-                r: 148. / 255.,
-                g: 163. / 255.,
-                b: 184. / 255.,
-                a: 0.62,
-            }
-        } else {
-            nsh_core::color::Rgba {
-                r: 100. / 255.,
-                g: 116. / 255.,
-                b: 139. / 255.,
-                a: 0.48,
-            }
-        }
-        .to_hsla();
-        let mut track = view()
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h(px(8.))
-            .rounded(px(crate::ui::theme::RADIUS_DETAIL))
-            .overflow_hidden()
-            .bg(p.control_fill)
-            .test_id(if model {
-                "trace-model-track"
-            } else {
-                "trace-tool-track"
-            });
-        // Concurrent calls occupy one interval on the wall clock.
-        let mut until = 0;
-        let mut sum = 0;
-        for b in bars {
-            sum += b.end.saturating_sub(b.start.max(until));
-            until = until.max(b.end);
-        }
-        // Percentages resolve against this track's actual width, including in the wide canvas.
-        // Overlapping short segments share a lane. Paint failures last for hit testing too.
-        let is_error = |b: &&Bar| {
-            if model {
-                b.failed
-            } else {
-                d.steps[b.index].status == QuietStepStatus::Failed
-            }
-        };
-        for &bar in bars
-            .iter()
-            .filter(|b| !is_error(b))
-            .chain(bars.iter().filter(is_error))
-        {
-            let (left, width) = bar.range(chart.total);
-            let i = bar.index;
-            let color = if !model {
-                p.dot_color(tone_for_step(d.steps[i].status))
-            } else if bar.failed {
-                p.dot_color(StatusTone::Error)
-            } else if bar.running {
-                p.dot_color(StatusTone::Running)
-            } else {
-                slate
-            };
-            let segment = view()
-                .absolute()
-                .top(px(0.))
-                .h(px(8.))
-                .w(relative(width))
-                .min_w(px(3.))
-                .rounded(px(crate::ui::theme::RADIUS_PILL))
-                .bg(color);
-            let mut segment = if left > 0.96 {
-                segment.right(relative((1. - left - width).max(0.)))
-            } else {
-                segment.left(relative(left))
-            };
-            if !model {
-                let step = &d.steps[i];
-                segment = crate::ui::controls::peer_pressable(
-                    theme,
-                    format!(
-                        "{} · {} · {}",
-                        verb(step),
-                        preview(step),
-                        axis_label(bar.end - bar.start)
-                    ),
-                    move || select(i),
-                )
-                .absolute()
-                .top(px(0.))
-                .h(px(8.))
-                .w(relative(width))
-                .min_w(px(3.))
-                .rounded(px(crate::ui::theme::RADIUS_PILL))
-                .bg(color)
-                .when(left > 0.96, |s| {
-                    s.right(relative((1. - left - width).max(0.)))
-                })
-                .when(left <= 0.96, |s| s.left(relative(left)))
-                .focusable(true)
-                .test_id(&format!("trace-bar-{i}"))
-                .hover(move |s| s.bg(color.opacity(0.72)));
-            }
-            track = track.child(segment);
-        }
-        let duration = if bars.is_empty() {
-            "—".to_string()
-        } else {
-            axis_label(sum)
-        };
-        view()
-            .flex_row()
-            .items_center()
-            .h(px(16.))
-            .gap(px(10.))
-            .child(
-                view()
-                    .w(px(92.))
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        view()
-                            .w(px(5.))
-                            .h(px(5.))
-                            .rounded(px(crate::ui::theme::RADIUS_PILL))
-                            .bg(if model {
-                                slate
-                            } else {
-                                p.dot_color(StatusTone::Success)
-                            }),
-                    )
-                    .child(
-                        text(label.to_owned())
-                            .text_size(px(11.))
-                            .text_color(p.graphite_soft)
-                            .flex_1(),
-                    )
-                    .child(
-                        text(duration)
-                            .font_family(crate::ui::theme::FONT_STACK_MONO)
-                            .text_size(px(11.))
-                            .text_color(p.graphite_soft),
-                    ),
-            )
-            .child(track)
-    }
-    pub(super) fn elapsed(d: &PanelData, now: u64) -> Option<String> {
-        chart(&d.timing, &d.steps, d.running, now).map(|c| axis_label(c.total))
-    }
-    pub(super) fn waterfall(
-        theme: Signal<FrostTheme>,
-        zh: bool,
-        data: Memo<Option<PanelData>>,
-        time: Signal<u64>,
-        select: impl Fn(usize) + Copy + 'static,
-    ) -> View {
-        view().w_full().child(dynamic(move || {
-            let Some(d) = data.get() else { return view() };
-            let Some(c) = chart(&d.timing, &d.steps, d.running, time.get()) else {
-                return view();
-            };
-            let p = theme.get().palette();
-            let tr = move |cn: &'static str, en: &'static str| if zh { cn } else { en };
-            let mut axis = view()
-                .flex_row()
-                .justify_between()
-                .pl(px(102.))
-                .h(px(14.))
-                .test_id("trace-axis");
-            for ms in [0, c.total / 2, c.total] {
-                axis = axis.child(
-                    text(axis_label(ms))
-                        .font_family(crate::ui::theme::FONT_STACK_MONO)
-                        .text_size(px(10.))
-                        .text_color(p.graphite_soft),
-                );
-            }
-            let meaning = if c.waiting {
-                tr("模型或等待", "Model or wait")
-            } else {
-                tr("模型", "Model")
-            };
-            let description = if c.estimated {
-                format!("{} · {}", meaning, tr("位置估算", "Estimated"))
-            } else {
-                meaning.to_owned()
-            };
-            view()
-                .test_id("trace-waterfall")
-                .label(description)
-                .w_full()
-                .h(px(56.))
-                .flex_shrink_0()
-                .flex_col()
-                .gap(px(5.))
-                .child(lane(theme, &d, &c, true, tr("模型", "Model"), select))
-                .child(lane(theme, &d, &c, false, tr("工具", "Tools"), select))
-                .child(axis)
-        }))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use serde_json::json;
-        #[test]
-        fn measured_overlap_gaps_history_and_live() {
-            let input: crate::rpc::conversation::trace_timing::TimingInput =
-                serde_json::from_value(json!({"meta":{"diagnosticTiming":{"startedAt":"1970-01-01T00:00:01Z"},"traceSummary":{"totalDurationMs":1000}},"rounds":[{"toolCalls":[{"toolCallId":"a","startedAtMs":1200,"endedAtMs":1400},{"toolCallId":"b","offsetMs":300,"durationMs":250}]}]})).unwrap();
-            let clock = TraceTiming::read_input(&input);
-            let steps = ["a", "b"].map(|s| QuietStepItem {
-                id: s.into(),
-                ..Default::default()
-            });
-            let c = chart(&clock, &steps, false, 0).unwrap();
-            assert_eq!(c.tools[0].range(c.total), (0.2, 0.2));
-            assert_eq!(c.tools[1].range(c.total), (0.3, 0.25));
-            assert_eq!(
-                (c.model[0].end, c.model[1].start, c.model[1].end),
-                (200, 550, 1000)
-            );
-            assert!(c.waiting && !c.estimated);
-            let act=crate::rpc::BotActivityNotification::from_params(&json!({"workspaceId":"ws","status":"active","activity":{"turnId":"t","conversationId":"","phase":"running","revision":2,"replyText":"","replyTo":[],"startedAtMs":1000,"modelSpans":[{"startedAtMs":1000,"endedAtMs":1150,"durationMs":150}],"segments":[{"id":"a","name":"File foo","startedAtMs":1200,"status":"running"}]}})).unwrap();
-            let c = chart(&act.timing, &act.steps, true, 2000).unwrap();
-            assert_eq!(c.tools[0].range(c.total), (0.2, 0.8));
-            assert_eq!(c.model[0].end, 150);
-            assert!(!c.waiting);
-            let mut clock = act.timing.clone();
-            clock.total = Some(57600);
-            let live = chart(&clock, &act.steps, true, 590300).unwrap();
-            assert_eq!(live.total, 589300);
-            assert_eq!(live.tools[0].end, live.total);
-            clock.tools.get_mut("a").unwrap().duration = Some(575400);
-            let done = chart(&clock, &act.steps, false, 999999).unwrap();
-            assert_eq!(done.total, 575600);
-            let mut only = steps;
-            for step in &mut only {
-                step.duration_ms = Some(25)
-            }
-            let c = chart(&TraceTiming::default(), &only, false, 0).unwrap();
-            assert_eq!(c.total, 50);
-            assert!(c.estimated);
-            assert_eq!(
-                (axis_label(0), axis_label(54100)),
-                ("0s".into(), "54.1s".into())
-            );
-            assert!(chart(&TraceTiming::default(), &[], false, 0).is_none());
-        }
-    }
-}
+mod waterfall;

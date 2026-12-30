@@ -22,7 +22,7 @@ use crate::{
             secondary_button, segmented_control, settings_row, settings_section_card,
         },
         icons::PeerIconName,
-        theme::{FONT_SIZE_META, FONT_SIZE_TITLE, FrostTheme, RADIUS_PANEL, RADIUS_PILL},
+        theme::{FONT_SIZE_META, FONT_SIZE_TITLE, FrostTheme, RADIUS_PANEL},
     },
 };
 
@@ -53,7 +53,6 @@ pub fn bot_onboarding_modal_overlay(
     });
     let shuffle_step = signal(1usize);
 
-    let p = theme.get().palette();
     let close_bg = Rc::clone(&callbacks.on_close);
     let close_x = Rc::clone(&callbacks.on_close);
     let close_cancel = Rc::clone(&callbacks.on_close);
@@ -110,7 +109,7 @@ pub fn bot_onboarding_modal_overlay(
                             text(if zh { "新建或绑定项目机器人" } else { "New Project Bot" })
                                 .text_size(px(FONT_SIZE_TITLE))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.graphite_base),
+                                .text_color(move || theme.get().palette().graphite_base),
                         )
                         .child(
                             text(if zh {
@@ -119,7 +118,7 @@ pub fn bot_onboarding_modal_overlay(
                                 "Bind a local repository or start a managed bot with a custom cat avatar."
                             })
                             .text_size(px(FONT_SIZE_META))
-                            .text_color(p.graphite_soft),
+                            .text_color(move || theme.get().palette().graphite_soft),
                         ),
                 )
                 .child(icon_button(
@@ -233,30 +232,7 @@ pub fn bot_onboarding_modal_overlay(
             let pal = theme.get().palette();
             let dark = theme.get().is_dark();
             let cur = spec_sig.get();
-            let mut swatches = view().flex_row().items_center().gap(px(6.0));
-            for &bg in CatBgTheme::ALL {
-                swatches = swatches.child(
-                    crate::ui::controls::PeerButton::ghost(theme, bg.label(zh))
-                        .height(22.0)
-                        .padding_x(0.0)
-                        .radius(RADIUS_PILL)
-                        .selected_when(move || cur.theme == bg)
-                        .on_press(move || spec_sig.update(|s| s.theme = bg))
-                        .build()
-                        .w(px(22.0))
-                        .style_with(move |s| {
-                            if cur.theme == bg {
-                                s.outline(px(2.0))
-                                    .outline_offset(px(1.5))
-                                    .outline_color(pal.focus_ring)
-                            } else {
-                                s
-                            }
-                        })
-                        .bg(bg.swatch_hsla())
-                        .child(view()),
-                );
-            }
+            let swatches=crate::ui::cat_avatar::cat_theme_swatches(theme,zh,cur.theme,move|color|spec_sig.update(|s|s.theme=color));
             settings_section_card(
                 theme,
                 if zh { "挑选猫猫形象" } else { "Pick Cat Avatar" },
@@ -283,7 +259,7 @@ pub fn bot_onboarding_modal_overlay(
                     ))
                     .child(
                         view()
-                            .flex_1()
+                            .flex_1().min_w_0()
                             .flex_col()
                             .gap(px(8.0))
                             .child(
@@ -364,3 +340,6 @@ pub fn bot_onboarding_modal_overlay(
         .child(presence.bind(crate::ui::controls::peer_overlay_content(modal_card)))
         .into_element()
 }
+
+#[cfg(test)]
+mod palette_tests;

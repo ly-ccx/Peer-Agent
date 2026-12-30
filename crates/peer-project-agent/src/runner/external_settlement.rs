@@ -79,7 +79,8 @@ impl TurnContent {
             "runtime_frame_limit" => C::FrameLimit,
             "runtime_invalid_frame" => C::InvalidFrame,
             "runtime_stop_unconfirmed" => C::StopUnconfirmed,
-            "runtime_authority_changed" | "CANCELLED" => C::ExecutionInterrupted,
+            "CANCELLED" => C::ExecutionInterrupted,
+            code if is_authority_interruption(code) => C::ExecutionInterrupted,
             c if c.contains("timeout") => C::ProtocolTimeout,
             c if c.contains("approval") => C::ApprovalUnreconciled,
             _ => C::EngineError,
@@ -909,6 +910,17 @@ fn external_failure_hold(code: &str, message: &str) -> Option<FailureHoldSignal>
     }
 }
 
+fn is_authority_interruption(code: &str) -> bool {
+    matches!(
+        code,
+        "runtime_authority_changed"
+            | "authority_check_unavailable"
+            | "host_lease_takeover"
+            | "policy_revoked"
+            | "watcher_lost"
+    )
+}
+
 pub(super) fn classify_acp_interruption(
     error: ProjectError,
     content: &TurnContent,
@@ -917,7 +929,8 @@ pub(super) fn classify_acp_interruption(
     if matches!(
         error.code,
         "CANCELLED" | "runtime_turn_timeout" | "runtime_attempt_effect_unknown"
-    ) || acp_engine_down(error.code)
+    ) || is_authority_interruption(error.code)
+        || acp_engine_down(error.code)
     {
         return error;
     }

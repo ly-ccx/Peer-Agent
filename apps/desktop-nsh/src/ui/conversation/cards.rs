@@ -860,12 +860,7 @@ pub fn tool_approval_card(
                             },
                         );
                     })
-                    .build()
-                    .child(delayed_spinner(
-                        move || submitted.get(),
-                        12.5,
-                        p.keycap_fg,
-                    )),
+                    .build(),
                 )
                 .when(!is_ob, |row| {
                     row.child(
@@ -1232,7 +1227,13 @@ pub(super) fn failure_parts(
         }));
     let mut expl = explanation;
     if can_retry {
-        expl.detail = if zh {
+        expl.detail = if fail.cause_code == "acp_execution_stopped" {
+            if zh {
+                "引擎已停止，请先核对已执行的操作。重试会带上原文、附件和直接引用的消息，可能产生费用。"
+            } else {
+                "The engine stopped. Check completed actions first. Retry includes the original message, attachments and quoted messages. Charges may apply."
+            }
+        } else if zh {
             "重试会带上原文、附件和直接引用的消息，可能产生费用。"
         } else {
             "Retry sends the original message, attachments and directly quoted message. Charges may apply."
@@ -1243,7 +1244,7 @@ pub(super) fn failure_parts(
         && !expl.unknown
         && !matches!(
             fail.cause_code.as_str(),
-            "acp_command_denied" | "model_effort_rejected"
+            "acp_command_denied" | "acp_execution_stopped" | "model_effort_rejected"
         )
     {
         expl.detail = if zh {

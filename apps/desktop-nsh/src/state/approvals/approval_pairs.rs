@@ -246,6 +246,8 @@ async fn delayed(rebind: bool) {
         _ = &mut send => panic!("expected a real business rejection"),
     }
     assert_eq!(slot.received.get().unwrap()["ok"], false);
+    // With no fixture policy the request must reach the host policy lookup, not fail decoding.
+    assert_eq!(slot.received.get().unwrap()["code"], "NOT_FOUND");
     if rebind {
         for bot in ["B", "A"] {
             b.update_snapshot(|s| s.bots[0].bot_id = bot.into());
@@ -353,6 +355,13 @@ async fn scripted(
     .await
     .unwrap();
     (rpc, server)
+}
+
+fn expected_frame(decision: &str, revision: u64) -> Value {
+    let mut frame = json!({"workspaceId":"w","approvalId":"same","decision":decision,
+        "expectedPolicyRevision":format!("bot:w:c:{revision}")});
+    frame["operationId"] = json!(format!("nsh-{:x}", Sha256::digest(frame.to_string())));
+    frame
 }
 
 fn card() -> Pending {
@@ -502,14 +511,9 @@ async fn scenario(reply: Value, step: Interleave, expected: Option<Submission>) 
             dispatch(&rpc, &b, successor).await;
             let current = b.snapshot();
             assert_eq!(current.chat_error, before.chat_error);
-            if matches!(step, Interleave::Revised) {
-                assert!(matches!(
-                    current.conversations["w"].pending[0].submission,
-                    Submission::Rejected(_)
-                ));
-            } else {
-                assert!(current.conversations["w"].pending.is_empty());
-            }
+            // Success retires the chosen card. A conflict must re-read the authoritative
+            // pending list, which is empty in this fixture. Neither may unlock stale input.
+            assert!(current.conversations["w"].pending.is_empty());
         } else if let Some(state) = expected {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].submission, state);
@@ -537,11 +541,14 @@ async fn scenario(reply: Value, step: Interleave, expected: Option<Submission>) 
         rpc.inner().shutdown(false).await.unwrap();
         let frames = server.await.unwrap();
         assert_eq!(frames.len(), if replaced { 2 } else { 1 });
-        for frame in frames {
-            assert_eq!(
-                frame,
-                json!({"workspaceId":"w","approvalId":"same","decision":"allow_once"})
-            );
+        assert_eq!(&frames[0], capture.original.get().unwrap());
+        for (i, frame) in frames.into_iter().enumerate() {
+            let revision = if i == 1 && matches!(step, Interleave::Revised) {
+                2
+            } else {
+                1
+            };
+            assert_eq!(frame, expected_frame("allow_once", revision));
         }
     })
     .await
@@ -755,10 +762,7 @@ async fn cut_decision_frame_preserves_card_and_does_not_replay() {
         drop(rpc);
         engine.shutdown_and_drain().await;
         host.await.unwrap().unwrap();
-        assert_eq!(
-            tap.await.unwrap(),
-            vec![json!({"workspaceId":"w","approvalId":"same","decision":"allow_once"})]
-        );
+        assert_eq!(tap.await.unwrap(), vec![expected_frame("allow_once", 1)]);
     })
     .await
     .expect("frame cut did not drain");
@@ -802,7 +806,71 @@ async fn persistent_approval_requires_the_original_rule_and_scope() {
         rpc.inner().shutdown(false).await.unwrap();
         assert_eq!(
             server.await.unwrap(),
-            vec![json!({"workspaceId":"w","approvalId":"same","decision":"allow_always"})]
+            vec![expected_frame("allow_always", 1)]
         );
     }
+}
+
+#[test]
+fn approval_rejections_identify_the_next_step() {
+    for (code, cn, en) in [
+        ("APPROVAL_NOT_LIVE", "已失效", "no longer active"),
+        ("REVISION_CONFLICT", "权限设置已变更", "have changed"),
+        ("INVALID_INPUT", "授权信息", "incomplete"),
+        ("SOME_NEW_CODE", "核对当前请求", "Check the request"),
+    ] {
+        assert!(decision_error(code, true).contains(cn));
+        assert!(decision_error(code, false).contains(en));
+    }
+}
+
+#[tokio::test]
+async fn r46_stale_reply_refreshes_the_pending_list_without_replaying() {
+    for code in ["APPROVAL_NOT_LIVE", "APPROVAL_STALE", "REVISION_CONFLICT"] {
+        scenario(json!({"ok":false,"code":code}), Interleave::Current, None).await;
+    }
+}
+#[test]
+fn r46_stale_card_stays_inert_if_refresh_lags_until_a_different_offer() {
+    let b = RuntimeBridge::new_isolated();
+    let mut row = Pending {
+        id: "original".into(),
+        actions: vec!["allow_once".into()],
+        submission: Submission::Sending(10),
+        mounted: 1,
+        ..Default::default()
+    };
+    mount(&b, row.clone());
+    let mut rx = b.test_worker();
+    b.update_snapshot(|s| {
+        assert!(adopt(
+            s,
+            "w",
+            &row,
+            Outcome::Keep(Submission::Stale("expired".into()))
+        ))
+    });
+    row.submission = Submission::Ready;
+    b.update_snapshot(|s| {
+        let c = s.conversations.get_mut("w").unwrap();
+        c.read.approvals = Some(11);
+        publish(c, 11, vec![row.clone()]);
+        assert!(matches!(&c.pending[0].submission, Submission::Stale(_)));
+    });
+    click(&b);
+    assert!(rx.try_recv().is_err());
+    row.policy = json!("bot:w:c:2");
+    b.update_snapshot(|s| {
+        let c = s.conversations.get_mut("w").unwrap();
+        c.read.approvals = Some(12);
+        publish(c, 12, vec![row]);
+        assert_eq!(c.pending[0].submission, Submission::Ready);
+        assert_eq!(c.pending[0].mounted, 12);
+    });
+    assert!(rx.try_recv().is_err());
+    click(&b);
+    assert!(
+        matches!(rx.try_recv().unwrap(),AppCommand::ResolveApproval{row,..} if row.mounted==12)
+    );
+    assert!(rx.try_recv().is_err());
 }

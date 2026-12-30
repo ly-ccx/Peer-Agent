@@ -2,10 +2,72 @@
 //! shared across built-in and external worker execution paths (ADR 164 Wave C,
 //! ADR 167 D7/D8).
 use super::*;
+use crate::runner::external_model_trace::{ExternalModelTrace, OutputVisibility};
+use peer_protocol::reply_trace::WorkerTiming;
 use peer_protocol::runtime_harness::RuntimeFrozenIdentity;
+use peer_runtime::{conversation_host::WorkerToolTime, harness::worker::WorkerClockEvent};
 use std::collections::VecDeque;
 
+impl SessionSupervisor {
+    /// Enrich only a window that the conversation store already admitted. No
+    /// checkpoint, user content or inferred model interval is copied to the row.
+    pub fn project_worker_history_times(home: &Path, page: &mut Value) {
+        let meta = &page["meta"];
+        if meta["role"] != "work_session" {
+            return;
+        }
+        let (Some(ws), Some(cid)) = (meta["workspaceId"].as_str(), meta["id"].as_str()) else {
+            return;
+        };
+        let session = meta["delegation"]["sessionId"].as_str().unwrap_or(cid);
+        let Some(rows) = page["window"].as_array() else {
+            return;
+        };
+        let mut old = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row["role"] != "assistant"
+                || !row["workerTiming"].is_null()
+                || row["live"] == true
+                || !row["segments"].is_array()
+            {
+                continue;
+            }
+            let identity = &row["runtimeIdentity"];
+            let Some(attempt) = identity["attemptId"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            if row["turnId"] == identity["turnId"]
+                && row["id"] == format!("external-worker-{attempt}")
+            {
+                old.push((index, identity.clone()));
+                if old.len() > 100 {
+                    return;
+                }
+            }
+        }
+        if old.is_empty() {
+            return;
+        }
+        let (indexes, identities): (Vec<_>, Vec<_>) = old.into_iter().unzip();
+        let query =
+            peer_store::matter::MatterQuery::historical_worker_intervals(session, cid, identities);
+        let Ok(bounds) = super::checkpoint::worker_store(home).require(ws, query) else {
+            return;
+        };
+        for (index, interval) in indexes.into_iter().zip(bounds) {
+            if let Some((started_at_ms, end)) = interval {
+                page["window"][index]["workerTiming"] = json!(WorkerTiming {
+                    started_at_ms,
+                    ended_at_ms: Some(end),
+                    model_spans: vec![]
+                });
+            }
+        }
+    }
+}
+
 pub(super) enum WorkerStreamEvent {
+    Timing(WorkerTiming, Option<WorkerToolTime>),
     Text(String),
     Thinking(String),
     ToolPrepared {
@@ -25,6 +87,8 @@ const MAX_TRANSCRIPT_SEGMENTS: usize = 1024;
 const TRANSCRIPT_TRUNCATION_MARKER: &str = "\n… [实时预览已达上限 / Stream preview truncated]";
 
 pub(super) struct ExternalTranscriptBuilder {
+    run_start: Option<i64>,
+    trace: ExternalModelTrace,
     text: String,
     thinking_bytes: usize,
     text_truncated: bool,
@@ -33,8 +97,10 @@ pub(super) struct ExternalTranscriptBuilder {
 }
 
 impl ExternalTranscriptBuilder {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(run_start: Option<i64>) -> Self {
         Self {
+            run_start,
+            trace: ExternalModelTrace::default(),
             text: String::new(),
             thinking_bytes: 0,
             text_truncated: false,
@@ -43,7 +109,53 @@ impl ExternalTranscriptBuilder {
         }
     }
 
+    pub(super) fn clock(&mut self, event: WorkerClockEvent) {
+        let now = self.trace.now_ms();
+        match event {
+            WorkerClockEvent::Dispatched if self.trace.dispatched_at().is_none() => {
+                self.trace.dispatch();
+            }
+            WorkerClockEvent::Dispatched => {}
+            WorkerClockEvent::ApprovalStarted => self.trace.approval_started(now),
+            WorkerClockEvent::ApprovalFinished => self.trace.approval_finished(now),
+            WorkerClockEvent::Settled => self.trace.settle(now),
+        }
+    }
+
+    fn timing(&self) -> Option<WorkerTiming> {
+        let dispatch = self.trace.dispatched_at()?;
+        Some(WorkerTiming {
+            started_at_ms: self
+                .run_start
+                .filter(|t| *t > 0 && *t <= dispatch)
+                .unwrap_or(dispatch),
+            ended_at_ms: self.trace.bounds().map(|(_, end)| end),
+            model_spans: self.trace.live_spans(),
+        })
+    }
+
+    pub(super) fn publish_clock(
+        &self,
+        tx: &tokio::sync::mpsc::UnboundedSender<WorkerStreamEvent>,
+        call: Option<&str>,
+    ) {
+        if let Some(timing) = self.timing() {
+            let tool = call.and_then(|id| {
+                let seg = self.segments.iter().rev().find(|seg| {
+                    seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(id)
+                })?;
+                Some(WorkerToolTime {
+                    call_id: id.to_owned(),
+                    started_at_ms: seg["startedAtMs"].as_i64(),
+                    ended_at_ms: seg["endedAtMs"].as_i64(),
+                })
+            });
+            let _ = tx.send(WorkerStreamEvent::Timing(timing, tool));
+        }
+    }
+
     pub(super) fn push_text(&mut self, delta: &str) {
+        self.trace.observe_output(OutputVisibility::Public, delta);
         if delta.is_empty() || self.text_truncated {
             return;
         }
@@ -77,6 +189,7 @@ impl ExternalTranscriptBuilder {
     }
 
     pub(super) fn push_thinking(&mut self, delta: &str) {
+        self.trace.observe_output(OutputVisibility::Private, delta);
         if delta.is_empty() || self.thinking_truncated {
             return;
         }
@@ -112,7 +225,13 @@ impl ExternalTranscriptBuilder {
         }
     }
 
-    pub(super) fn tool_prepared(&mut self, call_id: &str, tool: &str, args: &Value) {
+    pub(super) fn tool_prepared(
+        &mut self,
+        call_id: &str,
+        tool: &str,
+        args: &Value,
+        observed_start: bool,
+    ) {
         if let Some(existing) =
             self.segments.iter_mut().rev().find(|seg| {
                 seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(call_id)
@@ -126,26 +245,35 @@ impl ExternalTranscriptBuilder {
         if self.segments.len() >= MAX_TRANSCRIPT_SEGMENTS {
             return;
         }
+        let start = observed_start.then(|| self.trace.now_ms());
+        if let Some(start) = start {
+            self.trace.tool_started(call_id, start);
+        }
         self.segments.push(json!({
             "type": "tool-call",
             "tool": tool,
             "displayName": tool,
             "args": args,
             "toolCallId": call_id,
-            "startedAtMs": chrono::Utc::now().timestamp_millis(),
+            "startedAtMs": start,
         }));
     }
 
     pub(super) fn tool_settled(&mut self, call_id: &str, result: &Value) {
         let serialized = serde_json::to_string(result).unwrap_or_else(|_| "{}".to_owned());
         let clipped = crate::runner::clip_utf8_bytes(&serialized, 16 * 1024);
-        let ended_at = chrono::Utc::now().timestamp_millis();
+        let ended_at = self.trace.now_ms();
         if let Some(seg) =
             self.segments.iter_mut().rev().find(|seg| {
                 seg["type"] == "tool-call" && seg["toolCallId"].as_str() == Some(call_id)
             })
         {
             seg["result"] = json!(clipped);
+            // A later ToolFact can enrich a result but never extend its time.
+            if seg["endedAtMs"].is_number() {
+                return;
+            }
+            self.trace.tool_finished(call_id, ended_at);
             seg["endedAtMs"] = json!(ended_at);
             if let Some(start) = seg["startedAtMs"].as_i64() {
                 seg["durationMs"] = json!((ended_at - start).max(0));
@@ -202,6 +330,9 @@ impl ExternalTranscriptBuilder {
             "runtimeIdentity": frozen,
             "createdAt": at,
         });
+        if let Some(timing) = self.timing() {
+            msg["workerTiming"] = json!(timing);
+        }
         if interrupted_note.is_some() || failure_code.is_some() {
             msg["interrupted"] = json!(true);
             if let Some(code) = failure_code.filter(|c| !c.trim().is_empty()) {
@@ -223,6 +354,7 @@ pub(super) async fn drain_worker_stream(
     while let Some(event) = rx.recv().await {
         if let Some(out) = output.as_deref_mut() {
             match event {
+                WorkerStreamEvent::Timing(timing, tool) => out.worker_timing(timing, tool),
                 WorkerStreamEvent::Text(delta) => {
                     let _ = out.publish(ConversationEvent::AssistantDelta(&delta)).await;
                 }
@@ -429,4 +561,64 @@ fn utf8_tail_from_ring(ring: &VecDeque<u8>, max_bytes: usize) -> String {
         start += 1;
     }
     String::new()
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn r46_worker_timing_body_free_and_immutable_on_replay() {
+        let turn: RuntimeFrozenIdentity = serde_json::from_value(json!({
+            "runRuntimeKind":"acp","runtimeInstanceId":"engine","runId":"run",
+            "turnId":"turn","attemptId":"attempt"
+        }))
+        .unwrap();
+        let mut b = ExternalTranscriptBuilder::new(Some(1000));
+        assert!(b.timing().is_none());
+        b.clock(WorkerClockEvent::Dispatched);
+        b.push_text("public");
+        b.push_thinking("hidden");
+        b.tool_prepared("a", "read", &json!({}), true);
+        b.clock(WorkerClockEvent::ApprovalStarted);
+        b.tool_prepared("b", "read", &json!({}), true);
+        b.tool_settled("b", &json!("ok"));
+        b.tool_settled("a", &json!("ok"));
+        let timer = |b: &ExternalTranscriptBuilder| {
+            b.segments
+                .iter()
+                .find(|seg| seg["toolCallId"] == "b")
+                .unwrap()["endedAtMs"]
+                .as_i64()
+                .unwrap()
+        };
+        let end = timer(&b);
+        assert_eq!(b.timing().unwrap().model_spans.len(), 1);
+        b.clock(WorkerClockEvent::ApprovalFinished);
+        assert!(b.timing().unwrap().model_spans.last().unwrap().in_progress);
+        b.push_text("done");
+        b.tool_settled("b", &json!({"summary":"new detail"}));
+        assert_eq!(timer(&b), end);
+        b.clock(WorkerClockEvent::Settled);
+        let clock = b.timing().unwrap();
+        assert_eq!(clock.started_at_ms, 1000);
+        assert!(clock.ended_at_ms.is_some());
+        assert_eq!(clock.model_spans.len(), 2);
+        assert!(
+            clock
+                .model_spans
+                .iter()
+                .all(|s| s.text.is_none() && !s.in_progress && s.ended_at_ms.is_some())
+        );
+        let m = b
+            .to_assistant_message(&turn, Some("stopped"), Some("interrupted"))
+            .unwrap();
+        assert_eq!(m["workerTiming"], json!(clock));
+        assert_eq!(m["interrupted"], true);
+        b.clock(WorkerClockEvent::Settled);
+        assert_eq!(clock, b.timing().unwrap());
+        b.tool_prepared("only-end", "read", &json!({}), false);
+        b.tool_settled("only-end", &json!("ok"));
+        assert!(b.segments.last().unwrap()["durationMs"].is_null());
+    }
 }

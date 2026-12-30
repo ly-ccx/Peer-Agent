@@ -5596,6 +5596,12 @@ mod persistent_workspace;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn acp_direct_typed_approval_uses_the_displayed_revision_and_once_receipt() {
+    acp_fixture("explicit_approval").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn acp_default_direct_turn_uses_core_approval_and_isolated_mounts() {
     acp_fixture("approval").await
 }
@@ -5621,6 +5627,13 @@ async fn acp_fixture(case: &str) {
         &executable,
         include_str!("../../peer-runtime/tests/fixtures/harness-acp.py")
         .replace(r#"agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True}}"#,r#"agentCapabilities={"loadSession": True,"mcpCapabilities":{"http":True},"promptCapabilities":{"image":True}}"#)
+        .replace(r#"assert separator and "Use only tools listed for this turn." in note"#,
+            r#"assert separator and any(rule in note for rule in ("Use only tools listed for this turn.", "Use Peer Control MCP tools listed for this turn", "Use the managed peer CLI"))"#)
+        // The model-only stop has no unresolved write and cannot exercise
+        // the unknown-effect fence. Leave one observed edit without a result.
+        .replace(r#"if mode in ("stop", "ignore_stop"):"#,
+            r#"if mode in ("stop", "ignore_stop"):
+            update("tool_call", toolCallId="pending-edit", title="Edit fixture", kind="edit", status="in_progress")"#)
         .replace(r#"mode = params["prompt"][0]["text"]"#,r#"mode = params["prompt"][-1]["text"]
         if "after-stop-image" in mode:
             assert params["prompt"][0]["type"] == "image" and params["prompt"][0]["data"] == "iVBORw0KGgo="
@@ -5682,16 +5695,35 @@ async fn acp_fixture(case: &str) {
 
     let mut managed_pids = std::collections::BTreeSet::new();
     let modes = match case {
+        "explicit_approval" => vec![("deny", "deny"), ("allow", "allow_once")],
         "approval" => vec![("deny", "reject"), ("allow", "approve")],
         "stop" => vec![("stop", "")],
         _ => vec![("warm", "")],
     };
+    // The in-process driver fixture has no signed desktop bundle. Check the
+    // retired desktop envelope explicitly, then exercise the shared ACP
+    // lifecycle via the supported TUI input. Decisions still go through the
+    // real request codec and live approval handler.
+    let id = client.next_id;
+    client.next_id += 1;
+    client.send(&json!({"jsonrpc":"2.0","id":id,"method":"project.bot.submitInput",
+        "params":{"workspaceId":ws,"inputId":"unsigned","surface":"desktop","text":"unsigned"}
+    })).await;
+    loop {
+        let msg = client.read_frame().await;
+        if msg.get("id").and_then(Value::as_u64) == Some(id) {
+            assert_eq!(msg["error"]["message"], "UPGRADE_REQUIRED", "{msg}");
+            break;
+        }
+        client.notifications.push_back(msg);
+    }
+    let surface = "tui";
     for (mode, decision) in modes {
         let submitted = client
             .call(
                 "project.bot.submitInput",
                 json!({
-                    "workspaceId":ws,"inputId":mode,"surface":"desktop","text":mode,
+                    "workspaceId":ws,"inputId":mode,"surface":surface,"text":mode,
                 }),
             )
             .await;
@@ -5710,9 +5742,36 @@ async fn acp_fixture(case: &str) {
                 )
                 .await;
             assert_eq!(stopped["ok"], true, "{stopped}");
-            tokio::time::timeout(Duration::from_secs(10),async{
-                while !db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='stop' AND state='effect_unknown' AND retryable=0").unwrap().exists([]).unwrap(){tokio::time::sleep(Duration::from_millis(25)).await}
-            }).await.unwrap();
+            let mut state = db.prepare(
+                "SELECT state,retryable,failure_cause_code FROM turn_attempts WHERE input_id='stop'"
+            ).unwrap();
+            let mut last = None;
+            let stopped_at = tokio::time::Instant::now();
+            while stopped_at.elapsed() < Duration::from_secs(10) {
+                last = state
+                    .query_row([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .ok();
+                if last.as_ref().is_some_and(|(s, _, _)| {
+                    matches!(
+                        s.as_str(),
+                        "failed" | "effect_unknown" | "cancelled" | "answered"
+                    )
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                last.as_ref()
+                    .is_some_and(|(s, retryable, _)| s == "effect_unknown" && *retryable == 0),
+                "stop terminal record: {last:?}"
+            );
             let retry = client
                 .call(
                     "project.bot.retry",
@@ -5729,9 +5788,29 @@ async fn acp_fixture(case: &str) {
                 .exists([])
                 .unwrap()
             );
-            // Preserve unknown effects. A fresh image may queue immediately,
-            // but only explicit owner reconciliation can release this predecessor.
-            let accepted=client.call("project.bot.submitInput",json!({"workspaceId":ws,"inputId":"image","text":"after-stop-image","surface":"desktop","attachments":[{"id":"image1","kind":"image","name":"sample.png","mimeType":"image/png","size":8,"dataUrl":"data:image/png;base64,iVBORw0KGgo="}]})).await;
+            // The current admission contract refuses new work behind an
+            // unresolved dispatch. Neither receipt nor image can appear yet.
+            let image = json!({"workspaceId":ws,"inputId":"image","text":"after-stop-image","surface":surface,"attachments":[{"id":"image1","kind":"image","name":"sample.png","mimeType":"image/png","size":8,"dataUrl":"data:image/png;base64,iVBORw0KGgo="}]});
+            let refused = client.call("project.bot.submitInput", image.clone()).await;
+            assert_eq!(refused["ok"], false, "{refused}");
+            assert_eq!(refused["code"], "EFFECT_UNKNOWN_REQUIRES_ACK", "{refused}");
+            assert!(
+                !db.prepare("SELECT 1 FROM input_admissions WHERE input_id='image'")
+                    .unwrap()
+                    .exists([])
+                    .unwrap()
+            );
+            assert!(!workspace.join("image-received").exists());
+            let (id, version): (String, i64) = db
+                .query_row(
+                    "SELECT attempt_id,version FROM turn_attempts WHERE input_id='stop'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            let result=client.call("project.bot.confirmSkipUnknown",json!({"workspaceId":ws,"botId":bot,"logicalConversationId":conversation,"actionId":format!("confirm_skip_unknown-{id}"),"attemptId":id,"expectedVersion":version,"operationId":"owner-skip","confirmed":true})).await;
+            assert_eq!(result["status"], "committed", "{result}");
+            let accepted = client.call("project.bot.submitInput", image).await;
             assert_eq!(accepted["ok"], true, "{accepted}");
             let frozen: String = db
                 .query_row(
@@ -5747,15 +5826,6 @@ async fn acp_fixture(case: &str) {
             )
             .unwrap();
             fs::write(home.join("credentials.vault.json"), "{}").unwrap();
-            let (id, version): (String, i64) = db
-                .query_row(
-                    "SELECT attempt_id,version FROM turn_attempts WHERE input_id='stop'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            let result=client.call("project.bot.confirmSkipUnknown",json!({"workspaceId":ws,"botId":bot,"logicalConversationId":conversation,"actionId":format!("confirm_skip_unknown-{id}"),"attemptId":id,"expectedVersion":version,"operationId":"owner-skip","confirmed":true})).await;
-            assert_eq!(result["status"], "committed", "{result}");
             tokio::time::timeout(Duration::from_secs(12),async{
                 while !db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='image' AND state='answered'").unwrap().exists([]).unwrap(){
                     assert!(!db.prepare("SELECT 1 FROM turn_attempts WHERE input_id='image' AND failure_cause_code='MODEL_MISMATCH'").unwrap().exists([]).unwrap());
@@ -5805,12 +5875,71 @@ async fn acp_fixture(case: &str) {
                     card["refs"]["approvalId"].as_str().unwrap(),
                 )
             }
-            let decided = client.call("project.bot.decideApproval", json!({
-                "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once",
-            })).await;
-            assert_eq!(decided["ok"], true, "{decided}");
-            let replay=client.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once"})).await;
-            assert_ne!(replay["ok"], true, "{replay}");
+            if case == "explicit_approval" {
+                let params = json!({
+                    "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,
+                    "operationId":format!("nsh-{mode}"),"expectedPolicyRevision":card["policyRevision"],
+                });
+                let req: peer_contract::conversation::DecideApprovalRequest =
+                    serde_json::from_value(params.clone()).unwrap();
+                let frame = serde_json::to_value(req).unwrap();
+                assert_eq!(frame, params);
+                if decision == "allow_once" {
+                    // What the old DTO would actually send for the same card.
+                    let dropped = client.call("project.bot.decideApproval", json!({
+                        "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision
+                    })).await;
+                    assert_eq!(dropped["code"], "INVALID_INPUT", "{dropped}");
+                    assert!(!workspace.join("fixture-effect.txt").exists());
+                }
+                let mut stale = frame.clone();
+                stale["operationId"] = json!(format!("nsh-old-{mode}"));
+                stale["expectedPolicyRevision"] = json!("stale");
+                let refused = client.call("project.bot.decideApproval", stale).await;
+                assert_eq!(refused["code"], "REVISION_CONFLICT", "{refused}");
+                assert!(!workspace.join("fixture-effect.txt").exists());
+                let decided = client
+                    .call("project.bot.decideApproval", frame.clone())
+                    .await;
+                assert_eq!(decided["ok"], true, "{decided}");
+                let reply: peer_contract::responses::ApprovalDecision =
+                    serde_json::from_value(decided.clone()).unwrap();
+                let approved = reply.approval.expect("desktop typed decision");
+                assert_eq!(approved.workspace_id.as_deref(), Some(ws));
+                assert_eq!(
+                    approved.approval_id.as_deref(),
+                    card["refs"]["approvalId"].as_str()
+                );
+                assert_eq!(
+                    approved.capability_id.as_deref(),
+                    card["refs"]["capabilityId"].as_str()
+                );
+                assert!(approved.decided_at.is_some_and(|at| !at.is_empty()));
+                assert!(reply.code.is_none());
+                let original = &decided["approval"];
+                assert_eq!(original["approvalId"], card["refs"]["approvalId"]);
+                assert_eq!(original["policyRevision"], card["policyRevision"]);
+                assert_eq!(original["conversationId"], conversation);
+                assert_eq!(original["decidedBy"], "local_ui");
+                assert_eq!(
+                    original["state"],
+                    if mode == "allow" {
+                        "approved"
+                    } else {
+                        "denied"
+                    }
+                );
+                assert!(original["decidedAt"].is_string());
+                let replay = client.call("project.bot.decideApproval", frame).await;
+                assert_eq!(replay, decided);
+            } else {
+                let decided = client.call("project.bot.decideApproval", json!({
+                    "workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once",
+                })).await;
+                assert_eq!(decided["ok"], true, "{decided}");
+                let replay=client.call("project.bot.decideApproval",json!({"workspaceId":ws,"approvalId":card["refs"]["approvalId"],"decision":decision,"duration":"once"})).await;
+                assert_ne!(replay["ok"], true, "{replay}");
+            }
         }
         let input_anchor = logical_fixture::admitted_anchor(&home, &conversation, mode);
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -5859,7 +5988,7 @@ async fn acp_fixture(case: &str) {
             .success()
     );
 
-    if case == "approval" {
+    if matches!(case, "approval" | "explicit_approval") {
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM external_protocol_approvals WHERE phase='closed'",
@@ -5876,7 +6005,7 @@ async fn acp_fixture(case: &str) {
         .call(
             "project.bot.submitInput",
             json!({
-                "workspaceId":ws,"inputId":"cold","surface":"desktop","text":"cold",
+                "workspaceId":ws,"inputId":"cold","surface":surface,"text":"cold",
             }),
         )
         .await;
@@ -5933,7 +6062,7 @@ async fn acp_fixture(case: &str) {
         let result = client
             .call(
                 "project.bot.submitInput",
-                json!({"workspaceId":ws,"inputId":input,"surface":"desktop","text":input}),
+                json!({"workspaceId":ws,"inputId":input,"surface":surface,"text":input}),
             )
             .await;
         assert_eq!(result["ok"], true, "{result}");
@@ -5999,7 +6128,7 @@ async fn acp_fixture(case: &str) {
     client
         .call(
             "project.bot.submitInput",
-            json!({"workspaceId":ws,"inputId":"double","surface":"desktop","text":"double"}),
+            json!({"workspaceId":ws,"inputId":"double","surface":surface,"text":"double"}),
         )
         .await;
     let failed = tokio::time::timeout(Duration::from_secs(45), async {

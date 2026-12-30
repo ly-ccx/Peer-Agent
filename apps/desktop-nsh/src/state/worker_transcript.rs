@@ -60,6 +60,41 @@ fn tool_call_ids(row: &Value) -> std::collections::HashSet<&str> {
         .collect()
 }
 
+fn inherit_segment_clock(target: &mut Value, source: &Value) {
+    for k in ["startedAtMs", "endedAtMs", "durationMs", "offsetMs"] {
+        if target[k].is_null() && source[k].is_number() {
+            target[k] = source[k].clone();
+        }
+    }
+}
+
+fn inherit_turn_clock(target: &mut Value, source: &Value) {
+    if target["turnId"].is_string()
+        && source["turnId"].is_string()
+        && target["turnId"] != source["turnId"]
+    {
+        return;
+    }
+    let incoming = &source["workerTiming"];
+    if incoming.is_object()
+        && !target["workerTiming"]["endedAtMs"].is_number()
+        && (target["workerTiming"].is_null() || incoming["endedAtMs"].is_number())
+    {
+        target["workerTiming"] = incoming.clone();
+    }
+    for k in [
+        "startedAtMs",
+        "endedAtMs",
+        "durationMs",
+        "modelSpans",
+        "traceModelSpans",
+    ] {
+        if target[k].is_null() && !source[k].is_null() {
+            target[k] = source[k].clone();
+        }
+    }
+}
+
 fn merge_segments_monotonically(old_segs: &[Value], new_segs: &[Value]) -> Vec<Value> {
     let mut merged: Vec<Value> = new_segs.to_vec();
     let mut index_by_tool: std::collections::HashMap<String, usize> =
@@ -82,7 +117,10 @@ fn merge_segments_monotonically(old_segs: &[Value], new_segs: &[Value]) -> Vec<V
         };
         if let Some(&idx) = index_by_tool.get(tid) {
             if merged[idx]["result"].is_null() && !old_seg["result"].is_null() {
-                merged[idx] = old_seg.clone();
+                let previous = std::mem::replace(&mut merged[idx], old_seg.clone());
+                inherit_segment_clock(&mut merged[idx], &previous);
+            } else {
+                inherit_segment_clock(&mut merged[idx], old_seg);
             }
         } else {
             index_by_tool.insert(tid.to_owned(), merged.len());
@@ -109,6 +147,7 @@ fn merge_segments_monotonically(old_segs: &[Value], new_segs: &[Value]) -> Vec<V
 
 fn merge_row_monotonically(old: &Value, incoming: &Value) -> Value {
     let mut next = incoming.clone();
+    inherit_turn_clock(&mut next, old);
     let old_segs = old["segments"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let new_segs = incoming["segments"]
         .as_array()
@@ -222,6 +261,12 @@ impl Transcript {
         self.live = None;
         let id = tail["assistantMessageId"].as_str().unwrap_or(stream);
         let prior_same_turn = prior.as_ref().filter(|v| {
+            if v["turnId"].is_string()
+                && tail["turnId"].is_string()
+                && v["turnId"] != tail["turnId"]
+            {
+                return false;
+            }
             v["id"] == id
                 || (v["turnId"].is_string()
                     && !v["turnId"].as_str().unwrap_or_default().is_empty()
@@ -288,14 +333,9 @@ impl Transcript {
         }
         let mut seen = std::collections::HashSet::new();
         parts.retain(|s| {
-            s["toolCallId"].as_str().is_none_or(|id| {
-                seen.insert(id.to_owned())
-                    && !self.rows.iter().any(|m| {
-                        m["segments"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|r| r["toolCallId"] == id))
-                    })
-            })
+            s["toolCallId"]
+                .as_str()
+                .is_none_or(|id| seen.insert(id.to_owned()))
         });
         if let Some(prev) = prior_same_turn
             && let Some(prev_segs) = prev["segments"].as_array()
@@ -321,9 +361,20 @@ impl Transcript {
                     s["type"] == "text"
                         && s["content"].as_str().is_some_and(|t| !t.trim().is_empty())
                 }));
-        self.live = Some(Arc::new(
-            json!({"createdAt":at,"pendingHistory":pending,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":live_text,"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]}),
-        ));
+        let mut live = json!({"createdAt":at,"pendingHistory":pending,"streamFailure":tail["streamFailure"],"id":id,"turnId":tail["turnId"],"role":"assistant","content":live_text,"segments":parts,"live":tail["isStreaming"],"interrupted":tail["interrupted"]});
+        inherit_turn_clock(&mut live, &tail);
+        if let Some(prev) = prior_same_turn {
+            if live["workerTiming"].is_null() || prev["workerTiming"]["endedAtMs"].is_number() {
+                inherit_turn_clock(&mut live, prev);
+            }
+        }
+        if live["workerTiming"].is_null()
+            && tail["isStreaming"] == true
+            && tail["startedAt"].is_number()
+        {
+            live["startedAtMs"] = tail["startedAt"].clone();
+        }
+        self.live = Some(Arc::new(live));
     }
 }
 #[test]
@@ -472,9 +523,30 @@ impl Transcript {
                     if source_time(group).is_none() {
                         group["createdAt"] = json!(source_time(m));
                     }
+                    inherit_turn_clock(group, m);
                     let segments = group["segments"].as_array_mut().unwrap();
-                    // A cumulative tail can repeat previously persisted prose and reasoning
-                    // after its tool IDs have already been reconciled. Keep distinct turns.
+                    // Resolve repeated calls before comparing the cumulative text prefix.
+                    // Otherwise each repeated tool interrupts that prefix and duplicates the rest.
+                    let by_id = segments
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, s)| {
+                            let id = s["toolCallId"].as_str().filter(|s| !s.is_empty())?;
+                            Some((id.to_owned(), i))
+                        })
+                        .collect::<std::collections::HashMap<_, _>>();
+                    parts.retain(|part| {
+                        let Some(&i) = part["toolCallId"].as_str().and_then(|id| by_id.get(id))
+                        else {
+                            return true;
+                        };
+                        let previous = &mut segments[i];
+                        inherit_segment_clock(previous, part);
+                        if previous["result"].is_null() && !part["result"].is_null() {
+                            previous["result"] = part["result"].clone();
+                        }
+                        false
+                    });
                     if self.live.as_ref().is_some_and(|live| Arc::ptr_eq(live, m))
                         || m["turnId"].is_string()
                     {
@@ -860,4 +932,32 @@ fn r2_gap_f6_same_gen_reconnect_and_same_name_workspace_aba_reject_stale_worker_
         bridge.worker_cached(&key).rows.is_empty(),
         "F6: pre-removal owner must not write into same-name re-added workspace cache"
     );
+}
+
+#[test]
+fn r46_repeated_calls_gain_timing_without_duplicating_text_or_leaking_to_a_successor() {
+    let mut t = Transcript::default();
+    let old = json!({"id":"saved","role":"assistant","turnId":"first","segments":[
+        {"type":"text","content":"start"},{"type":"tool-call","toolCallId":"common","tool":"read"},
+        {"type":"thinking","content":"item"}]});
+    let mut tail = json!({"streamId":"worker-stream","streamRevision":2,"isStreaming":true,"turnId":"first",
+        "workerTiming":{"startedAtMs":1000},"segments":old["segments"]});
+    tail["segments"][1]["startedAtMs"] = json!(1200);
+    tail["segments"][1]["endedAtMs"] = json!(1300);
+    tail["segments"][1]["result"] = json!("ok");
+    t.apply(json!({"window":[old]}), tail.clone(), false);
+    let rows = t.turns();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["segments"], tail["segments"]);
+    assert_eq!(rows[0]["workerTiming"]["startedAtMs"], 1000);
+    assert!(t.rows[0]["segments"][1]["result"].is_null());
+    tail["turnId"] = json!("next");
+    tail["streamRevision"] = json!(3);
+    tail["segments"] = json!([{"type":"tool-call","tool":"read","toolCallId":"common"}]);
+    tail["workerTiming"] = Value::Null;
+    t.apply(Value::Null, tail.clone(), false);
+    let rows = t.turns();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["segments"], tail["segments"]);
+    assert!(rows[1]["workerTiming"].is_null());
 }

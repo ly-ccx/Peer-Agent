@@ -19,19 +19,6 @@ fn acp_env_timeout_ms(key: &str) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-pub(super) fn check_open_authority(
-    cancel: &CancellationToken,
-    admitted: impl FnOnce() -> bool,
-) -> Result<(), &'static str> {
-    if cancel.is_cancelled() {
-        return Err("CANCELLED");
-    }
-    if !admitted() {
-        return Err("runtime_authority_changed");
-    }
-    Ok(())
-}
-
 impl ProjectAgentRunner {
     pub(super) fn acp_turn_budgets(&self, is_wake: bool) -> (Duration, Duration) {
         let turn_override = self.acp_turn_timeout.lock().ok().and_then(|v| *v);
@@ -370,15 +357,35 @@ mod tests {
     use super::super::external_settlement::classify_acp_interruption;
     use super::*;
 
-    #[test]
-    fn replacement_authority_denies_revocation_and_cancellation() {
+    #[tokio::test]
+    async fn replacement_authority_denies_revocation_and_cancellation() {
+        use crate::runner::dispatch::TurnWatch;
+        use peer_runtime::harness::AuthorityCheck;
         let cancel = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let id = peer_store::HostIdentity::new("host", peer_store::HostSurface::Desktop, 1, "test")
+            .unwrap();
+        let _lease = peer_store::HostLeaseStore::new(dir.path())
+            .acquire(
+                "scope",
+                &id,
+                crate::parse_iso_ms(&crate::now_iso()).unwrap(),
+            )
+            .unwrap();
+        let invalid = || AuthorityCheck::DowngradedOrReplaced("runtime_authority_changed");
         assert_eq!(
-            check_open_authority(&cancel, || false),
-            Err("runtime_authority_changed")
+            TurnWatch::subscribe(dir.path(), "scope", &cancel, &invalid)
+                .await
+                .err(),
+            Some("runtime_authority_changed")
         );
         cancel.cancel();
-        assert_eq!(check_open_authority(&cancel, || true), Err("CANCELLED"));
+        assert_eq!(
+            TurnWatch::subscribe(dir.path(), "scope", &cancel, &|| AuthorityCheck::Valid)
+                .await
+                .err(),
+            Some("CANCELLED")
+        );
     }
 
     fn tool_update(

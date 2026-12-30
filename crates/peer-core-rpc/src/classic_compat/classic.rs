@@ -1624,6 +1624,16 @@ impl Drop for WorkerConversationOutput {
 }
 
 impl ConversationOutput for WorkerConversationOutput {
+    fn worker_timing(
+        &mut self,
+        timing: peer_contract::reply_trace::WorkerTiming,
+        tool: Option<peer_runtime::conversation_host::WorkerToolTime>,
+    ) {
+        self.rpc
+            .streams
+            .record_worker_timing(&self.rpc.stream_id.current(), timing, tool);
+    }
+
     fn bind_message(&mut self, assistant_message_id: &str, turn_id: Option<&str>) {
         if !assistant_message_id.is_empty() {
             self.assistant_message_id = Some(assistant_message_id.to_owned());

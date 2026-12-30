@@ -97,7 +97,7 @@ CONTROL_BUILDER_RE = re.compile(
 MUTATING_CMD_BTN_RE = re.compile(
     r"(?:primary_button|secondary_button|icon_button)\s*\([^;]{0,360}AppCommand::"
     r"(?:Delete|Uninstall|Archive|Forget|Remove|CloseMatter|ResolveWorktreeHandoff|"
-    r"AnswerDecisionGate|DecideToolApproval|ActHandoff|Create|Update|Save|Install|"
+    r"AnswerDecisionGate|ResolveApproval|ActHandoff|Create|Update|Save|Install|"
     r"ToggleAllAutomations|RunAutomation|Stop|Retry|Reset|Revoke|Confirm)",
     re.S,
 )

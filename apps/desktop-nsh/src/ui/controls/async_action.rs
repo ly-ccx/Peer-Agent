@@ -375,6 +375,14 @@ pub fn delayed_spinner(
     size: f32,
     color: nsh_core::color::Hsla,
 ) -> View {
+    let show = delayed_spinner_visible(active);
+    view().child(when(
+        move || show.get(),
+        move || spinner(size, color).into_element(),
+    ))
+}
+
+pub(super) fn delayed_spinner_visible(active: impl Fn() -> bool + 'static) -> Signal<bool> {
     let show = signal(false);
     let slot: Rc<std::cell::RefCell<Option<Spawned<()>>>> = Rc::new(std::cell::RefCell::new(None));
     let dispose = Rc::clone(&slot);
@@ -402,10 +410,7 @@ pub fn delayed_spinner(
             let _ = show.try_set(false);
         }
     });
-    view().child(when(
-        move || show.get(),
-        move || spinner(size, color).into_element(),
-    ))
+    show
 }
 
 #[cfg(test)]

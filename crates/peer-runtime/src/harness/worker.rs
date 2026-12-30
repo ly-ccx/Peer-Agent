@@ -114,7 +114,17 @@ pub(crate) fn codex_open_resume(
         .map(str::to_owned))
 }
 
+/// Boundaries reported by the driver. They carry no authorization or tool result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerClockEvent {
+    Dispatched,
+    ApprovalStarted,
+    ApprovalFinished,
+    Settled,
+}
+
 pub enum WorkerObservation {
+    Timing(WorkerClockEvent),
     Text(String),
     Thinking(String),
     PermissionDenied {
@@ -441,6 +451,7 @@ impl WorkerTransport<'_> {
                     images: Vec::new(),
                 })
                 .await?;
+            (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::Dispatched));
             let mut collector = CodexFactCollector::default();
             loop {
                 let event = tokio::select! {
@@ -472,6 +483,7 @@ impl WorkerTransport<'_> {
                             return Err("runtime_authority_changed");
                         }
                         let tools = episode.tools.as_deref_mut().ok_or("task_turn_tools_denied")?;
+                        (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::ApprovalStarted));
                         let mut on_nested = |nested| collector.observe(nested, episode.observe);
                         if let Some(event) = bridge
                             .review_checked(
@@ -495,6 +507,7 @@ impl WorkerTransport<'_> {
                         {
                             collector.observe(event, episode.observe);
                         }
+                        (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::ApprovalFinished));
                     }
                     // An approved item settles inside review_checked. Unmediated
                     // completion cannot prove an Ask grant, even for a live CLI.
@@ -507,6 +520,7 @@ impl WorkerTransport<'_> {
             }
         }
         .await;
+        (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::Settled));
         revoke_managed_launch();
         let reusable = episode.tools.is_some() && codex_lease_reusable(&run);
         lease.finish(reusable).await?;
@@ -555,6 +569,7 @@ impl WorkerTransport<'_> {
             driver
                 .start(episode.identity, episode.transcript, episode.prompt, &[])
                 .await?;
+            (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::Dispatched));
             loop {
                 match drive_episode(episode.tools.as_deref_mut(), driver.next(episode.cancel))
                     .await?
@@ -577,6 +592,9 @@ impl WorkerTransport<'_> {
                         if !(episode.authority)() {
                             return Err("runtime_authority_changed");
                         }
+                        (episode.observe)(WorkerObservation::Timing(
+                            WorkerClockEvent::ApprovalStarted,
+                        ));
                         let mut observe = |event| collector.observe(event, None, episode.observe);
                         bridge
                             .review(
@@ -591,12 +609,16 @@ impl WorkerTransport<'_> {
                                 &mut observe,
                             )
                             .await?;
+                        (episode.observe)(WorkerObservation::Timing(
+                            WorkerClockEvent::ApprovalFinished,
+                        ));
                     }
                     observation => collector.observe(observation, None, episode.observe),
                 }
             }
         }
         .await;
+        (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::Settled));
         revoke_managed_launch();
         driver.stop().await?;
         run
@@ -655,6 +677,7 @@ impl WorkerTransport<'_> {
                 return Ok(WorkerCompletion::Cancelled);
             }
             prepared.send(episode.transcript).await?;
+            (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::Dispatched));
             let mut acp_collector = AcpFactCollector::default();
             loop {
                 let event = tokio::select! {
@@ -682,6 +705,9 @@ impl WorkerTransport<'_> {
                             .tools
                             .as_deref_mut()
                             .ok_or("task_turn_tools_denied")?;
+                        (episode.observe)(WorkerObservation::Timing(
+                            WorkerClockEvent::ApprovalStarted,
+                        ));
                         let mut on_nested = |event| acp_collector.observe(event, episode.observe);
                         bridge
                             .review_observed(
@@ -693,12 +719,16 @@ impl WorkerTransport<'_> {
                                 &mut on_nested,
                             )
                             .await?;
+                        (episode.observe)(WorkerObservation::Timing(
+                            WorkerClockEvent::ApprovalFinished,
+                        ));
                     }
                     event => acp_collector.observe(event, episode.observe),
                 }
             }
         }
         .await;
+        (episode.observe)(WorkerObservation::Timing(WorkerClockEvent::Settled));
         revoke_managed_launch();
         let reusable = episode.tools.is_some() && codex_lease_reusable(&run);
         lease.finish(reusable).await?;

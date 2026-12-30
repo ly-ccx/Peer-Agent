@@ -2,7 +2,6 @@
 use super::driver_kernel::DriverTurnKernel;
 use super::external_model_trace::OutputVisibility;
 use super::{
-    acp::check_open_authority,
     claude::{classify_claude_failure, claude_resume_recoverable},
     codex::codex_failure,
     external_settlement::*,
@@ -41,47 +40,9 @@ async fn begin_host<'a>(
     Ok(host)
 }
 
-// The approval clock is paused only where the protocol permits it.
-pub(super) struct TurnWatch<'a> {
-    guard: peer_runtime::harness::AuthorityGuard,
-    cancel: &'a CancellationToken,
-    pub(super) admitted: &'a (dyn Fn() -> bool + Sync),
-    pub(super) deadline: Option<tokio::time::Instant>,
-}
-impl<'a> TurnWatch<'a> {
-    pub(super) fn new(
-        guard: peer_runtime::harness::AuthorityGuard,
-        cancel: &'a CancellationToken,
-        admitted: &'a (dyn Fn() -> bool + Sync),
-        deadline: Option<tokio::time::Instant>,
-    ) -> Self {
-        Self {
-            cancel,
-            admitted,
-            deadline,
-            guard,
-        }
-    }
-    pub(super) async fn drive<T>(
-        &mut self,
-        operation: impl std::future::Future<Output = Result<T, &'static str>>,
-        limit: Option<tokio::time::Instant>,
-    ) -> Result<T, &'static str> {
-        let timeout = async {
-            match limit {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = self.cancel.cancelled() => Err("CANCELLED"),
-            _ = self.guard.revoked(self.admitted) => Err("runtime_authority_changed"),
-            _ = timeout => Err("runtime_turn_timeout"),
-            result = operation => result,
-        }
-    }
-}
+mod authority;
+pub(super) use authority::TurnWatch;
+use peer_runtime::harness::AuthorityCheck;
 
 impl ProjectAgentRunner {
     pub(super) async fn run_driver_turn(
@@ -266,21 +227,46 @@ impl ProjectAgentRunner {
             )
             .await;
         let has_task_reads = !read_roots.is_empty();
-        let still_admitted = || {
-            logical.as_ref().is_none_or(|t| t.check().is_ok())
-                && self
-                    .coordination
-                    .holds_generation(opts.workspace_id, &epoch)
-                && !self.coordination.takeover_requested(opts.workspace_id)
-                && access.snapshot().is_ok_and(|current| current == policy)
-                && (!has_task_reads
-                    || BotProfileStore::new(&self.data_home)
-                        .read(opts.workspace_id)
-                        .is_some_and(|current| {
-                            super::context_build::local_project_owner(&current, opts.workspace_id)
-                                == profile.registration_id.as_deref()
-                        }))
+        let check = || {
+            use AuthorityCheck::*;
+            match self
+                .coordination
+                .check_generation(opts.workspace_id, &epoch)
+            {
+                Valid => {}
+                other => return other,
+            }
+            if self.coordination.takeover_requested(opts.workspace_id) {
+                return DowngradedOrReplaced("host_lease_takeover");
+            }
+            match authority::policy_check(access.snapshot().map_err(|err| err.0), policy) {
+                Valid => {}
+                other => return other,
+            }
+            if let Some(t) = logical.as_ref()
+                && let Err(error) = t.check()
+            {
+                return match error.code {
+                    "store_lock_busy" => TransientError("authority_check_unavailable"),
+                    "HistoricalSourceUnavailable" => {
+                        DowngradedOrReplaced("HistoricalSourceUnavailable")
+                    }
+                    _ => DowngradedOrReplaced("runtime_authority_changed"),
+                };
+            }
+            if has_task_reads
+                && !BotProfileStore::new(&self.data_home)
+                    .read(opts.workspace_id)
+                    .is_some_and(|current| {
+                        super::context_build::local_project_owner(&current, opts.workspace_id)
+                            == profile.registration_id.as_deref()
+                    })
+            {
+                return DowngradedOrReplaced("runtime_authority_changed");
+            }
+            Valid
         };
+        let still_admitted = || check() == AuthorityCheck::Valid;
         let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
@@ -315,7 +301,9 @@ impl ProjectAgentRunner {
             frozen.control_fingerprint = control.as_ref().and_then(|c| c.fingerprint.clone());
             let gateway_model = launch.model().map(str::to_owned);
             content.gateway = gateway_model.is_some();
+            let mut observed = TurnWatch::subscribe(&self.data_home, opts.workspace_id, cancel, &check).await;
             let dispatch = async {
+                let watch = observed.as_mut().map_err(|code|ProjectError::code(*code))?;
                 if let Some(previous) = previous.as_ref()
                     && transcript().receipt(previous).map_err(ProjectError::code)?.is_some()
                 {
@@ -385,9 +373,6 @@ impl ProjectAgentRunner {
                         frozen,
                     )
                 };
-                let mut guard = peer_runtime::harness::AuthorityGuard::subscribe(
-                    &self.data_home, opts.workspace_id, &still_admitted,
-                ).map_err(ProjectError::code)?;
                 let did_resume = resume.is_some();
 
                 let (usage_tx, mut usage_rx) = tokio::sync::mpsc::channel(1);
@@ -409,24 +394,19 @@ impl ProjectAgentRunner {
                             }
                             level => level,
                         };
-                        let mut lease = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                            _ = guard.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
-                            result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, sandbox_ceiling) => result,
-                        }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
+                        let mut lease = watch.during(
+                            CodexLease::acquire(&self.data_home, &workspace, instance, binding, sandbox_ceiling), None,
+                        ).await.map_err(ProjectError::code)?
+                            .map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
                         let harness = lease.driver();
                         harness.set_verified_read_roots(read_roots.clone());
                         let bridge = CodexApprovalBridge::with_access(policy.0)
                             .with_managed_bot_sandbox(profile.managed);
                         bridge.set_verified_read_roots(read_roots.clone());
-                        guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
-                        let opened = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                            _ = guard.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
-                            result = harness.drive(CodexOperation::Open { model: gateway_model.or_else(|| binding.model.clone()), resume }) => result,
-                        }.map_err(ProjectError::code)?;
+                        watch.confirm().await.map_err(ProjectError::code)?;
+                        let opened = watch.drive(harness.drive(CodexOperation::Open {
+                            model: gateway_model.or_else(|| binding.model.clone()), resume
+                        }), None).await.map_err(ProjectError::code)?;
                         let CodexObservation::Thread { id, model, effort, replaced_thread } = opened else {
                             return Err(ProjectError::code("runtime_invalid_frame"));
                         };
@@ -449,14 +429,11 @@ impl ProjectAgentRunner {
 
                         let bridge = ClaudeApprovalBridge::default().with_managed_bot_sandbox(profile.managed);
                         let mut driver = loop {
-                            let admitted = tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
-                                _ = guard.revoked(&still_admitted) => return Err(ProjectError::code("runtime_authority_changed")),
-                                result = admit_claude_instance(&selection.instance, &selection.binding) => result
-                                .map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?,
-                            };
-                            guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
+                            let admitted = watch.during(
+                                admit_claude_instance(&selection.instance, &selection.binding), None,
+                            ).await.map_err(ProjectError::code)?
+                                .map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
+                            watch.confirm().await.map_err(ProjectError::code)?;
                             let connection = ClaudeStreamJsonDriver::connect_configured(
                                 admitted.with_approval_bridge(&bridge),
                                 &selection.instance,
@@ -467,12 +444,7 @@ impl ProjectAgentRunner {
                                 requested_model.as_deref(),
                                 requested_effort.as_deref(),
                             );
-                            let connected = tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => Err("CANCELLED"),
-                                _ = guard.revoked(&still_admitted) => Err("runtime_authority_changed"),
-                                result = connection => result,
-                            };
+                            let connected = watch.drive(connection, None).await;
                             match connected {
                                 Ok(mut driver) => {
                                     if let Some(att_root) =
@@ -491,8 +463,8 @@ impl ProjectAgentRunner {
                                         && resume.is_some()
                                         && claude_resume_recoverable(&err)
                                         && !cancel.is_cancelled()
-                                        && still_admitted()
                                     {
+                                        watch.confirm().await.map_err(ProjectError::code)?;
                                         resume = None;
                                         content.resume_diagnostic = Some("runtime_claude_resume_fallback");
                                         continue;
@@ -509,16 +481,11 @@ impl ProjectAgentRunner {
                         )
                     }
                     RuntimeKind::Acp => {
-                        let acquire = async |guard: &mut peer_runtime::harness::AuthorityGuard, fresh, timeout: &mut Option<peer_runtime::harness::AcpTimeout>| {
-                            tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => Err("CANCELLED"),
-                                _ = guard.revoked(&still_admitted) => Err("runtime_authority_changed"),
-                                result = AcpLease::acquire_observed(&self.data_home, &workspace, &selection.instance, &selection.binding, fresh, timeout) => result,
-                            }
+                        let acquire = async |watch: &mut TurnWatch<'_>, fresh, timeout: &mut Option<peer_runtime::harness::AcpTimeout>| {
+                            watch.drive(AcpLease::acquire_observed(&self.data_home, &workspace, &selection.instance, &selection.binding, fresh, timeout),None).await
                         };
                         let mut lease =
-                            Some(acquire(&mut guard, false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
+                            Some(acquire(watch, false, &mut content.acp_timeout).await.map_err(ProjectError::code)?);
                         if control.is_some()
                             && !lease
                                 .as_mut()
@@ -530,7 +497,6 @@ impl ProjectAgentRunner {
                             ));
                         }
                         let validate = |lease: &mut AcpLease| {
-                            check_open_authority(cancel, still_admitted)?;
                             let supports_images = lease.driver().supports_image_prompt();
                             peer_runtime::harness::record_image_input_support(
                                 &selection.instance,
@@ -542,18 +508,13 @@ impl ProjectAgentRunner {
                             Ok(())
                         };
                         let setup = async {
-                            let open = async |guard: &mut peer_runtime::harness::AuthorityGuard, lease: &mut AcpLease, session: Option<&str>| {
+                            let open = async |watch: &mut TurnWatch<'_>, lease: &mut AcpLease, session: Option<&str>| {
+                                watch.confirm().await?;
                                 validate(lease)?;
-                                guard.revalidate(&still_admitted)?;
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => Err("CANCELLED"),
-                                    _ = guard.revoked(&still_admitted) => Err("runtime_authority_changed"),
-                                    opened = lease.driver().open(session, gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()) => opened,
-                                }
+                                watch.drive(lease.driver().open(session, gateway_model.as_deref().or(frozen.model.as_deref()), frozen.effort.as_deref()),None).await
                             };
                             let active = lease.as_mut().ok_or("runtime_invalid_transition")?;
-                            let first = open(&mut guard, active, resume.as_deref()).await;
+                            let first = open(watch, active, resume.as_deref()).await;
                             // Only a cold restore before intake is replay-safe. A late reply
                             // must never share the stream used for the replacement session.
                             let opened = if matches!(first, Err("runtime_protocol_timeout"))
@@ -564,8 +525,8 @@ impl ProjectAgentRunner {
                             {
                                 content.acp_restore_timeout = Some(timeout);
                                 lease.take().ok_or("runtime_invalid_transition")?.finish(false).await?;
-                                let revalidate = || {
-                                    check_open_authority(cancel, still_admitted)?;
+                                let revalidate = async |watch: &mut TurnWatch<'_>| {
+                                    watch.confirm().await?;
                                     if let Some(t) = logical.as_ref() {
                                         t.acp_before_intake()?;
                                     } else if transport.receipt(&frozen)?.is_some() {
@@ -584,11 +545,11 @@ impl ProjectAgentRunner {
                                     }
                                     Ok(())
                                 };
-                                revalidate()?;
-                                let fresh = lease.insert(acquire(&mut guard, true, &mut content.acp_timeout).await?);
-                                revalidate()?;
-                                let mut opened = open(&mut guard, fresh, None).await?;
-                                revalidate()?;
+                                revalidate(watch).await?;
+                                let fresh = lease.insert(acquire(watch, true, &mut content.acp_timeout).await?);
+                                revalidate(watch).await?;
+                                let mut opened = open(watch, fresh, None).await?;
+                                revalidate(watch).await?;
                                 content.acp_restore_timeout = None;
                                 opened.resume_diagnostic =
                                     Some(if fallback_prompt.is_some() || has_initial_context {
@@ -600,7 +561,7 @@ impl ProjectAgentRunner {
                             } else {
                                 first?
                             };
-                            check_open_authority(cancel, still_admitted)?;
+                            watch.confirm().await?;
                             content.resume_diagnostic = opened.resume_diagnostic;
                             frozen.model = opened.model;
                             if opened.effort.is_some() {
@@ -647,14 +608,9 @@ impl ProjectAgentRunner {
                     }
                     _ => None,
                 };
-                let mut watch = TurnWatch::new(
-                    guard,
-                    cancel,
-                    &still_admitted,
-                    budgets.map(|(turn, _)| tokio::time::Instant::now() + turn),
-                );
+                watch.deadline = budgets.map(|(turn, _)| tokio::time::Instant::now() + turn);
                 let execute = async {
-                    watch.guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
+                    watch.confirm().await.map_err(ProjectError::code)?;
                     record(&frozen)?;
                     let options = DirectTurnOptions {
                         workspace_id: opts.workspace_id,
@@ -699,7 +655,7 @@ impl ProjectAgentRunner {
                         last_observation = Some(std::time::Instant::now());
                         self.begin_external_trace(opts.workspace_id, &mut content);
                     };
-                    watch.guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
+                    watch.confirm().await.map_err(ProjectError::code)?;
                     watch.drive(
                         session.start(request, transport, resumed, &mut on_dispatch),
                         watch.deadline,
@@ -803,7 +759,7 @@ impl ProjectAgentRunner {
                                 {
                                     kernel.emit(event);
                                 }
-                                watch.guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
+                                watch.confirm().await.map_err(ProjectError::code)?;
                                 let start = tokio::time::Instant::now();
                                 self.project_external_approval(ws, &mut content, true);
                                 let mut observe = |event| match event {
@@ -816,7 +772,9 @@ impl ProjectAgentRunner {
                                 );
                                 let pause = kind == RuntimeKind::Acp;
                                 let limit = if pause { None } else { watch.deadline };
-                                let reviewed = watch.drive(review, limit).await;
+                                // A review can enter the local tool executor. Keep that large
+                                // future out of the nested select frames on the local runtime.
+                                let reviewed = watch.drive(Box::pin(review), limit).await;
                                 self.project_external_approval(ws, &mut content, false);
                                 reviewed.map_err(ProjectError::code)?;
                                 if pause && let Some(end) = &mut watch.deadline {
@@ -884,7 +842,8 @@ impl ProjectAgentRunner {
                 }
                 execute?;
                 // Shutdown and host drainage can outlive a heartbeat deadline.
-                watch.guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
+                watch.deadline = None;
+                watch.confirm().await.map_err(ProjectError::code)?;
                 if refusal
                     && let Some(t) = super::logical::current(opts.conversation_id)
                     && t.task.is_none()
@@ -895,7 +854,8 @@ impl ProjectAgentRunner {
                 }
                 Ok(())
             };
-            launch.run(dispatch).await
+            launch.run(dispatch).await?;
+            observed.map_err(ProjectError::code)?.confirm().await.map_err(ProjectError::code)
         }.await;
         if content.journal_failed
             && let Some(t) = &content.journal
@@ -905,10 +865,6 @@ impl ProjectAgentRunner {
         if kind == RuntimeKind::Acp {
             content.acp_setup_timing = Some((started_ms, started.elapsed().as_millis() as i64));
         }
-        let run = run.and_then(|()| {
-            check_open_authority(cancel, still_admitted).map_err(ProjectError::code)?;
-            Ok(())
-        });
         // History assembly precedes any vendor-specific transport. Keep the
         // same typed, non-retryable timeline diagnosis for all three drivers.
         if run

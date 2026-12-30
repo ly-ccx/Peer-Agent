@@ -26,7 +26,7 @@ pub(crate) mod external_control;
 #[cfg(test)]
 mod external_failure_tests;
 pub(crate) mod external_launch;
-mod external_model_trace;
+pub(crate) mod external_model_trace;
 mod global_tools;
 mod history;
 mod provider_checkpoint;

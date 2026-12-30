@@ -283,7 +283,10 @@ impl LogicalTurn {
                 digest,
                 binding,
             )
-            .map_err(|_| denied())?;
+            .map_err(|e| match e {
+                crate::vnext::input::PrincipalRead::Busy => ProjectError::code("store_lock_busy"),
+                crate::vnext::input::PrincipalRead::Rejected(_) => denied(),
+            })?;
         }
         Ok(())
     }
