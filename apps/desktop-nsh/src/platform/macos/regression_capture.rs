@@ -1,9 +1,14 @@
 //! Isolated offscreen scenes. Only the Prohibited capture host calls this module.
 use super::*;
+mod worker_delivery;
 pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
     let (paper, dark) = match suite {
         "r177-history" => ("r177-history-paper-2x.png", "r177-history-obsidian-2x.png"),
         "r177-unknown" => ("r177-unknown-paper-2x.png", "r177-unknown-obsidian-2x.png"),
+        "r46-worker-claim-unconfirmed" => (
+            "r46-worker-claim-unconfirmed-paper-2x.png",
+            "r46-worker-claim-unconfirmed-obsidian-2x.png",
+        ),
         "r46-paused-queue-after-stop" => (
             "r46-paused-queue-after-stop-paper-2x.png",
             "r46-paused-queue-after-stop-obsidian-2x.png",
@@ -682,6 +687,7 @@ pub(super) fn shots(suite: &str) -> Option<Vec<ShotSpec>> {
                 || suite == "r44-native-task-workspace-siblings"
                 || suite == "r45-native-task-workspace-siblings"
                 || suite == "r45g-subworker-followup-and-queue"
+                || suite == "r46-worker-claim-unconfirmed"
                 || matches!(
                     suite,
                     "r28-task-workspace-main-stage"
@@ -781,6 +787,10 @@ pub(super) fn prepare(s: &mut crate::state::RuntimeSnapshot, dir: &Path, suite: 
     }
     if suite == "r45g-mainchat-queued-tray" {
         prepare_r45g_mainchat_queued_tray(s, dir);
+        return;
+    }
+    if suite == "r46-worker-claim-unconfirmed" {
+        worker_delivery::settled(s, dir);
         return;
     }
     if suite == "r45g-subworker-followup-and-queue" {
@@ -3384,32 +3394,8 @@ pub(super) fn prepare_queues(
             true,
             1_798_202_405_000,
         );
-    } else if suite == "r45g-subworker-followup-and-queue" {
-        let run_id = s
-            .matter_details
-            .get("r28")
-            .and_then(|d| d.runs.first())
-            .map(|r| r.run_id.clone())
-            .unwrap_or_else(|| "capture-run".into());
-        let qkey = crate::state::worker_queue::QueueTargetKey::matter_run(ws, run_id);
-        bridge.worker_queues.optimistic_enqueue(
-            &qkey,
-            "cap-wk-1".into(),
-            "顺手复核只读隔离下的写需求提示，确认不会越权改文件。".into(),
-            Vec::new(),
-            WorkerDeliveryEngineKind::Codex,
-            true,
-            1_798_202_410_000,
-        );
-        bridge.worker_queues.optimistic_enqueue(
-            &qkey,
-            "cap-wk-2".into(),
-            "第 2 轮完成后把结构化结论同步回传给主持 Bot。".into(),
-            Vec::new(),
-            WorkerDeliveryEngineKind::Codex,
-            true,
-            1_798_202_415_000,
-        );
+    } else if matches!(suite, "r45g-subworker-followup-and-queue" | "r46-worker-claim-unconfirmed") {
+        worker_delivery::queue(bridge, s, suite == "r46-worker-claim-unconfirmed");
     }
 }
 

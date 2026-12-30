@@ -55,6 +55,8 @@ pub(super) fn checkpoint(plan: &Value) -> Result<WorkerCheckpoint, ProjectError>
         "directHandoff",
         "continueWorkerConversation",
         "followUpPrompt",
+        "followUpDeliveryId",
+        "followUpSender",
         "followUpDirectHandoff",
         "pendingSteerSeq",
         "pendingSteerEpoch",

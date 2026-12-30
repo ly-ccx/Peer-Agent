@@ -571,6 +571,8 @@ fn oauth_prompt_loop_and_adr142_isolated_billing_calibration_gates() {
     let root = nsh_testing::windowed_root::<ProvidersWithCreateRoot>();
     let mut app = nsh_testing::Headless::start(desktop_config(root, Os::Linux)).unwrap();
     app.first_render().unwrap();
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.press("新增渠道").unwrap();
     app.wait_for("请输入首个模型标识，再保存渠道。").unwrap();
     assert!(!app.shows("添加模型") && !app.shows("拉取目录") && !app.shows("保存预算"));
@@ -669,6 +671,8 @@ fn adr155_mobile_qr_pairing_default_off_vector_qr_fingerprint_and_device_revocat
         "paired mobile device visible"
     );
 
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.press("吊销设备").expect("revoke paired mobile device");
     assert!(
         app.shows("主人的 iPhone 16 Pro (iOS 19)"),

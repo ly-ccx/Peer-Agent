@@ -649,16 +649,12 @@ impl WorkerTransport<'_> {
             if opened.effort.is_some() {
                 episode.identity.effort = opened.effort;
             }
-            (episode.freeze)(
-                &episode.identity,
-                driver.session_id().ok_or("runtime_invalid_frame")?,
-            )?;
+            let prepared = driver.prepare_prompt(episode.identity, prompt, &[])?;
+            (episode.freeze)(prepared.identity(), prepared.session())?;
             if episode.cancel.is_cancelled() || !(episode.authority)() {
                 return Ok(WorkerCompletion::Cancelled);
             }
-            driver
-                .start(episode.identity, episode.transcript, prompt, &[])
-                .await?;
+            prepared.send(episode.transcript).await?;
             let mut acp_collector = AcpFactCollector::default();
             loop {
                 let event = tokio::select! {

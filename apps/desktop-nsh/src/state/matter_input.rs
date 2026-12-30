@@ -115,6 +115,18 @@ impl Draft {
     }
 }
 pub(crate) enum WorkerReply {
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    Reserved(Box<peer_contract::delivery_receipt::ContinuationReceipt>),
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    NotReserved(worker::Refusal),
     Unsupported,
     Unknown,
     Queued(u32),
@@ -123,10 +135,41 @@ pub(crate) enum WorkerReply {
 }
 
 impl WorkerReply {
+    pub(crate) fn recorded(&self) -> bool {
+        match self {
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            Self::Reserved(_) => true,
+            #[cfg(feature = "local-acceptance")]
+            Self::Acquired(_) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn label(&self, zh: bool) -> String {
         match self {
             #[cfg(feature = "local-acceptance")]
             Self::Acquired(n) => Self::Queued(*n).label(zh),
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            Self::Reserved(_) => if zh {
+                "续派已受理。"
+            } else {
+                "Follow-up accepted."
+            }
+            .into(),
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            Self::NotReserved(reason) => reason.label(zh).into(),
             Self::Unsupported => super::send_check::unsupported(zh).into(),
             Self::Unknown => super::send_check::unknown(zh).into(),
             Self::Queued(n) if zh => format!("当时有 {n} 条在排队。"),
@@ -152,6 +195,14 @@ impl RuntimeBridge {
             return WorkerReply::Unsupported;
         }
         let req = &original.request;
+        #[cfg(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))]
+        if original.is_continuation() {
+            return self.submit_continuation(original).await;
+        }
         let result = self.worker_delivery_send_rpc(original.clone()).await;
         if !original.current(self) {
             return WorkerReply::Unknown;

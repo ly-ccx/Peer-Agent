@@ -1,5 +1,5 @@
 //! Keep the delivery projection of an ended Matter Worker in sync with its
-//! durable result. All callers run inside the existing writer transaction.
+//! durable result. Mutation requires the existing writer transaction.
 use super::{
     DeliveryHeadState, DeliveryTargetKind, ExecutionSlotPhase, QueueDrainPolicy,
     WorkerDeliveryHead, WorkerSchedulerSlot, count_queued_for_target, get_delivery_head,
@@ -17,7 +17,9 @@ pub(super) fn stopped_worker(
     head: &WorkerDeliveryHead,
 ) -> Result<Option<(QueueDrainPolicy, WorkerSchedulerSlot)>> {
     if head.target_kind != WORKER
-        || head.run_id.as_deref() != Some(&head.target_id)
+        || head.run_id.is_none()
+        || (head.run_id.as_ref() != Some(&head.target_id)
+            && head.session_id.as_ref() != Some(&head.target_id))
         || head.active_turn_id.is_some()
         || head.pending_approval
         || head.superseded_by_run_id.is_some()
@@ -41,9 +43,9 @@ pub(super) fn stopped_worker(
            AND COALESCE(t.execution_outcome,e.execution_outcome) IN ('cancelled','interrupted')
            AND NOT EXISTS (SELECT 1 FROM matter_run_leases WHERE run_id=?3 AND state='active')
            AND NOT EXISTS (SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='matter_run'
-                 AND target_id=?3 AND delivery_status='claimed')
+                 AND target_id=?6 AND delivery_status='claimed')
            AND NOT EXISTS (SELECT 1 FROM worker_fences WHERE scope=?1 AND run_id=?3 AND fenced=1)",
-        params![head.scope, head.matter_id, head.target_id, head.session_id, head.current_epoch],
+        params![head.scope, head.matter_id, head.run_id, head.session_id, head.current_epoch, head.target_id],
         |r| r.get(0),
     ).optional()?;
     let Some(outcome) = outcome else {
@@ -155,6 +157,50 @@ pub(super) fn recover_stopped_workers(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (scope, run) in targets {
         reconcile_stopped_worker(db, &scope, &run, now)?;
+    }
+    Ok(())
+}
+
+/// A read never cancels or redispatches a legacy claim. Until reconciled the
+/// claimed text stays visible, and the physical run supplies the actual epoch.
+pub(super) fn project_missing_launch(
+    db: &Connection,
+    head: &mut WorkerDeliveryHead,
+    slot: &mut WorkerSchedulerSlot,
+    rows: &[super::WorkerDeliveryRow],
+) -> Result<()> {
+    if head.current_epoch <= 0
+        || head.active_turn_id.is_some()
+        || !rows.iter().any(|row| {
+            row.delivery_status == super::DeliveryStatus::Claimed
+                && row.target_epoch == head.current_epoch
+                && row.run_id == head.run_id
+                && row.acked_turn_id.is_none()
+        })
+    {
+        return Ok(());
+    }
+    let prior=db.query_row("SELECT r.epoch,c.resume_json->>'$.workerRuntimeSelection.binding.kind'
+        FROM authorized_run_slots r JOIN worker_checkpoints c USING(run_id)
+        JOIN worker_plan_heads p USING(run_id,plan_id)
+        WHERE r.scope=?1 AND r.matter_id=?2 AND r.run_id=?3 AND r.session_id=?4
+          AND r.state='settled' AND r.epoch<?5
+          AND NOT EXISTS(SELECT 1 FROM worker_epoch_results e WHERE e.run_id=r.run_id AND e.target_epoch>=?5)",
+        params![head.scope,head.matter_id,head.run_id,head.target_id,head.current_epoch],
+        |r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
+    if let Some((epoch, engine)) = prior {
+        head.current_epoch = epoch;
+        head.state = DeliveryHeadState::Settled;
+        head.pending_approval = false;
+        if let Some(engine) = engine {
+            head.engine_kind = super::DeliveryEngineKind::parse(&engine)?;
+        }
+        head.supports_mid_turn_steer = false;
+        slot.slot_phase = ExecutionSlotPhase::RecoveryBlocked;
+        slot.drain_policy = QueueDrainPolicy::PausedAfterFailure;
+        slot.pause_reason = Some("worker_delivery_unconfirmed".into());
+        slot.active_turn_id = None;
+        slot.has_visible_text = false;
     }
     Ok(())
 }

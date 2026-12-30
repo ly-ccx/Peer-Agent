@@ -288,8 +288,11 @@ impl Request<'_> {
                 "project.worker.get" => Ok(json!({"worker":view})),
                 "project.worker.read" => read_events(&MatterStore::new(self.home), &ws, view, p),
                 "project.worker.send" => {
-                    let body = text(p, "text")?;
-                    if body.chars().count() > 8_000 {
+                    let body = p["text"]
+                        .as_str()
+                        .filter(|body| peer_protocol::orchestration::valid_worker_send_text(body))
+                        .ok_or_else(invalid)?;
+                    if p.get("attachments").is_some_and(|v|v.as_array().is_none_or(|a|!a.is_empty())) {
                         return Err(invalid());
                     }
                     if p.get("ackUnknownRisk") == Some(&json!(true))
@@ -320,19 +323,25 @@ impl Request<'_> {
                     let req = peer_contract::worker_delivery::WorkerSendRequest {
                         workspace_id: ws.clone(),
                         target_kind,
-                        target_id: run.to_owned(),
+                        // Worker keys name physical runs. Delivery stays at the
+                        // logical session and must still match the observed epoch.
+                        target_id: text(&view,"sessionId")?.to_owned(),
                         matter_id: view["matterId"].as_str().map(str::to_owned),
                         operation_id: op.to_owned(),
                         text: body.to_owned(),
                         intent: Some(intent),
                         attachments: Vec::new(),
-                        expected_epoch: p.get("expectedEpoch").and_then(Value::as_u64),
+                        expected_epoch: Some(match p.get("expectedEpoch") {
+                            Some(epoch)=>epoch.as_u64().ok_or_else(invalid)?,
+                            None=>view["followUpEpoch"].as_u64().ok_or_else(invalid)?,
+                        }),
                         ack_unknown_risk: None,
                         interrupt_current: None,
                     };
                     let resp = supervisor.deliver_worker_message(
                         &req,
-                        peer_store::matter::v11::DeliverySenderKind::ParentBot,
+                        if owner {peer_store::matter::v11::DeliverySenderKind::User}
+                        else {peer_store::matter::v11::DeliverySenderKind::ParentBot},
                         principal,
                         true,
                     )?;
@@ -491,6 +500,14 @@ impl Request<'_> {
                 .map_err(store_error)?
             {
                 Admission::Replay(mut data) => {
+                    // A former client could commit a resumed envelope before
+                    // any physical successor existed. Never promote its words
+                    // to evidence by returning it as another success.
+                    if self.method=="project.worker.send" && data["targetKind"]=="matter_run"
+                        && matches!(data["outcome"].as_str(),Some("resumed_in_place"|"continued_with_context_handoff"))
+                    {
+                        return Err(ProjectError::code("worker_delivery_unconfirmed"));
+                    }
                     data["replayed"] = true.into();
                     return Ok(data);
                 }

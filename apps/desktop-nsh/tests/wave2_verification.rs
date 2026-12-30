@@ -353,6 +353,8 @@ fn quiet_rail_opens_inspector_zero_english_enums_and_streaming_char_counter_fade
         app.shows("查看过程记录") && !app.shows("git.overview") && !app.shows("CSP nonce"),
         "the chat must contain only the trigger"
     );
+    app.wait_for_gone("id:boot-overlay", std::time::Duration::from_secs(4))
+        .expect("startup overlay released the controls");
     app.press("id:inspect-m-q1").unwrap();
     app.wait_for("id:process-panel").unwrap();
     app.wait_for("git.overview").unwrap();

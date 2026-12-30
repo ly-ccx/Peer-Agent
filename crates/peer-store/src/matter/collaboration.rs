@@ -390,6 +390,7 @@ impl MatterStore {
                     follow_up_epoch=excluded.follow_up_epoch",
                 params![run_id, matter_id, token, heartbeat, now_ms.to_string(), worker_epoch.unwrap_or_default()],
             )?;
+            if let Some(proof) = proof { tx.receive_redispatch(proof,now_ms)?; }
             Ok(MatterRunLease {
                 run_id: run_id.to_owned(),
                 matter_id: matter_id.to_owned(),
@@ -521,28 +522,18 @@ impl MatterStore {
     }
 
     #[cfg(any(test, feature = "test-fixtures"))]
-    pub fn reclaim_expired_run_leases(&self, now_ms: i64) -> MatterStoreResult<u64> {
-        let scopes=self.query("",MatterQuery::new(move|r|->MatterStoreResult<Vec<String>>{
-            let mut query=r.db.prepare("SELECT DISTINCT m.scope FROM matter_run_leases l JOIN matters m USING(matter_id) WHERE l.state='active' AND l.heartbeat_at_ms+l.ttl_ms<=?")?;
-            Ok(query.query_map([now_ms],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
-        }))?.unwrap_or_default();
-        let mut expired = 0;
-        for workspace in scopes {
-            expired += self.write(&workspace, |tx| -> MatterStoreResult<usize> {
-                super::v10::expire_runs(
-                    tx.read.db,
-                    super::v10::Fence {
-                        workspace: &workspace,
-                        owner: "fixture",
-                        generation: 0,
-                        now: now_ms,
-                    },
-                    32,
-                )
+    pub fn reclaim_expired_run_leases(
+        &self,
+        scope: &str,
+        now_ms: i64,
+    ) -> MatterStoreResult<u64> {
+        self.write(scope, |tx| {
+            let mut fence = tx.fence.ok_or(MatterStoreError::Unavailable)?;
+            fence.now = now_ms;
+            super::v10::expire_runs(tx.read.db, fence, 32)
+                .map(|expired| expired as u64)
                 .map_err(|_| MatterStoreError::Unavailable)
-            })?;
-        }
-        Ok(expired as u64)
+        })
     }
 }
 

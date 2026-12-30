@@ -1,5 +1,12 @@
 //! Wire-name keyed contract shared by Native, HTTP MCP and offline discovery.
 use serde_json::{Value, json};
+/// The worker message limit is measured in Unicode scalar values, as in JSON Schema.
+pub const WORKER_SEND_MAX_CHARS: usize = 8_000;
+
+pub fn valid_worker_send_text(body: &str) -> bool {
+    !body.trim().is_empty() && body.chars().nth(WORKER_SEND_MAX_CHARS).is_none()
+}
+
 pub const WAIT_KINDS: &[&str] = &[
     "pr",
     "workflow_run",
@@ -127,7 +134,7 @@ pub fn tool_schema(name: &str) -> Value {
                 json!({"type":"string","minLength":1,"maxLength":4096})
             }
             "text" if name == "worker_send" => {
-                json!({"type":"string","minLength":1,"maxLength":8000})
+                json!({"type":"string","minLength":1,"maxLength":WORKER_SEND_MAX_CHARS})
             }
             "intent" if name == "worker_send" => {
                 json!({"type":"string","enum":["followup","steer","amend","supplement"]})

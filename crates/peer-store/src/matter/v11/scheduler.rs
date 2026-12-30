@@ -366,9 +366,14 @@ pub fn read_projected_slot_snapshot(
     target_kind: DeliveryTargetKind,
     target_id: &str,
 ) -> Result<ProjectedSlotSnapshot> {
-    let head = get_delivery_head(db, scope, target_kind, target_id)?;
-    let slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
+    let mut head = get_delivery_head(db, scope, target_kind, target_id)?;
+    let mut slot = read_scheduler_slot(db, scope, target_kind, target_id)?;
     let items = super::delivery::projected_deliveries(db, scope, target_kind, target_id)?;
+    if target_kind == DeliveryTargetKind::MatterRun
+        && let Some(h) = head.as_mut()
+    {
+        super::stopped::project_missing_launch(db, h, &mut slot, &items)?;
+    }
     let background = read_background_coord_summary(db, scope)?;
     Ok(ProjectedSlotSnapshot {
         slot,
@@ -614,6 +619,36 @@ pub fn has_auto_queued_main_chat_deliveries(db: &Connection, scope: &str) -> Res
             "SELECT 1 FROM logical_conversations l WHERE l.workspace_id=?1 AND {guard}"
         ))?
         .exists([scope])?)
+}
+
+/// Startup skips empty, idle conversations. Only the fenced desktop decision
+/// may transfer one, after the ordinary admission kernel has proved it idle.
+/// Preserve the head, sequence, execution epoch and delivery history verbatim.
+pub(in crate::matter) fn take_idle_main_chat_slot(
+    db: &Connection,
+    slot: &WorkerSchedulerSlot,
+    owner_epoch: &str,
+    now_ms: i64,
+) -> Result<()> {
+    let changed = db.execute(
+        "UPDATE worker_scheduler_slots SET owner_epoch=?1, state_revision=state_revision+1,
+             updated_at=?2 WHERE scope=?3 AND target_kind='main_chat' AND target_id=?4
+             AND state_revision=?5 AND owner_epoch=?6 AND length(trim(owner_epoch))>0
+             AND slot_phase='idle' AND active_turn_id IS NULL AND has_visible_text=0
+             AND drain_policy='auto' AND pause_reason IS NULL",
+        params![
+            owner_epoch,
+            now_ms,
+            slot.scope,
+            slot.target_id,
+            slot.state_revision,
+            slot.owner_epoch
+        ],
+    )?;
+    if changed != 1 {
+        return Err(Error::Fenced);
+    }
+    Ok(())
 }
 
 pub fn bump_slot_revision(

@@ -127,7 +127,7 @@ fn change(host: &crate::NativeProjectHost, scope: &str, session: &str, home: &Pa
     assert_eq!(stored["runtimeIdentity"], frozen);
 }
 
-async fn run(
+pub(super) async fn run(
     host: &crate::NativeProjectHost,
     scope: &str,
     session: &str,

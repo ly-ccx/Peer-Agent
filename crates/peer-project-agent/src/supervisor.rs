@@ -62,6 +62,7 @@ pub mod delivery_resume;
 mod followup;
 mod isolation;
 pub(crate) mod parent_coordination;
+mod redispatch;
 pub(crate) use followup::SessionMessageSender;
 pub use followup::{MessageSessionOutcome, MessageSessionRequest};
 mod external_verifier;

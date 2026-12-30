@@ -16,6 +16,7 @@ pub use worker_followup::{
     StartedTurn, WorkerFollowup,
 };
 mod worker_recovery;
+mod worker_redispatch;
 pub use heartbeat::{MaintenanceNeedDetail, WorkspaceHeartbeat};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -24,6 +25,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 pub use worker_launch::WorkerLaunch;
 pub use worker_recovery::*;
+pub use worker_redispatch::{Issue as RedispatchIssue, MatterRedispatch, RedispatchReceipt};
 mod attempts;
 mod autonomous;
 mod background;

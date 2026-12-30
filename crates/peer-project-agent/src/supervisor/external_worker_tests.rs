@@ -17,7 +17,7 @@ async fn matter_worker_heartbeat_covers_slow_preparation_and_cancels_on_fence_lo
     let run = opened["runId"].as_str().unwrap();
     let matter = opened["matterId"].as_str().unwrap();
     let start = chrono::Utc::now().timestamp_millis();
-    assert_eq!(store.reclaim_expired_run_leases(start).unwrap(), 0);
+    assert_eq!(store.reclaim_expired_run_leases(&scope, start).unwrap(), 0);
     let lease = store
         .acquire_worker_run_lease(&scope, matter, run, 0, start)
         .unwrap();
@@ -47,7 +47,7 @@ async fn matter_worker_heartbeat_covers_slow_preparation_and_cancels_on_fence_lo
     ] {
         tokio::time::advance(Duration::from_secs(15)).await;
         assert_eq!(observed.recv().await, Some((sec, true)));
-        assert_eq!(store.reclaim_expired_run_leases(sec).unwrap(), 0);
+        assert_eq!(store.reclaim_expired_run_leases(&scope, sec).unwrap(), 0);
         assert!(!local_cancel.is_cancelled());
     }
     // A stale fencing token must stop the executor on the first failed beat.

@@ -1,4 +1,5 @@
 use super::*;
+mod cold_idle;
 use crate::{CoreEngine, CoreServerConfig};
 use peer_protocol::LocalAccessLevel;
 use peer_store::matter::v10::{self as db, MatterKernelV10, actor_for};

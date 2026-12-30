@@ -1,9 +1,11 @@
-//! Negotiated methods for an authenticated desktop. Worker follow-ups remain isolated.
+//! The authenticated desktop negotiates settled continuations separately
+//! from isolated live-worker follow-ups.
 //! An active-run queue insertion cannot claim, drain or dispatch a message.
 use super::*;
 use peer_protocol::delivery_receipt::{
-    FOLLOWUP_PLAN, MATTER_FOLLOWUP, MATTER_FOLLOWUP_READ, QUEUE_CHANGE_READ, QUEUE_CHANGES,
-    STANDALONE_FOLLOWUP, STANDALONE_FOLLOWUP_READ,
+    CONTINUE_MATTER_WORKER, FOLLOWUP_PLAN, MATTER_FOLLOWUP, MATTER_FOLLOWUP_READ,
+    QUEUE_CHANGE_READ, QUEUE_CHANGES, READ_MATTER_CONTINUATION, STANDALONE_FOLLOWUP,
+    STANDALONE_FOLLOWUP_READ,
 };
 #[cfg(feature = "local-acceptance")]
 use peer_protocol::delivery_receipt::{
@@ -18,6 +20,8 @@ pub(crate) struct FollowupOffer {
     standalone_read: bool,
     standalone_queue: bool,
     plan: bool,
+    continuation_read: bool,
+    continuation: bool,
     tray_read: bool,
     tray: [bool; QUEUE_CHANGES.len()],
 }
@@ -26,6 +30,11 @@ impl FollowupOffer {
         let read = cfg!(feature = "local-acceptance") && params["matterFollowupRead"] == MATTER_FOLLOWUP_READ;
         let standalone_read = cfg!(feature = "local-acceptance") && params["standaloneFollowupRead"] == STANDALONE_FOLLOWUP_READ;
         let plan = (read || standalone_read) && params["followupPlan"] == FOLLOWUP_PLAN;
+        let continuation_read = cfg!(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        )) && params["matterContinuationRead"] == READ_MATTER_CONTINUATION;
         let tray_read = params["queueChangeRead"] == QUEUE_CHANGE_READ;
         let changes = params["queueChanges"].as_array().filter(|items| {
             items.len() <= QUEUE_CHANGES.len()
@@ -35,6 +44,9 @@ impl FollowupOffer {
                 })
         });
         Self {
+            continuation_read,
+            continuation: continuation_read
+                && params["continueMatterWorker"] == CONTINUE_MATTER_WORKER,
             tray_read,
             tray: QUEUE_CHANGES
                 .map(|m| tray_read && changes.is_some_and(|c| c.iter().any(|s| s == m))),
@@ -50,6 +62,8 @@ impl FollowupOffer {
 
     pub(crate) fn includes(&self, method: &str) -> bool {
         match method {
+            READ_MATTER_CONTINUATION => self.continuation_read,
+            CONTINUE_MATTER_WORKER => self.continuation,
             MATTER_FOLLOWUP => self.queue,
             MATTER_FOLLOWUP_READ => self.read,
             STANDALONE_FOLLOWUP => self.standalone_queue,
@@ -65,6 +79,8 @@ impl FollowupOffer {
 
     pub(crate) fn extend(&self, domains: &mut Vec<String>) {
         for method in [
+            READ_MATTER_CONTINUATION,
+            CONTINUE_MATTER_WORKER,
             MATTER_FOLLOWUP_READ,
             MATTER_FOLLOWUP,
             STANDALONE_FOLLOWUP_READ,

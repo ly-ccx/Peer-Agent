@@ -1431,6 +1431,7 @@ async fn send_request_on_connection(
             | peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ
             | peer_contract::delivery_receipt::FOLLOWUP_PLAN
             | peer_contract::delivery_receipt::QUEUE_CHANGE_READ
+            | peer_contract::delivery_receipt::READ_MATTER_CONTINUATION
     )
     .then(|| tokio::time::Instant::now().checked_add(timeout))
     .flatten();
@@ -1503,10 +1504,16 @@ async fn send_request_on_connection(
     });
     if strict
         && !serde_json::to_vec(&payload)
-            .is_ok_and(|bytes| peer_protocol::directory::frame(&bytes, false))
+            .is_ok_and(|bytes| {
+                if directory {
+                    peer_protocol::directory::frame(&bytes, false)
+                } else {
+                    peer_protocol::delivery_receipt::request_frame(method, &bytes)
+                }
+            })
     {
         return Err(LocalCoreError::Protocol {
-            message: "Directory request limit".into(),
+            message: if directory { "Directory request limit" } else { "Receipt request limit" }.into(),
         });
     }
     let (tx, rx) = oneshot::channel();

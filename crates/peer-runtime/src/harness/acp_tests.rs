@@ -135,6 +135,39 @@ async fn omp_stdio_round_trip() {
 }
 
 #[tokio::test]
+async fn acp_prompt_budget_uses_encoded_bytes_before_opening_a_turn() {
+    for arg in ["acp", "acp-v2"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut driver = connect_protocol(&root, arg).await;
+        let conversation = conversation(&root);
+        let transcript =
+            || HarnessTranscript::new(&root, &conversation, "bot", None, HarnessRole::Direct);
+        driver.open(None, None, None).await.unwrap();
+        let previous = driver.sequence;
+        let oversized = identity("oversized");
+        let controls = "\x01".repeat(200_000);
+        assert_eq!(
+            driver
+                .start(oversized.clone(), transcript(), &controls, &[])
+                .await,
+            Err("runtime_prompt_too_large")
+        );
+        assert!(driver.turn.is_none() && driver.pending.is_none());
+        assert_eq!(driver.sequence, previous);
+        assert!(transcript().receipt(&oversized).unwrap().is_none());
+        let prompt = format!("{}ok", "核".repeat(66_666));
+        assert_eq!(prompt.len(), 200_000);
+        driver
+            .start(identity("accepted"), transcript(), &prompt, &[])
+            .await
+            .unwrap();
+        assert!(matches!(driver.next().await.unwrap(), AcpEvent::Thought(_)));
+        driver.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn duplex_approval_and_isolated_denial() {
     for (arg, wire, input, allowed) in [
         ("acp", 1, "deny", false),

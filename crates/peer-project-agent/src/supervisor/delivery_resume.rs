@@ -129,15 +129,11 @@ pub(crate) fn prepare_in_place_resume(
     new_epoch: u64,
     followup_text: &str,
     engine_kind: DeliveryEngineKind,
-) -> ResumePlanDecision {
-    let Some(plan_ref) = plan else {
-        let (_, bytes) = build_redacted_handoff_summary(None, followup_text);
-        return ResumePlanDecision::ContextHandoff {
-            reason: "plan_not_loaded".into(),
-            summary_bytes: bytes,
-        };
-    };
-
+) -> Result<ResumePlanDecision, ProjectError> {
+    let plan_ref = plan.ok_or_else(|| ProjectError::code("session_state_changed"))?;
+    if !plan_ref["delegationOrigin"]["matterId"].is_null() {
+        return Err(ProjectError::code("worker_delivery_unconfirmed"));
+    }
     let external_session_ref = plan_ref["delegationOrigin"]["externalSessionRef"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -199,40 +195,46 @@ pub(crate) fn prepare_in_place_resume(
         }
     };
 
-    if let Some(plan_id) = plan_ref["planId"].as_str()
-        && let Ok(_guard) = supervisor.transition_lock()
-        && let Ok(mut latest) = supervisor.read_plan(plan_id)
+    let plan_id = plan_ref["planId"]
+        .as_str()
+        .ok_or_else(|| ProjectError::code("session_state_changed"))?;
+    let _guard = supervisor.transition_lock()?;
+    let mut latest = supervisor.read_plan(plan_id)?;
+    if latest["delegationOrigin"]["executionGeneration"]
+        != plan_ref["delegationOrigin"]["executionGeneration"]
+        || latest["delegationOrigin"]["followUpEpoch"]
+            != plan_ref["delegationOrigin"]["followUpEpoch"]
+        || !latest["delegationOrigin"]["matterId"].is_null()
     {
-        latest["delegationOrigin"]["followUpEpoch"] = json!(new_epoch);
-        latest["delegationOrigin"]["phase"] = json!("queued");
-        latest["delegationOrigin"]["continueWorkerConversation"] = json!(true);
-        latest["status"] = json!("accepted");
-        latest["runner"]["status"] = json!("running");
-        match &decision {
-            ResumePlanDecision::NativeResume { .. } => {
-                latest["delegationOrigin"]["followUpPrompt"] = json!(followup_text);
-                latest["delegationOrigin"]["deliveryMode"] = json!("resumed_in_place");
-            }
-            ResumePlanDecision::ContextHandoff { .. } => {
-                let (summary, _) = build_redacted_handoff_summary(Some(&latest), followup_text);
-                latest["delegationOrigin"]["followUpPrompt"] = json!(summary);
-                latest["delegationOrigin"]["deliveryMode"] =
-                    json!("continued_with_context_handoff");
-            }
+        return Err(ProjectError::code("session_state_changed"));
+    }
+    latest["delegationOrigin"]["followUpEpoch"] = json!(new_epoch);
+    latest["delegationOrigin"]["phase"] = json!("queued");
+    latest["delegationOrigin"]["continueWorkerConversation"] = json!(true);
+    latest["status"] = json!("accepted");
+    latest["runner"]["status"] = json!("running");
+    match &decision {
+        ResumePlanDecision::NativeResume { .. } => {
+            latest["delegationOrigin"]["followUpPrompt"] = json!(followup_text);
+            latest["delegationOrigin"]["deliveryMode"] = json!("resumed_in_place");
         }
-        latest["updatedAt"] = json!(now_iso());
-        let _ = supervisor.write_plan(&latest);
-        if latest["delegationOrigin"]["matterId"].is_null() {
-            supervisor.emit_event(
-                workspace_id,
-                "session_resumed",
-                target_id,
-                json!({"planId": plan_id, "followUpEpoch": new_epoch}),
-            );
+        ResumePlanDecision::ContextHandoff { .. } => {
+            let (summary, _) = build_redacted_handoff_summary(Some(&latest), followup_text);
+            latest["delegationOrigin"]["followUpPrompt"] = json!(summary);
+            latest["delegationOrigin"]["deliveryMode"] = json!("continued_with_context_handoff");
         }
     }
-
-    decision
+    latest["updatedAt"] = json!(now_iso());
+    supervisor.write_plan(&latest)?;
+    if latest["delegationOrigin"]["matterId"].is_null() {
+        supervisor.emit_event(
+            workspace_id,
+            "session_resumed",
+            target_id,
+            json!({"planId": plan_id, "followUpEpoch": new_epoch}),
+        );
+    }
+    Ok(decision)
 }
 
 /// Atomic turn-end check for any worker (`MatterRun` or `StandaloneWorker`).

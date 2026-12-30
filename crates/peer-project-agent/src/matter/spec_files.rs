@@ -603,8 +603,11 @@ fn record_worker_diff(
         _ => crate::worktree::StructuredWorktreeDiff::unavailable(base, "no_worktree"),
     };
     let body = serde_json::to_string(&diff).map_err(|_| "matter_diff_encoding_failed")?;
+    // The thread survives continuation. Its unversioned diff belongs to
+    // this physical execution, just as in submit_worker_delivery.
+    let diff_run = plan["checkpointRun"].as_str().unwrap_or(run_id);
     let written = MatterFiles::new(home)
-        .write_run_diff(matter_id, run_id, &body)
+        .write_run_diff(matter_id, diff_run, &body)
         .map_err(|_| "matter_diff_write_failed")?;
     if let Some(scope) = scope {
         let version = MatterStore::new(home)

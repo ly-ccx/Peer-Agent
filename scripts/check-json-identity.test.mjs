@@ -45,7 +45,13 @@ test('qualified, aliased, Debug, SQL and digest regressions are blocked inside t
 test('removing a branch or a consumer fails even if a comment repeats the call', () => {
   for (const [file, call] of [
     ['routines/operation', 'self.valid_receipt(r)'],
-    ['approval_identity', 'check_fingerprint(&pending.fingerprint, request)?'],
+    ['approval_identity', 'owner.check_request(policy, &pending.fingerprint, request)?'],
+    ['approval_identity', 'owner.check_request(policy, &stored, request)?'],
+    ['approval_identity', 'self.check(policy)?'],
+    ['approval_identity', 'self.parent_conversation_id != policy.conversation_id'],
+    ['approval_identity', 'check_fingerprint(stored, request)?'],
+    ['approval_identity', 'stored.to_mut()[OWNER_FIELD] = json!(owner)'],
+    ['approval_identity', 'receipt(tx, operation, &identity, stored.as_ref())?'],
     ['vault_rules', 'pending.matches_decision(decided)'],
     ['model_config/binding', 'same_model_config(current, original)'],
     ['mirror/logical', 'original != candidate'],

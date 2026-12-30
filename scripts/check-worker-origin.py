@@ -28,8 +28,9 @@ ordered(RUNTIME / "manifest/instances.rs", "fn change_catalog", "DirectoryLock::
         "change(&mut snapshot", "state.sync(", ".checked_add(1)", "self.publish_catalog(")
 ordered(RUNTIME / "manifest/instances/origin.rs", "fn decode(", "legacy(path)?",
         "let observed = witness", "!= Some(&observed)", "getrandom::fill", "!self.used.insert",
-        '#[cfg(any(test, feature = "test-fixtures"))]', "fn create_isolated_worker_root",
-        "fs::create_dir(home)", "fn publish_catalog", "MAX_STORE_BYTES", "lock.replace_file(",
+        '#[cfg(any(test, feature = "test-fixtures", feature = "local-acceptance"))]', "fn create_isolated_worker_root",
+        "fs::DirBuilder::new()", "builder.mode(0o700)", "builder.create(home)",
+        "snapshot.revision != 0", "origins.fresh()?", "store.publish_catalog(", "fn publish_catalog", "MAX_STORE_BYTES", "lock.replace_file(",
         "lock.check_owned()", "fn register_worker_start", "self.change_catalog(",
         "origins.selection(", "origins.fresh()?", "origins.starts.push(",
         "fn check_worker_start", "s.execution != start.execution")
@@ -53,10 +54,13 @@ ordered(RUNTIME / "harness/worker.rs", "fn run_with_steer", "if steer_rx.is_some
         'return Err("worker_delivery_unconfirmed")', "self.codex(",
         absent=("deferred_steers", "CodexOperation::Steer", "cmd.ack_tx.send("))
 ordered(AGENT / "delivery.rs", "fn dispatch_steer_ticket", "false", "fn reject_unbound_worker_write",
-        "requires_worker_origin()", "fn deliver_worker_message", "self.reject_unbound_worker_write(",
+        "requires_worker_origin()", "fn guard_worker_send", "self.reject_unbound_worker_write(",
+        "fn deliver_worker_message", "self.route_worker_message(", "fn route_worker_message",
+        "self.guard_worker_send(",
         "validate_delivery_security(", 'get("origin").is_some()', "worker_delivery_unconfirmed",
-        "fn execute_worker_queue_action", "self.reject_unbound_worker_write(", "let row_version",
-        "fn n5_current_writer_claim",
+        "return self.reserve_matter_followup(", "if desktop.is_some()", "verify_active_worker(",
+        "enqueue_with_count(", "fn execute_worker_queue_action", "self.reject_unbound_worker_write(", "let row_version", "mod u13_settlement;")
+ordered(AGENT / "delivery/u13_settlement.rs", "fn n5_current_writer_claim",
         "initialize_workspace(", "steer_live_ticket: true", "DeliveryStatus::Claimed",
         "SteerReceipt::NotDispatched", "DeliveryStatus::Queued", "SteerReceipt::Accepted")
 ordered(STORE / "v11/delivery/main_chat_tests.rs", "fn r02_active_turn_claim",
@@ -73,8 +77,8 @@ ordered(RPC / "delivery_receipt.rs", "receipt_negotiated()", "read_strict_with_r
 ordered(RPC / "worker_delivery_rpc.rs", "fn handle_list", "read_strict_with_revision",
         "profile.is_active()", "current().ok_or_else", ".list_worker_queue(", "current().as_ref()")
 ordered(STORE / "v10/actor/send_record.rs", "fn read_original_attempt", "fn lookup",
-        "RoPool::route(home)", "k.read_versioned", "desktop_admission_in_tx",
-        "if include_current", "fn read_current_queue", "RoPool::route(home)",
+        "RoPool::route_until(home, deadline)", "k.read_versioned", "desktop_admission_in_tx",
+        "if include_current", "fn read_current_queue", "RoPool::route_until(home,until)",
         "state_revision>0", "projection.slot.state_revision = 0")
 ordered(UI / "state/send_check.rs", "fn restore(", "Read::Confirmed", "page.reset_required",
         "AttemptState::EffectUnknown", "a.parent_attempt_id.is_some()",

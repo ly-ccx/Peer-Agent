@@ -153,7 +153,7 @@ pub(super) fn composer(
         worker_editor.observe(target, &bridge);
     }
     let worker_queue_key = task.map(|(r, _, _)| {
-        crate::state::worker_queue::QueueTargetKey::matter_run(ws.clone(), r.run_id.clone())
+        crate::state::worker_queue::QueueTargetKey::for_matter_worker(&ws, r)
     });
     let ime = signal(ImeCompositionGuard::new());
     let editor_guard = EditorGuard::new();
@@ -447,6 +447,7 @@ pub(super) fn composer(
             }
         });
     }
+    let run_status = status;
     let read_only = run.as_ref().is_some_and(|r| r.2);
     let picker = task.map(|(r, session, _)| {
         super::worker_effort::picker(
@@ -688,10 +689,17 @@ pub(super) fn composer(
                             .p(px(2.))
                             .rounded(px(crate::ui::theme::RADIUS_CONTROL))
                             .bg(p.segment_track);
+                        let settled = run_status.is_some_and(|s| s.get().settled_for_followup);
+                        let recipient = match (settled, zh) {
+                            (true, true) => "续派到此线程",
+                            (true, false) => "Continue this thread",
+                            (false, true) => "发给此子线程",
+                            (false, false) => "Send to worker",
+                        };
                         let has_decision = session
                             .is_some_and(|s| s.with(|s| s["coordinationDecision"].is_object()));
                         for (ty, name, tid) in [
-                            (Mode::Worker, "发给此子线程", "worker-mode-worker"),
+                            (Mode::Worker, recipient, "worker-mode-worker"),
                             (Mode::Bot, "发给主持 Bot", "worker-mode-bot"),
                             (Mode::Note, "仅留备注", "worker-mode-note"),
                             (Mode::Decision, "答复协调", "worker-mode-decision"),

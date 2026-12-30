@@ -547,7 +547,13 @@ fn v10_turn_attempts_lifecycle() -> Result<()> {
             effect_confirmed: false,
         },
     )?;
-    let d = k.retry_attempt(op("d"), &c, 5)?;
+    // The reconciled attempt has a model turn. A general retry cannot
+    // replace the desktop proof of a stopped command (ADR 177).
+    assert!(matches!(k.retry_attempt(op("d"), &c, 5), Err(Error::Fenced)));
+    assert_eq!(count(&k.db, "SELECT count(*) FROM turn_attempts"), 3);
+    let fresh = k.enqueue_admitted_input(op("fresh"), &l, "j", "new", None, Some(&test_admission()))?;
+    k.transition_attempt(op("before-start"), &fresh, 1, Transition::Failed(&fail(&fresh)))?;
+    let d = k.retry_attempt(op("eligible"), &fresh, 2)?;
     k.transition_attempt(op("cancel"), &d, 1, Transition::Cancelled)?;
     assert_eq!(
         count(
@@ -2964,10 +2970,18 @@ fn exercise_native_closure(case: &str) -> Result<()> {
                     ),
                     i64::from(!ok)
                 );
-                assert!(
-                    k.retry_attempt(op("explicit"), &id, claim.version + 2)
-                        .is_ok()
-                );
+                // Neither a user stop nor a broken slice proves an unsent
+                // input. A separate input is still admissible.
+                let replay = k.retry_attempt(op("explicit"), &id, claim.version + 2);
+                assert!(matches!(replay, Err(Error::Fenced)), "{case}: {replay:?}");
+                assert_eq!(count(&k.db, "SELECT count(*) FROM turn_attempts"), 1);
+                let next = k.admit_foreground(ForegroundSubmission {
+                    workspace: "w", bot: "bot", logical: &l, generation: 0,
+                    input: "new-message", text: "next", question: None,
+                    admission: Some(&test_admission()), now,
+                })?;
+                assert_ne!(next, id);
+                assert_eq!(count(&k.db, "SELECT count(*) FROM turn_attempts WHERE parent_attempt_id IS NOT NULL"), 0);
                 return Ok(());
             }
             if case.starts_with("slice_") {

@@ -6,10 +6,22 @@ use tempfile::tempdir;
 
 #[tokio::test]
 async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
+    for mode in ["same", "changed", "inherited"] {
+        review_case(mode).await;
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "local-daily"))]
+#[tokio::test]
+async fn redispatch_owner_peer_in_a_frozen_review_checkout() {
+    review_case("redispatch").await;
+}
+
+async fn review_case(mode: &str) {
     use crate::{MessageSessionRequest, matter::RunBinding};
     use std::process::Command;
 
-    for mode in ["same", "changed", "inherited"] {
+    {
         let home = tempdir().unwrap();
         let ws = tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -154,6 +166,58 @@ async fn matter_review_followup_reuses_only_the_requested_frozen_commit() {
             },
         )
         .unwrap();
+        #[cfg(all(target_os = "macos", feature = "local-daily"))]
+        if mode == "redispatch" {
+            let params = json!({"operationId":"review-followup","runId":session,
+                "text":"Review follow-up 42","expectedEpoch":0});
+            let send = |args: &serde_json::Value| {
+                host.owner_workbench(scope, 1, "project.worker.send", args)
+            };
+            let reply = send(&params).unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["replayed"], false);
+            assert_eq!(reply["reason"], "worker_followup_reserved");
+            assert_eq!(reply["targetEpoch"], 1);
+            assert_eq!(send(&params).unwrap()["replayed"], true);
+            let second = start_mock_server(vec![Box::new(|_| sse_text("Review concluded."))]);
+            supervisor.promote_queued(scope, true).unwrap();
+            host.run_promoted_session(
+                scope,
+                &session,
+                &mock_model(&second.endpoint),
+                None,
+                &mut AutoAllowPermission,
+                8,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            let requests = second.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let content = requests[0]["messages"].to_string();
+            assert_eq!(content.matches("Review follow-up 42").count(), 1);
+            assert!(content.contains("Original review."));
+            assert!(
+                requests[0]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["role"] == "user"
+                        && row["content"].to_string().contains("Review follow-up 42"))
+            );
+            drop(requests);
+            host.settle_worker_matter(scope);
+            let next = supervisor.find_plan_by_session(scope, &session).unwrap();
+            assert_eq!(next["delegationOrigin"]["followUpEpoch"], 1);
+            assert_eq!(next["deliveryBinding"], plan["deliveryBinding"]);
+            assert_ne!(next["checkpointRun"], plan["checkpointRun"]);
+            assert_eq!(
+                next["delegationOrigin"]["workerConversationId"],
+                plan["delegationOrigin"]["workerConversationId"]
+            );
+            assert_eq!(send(&params).unwrap()["replayed"], true);
+            return;
+        }
         let followup = supervisor.message_matter_session(MessageSessionRequest {
             workspace_id: scope, session_id: &session, text: "Review the requested revision.",
             intent: "followup", expected_epoch: Some(0), anchor_message_ids: vec![], holds_lease: true,

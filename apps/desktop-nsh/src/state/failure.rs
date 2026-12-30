@@ -83,6 +83,10 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "起点已变化，请重新确认。",
             "Confirm the changed starting point.",
         ),
+        "runtime_prompt_too_large" => (
+            "本轮内容过长，未发给引擎。",
+            "The request was too large to send to the engine.",
+        ),
         "runtime_control_http_unavailable" => (
             "引擎不支持本轮工具连接，消息尚未发送。请检查引擎设置。",
             "The engine does not support this tool connection. Check its settings. Your message was not sent.",
@@ -274,6 +278,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
         } else {
             "Execution ended without a delivery report. Check the trace before retrying."
         }
+    } else if key == "runtime_prompt_too_large" {
+        if zh {
+            "正文和上下文合并后超出传输上限。请缩短消息或分段发送。"
+        } else {
+            "The message and its context exceeded the request limit. Shorten the message or send it in parts."
+        }
     } else if key == "acp_command_denied" {
         if zh {
             "引擎已收到消息。本机权限拦下了一条命令，引擎未返回正文。请核对执行记录和原消息。"
@@ -427,6 +437,20 @@ fn diagnostics_only_copy_known_fields() {
             .copy
             .ends_with("diagnosticId=diag-7788")
     );
+}
+
+#[test]
+fn oversized_prompt_is_distinct_from_an_unconfirmed_write() {
+    let rejected = present("runtime_prompt_too_large", "", true, true);
+    assert!(!rejected.unknown);
+    assert!(rejected.title.contains("未发给引擎"));
+    assert!(rejected.detail.contains("缩短"));
+    assert!(
+        present("runtime_prompt_too_large", "", false, false)
+            .detail
+            .contains("Shorten")
+    );
+    assert!(present("runtime_protocol_timeout", "", true, true).unknown);
 }
 
 #[test]

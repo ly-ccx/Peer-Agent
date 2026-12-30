@@ -75,6 +75,22 @@ impl super::ExternalLaunchResources {
     }
 }
 
+pub(super) const REQUEST_LIMIT: usize = 1024 * 1024;
+
+/// Only a successfully encoded, size-checked line can enter the write path.
+pub(super) struct RequestLine(Vec<u8>);
+
+impl RequestLine {
+    pub(super) fn encode(value: &serde_json::Value, max_bytes: usize) -> io::Result<Self> {
+        let mut bytes = serde_json::to_vec(value)?;
+        if bytes.len() > max_bytes {
+            return Err(io::Error::other("oversize runtime request"));
+        }
+        bytes.push(b'\n');
+        Ok(Self(bytes))
+    }
+}
+
 pub(super) struct ManagedCli {
     observer: Option<ExitObserver>,
     child: Box<dyn ChildWrapper>,
@@ -546,7 +562,7 @@ impl ManagedCli {
     }
 
     pub(super) async fn send(&mut self, value: &serde_json::Value) -> io::Result<()> {
-        self.send_bounded(value, 1024 * 1024).await
+        self.send_bounded(value, REQUEST_LIMIT).await
     }
 
     pub(super) async fn send_with_limit(
@@ -568,11 +584,12 @@ impl ManagedCli {
         if value["method"] == "model/list" {
             self.probing_catalog = PROBE_CATALOG_TIMEOUT.try_with(|_| ()).is_ok();
         }
-        let mut bytes = serde_json::to_vec(value)?;
-        if bytes.len() > max_bytes {
-            return Err(io::Error::other("oversize runtime request"));
-        }
-        bytes.push(b'\n');
+        self.send_prepared(RequestLine::encode(value, max_bytes)?)
+            .await
+    }
+
+    pub(super) async fn send_prepared(&mut self, line: RequestLine) -> io::Result<()> {
+        let RequestLine(bytes) = line;
         let mut pending = PendingCatalogIo(self.probing_catalog);
         let result = async {
             self.input.write_all(&bytes).await?;

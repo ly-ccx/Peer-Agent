@@ -1,7 +1,9 @@
 //! Bounded fact logs. Callers hold their existing file lock and Host ownership.
 //! A partial final row blocks writers; it is never silently discarded.
 use crate::{StoreError, files};
-use peer_protocol::{JsonDecodeError, JsonLimits, decode_json_bounded, javascript_json_string};
+use peer_protocol::{
+    JsonDecodeError, JsonLimits, decode_json_bounded, javascript_json_string_with_limit,
+};
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -165,7 +167,7 @@ pub(crate) fn encode_record(row: &Value) -> Result<Vec<u8>, StoreError> {
     if !row.is_object() {
         return Err(StoreError::HistoryCorrupt);
     }
-    let mut bytes = javascript_json_string(row)
+    let mut bytes = javascript_json_string_with_limit(row, RECORD_LIMITS.bytes)
         .map_err(|_| StoreError::HistoryLimit)?
         .into_bytes();
     decode_json_bounded(&bytes, RECORD_LIMITS).map_err(|_| StoreError::HistoryLimit)?;
@@ -444,6 +446,27 @@ mod property_framing;
 mod wave_one {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn record_roundtrip_uses_the_same_payload_budget_on_write_and_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("messages.jsonl");
+        let escaped = json!({"content": "\x01".repeat(200_000)});
+        let wire = encode_record(&escaped).unwrap();
+        assert!(wire.len() > 1024 * 1024);
+        fs::write(&file, wire).unwrap();
+        assert_eq!(read_records(&file, None).unwrap(), [escaped]);
+        let room = RECORD_LIMITS.bytes - r#"{"content":""}"#.len();
+        let at_limit = json!({"content": "a".repeat(room)});
+        let wire = encode_record(&at_limit).unwrap();
+        assert_eq!(wire.len(), RECORD_LIMITS.bytes + 1);
+        fs::write(&file, wire).unwrap();
+        assert_eq!(read_records(&file, None).unwrap(), [at_limit]);
+        assert_eq!(
+            encode_record(&json!({"content":"a".repeat(room + 1)})).unwrap_err(),
+            StoreError::HistoryLimit
+        );
+    }
+
     #[test]
     fn cumulative_size_never_becomes_a_record_limit() {
         let dir = tempfile::tempdir().unwrap();

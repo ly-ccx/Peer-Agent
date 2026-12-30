@@ -2050,7 +2050,7 @@ mod tests {
                 tx.link_run("matter", "run", 0, &run("queued", 0))
             })
             .unwrap();
-        assert_eq!(store.reclaim_expired_run_leases(120_000).unwrap(), 0);
+        assert_eq!(store.reclaim_expired_run_leases("scope", 120_000).unwrap(), 0);
         let first = store
             .acquire_worker_run_lease("scope", "matter", "run", 0, 120_000)
             .unwrap();
@@ -2324,7 +2324,7 @@ mod tests {
             store.acquire_run_lease("scope", "matter", "run-1", 1_000),
             Err(MatterStoreError::SessionOwned)
         ));
-        assert_eq!(store.reclaim_expired_run_leases(60_000).unwrap(), 1);
+        assert_eq!(store.reclaim_expired_run_leases("scope", 60_000).unwrap(), 1);
         let renewed = store
             .acquire_run_lease("scope", "matter", "run-1", 60_000)
             .unwrap();

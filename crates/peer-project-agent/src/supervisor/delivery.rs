@@ -281,7 +281,13 @@ fn enqueue_with_count(
     let outcome = v11::enqueue_or_resume_delivery(db, cmd).map_err(delivery_write_error)?;
     // Do not commit a live claim under an envelope that cannot bind the
     // command to an execution generation. Roll back the plan sync as well.
-    if matches!(&outcome, EnqueueDeliveryOutcome::SteerLiveTicket { .. }) {
+    if matches!(&outcome, EnqueueDeliveryOutcome::SteerLiveTicket { .. })
+        || (cmd.target_kind == DeliveryTargetKind::MatterRun
+            && matches!(
+                &outcome,
+                EnqueueDeliveryOutcome::ResumedInPlaceClaimed { .. }
+            ))
+    {
         return Err(delivery_write_error(peer_store::matter::v10::Error::Fenced));
     }
     let count = match &outcome {
@@ -559,6 +565,25 @@ impl SessionSupervisor {
         sender_ref: &str,
         forbid_model_ack_unknown: bool,
     ) -> Result<WorkerSendResponse, ProjectError> {
+        self.route_worker_message(
+            req,
+            sender_kind,
+            sender_ref,
+            forbid_model_ack_unknown,
+            None,
+            || Some(()),
+        )
+    }
+
+    pub(super) fn route_worker_message<G>(
+        &self,
+        req: &WorkerSendRequest,
+        sender_kind: DeliverySenderKind,
+        sender_ref: &str,
+        forbid_model_ack_unknown: bool,
+        desktop: Option<&peer_contract::delivery_receipt::ContinuationOrigin>,
+        pin: impl FnOnce() -> Option<G>,
+    ) -> Result<WorkerSendResponse, ProjectError> {
         if req.operation_id.trim().is_empty() || req.interrupt_current == Some(true) {
             return Err(ProjectError::code("UPGRADE_REQUIRED"));
         }
@@ -646,25 +671,26 @@ impl SessionSupervisor {
                         .map(str::to_owned);
                 }
                 if let Some(rid) = crate::matter::spec_files::canonical_matter_run_id(&p) {
-                    resolved_run_id = Some(rid.to_owned());
+                    resolved_run_id = Some(p["checkpointRun"].as_str().unwrap_or(rid).to_owned());
                     if target_kind == DeliveryTargetKind::MatterRun {
                         resolved_target_id = rid.to_owned();
                     }
                 }
-                let runtime_kind =
-                    p["delegationOrigin"]["workerRuntimeSelection"]["binding"]["runtimeKind"]
-                        .as_str()
-                        .or_else(|| p["delegationOrigin"]["executorKind"].as_str())
-                        .unwrap_or("peer");
-                engine_kind = engine_kind_from_str(runtime_kind);
+                if (target_kind == DeliveryTargetKind::MatterRun)
+                    != p["delegationOrigin"]["matterId"].is_string()
+                    || p["delegationOrigin"]["workspaceId"] != req.workspace_id
+                    || resolved_matter_id.as_deref() != p["delegationOrigin"]["matterId"].as_str()
+                {
+                    return Err(ProjectError::code("session_state_changed"));
+                }
+                engine_kind = super::redispatch::engine(&p)?;
                 supports_mid_turn_steer = engine_kind.default_mid_turn_steer();
                 write_mode = p["delegationOrigin"]["readOnly"] != json!(true);
                 plan_opt = Some(p);
+            } else if target_kind == DeliveryTargetKind::MatterRun {
+                return Err(ProjectError::code("session_state_changed"));
             }
         }
-
-        let actor = actor_for(&self.data_home)
-            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
         let now_ms = chrono::Utc::now().timestamp_millis();
 
         let plan_head = plan_opt.as_ref().map(|plan| SyncHeadCmd {
@@ -719,8 +745,39 @@ impl SessionSupervisor {
             claim_ttl_ms: 120_000,
             now_ms,
         };
+        if target_kind == DeliveryTargetKind::MatterRun
+            && let (Some(plan), Some(head)) = (plan_opt.as_ref(), plan_head.as_ref())
+            && (head.state == DeliveryHeadState::Settled
+                || plan["sessionExecution"]["endedAt"].is_string())
+        {
+            return self.reserve_matter_followup(req, plan, &cmd, desktop, pin);
+        }
+        // A click on a settled thread is never reinterpreted as a live steer.
+        if desktop.is_some() {
+            return Err(ProjectError::code("session_state_changed"));
+        }
+        let active = if target_kind == DeliveryTargetKind::MatterRun {
+            let origin = &plan_opt
+                .as_ref()
+                .ok_or_else(|| ProjectError::code("session_state_changed"))?["delegationOrigin"];
+            let epoch = origin["followUpEpoch"]
+                .as_u64()
+                .ok_or_else(|| ProjectError::code("session_state_changed"))?;
+            let generation = origin["executionGeneration"]
+                .as_str()
+                .ok_or_else(|| ProjectError::code("session_state_changed"))?;
+            Some((epoch, generation.to_owned()))
+        } else {
+            None
+        };
+        let actor = actor_for(&self.data_home)
+            .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?;
         let (outcome, queued_count) = actor
             .write(Durability::Strong, move |db| {
+                if let Some((epoch, generation)) = &active {
+                    cmd.verify_active_worker(db, *epoch, generation)
+                        .map_err(delivery_write_error)?;
+                }
                 Ok((enqueue_with_count(db, &cmd, plan_head.as_ref())?, false))
             })
             .map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?;
@@ -764,8 +821,8 @@ impl SessionSupervisor {
                 new_epoch,
                 ..
             } => {
-                // Prepare in-place resume metadata on the plan so the scheduler picks up the
-                // resumed run on the exact same run_id and workspace (ADR 175 §4).
+                // Standalone continuation only. A settled task needs an independent
+                // physical reservation before the scheduler can admit another turn.
                 let decision = delivery_resume::prepare_in_place_resume(
                     self,
                     plan_opt.as_ref(),
@@ -774,7 +831,7 @@ impl SessionSupervisor {
                     new_epoch as u64,
                     &row.body_text,
                     engine_kind,
-                );
+                )?;
                 let (outcome_kind, native_session_id, reason, summary_bytes) = match decision {
                     delivery_resume::ResumePlanDecision::NativeResume { native_session_id } => (
                         WorkerDeliveryOutcomeKind::ResumedInPlace,
@@ -1064,1081 +1121,10 @@ impl SessionSupervisor {
 }
 
 #[cfg(test)]
-mod tests {
-    use peer_store::matter::v10::actor_for;
-    use peer_store::matter::v11::SteerReceipt;
-    use peer_store::matter::v11::{
-        DeliveryEngineKind, DeliveryHeadState, DeliveryIntent, DeliveryMode, DeliverySenderKind,
-        DeliveryTargetKind, EnqueueDeliveryCmd, EnqueueDeliveryOutcome, QueueActionCmd,
-        QueueActionKind, QueueActionOutcome, SettleOrContinueCmd, SettleOrContinueOutcome,
-        SyncHeadCmd, WorkerEpochResultRow,
-    };
-
-    /// 4-engine × 5-state (20-cell) parameterized delivery matrix + Codex turn/steer race
-    /// fallback + Claude/ACP in-flight tool safety + EffectUnknown ack gate (ADR 175 §9).
-    #[test]
-    fn r45g_four_engines_five_states_20_cell_delivery_matrix() {
-        use peer_store::matter::v10::{Fence, MatterKernelV10, Operation, Run};
-        let dir = tempfile::tempdir().unwrap();
-        let mut k = MatterKernelV10::open_live(dir.path()).unwrap();
-        let logical = k
-            .initialize_workspace(
-                Fence {
-                    workspace: "ws-matrix",
-                    owner: "test-host",
-                    generation: 1,
-                    now: 900,
-                },
-                60_000,
-                "bot-matrix",
-            )
-            .unwrap();
-        let engines = [
-            ("peer", DeliveryEngineKind::Peer, true),
-            ("codex", DeliveryEngineKind::Codex, true),
-            ("claude", DeliveryEngineKind::ClaudeCode, false),
-            ("acp", DeliveryEngineKind::Acp, false),
-        ];
-        #[derive(Clone, Copy)]
-        enum CellState {
-            RunningIdle,
-            RunningInTool,
-            ApprovalPending,
-            Settled,
-            EffectUnknown,
-        }
-        let states = [
-            CellState::RunningIdle,
-            CellState::RunningInTool,
-            CellState::ApprovalPending,
-            CellState::Settled,
-            CellState::EffectUnknown,
-        ];
-
-        // Seed real matters + matter_runs rows so STRICT v11 foreign-key & triggers are fully exercised.
-        for (eng_name, _, _) in engines {
-            for s_idx in 0..states.len() {
-                let target_id = format!("run-{eng_name}-{s_idx}");
-                let matter_id = format!("m-{eng_name}-{s_idx}");
-                k.initialize_run(
-                    Operation {
-                        fence: Fence {
-                            workspace: "ws-matrix",
-                            owner: "test-host",
-                            generation: 1,
-                            now: 950,
-                        },
-                        key: &format!("init-{eng_name}-{s_idx}"),
-                    },
-                    &logical,
-                    Run {
-                        matter: &matter_id,
-                        run: &target_id,
-                        epoch: 0,
-                        version: 1,
-                    },
-                    &format!("sess-{eng_name}-{s_idx}"),
-                    &serde_json::json!({
-                        "deliveryContract": "code_patch",
-                        "executionMode": "write",
-                        "isolation": "worktree"
-                    }),
-                    60_000,
-                )
-                .unwrap();
-            }
-        }
-        drop(k);
-        let actor = actor_for(dir.path()).unwrap();
-
-        let mut cells_verified = 0usize;
-        for (eng_name, eng, supports_steer) in engines {
-            for (s_idx, cell) in states.iter().enumerate() {
-                let target_id = format!("run-{eng_name}-{s_idx}");
-                let matter_id = format!("m-{eng_name}-{s_idx}");
-                let (head_state, pending_approval) = match cell {
-                    CellState::RunningIdle | CellState::RunningInTool => {
-                        (DeliveryHeadState::Running, false)
-                    }
-                    CellState::ApprovalPending => (DeliveryHeadState::Running, true),
-                    CellState::Settled => (DeliveryHeadState::Settled, false),
-                    CellState::EffectUnknown => (DeliveryHeadState::EffectUnknown, false),
-                };
-                actor
-                    .sync_delivery_head(SyncHeadCmd {
-                        scope: "ws-matrix".into(),
-                        target_kind: DeliveryTargetKind::MatterRun,
-                        target_id: target_id.clone(),
-                        matter_id: Some(matter_id.clone()),
-                        run_id: Some(target_id.clone()),
-                        session_id: Some(format!("sess-{eng_name}-{s_idx}")),
-                        engine_kind: eng,
-                        supports_mid_turn_steer: supports_steer,
-                        state: head_state,
-                        active_turn_id: (head_state == DeliveryHeadState::Running)
-                            .then(|| format!("turn-{eng_name}-{s_idx}")),
-                        pending_approval,
-                        superseded_by_run_id: None,
-                        now_ms: 1000,
-                    })
-                    .unwrap();
-
-                let out = actor
-                    .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
-                        delivery_id: format!("op-{eng_name}-{s_idx}"),
-                        scope: "ws-matrix".into(),
-                        target_kind: DeliveryTargetKind::MatterRun,
-                        target_id: target_id.clone(),
-                        matter_id: Some(matter_id.clone()),
-                        run_id: Some(target_id.clone()),
-                        session_id: Some(format!("sess-{eng_name}-{s_idx}")),
-                        sender_kind: DeliverySenderKind::User,
-                        sender_ref: "user:desktop".into(),
-                        intent: DeliveryIntent::Followup,
-                        body_text: format!("check {eng_name} {s_idx}"),
-                        attachments_json: "[]".into(),
-                        engine_kind: eng,
-                        supports_mid_turn_steer: supports_steer,
-                        ack_unknown_risk: false,
-                        interrupt_requested: false,
-                        write_mode: true,
-                        claim_owner: "test-host".into(),
-                        claim_ttl_ms: 30_000,
-                        now_ms: 1010,
-                    })
-                    .unwrap();
-
-                match cell {
-                    CellState::RunningIdle
-                    | CellState::RunningInTool
-                    | CellState::ApprovalPending => {
-                        // Running turns ALWAYS enqueue first (anti-reordering rule)!
-                        let row = match out {
-                            EnqueueDeliveryOutcome::QueuedForNextTurn { row, .. }
-                            | EnqueueDeliveryOutcome::QueuedTurnBoundary { row, .. } => row,
-                            other => {
-                                panic!("cell {eng_name}/{s_idx} expected Queued, got {other:?}")
-                            }
-                        };
-                        // Verify SendNow behavior per engine + approval state.
-                        let act = actor
-                            .apply_queue_action(QueueActionCmd {
-                                scope: "ws-matrix".into(),
-                                target_kind: DeliveryTargetKind::MatterRun,
-                                target_id: target_id.clone(),
-                                claim_owner: "test-host".into(),
-                                claim_ttl_ms: 30_000,
-                                action: QueueActionKind::SendNow {
-                                    delivery_id: row.delivery_id.clone(),
-                                    expected_version: row.version,
-                                    interrupt_current: false,
-                                },
-                                now_ms: 1020,
-                            })
-                            .unwrap();
-                        let QueueActionOutcome::Applied {
-                            steer_live_ticket,
-                            affected,
-                            ..
-                        } = act
-                        else {
-                            panic!("expected Applied on SendNow for {eng_name}/{s_idx}");
-                        };
-                        if supports_steer && !pending_approval {
-                            assert!(
-                                steer_live_ticket,
-                                "{eng_name} without approval must allow live steer ticket"
-                            );
-                            if eng == DeliveryEngineKind::Codex {
-                                // Simulate `runtime_steer_turn_ended` race fallback -> cleanly requeued at top priority!
-                                let ticket = affected.unwrap();
-                                let expected = actor
-                                    .read_projected_slot_snapshot(
-                                        "ws-matrix",
-                                        DeliveryTargetKind::MatterRun,
-                                        &target_id,
-                                    )
-                                    .unwrap()
-                                    .head
-                                    .unwrap()
-                                    .active_turn_id;
-                                actor
-                                    .settle_steer(
-                                        ticket.clone(),
-                                        expected.clone(),
-                                        SteerReceipt::NotDispatched,
-                                        1025,
-                                    )
-                                    .unwrap();
-                                assert!(
-                                    actor
-                                        .settle_steer(
-                                            ticket,
-                                            expected,
-                                            SteerReceipt::Accepted,
-                                            1026
-                                        )
-                                        .is_err()
-                                );
-                                let next = actor
-                                    .try_settle_or_continue(SettleOrContinueCmd {
-                                        scope: "ws-matrix".into(),
-                                        target_kind: DeliveryTargetKind::MatterRun,
-                                        target_id: target_id.clone(),
-                                        claim_owner: "test-host".into(),
-                                        claim_ttl_ms: 30_000,
-                                        now_ms: 1030,
-                                        max_batch: 1,
-                                    })
-                                    .unwrap();
-                                assert!(matches!(
-                                    next,
-                                    SettleOrContinueOutcome::ContinueWithClaimed { claimed, .. }
-                                    if claimed.len() == 1
-                                ));
-                            }
-                        } else {
-                            // Claude Code / ACP / ApprovalPending MUST NEVER issue silent kill/live steer!
-                            assert!(
-                                !steer_live_ticket,
-                                "{eng_name} (approval={pending_approval}) must NOT live steer"
-                            );
-                            assert_eq!(
-                                affected.as_ref().and_then(|r| r.delivery_mode),
-                                Some(DeliveryMode::QueuedForNextTurn)
-                            );
-                        }
-                    }
-                    CellState::Settled => {
-                        let EnqueueDeliveryOutcome::ResumedInPlaceClaimed { new_epoch, .. } = out
-                        else {
-                            panic!("cell {eng_name}/Settled expected ResumedInPlaceClaimed");
-                        };
-                        assert_eq!(new_epoch, 1);
-                        // Epoch 1 result persists to `worker_epoch_results` & tracks parent_notified!
-                        let res_id = format!("epres-{eng_name}-1");
-                        let saved = actor
-                            .record_worker_epoch_result(WorkerEpochResultRow {
-                                result_id: res_id.clone(),
-                                scope: "ws-matrix".into(),
-                                matter_id: matter_id.clone(),
-                                run_id: target_id.clone(),
-                                session_id: format!("sess-{eng_name}-{s_idx}"),
-                                target_epoch: 1,
-                                triggered_by: "user_direct_followup".into(),
-                                source_delivery_ids_json: "[]".into(),
-                                evidence_digest: "ev-1".into(),
-                                execution_outcome: "completed".into(),
-                                report_artifact_path: Some("report-e1.md".into()),
-                                report_artifact_sha256: None,
-                                delivery_mode: DeliveryMode::ResumedInPlace,
-                                parent_notified: false,
-                                ended_at: 2000,
-                            })
-                            .unwrap();
-                        assert_eq!(saved.target_epoch, 1);
-                        assert!(actor.mark_epoch_result_parent_notified(res_id).unwrap());
-                    }
-                    CellState::EffectUnknown => {
-                        // Without explicit user ack, MUST reject!
-                        assert!(matches!(
-                            out,
-                            EnqueueDeliveryOutcome::EffectUnknownRequiresAck
-                        ));
-                        // With explicit user ack, resumes cleanly!
-                        let acked = actor
-                            .enqueue_or_resume_delivery(EnqueueDeliveryCmd {
-                                delivery_id: format!("op-{eng_name}-{s_idx}-acked"),
-                                scope: "ws-matrix".into(),
-                                target_kind: DeliveryTargetKind::MatterRun,
-                                target_id: target_id.clone(),
-                                matter_id: Some(matter_id.clone()),
-                                run_id: Some(target_id.clone()),
-                                session_id: Some(format!("sess-{eng_name}-{s_idx}")),
-                                sender_kind: DeliverySenderKind::User,
-                                sender_ref: "user:desktop".into(),
-                                intent: DeliveryIntent::Followup,
-                                body_text: "user acked continue".into(),
-                                attachments_json: "[]".into(),
-                                engine_kind: eng,
-                                supports_mid_turn_steer: supports_steer,
-                                ack_unknown_risk: true,
-                                interrupt_requested: false,
-                                write_mode: true,
-                                claim_owner: "test-host".into(),
-                                claim_ttl_ms: 30_000,
-                                now_ms: 1050,
-                            })
-                            .unwrap();
-                        assert!(matches!(
-                            acked,
-                            EnqueueDeliveryOutcome::ResumedInPlaceClaimed { new_epoch: 1, .. }
-                        ));
-                    }
-                }
-                cells_verified += 1;
-            }
-        }
-        assert_eq!(cells_verified, 20);
-    }
-}
+mod tests;
 
 #[cfg(test)]
-mod u13_settlement {
-    use super::*;
-    use peer_store::matter::v11::{DeliveryStatus, ProjectedSlotSnapshot, get_delivery_by_id};
-    use rusqlite::{Connection, OpenFlags};
-
-    const KIND: DeliveryTargetKind = DeliveryTargetKind::StandaloneWorker;
-
-    fn seed(actor: &MatterActor, target: &str, turn: &str) {
-        let now = chrono::Utc::now().timestamp_millis();
-        actor
-            .sync_delivery_head(SyncHeadCmd {
-                scope: "u13".into(),
-                target_kind: KIND,
-                target_id: target.into(),
-                matter_id: None,
-                run_id: Some(target.into()),
-                session_id: Some(target.into()),
-                state: DeliveryHeadState::Running,
-                engine_kind: DeliveryEngineKind::Codex,
-                supports_mid_turn_steer: true,
-                active_turn_id: Some(turn.into()),
-                pending_approval: false,
-                superseded_by_run_id: None,
-                now_ms: now,
-            })
-            .unwrap();
-        actor
-            .set_slot_phase(
-                "u13".into(),
-                KIND,
-                target.into(),
-                ExecutionSlotPhase::StreamingOrTools,
-                Some(turn.into()),
-                Some(true),
-                Some(QueueDrainPolicy::Auto),
-                None,
-                Some("owner".into()),
-                DeliveryEngineKind::Codex,
-                true,
-                now,
-            )
-            .unwrap();
-    }
-
-    fn send(
-        home: &Path,
-        target: &str,
-        key: &str,
-        intent: WorkerDeliveryIntent,
-    ) -> WorkerSendResponse {
-        SessionSupervisor::new(home, None)
-            .deliver_worker_message(
-                &WorkerSendRequest {
-                    workspace_id: "u13".into(),
-                    target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
-                    target_id: target.into(),
-                    operation_id: key.into(),
-                    text: format!("body-{key}"),
-                    intent: Some(intent),
-                    ..Default::default()
-                },
-                DeliverySenderKind::User,
-                "owner:desktop",
-                false,
-            )
-            .unwrap()
-    }
-
-    fn cold(actor: &MatterActor, key: &str) -> WorkerDeliveryRow {
-        let db =
-            Connection::open_with_flags(actor.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        get_delivery_by_id(&db, key).unwrap().unwrap()
-    }
-
-    fn view(actor: &MatterActor, target: &str) -> ProjectedSlotSnapshot {
-        actor
-            .read_projected_slot_snapshot("u13", KIND, target)
-            .unwrap()
-    }
-
-    async fn wait_for_reply(actor: &MatterActor, before: &peer_store::matter::v10::ActorStats) {
-        // All other commands have returned. Only the original ack waiter can finish a write.
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let after = actor.stats();
-                if after.ops_committed != before.ops_committed
-                    || after.ops_failed != before.ops_failed
-                {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("original steer settlement did not finish");
-    }
-
-    #[test]
-    fn rejected_unbound_live_command_preserves_the_independent_followup_and_attachment() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        let supervisor = SessionSupervisor::new(home.path(), None);
-        seed(&actor, "ordinary", "turn");
-        let (mut channel, _guard) = register_live_steer_channel("u13", "ordinary");
-        let mut request = WorkerSendRequest {
-            workspace_id: "u13".into(), target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
-            target_id: "ordinary".into(), operation_id: "bare".into(), text: " body ".into(),
-            intent: Some(WorkerDeliveryIntent::Steer), ..Default::default()
-        };
-        let submit = |r: &WorkerSendRequest| {
-            supervisor.deliver_worker_message(r, DeliverySenderKind::User, "owner:desktop", false)
-        };
-        let before = view(&actor, "ordinary");
-        assert!(submit(&request).is_err());
-        assert_eq!(view(&actor, "ordinary"), before);
-        assert!(channel.try_recv().is_err());
-        request.operation_id = "independent".into();
-        request.attachments.push(QueuedAttachmentMeta {
-            id: "doc".into(), name: "doc.txt".into(), kind: "file".into(),
-            size_bytes: Some(4), ..Default::default()
-        });
-        let first = submit(&request).unwrap();
-        assert_eq!(first.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn);
-        assert_eq!(first.queued_count, 1);
-        let row = cold(&actor, "independent");
-        assert_eq!(row.attachments_json, serde_json::to_string(&request.attachments).unwrap());
-        assert_eq!(row.body_text, request.text);
-        let next = send(home.path(), "ordinary", "successor", WorkerDeliveryIntent::Followup);
-        assert_eq!(next.queued_count, 2);
-        assert_eq!(cold(&actor, "independent"), row);
-        assert!(channel.try_recv().is_err());
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[tokio::test]
-    async fn item_counts_exclude_live_claim_and_preserve_attachment_and_successor() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        let target = "item-count";
-        seed(&actor, target, "turn");
-        let (mut rx, _guard) = register_live_steer_channel("u13", target);
-        let pending = send(
-            home.path(),
-            target,
-            "held-item",
-            WorkerDeliveryIntent::Steer,
-        );
-        let cmd = rx.try_recv().unwrap();
-        assert_eq!(cmd.delivery_id, pending.delivery_id);
-        let claim = cold(&actor, "held-item");
-        assert_eq!(claim.delivery_status, DeliveryStatus::Claimed);
-
-        let supervisor = SessionSupervisor::new(home.path(), None);
-        let request = WorkerSendRequest {
-            workspace_id: "u13".into(),
-            target_kind: WorkerDeliveryTargetKind::StandaloneWorker,
-            target_id: target.into(),
-            operation_id: "with-file".into(),
-            text: " keep spaces ".into(),
-            intent: Some(WorkerDeliveryIntent::Steer),
-            attachments: vec![QueuedAttachmentMeta {
-                id: "note".into(),
-                name: "note.txt".into(),
-                kind: "file".into(),
-                size_bytes: Some(4),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let submit = |req: &WorkerSendRequest| {
-            supervisor
-                .deliver_worker_message(req, DeliverySenderKind::User, "owner:desktop", false)
-                .unwrap()
-        };
-        let first = submit(&request);
-        assert_eq!(first.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn);
-        assert_eq!(first.queued_count, 1);
-        let source = cold(&actor, "with-file");
-        assert_eq!(source.body_text, request.text);
-        assert_eq!(
-            source.attachments_json,
-            serde_json::to_string(&request.attachments).unwrap()
-        );
-        let baseline = view(&actor, target);
-        for _ in 0..2 {
-            assert!(submit(&request).deduped);
-        }
-        let mut mismatch = request.clone();
-        mismatch.attachments[0].id = "other".into();
-        assert_eq!(
-            submit(&mismatch).outcome,
-            WorkerDeliveryOutcomeKind::OperationConflict
-        );
-        assert_eq!(view(&actor, target), baseline);
-        let cancel = |id: &str| {
-            supervisor
-                .execute_worker_queue_action(
-                    &QueueActionRequest {
-                        workspace_id: "u13".into(),
-                        target_kind: request.target_kind,
-                        target_id: target.into(),
-                        action: WorkerQueueActionKind::Cancel,
-                        expected_version: Some(source.version as u64),
-                        queue_id: Some(id.into()),
-                        ..Default::default()
-                    },
-                    "owner:desktop",
-                )
-                .unwrap()
-        };
-        let missing = cancel("absent");
-        assert_eq!(missing.status, "not_found");
-        assert_eq!(missing.items.len(), 2);
-        assert_eq!(missing.remaining_count, 1);
-        let successor = send(home.path(), target, "after", WorkerDeliveryIntent::Followup);
-        assert_eq!(successor.queued_count, 2);
-        let removed = cancel("after");
-        assert!(removed.ok);
-        assert_eq!(removed.remaining_count, 1);
-        assert_eq!(
-            removed.state_revision,
-            Some(baseline.slot.state_revision as u64 + 2)
-        );
-        assert_eq!(removed.items.len(), 2);
-        assert_eq!(removed.items[1].attachments, request.attachments);
-        assert_eq!(cold(&actor, "held-item"), claim);
-        assert_eq!(cold(&actor, "with-file"), source);
-        assert_eq!(first.queued_count, 1);
-        assert!(rx.try_recv().is_err());
-        let stats = actor.stats();
-        cmd.ack_tx.send(Ok(())).unwrap();
-        wait_for_reply(&actor, &stats).await;
-        assert_eq!(
-            cold(&actor, "held-item").delivery_status,
-            DeliveryStatus::SteeredLive
-        );
-        assert_eq!(view(&actor, target).items, [source]);
-        assert!(rx.try_recv().is_err());
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[test]
-    fn replay_and_payload_conflict_cannot_refresh_the_head_or_advance_the_slot() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        let target = "plan-replay";
-        seed(&actor, target, "original-turn");
-        let first = send(
-            home.path(),
-            target,
-            "original",
-            WorkerDeliveryIntent::Followup,
-        );
-        let before = view(&actor, target);
-        let source = cold(&actor, "original");
-        let now_ms = source.updated_at + 1;
-        let plan = SyncHeadCmd {
-            scope: source.scope.clone(),
-            target_kind: KIND,
-            target_id: target.into(),
-            matter_id: None,
-            run_id: Some(target.into()),
-            session_id: Some(target.into()),
-            state: DeliveryHeadState::Settled,
-            engine_kind: DeliveryEngineKind::Codex,
-            supports_mid_turn_steer: true,
-            active_turn_id: None,
-            pending_approval: false,
-            superseded_by_run_id: None,
-            now_ms,
-        };
-        let mut cmd = EnqueueDeliveryCmd {
-            delivery_id: source.delivery_id.clone(),
-            scope: source.scope.clone(),
-            target_kind: KIND,
-            target_id: target.into(),
-            matter_id: None,
-            run_id: source.run_id.clone(),
-            session_id: Some(target.into()),
-            sender_kind: source.sender_kind,
-            sender_ref: source.sender_ref.clone(),
-            intent: source.intent,
-            body_text: source.body_text.clone(),
-            attachments_json: source.attachments_json.clone(),
-            engine_kind: plan.engine_kind,
-            supports_mid_turn_steer: true,
-            ack_unknown_risk: false,
-            interrupt_requested: false,
-            write_mode: false,
-            claim_owner: "supervisor:1".into(),
-            claim_ttl_ms: 120_000,
-            now_ms,
-        };
-        let submit = |cmd: EnqueueDeliveryCmd| {
-            let head = plan.clone();
-            actor
-                .write(Durability::Strong, move |db| {
-                    Ok((enqueue_with_count(db, &cmd, Some(&head))?, false))
-                })
-                .unwrap()
-        };
-        let (same, count) = submit(cmd.clone());
-        assert!(matches!(same, EnqueueDeliveryOutcome::Deduped { .. }));
-        assert_eq!(first.queued_count, count);
-        cmd.body_text.push('!');
-        assert_eq!(submit(cmd).0, EnqueueDeliveryOutcome::OperationConflict);
-        assert_eq!(view(&actor, target), before);
-        assert_eq!(cold(&actor, "original"), source);
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[test]
-    fn item_count_overflow_is_not_zero_or_truncated() {
-        assert_eq!(wire_count(u32::MAX as usize).unwrap(), u32::MAX);
-        if let Some(overflow) = (u32::MAX as usize).checked_add(1) {
-            assert!(wire_count(overflow).is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn old_guard_and_late_ack_leave_replacement_and_its_ticket_intact() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        let target = "replace";
-        seed(&actor, target, "old");
-        let (mut old_rx, old_guard) = register_live_steer_channel("u13", target);
-        let response = send(home.path(), target, "old-key", WorkerDeliveryIntent::Steer);
-        assert!(response.ok);
-        let old = old_rx.try_recv().unwrap();
-        assert_eq!(old.delivery_id, "old-key");
-        let old_ticket = cold(&actor, "old-key");
-        assert_eq!(old_ticket.delivery_status, DeliveryStatus::Claimed);
-
-        seed(&actor, target, "next");
-        let (mut next_rx, _next_guard) = register_live_steer_channel("u13", target);
-        drop(old_guard);
-        let next = send(home.path(), target, "next-key", WorkerDeliveryIntent::Steer);
-        assert!(next.ok);
-        let current = next_rx
-            .try_recv()
-            .expect("old guard removed the replacement");
-        assert_eq!(current.delivery_id, "next-key");
-        assert!(old_rx.try_recv().is_err());
-        let current_ticket = cold(&actor, "next-key");
-        assert_eq!(current_ticket.delivery_status, DeliveryStatus::Claimed);
-        let before = view(&actor, target);
-        assert_eq!(before.slot.active_turn_id.as_deref(), Some("next"));
-        let (can_steer, items) = projected_steer_items(&before);
-        assert!(can_steer);
-        assert_eq!(items.len(), 2);
-        assert!(items.iter().all(|item| !item.can_steer_live));
-        let stats = actor.stats();
-        old.ack_tx.send(Ok(())).unwrap();
-        wait_for_reply(&actor, &stats).await;
-        assert_eq!(actor.stats().ops_failed, stats.ops_failed + 1);
-        assert_eq!(view(&actor, target), before);
-        assert_eq!(cold(&actor, "old-key"), old_ticket);
-        assert_eq!(cold(&actor, "next-key"), current_ticket);
-
-        let stats = actor.stats();
-        current.ack_tx.send(Ok(())).unwrap();
-        wait_for_reply(&actor, &stats).await;
-        let done = cold(&actor, "next-key");
-        assert_eq!(done.delivery_status, DeliveryStatus::SteeredLive);
-        assert_eq!(done.acked_turn_id.as_deref(), Some("next"));
-        assert_eq!(done.version, current_ticket.version + 1);
-        assert_eq!(
-            view(&actor, target).slot.state_revision,
-            before.slot.state_revision + 1
-        );
-        assert_eq!(cold(&actor, "old-key"), old_ticket);
-        assert!(next_rx.try_recv().is_err());
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[tokio::test]
-    async fn earlier_acceptance_survives_later_closed_channel_and_replay() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        let target = "accepted";
-        seed(&actor, target, "live");
-        let (mut rx, _guard) = register_live_steer_channel("u13", target);
-        let first = send(home.path(), target, "once", WorkerDeliveryIntent::Steer);
-        assert!(first.ok);
-        let cmd = rx.try_recv().unwrap();
-        let ticket = cold(&actor, "once");
-        assert_eq!(cmd.delivery_id, ticket.delivery_id);
-        assert_eq!(ticket.delivery_status, DeliveryStatus::Claimed);
-        let revision = view(&actor, target).slot.state_revision;
-        rx.close();
-        let stats = actor.stats();
-        cmd.ack_tx.send(Ok(())).unwrap();
-        // No yield on this current-thread runtime. Acceptance precedes the failed
-        // send, but the earlier receipt has not yet reached the actor.
-        assert!(
-            try_dispatch_live_steer(
-                "u13",
-                target,
-                ticket.delivery_id.clone(),
-                ticket.body_text.clone()
-            )
-            .is_none()
-        );
-        assert_eq!(cold(&actor, "once"), ticket);
-        wait_for_reply(&actor, &stats).await;
-        let done = cold(&actor, "once");
-        assert_eq!(done.delivery_status, DeliveryStatus::SteeredLive);
-        assert_eq!(done.acked_turn_id.as_deref(), Some("live"));
-        assert_eq!(done.version, ticket.version + 1);
-        let replay = send(home.path(), target, "once", WorkerDeliveryIntent::Steer);
-        assert!(replay.ok && replay.deduped);
-        assert_eq!(cold(&actor, "once"), done);
-        assert_eq!(view(&actor, target).slot.state_revision, revision + 1);
-        assert!(rx.try_recv().is_err());
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[tokio::test]
-    async fn lost_ack_blocks_only_its_target_and_closed_peer_requeues_once() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        seed(&actor, "uncertain", "live-a");
-        seed(&actor, "independent", "live-b");
-        let (mut rx, _guard) = register_live_steer_channel("u13", "uncertain");
-        let (other, _other_guard) = register_live_steer_channel("u13", "independent");
-        drop(other);
-        assert!(send(home.path(), "uncertain", "a", WorkerDeliveryIntent::Steer).ok);
-        let original = cold(&actor, "a");
-        let cmd = rx.try_recv().unwrap();
-        assert_eq!(cmd.delivery_id, original.delivery_id);
-        let stats = actor.stats();
-        drop(cmd.ack_tx);
-        wait_for_reply(&actor, &stats).await;
-        let blocked = view(&actor, "uncertain");
-        assert_eq!(blocked.slot.slot_phase, ExecutionSlotPhase::RecoveryBlocked);
-        assert_eq!(
-            blocked.slot.pause_reason.as_deref(),
-            Some("delivery_unconfirmed")
-        );
-        assert_eq!(blocked.items.as_slice(), std::slice::from_ref(&original));
-        assert_eq!(original.delivery_status, DeliveryStatus::Claimed);
-
-        let first = send(
-            home.path(),
-            "independent",
-            "b0",
-            WorkerDeliveryIntent::Followup,
-        );
-        assert_eq!(first.queued_count, 1);
-        let q0 = cold(&actor, "b0");
-        let projection = view(&actor, "independent");
-        let revision = projection.slot.state_revision;
-        let mut malformed = projection.clone();
-        malformed.items[0].attachments_json = "[{}]".into();
-        assert!(!projected_steer_items(&malformed).1[0].can_steer_live);
-        let mut stale = projection;
-        stale.slot.active_turn_id = Some("stale".into());
-        let (eligible, items) = projected_steer_items(&stale);
-        assert!(!eligible && !items[0].can_steer_live);
-        let reply = send(
-            home.path(),
-            "independent",
-            "b1",
-            WorkerDeliveryIntent::Steer,
-        );
-        let row = cold(&actor, "b1");
-        let after = view(&actor, "independent");
-        assert_eq!(row.delivery_status, DeliveryStatus::Queued);
-        assert_eq!(row.delivery_mode, Some(DeliveryMode::ResumedInPlace));
-        assert_eq!(row.version, 2);
-        assert!(row.claim_owner.is_none() && row.claim_lease_until.is_none());
-        assert_eq!(after.slot.state_revision, revision + 2);
-        assert_eq!(after.items, [row, q0]);
-        assert!(reply.ok);
-        assert_eq!(reply.outcome, WorkerDeliveryOutcomeKind::QueuedForNextTurn);
-        assert_eq!(reply.queued_count, 2);
-        assert_eq!(cold(&actor, "a"), original);
-        assert_eq!(view(&actor, "uncertain"), blocked);
-        assert!(rx.try_recv().is_err());
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[test]
-    fn isolated_catalog_rejects_both_worker_routes_before_plan_or_queue_creation() {
-        let home = tempfile::tempdir().unwrap();
-        let root = home.path().join("new");
-        let store = peer_runtime::manifest::RuntimeInstanceStore::create_isolated_worker_root(&root)
-            .unwrap();
-        let supervisor = SessionSupervisor::new(&root, None);
-        let before = store.list().unwrap().revision;
-        let database = root.join(peer_store::matter::MATTER_DATABASE);
-        assert!(!database.exists());
-        for target_kind in [WorkerDeliveryTargetKind::StandaloneWorker, WorkerDeliveryTargetKind::MatterRun] {
-            for intent in [WorkerDeliveryIntent::Followup, WorkerDeliveryIntent::Steer] {
-                let request = WorkerSendRequest {
-                    workspace_id: "ws".into(), target_id: "missing".into(), target_kind,
-                    operation_id: "same".into(), text: "  original  ".into(), intent: Some(intent),
-                    attachments: ["first", "next"].map(|id| QueuedAttachmentMeta {
-                        id: id.into(), name: "same.png".into(), kind: "image".into(),
-                        ..Default::default()
-                    }).to_vec(),
-                    ..Default::default()
-                };
-                for _ in 0..2 {
-                    let error = supervisor.deliver_worker_message(&request, DeliverySenderKind::User,
-                        "owner:desktop", false).unwrap_err();
-                    assert_eq!(error.code, "worker_delivery_unconfirmed");
-                }
-            }
-            use WorkerQueueActionKind::*;
-            for action in [SendNow, SendAll, Cancel, Edit, WithdrawToEdit, ResumeQueue] {
-                let request = QueueActionRequest {
-                    workspace_id: "ws".into(), target_id: "missing".into(), target_kind, action,
-                    queue_id: Some("same".into()), operation_id: Some("control".into()),
-                    expected_version: Some(1), ..Default::default()
-                };
-                assert_eq!(supervisor.execute_worker_queue_action(&request, "owner:desktop")
-                    .unwrap_err().code, "worker_delivery_unconfirmed");
-            }
-            assert!(!database.exists());
-            assert_eq!(store.list().unwrap().revision, before);
-        }
-    }
-
-    #[test]
-    fn n5_current_writer_claim_requeues_once_and_rejects_late_acceptance() {
-        use peer_store::matter::v10::{Fence, MatterKernelV10};
-        let home = tempfile::tempdir().unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        {
-            let mut kernel = MatterKernelV10::open_live(home.path()).unwrap();
-            kernel.initialize_workspace(
-                Fence { workspace: "u13", owner: "owner", generation: 1, now },
-                now + 600_000, "bot-u13",
-            ).unwrap();
-        }
-        let actor = actor_for(home.path()).unwrap();
-        seed(&actor, "active", "original");
-        let first = send(home.path(), "active", "first", WorkerDeliveryIntent::Followup);
-        assert_eq!(first.queued_count, 1);
-        let before = cold(&actor, "first");
-        let claim = actor.apply_queue_action(QueueActionCmd {
-            scope: "u13".into(), target_kind: KIND, target_id: "active".into(),
-            claim_owner: format!("supervisor:{}", std::process::id()), claim_ttl_ms: 120_000,
-            now_ms: chrono::Utc::now().timestamp_millis(),
-            action: QueueActionKind::SendNow {
-                delivery_id: before.delivery_id.clone(), expected_version: before.version,
-                interrupt_current: false,
-            },
-        }).unwrap();
-        let QueueActionOutcome::Applied {
-            affected: Some(ticket), steer_live_ticket: true, expected_turn_id, ..
-        } = claim else { panic!("did not reach original claim") };
-        assert_eq!(expected_turn_id.as_deref(), Some("original"));
-        assert_eq!(ticket.delivery_status, DeliveryStatus::Claimed);
-        assert_eq!(ticket.version, before.version + 1);
-        assert_eq!(cold(&actor, "first"), ticket);
-        let claimed = view(&actor, "active");
-        actor.settle_steer(ticket.clone(), expected_turn_id.clone(),
-            SteerReceipt::NotDispatched, ticket.updated_at).unwrap();
-        let queued = cold(&actor, "first");
-        assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
-        assert_eq!(queued.version, ticket.version + 1);
-        assert!(queued.claim_owner.is_none());
-        let settled = view(&actor, "active");
-        assert_eq!(settled.slot.state_revision, claimed.slot.state_revision + 1);
-        for answer in [SteerReceipt::NotDispatched, SteerReceipt::Accepted] {
-            assert!(actor.settle_steer(ticket.clone(), expected_turn_id.clone(),
-                answer, ticket.updated_at + 1).is_err());
-            assert_eq!(cold(&actor, "first"), queued);
-            assert_eq!(view(&actor, "active"), settled);
-        }
-    }
-
-    // N5 with the original writer precondition. Keep the original case below
-    // intact, including the assertion reached when the precondition is absent.
-    #[test]
-    fn active_writer_reclaim_rejects_old_receipt_and_expired_claim() {
-        let home = tempfile::tempdir().unwrap();
-        {
-            use peer_store::matter::v10::{Fence, MatterKernelV10};
-            let now = chrono::Utc::now().timestamp_millis();
-            let mut kernel = MatterKernelV10::open_live(home.path()).unwrap();
-            kernel.initialize_workspace(
-                Fence { workspace: "u13", owner: "owner", generation: 1, now },
-                now + 600_000, "bot-u13",
-            ).unwrap();
-        }
-        let actor = actor_for(home.path()).unwrap();
-        let target = "reclaim";
-        seed(&actor, target, "same");
-        let first = send(home.path(), target, "row", WorkerDeliveryIntent::Followup);
-        assert_eq!(first.queued_count, 1);
-        let claim = |version| {
-            let action = QueueActionKind::SendNow {
-                delivery_id: "row".into(),
-                expected_version: version,
-                interrupt_current: false,
-            };
-            let outcome = actor
-                .apply_queue_action(QueueActionCmd {
-                    scope: "u13".into(),
-                    target_kind: KIND,
-                    target_id: target.into(),
-                    claim_owner: format!("supervisor:{}", std::process::id()),
-                    claim_ttl_ms: 120_000,
-                    now_ms: chrono::Utc::now().timestamp_millis(),
-                    action,
-                })
-                .unwrap();
-            let QueueActionOutcome::Applied {
-                affected: Some(row),
-                steer_live_ticket: true,
-                expected_turn_id,
-                ..
-            } = outcome
-            else {
-                panic!("expected fresh claim")
-            };
-            assert_eq!(expected_turn_id.as_deref(), Some("same"));
-            assert_eq!(cold(&actor, "row"), row);
-            row
-        };
-        let old = claim(cold(&actor, "row").version);
-        // The fixture owns both calls. There is no dispatch before this settlement.
-        actor
-            .settle_steer(
-                old.clone(),
-                Some("same".into()),
-                SteerReceipt::NotDispatched,
-                old.updated_at,
-            )
-            .unwrap();
-        let queued = cold(&actor, "row");
-        assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
-        let new = claim(queued.version);
-        assert_eq!(new.target_epoch, old.target_epoch);
-        assert_eq!(new.claim_owner, old.claim_owner);
-        assert_eq!(new.version, old.version + 2);
-        let before = view(&actor, target);
-        let stats = actor.stats();
-        assert!(
-            actor
-                .settle_steer(
-                    old,
-                    Some("same".into()),
-                    SteerReceipt::Accepted,
-                    new.updated_at
-                )
-                .is_err()
-        );
-        assert_eq!(cold(&actor, "row"), new);
-        let expired = actor
-            .settle_steer(
-                new.clone(),
-                Some("same".into()),
-                SteerReceipt::NotDispatched,
-                new.claim_lease_until.unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            expired.kind,
-            peer_store::matter::v10::ActorErrorKind::Fenced
-        );
-        assert_eq!(actor.stats().ops_failed, stats.ops_failed + 2);
-        assert_eq!(cold(&actor, "row"), new);
-        assert_eq!(view(&actor, target), before);
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-
-    #[test]
-    fn same_epoch_reclaim_rejects_old_receipt_and_expired_claim() {
-        let home = tempfile::tempdir().unwrap();
-        let actor = actor_for(home.path()).unwrap();
-        let target = "reclaim";
-        seed(&actor, target, "same");
-        let first = send(home.path(), target, "row", WorkerDeliveryIntent::Followup);
-        assert_eq!(first.queued_count, 1);
-        let claim = |version| {
-            let action = QueueActionKind::SendNow {
-                delivery_id: "row".into(),
-                expected_version: version,
-                interrupt_current: false,
-            };
-            let outcome = actor
-                .apply_queue_action(QueueActionCmd {
-                    scope: "u13".into(),
-                    target_kind: KIND,
-                    target_id: target.into(),
-                    claim_owner: format!("supervisor:{}", std::process::id()),
-                    claim_ttl_ms: 120_000,
-                    now_ms: chrono::Utc::now().timestamp_millis(),
-                    action,
-                })
-                .unwrap();
-            let QueueActionOutcome::Applied {
-                affected: Some(row),
-                steer_live_ticket: true,
-                expected_turn_id,
-                ..
-            } = outcome
-            else {
-                panic!("expected fresh claim")
-            };
-            assert_eq!(expected_turn_id.as_deref(), Some("same"));
-            assert_eq!(cold(&actor, "row"), row);
-            row
-        };
-        let old = claim(cold(&actor, "row").version);
-        // The fixture owns both calls. There is no dispatch before this settlement.
-        actor
-            .settle_steer(
-                old.clone(),
-                Some("same".into()),
-                SteerReceipt::NotDispatched,
-                old.updated_at,
-            )
-            .unwrap();
-        let queued = cold(&actor, "row");
-        assert_eq!(queued.delivery_status, DeliveryStatus::Queued);
-        let new = claim(queued.version);
-        assert_eq!(new.target_epoch, old.target_epoch);
-        assert_eq!(new.claim_owner, old.claim_owner);
-        assert_eq!(new.version, old.version + 2);
-        let before = view(&actor, target);
-        let stats = actor.stats();
-        assert!(
-            actor
-                .settle_steer(
-                    old,
-                    Some("same".into()),
-                    SteerReceipt::Accepted,
-                    new.updated_at
-                )
-                .is_err()
-        );
-        assert_eq!(cold(&actor, "row"), new);
-        let expired = actor
-            .settle_steer(
-                new.clone(),
-                Some("same".into()),
-                SteerReceipt::NotDispatched,
-                new.claim_lease_until.unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            expired.kind,
-            peer_store::matter::v10::ActorErrorKind::Fenced
-        );
-        assert_eq!(actor.stats().ops_failed, stats.ops_failed + 2);
-        assert_eq!(cold(&actor, "row"), new);
-        assert_eq!(view(&actor, target), before);
-        peer_store::matter::v10::evict_actor(home.path());
-    }
-}
+mod u13_settlement;
 
 #[cfg(test)]
 mod matter_tests;

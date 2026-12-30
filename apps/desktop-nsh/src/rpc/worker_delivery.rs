@@ -14,6 +14,21 @@ use peer_contract::{
 use peer_core_rpc::LocalCoreError;
 
 impl PeerRpcClient {
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    pub(crate) fn supports_continuation(&self) -> bool {
+        use peer_contract::delivery_receipt::{CONTINUE_MATTER_WORKER, READ_MATTER_CONTINUATION};
+        self.supports_scoped_input()
+            && self.inner.initialize_result().is_some_and(|i| {
+                [CONTINUE_MATTER_WORKER, READ_MATTER_CONTINUATION]
+                    .iter()
+                    .all(|m| i.capabilities.domains.iter().any(|d| d == *m))
+            })
+    }
+
     #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     pub(crate) fn supports_tray(&self, action: peer_contract::delivery_receipt::TrayAction) -> bool {
         use peer_contract::delivery_receipt::QUEUE_CHANGE_READ;

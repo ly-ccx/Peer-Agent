@@ -201,3 +201,85 @@ fn worker_reserves_ordered_inline_original_and_retains_it_after_replacement() {
         }
     }
 }
+
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+#[test]
+fn confirmed_continuation_only_consumes_its_unchanged_original() {
+    use peer_contract::delivery_receipt::ContinuationReceipt;
+    let (mut s, t, mut draft) = source(true);
+    s.edits.source = crate::state_wave4::edits::Source {
+        client: 1,
+        connection: 2,
+        generation: 7,
+        attachment: 3,
+    };
+    s.bots[0].logical_conversation_id = "L".into();
+    let run = &mut s.matter_details.get_mut("m").unwrap().runs[0];
+    run.state = "settled".into();
+    run.is_read_only = true;
+    let input = draft
+        .reserve_worker(draft.instance, &t, &s, "confirmed".into(), true)
+        .unwrap();
+    let origin = input.continuation.clone().unwrap();
+    assert_eq!(origin.key.run_id, "run");
+    assert_eq!(origin.key.logical_conversation_id, "L");
+    assert_eq!(origin.key.epoch, "4");
+    let receipt = ContinuationReceipt {
+        original: origin,
+        reserved_run_id: "successor".into(),
+        reserved_epoch: "5".into(),
+        queue_seq: "1".into(),
+    };
+    let mut mismatched = receipt.clone();
+    mismatched.original.key.registration_id = "other".into();
+    assert!(!draft.worker_reply(&input, &WorkerReply::Reserved(Box::new(mismatched)), true));
+    let saved = WorkerReply::Reserved(Box::new(receipt));
+    let mut edited = draft.clone();
+    edited.edit("new text".into());
+    edited.edit(draft.text.clone());
+    assert!(!edited.worker_reply(&input, &saved, true));
+    assert_eq!(edited.text, "  exact  ");
+    let mut replaced = draft.clone();
+    replaced.mount();
+    assert!(!replaced.worker_reply(&input, &saved, true));
+    assert_eq!(replaced.text, "  exact  ");
+    let mut refused = draft.clone();
+    assert!(!refused.worker_reply(&input, &WorkerReply::NotReserved(Refusal::Report), true));
+    assert!(!refused.pending && refused.op.is_empty() && refused.status.contains("未核清"));
+    assert_eq!(refused.text, "  exact  ");
+    let mut unknown = draft.clone();
+    assert!(!unknown.worker_reply(&input, &WorkerReply::Unknown, true));
+    assert!(!unknown.op.is_empty() && !unknown.empty());
+    assert!(
+        unknown
+            .reserve_worker(unknown.instance, &t, &s, "again".into(), true)
+            .is_none()
+    );
+    assert!(draft.worker_reply(&input, &saved, true));
+    assert!(
+        draft.empty()
+            && draft.originals.is_empty()
+            && !draft.pending
+            && draft.status.contains("受理")
+    );
+    assert!(!draft.worker_reply(&input, &saved, true));
+    s.matter_details
+        .get_mut("m")
+        .unwrap()
+        .runs
+        .push(MatterRunItem {
+            session_id: "session".into(),
+            run_id: "successor".into(),
+            follow_up_epoch: 5,
+            state: "running".into(),
+            ..Default::default()
+        });
+    assert!(
+        !t.matches(&s),
+        "a stale editor must not submit to a new physical run"
+    );
+}

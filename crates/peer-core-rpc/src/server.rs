@@ -2834,7 +2834,7 @@ where
         // directory, decision, projection, or operation branch.
         if (method == peer_contract::registry::READ_DELIVERY_RECEIPT
             || peer_protocol::delivery_receipt::followup_method(method))
-            && !peer_protocol::directory::frame(&frame, false)
+            && !peer_protocol::delivery_receipt::request_frame(method, &frame)
         {
             let id = reply_id.flatten().unwrap_or(Value::Null);
             if let Err(error) = client_writer.send_value(
@@ -2866,13 +2866,16 @@ where
             peer_protocol::decode_operation_bounded(&frame, raw_limits).is_err()
         } else if projection_command(method) || decision_command
             || method == peer_contract::registry::PROJECT_BOT_SUBMIT_INPUT
-            || (method == "core.initialize" && (decoded["params"].get("deliveryReceipt").is_some()
-                || decoded["params"].get("desktopInput").is_some()
-                || decoded["params"].get("matterFollowupRead").is_some()
-                || decoded["params"].get("standaloneFollowupRead").is_some()
-                || decoded["params"].get("queueStandaloneFollowup").is_some()
-                || decoded["params"].get("followupPlan").is_some()
-                || decoded["params"].get("queueMatterFollowup").is_some()))
+            || (method == "core.initialize"
+                && (decoded["params"].get("deliveryReceipt").is_some()
+                    || decoded["params"].get("desktopInput").is_some()
+                    || decoded["params"].get("matterFollowupRead").is_some()
+                    || decoded["params"].get("matterContinuationRead").is_some()
+                    || decoded["params"].get("continueMatterWorker").is_some()
+                    || decoded["params"].get("standaloneFollowupRead").is_some()
+                    || decoded["params"].get("queueStandaloneFollowup").is_some()
+                    || decoded["params"].get("followupPlan").is_some()
+                    || decoded["params"].get("queueMatterFollowup").is_some()))
         {
             peer_protocol::decode_unique_json(&frame, raw_limits).is_err()
         } else {

@@ -30,7 +30,15 @@ pub(super) fn read(
            FROM matter_runs r
            LEFT JOIN worker_delivery_heads h
              ON h.scope=r.scope AND h.target_kind='matter_run'
-            AND h.target_id=r.run_id AND h.run_id=r.run_id AND h.matter_id=r.matter_id
+            AND h.run_id=r.run_id AND h.matter_id=r.matter_id
+            AND (h.target_id=r.run_id OR (h.target_id=r.session_id AND h.session_id=r.session_id))
+            -- Legacy writes could advance the address without ever creating
+            -- an execution. A queued claim cannot override a terminal result.
+            AND NOT (r.state='settled' AND h.current_epoch>r.epoch AND h.active_turn_id IS NULL
+                AND EXISTS(SELECT 1 FROM worker_deliveries d
+                   WHERE d.scope=h.scope AND d.target_kind=h.target_kind AND d.target_id=h.target_id
+                     AND d.run_id=r.run_id AND d.target_epoch=h.current_epoch
+                     AND d.delivery_status='claimed' AND d.acked_turn_id IS NULL))
            LEFT JOIN worker_epoch_results e
              ON e.run_id=r.run_id AND e.scope=r.scope AND e.matter_id=r.matter_id
             AND e.target_epoch=(SELECT max(target_epoch) FROM worker_epoch_results WHERE run_id=r.run_id)

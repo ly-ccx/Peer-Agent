@@ -1,4 +1,5 @@
 //! Strict wire boundary shared by both local transports.
+use crate::rpc_frame::token;
 pub use peer_contract::directory::*;
 use peer_contract::registry::{MUTATE_DIRECTORY, READ_DIRECTORY};
 use serde_json::Value;
@@ -7,31 +8,7 @@ pub fn handles(method: &str) -> bool {
     matches!(method, READ_DIRECTORY | MUTATE_DIRECTORY)
 }
 pub fn frame(bytes: &[u8], reply: bool) -> bool {
-    let cap = if reply { 4 * 1024 * 1024 } else { 16 * 1024 };
-    let Ok(decoded) = crate::decode_unique_json(
-        bytes,
-        crate::JsonLimits {
-            bytes: cap,
-            nodes: if reply { 65536 } else { 64 },
-            depth: 16,
-            string_bytes: cap,
-        },
-    ) else {
-        return false;
-    };
-    let Some(obj) = decoded.value.as_object() else {
-        return false;
-    };
-    decoded.value["jsonrpc"] == "2.0"
-        && (decoded.value["id"].is_u64() || decoded.value["id"].as_str().is_some_and(token))
-        && if reply {
-            obj.len() == 3 && (obj.contains_key("result") != obj.contains_key("error"))
-        } else {
-            obj.len() == 4 && obj.contains_key("params") && obj.contains_key("method")
-        }
-}
-fn token(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+    crate::rpc_frame::valid(bytes, reply, None)
 }
 pub fn request(method: &str, input: &Value) -> bool {
     match method {

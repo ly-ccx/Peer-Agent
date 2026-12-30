@@ -6,7 +6,7 @@ use crate::{
     ConversationStore, StoreError, context_model_key, conversation_execution,
     conversation_preview::preview, durable_jsonl as log, files, valid_id,
 };
-use peer_protocol::{JsonLimits, decode_json_bounded, javascript_json_string};
+use peer_protocol::decode_json_bounded;
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashSet,
@@ -21,7 +21,6 @@ const DEFAULT_OPEN_WINDOW: usize = 80;
 const MAX_OPEN_WINDOW: usize = 200;
 const DEFAULT_LIST_LIMIT: usize = 500;
 const CHUNK_BYTES: usize = 64 * 1024;
-const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct ConversationHistoryIndex(HashSet<String>);
 
@@ -447,27 +446,21 @@ fn decode_jsonl_messages(path: &Path) -> Result<Vec<Value>, StoreError> {
     loop {
         line.clear();
         let read = (&mut reader)
-            .take(MAX_LINE_BYTES as u64 + 1)
+            .take(log::RECORD_LIMITS.bytes as u64 + 2)
             .read_until(b'\n', &mut line)
             .map_err(|_| StoreError::ReadFailed)?;
         if read == 0 {
             break;
         }
-        if line.len() > MAX_LINE_BYTES {
+        let payload = line.strip_suffix(b"\n").unwrap_or(&line);
+        if payload.len() > log::RECORD_LIMITS.bytes {
             return Err(StoreError::HistoryLimit);
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if let Ok(decoded) = decode_json_bounded(
-            &line,
-            JsonLimits {
-                bytes: MAX_LINE_BYTES,
-                nodes: 65_536,
-                depth: 64,
-                string_bytes: MAX_LINE_BYTES,
-            },
-        ) && decoded.value.is_object()
+        if let Ok(decoded) = decode_json_bounded(payload, log::RECORD_LIMITS)
+            && decoded.value.is_object()
         {
             out.push(decoded.value);
         }
@@ -478,9 +471,7 @@ fn decode_jsonl_messages(path: &Path) -> Result<Vec<Value>, StoreError> {
 fn encode_jsonl_messages(rows: &[Value]) -> Result<Vec<u8>, StoreError> {
     let mut out = Vec::new();
     for row in rows {
-        let line = javascript_json_string(row).map_err(|_| StoreError::HistoryLimit)?;
-        out.extend_from_slice(line.as_bytes());
-        out.push(b'\n');
+        out.extend_from_slice(&log::encode_record(row)?);
     }
     Ok(out)
 }
@@ -599,15 +590,8 @@ fn read_jsonl_byte_window(
         if oldest_byte_start.is_none() {
             oldest_byte_start = Some(byte_start);
         }
-        if let Ok(decoded) = decode_json_bounded(
-            slice,
-            JsonLimits {
-                bytes: MAX_LINE_BYTES,
-                nodes: 65_536,
-                depth: 64,
-                string_bytes: MAX_LINE_BYTES,
-            },
-        ) && decoded.value.is_object()
+        if let Ok(decoded) = decode_json_bounded(slice, log::RECORD_LIMITS)
+            && decoded.value.is_object()
         {
             messages.push(decoded.value);
         }

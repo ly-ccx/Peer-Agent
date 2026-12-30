@@ -112,7 +112,7 @@ fn queue(plan: &mut Value, at: &str) {
 
 impl SessionSupervisor {
     // Retain a journaled input across a retry that follows an uncertain plan write.
-    fn append_session_input(
+    pub(super) fn append_session_input(
         &self,
         conversation: &str,
         mut message: Value,
@@ -245,8 +245,7 @@ impl SessionSupervisor {
         }
         let text = req.text.trim();
         if !matches!(req.intent, "answer" | "amend" | "followup")
-            || text.is_empty()
-            || text.chars().count() > 8_000
+            || !peer_protocol::orchestration::valid_worker_send_text(text)
         {
             return Err(ProjectError::code("invalid_input"));
         }
@@ -270,8 +269,6 @@ impl SessionSupervisor {
         {
             return Err(ProjectError::code("HISTORICAL_SESSION_READ_ONLY"));
         }
-        // ADR 175 §3: Matter-bound followups are admitted in place on the same run_id.
-        let _ = &matter;
         if let Some(successor) = plan["delegationOrigin"]["supersededBy"].as_str() {
             return Err(ProjectError::new(
                 "session_superseded",

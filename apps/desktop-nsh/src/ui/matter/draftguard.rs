@@ -25,6 +25,8 @@ fn DraftProofDock() -> impl IntoElement {
             next.await;
         }
     });
+    let settled = bridge.snapshot().matter_details.get("matter")
+        .is_some_and(|d| d.runs.iter().any(|run| run.run_id == "run" && run.state == "settled"));
     provide_context(bridge);
     matter_composer::provide();
     if let Some(events) = OBSERVE.lock().unwrap().take() {
@@ -38,8 +40,8 @@ fn DraftProofDock() -> impl IntoElement {
         session_id: "task-session".into(),
         worker_conversation_id: Some("worker".into()),
         executor_kind: "peer".into(),
-        state: "running".into(),
-        host_status: Some("running".into()),
+        state: if settled { "settled" } else { "running" }.into(),
+        host_status: Some(if settled { "completed" } else { "running" }.into()),
         ..Default::default()
     };
     let detail = MatterDetailSnapshot {
@@ -115,7 +117,7 @@ fn rejected<T>(reply: Result<T, LocalCoreError>) -> bool {
 fn worker_source(
     bridge: &RuntimeBridge,
     standalone: bool,
-    core: Option<&crate::ui::queue_fixture::QueueCore>,
+    owner: Option<(&str, &str)>,
 ) -> crate::state::matter_input::Target {
     let target = crate::state::matter_input::Target {
         workspace: "ws".into(),
@@ -132,10 +134,10 @@ fn worker_source(
         };
         // A row from an earlier bot registration is deliberately evicted.
         // Load this run with the same identity whose refusal is under test.
-        if let Some(core) = core {
-            bot.bot_id = core.registration.clone();
-            bot.profile.registration_id = Some(core.registration.clone());
-            bot.logical_conversation_id = core.logical.clone();
+        if let Some((registration, logical)) = owner {
+            bot.bot_id = registration.to_owned();
+            bot.profile.registration_id = Some(registration.to_owned());
+            bot.logical_conversation_id = logical.to_owned();
         } else {
             bot.profile.registration_id = Some("registration".into());
         }
@@ -505,7 +507,7 @@ fn refused_feedback(standalone: bool, enter: bool) {
     assert_eq!(level, crate::rpc::WorkspaceAccessLevel::AskBeforeLocal);
     core.forward(None);
     let bridge = RuntimeBridge::new_isolated();
-    let target = worker_source(&bridge, standalone, Some(&core));
+    let target = worker_source(&bridge, standalone, Some((&core.registration, &core.logical)));
     bridge.update_snapshot(|s| {
         s.access_policies.insert("ws".into(), level);
         s.access_revisions.insert("ws".into(), revision);
@@ -674,3 +676,7 @@ fn worker_image_only_uses_send_and_keeps_the_whole_unbound_edit() {
         assert!(!bridge.has_rpc_client());
     }
 }
+
+#[cfg(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))]
+#[path = "draftguard/continuation.rs"]
+mod continuation;

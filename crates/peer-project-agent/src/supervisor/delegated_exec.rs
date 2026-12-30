@@ -267,6 +267,7 @@ impl SessionSupervisor {
             self.record_episode_error(&plan_id, &plan, &owns_lease, cancel.is_cancelled(), error)?;
             return Err(error.into());
         }
+        self.publish_matter_followup(&plan)?;
         let is_legacy_coordinated = plan["delegationOrigin"]["coordinationBinding"].is_object();
         let mut worker_lease = None;
         let (mut outcome, worker_conv_id) = if external_worker::external(&plan)
@@ -735,7 +736,10 @@ impl SessionSupervisor {
                 success_criteria,
                 read_only: session_profile.read_only,
                 follow_up_epoch: epoch,
+                // A reserved continuation has its own durable user message.
+                // Keep the epoch in the contract without duplicating the input there.
                 follow_up_prompt: follow_up
+                    .filter(|_| !origin["followUpDeliveryId"].is_string())
                     .map(crate::direct_handoff::task_text)
                     .map(str::to_owned),
                 turn_budget: effective_max_turns,

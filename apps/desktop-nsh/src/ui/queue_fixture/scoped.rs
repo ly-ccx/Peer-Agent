@@ -1,6 +1,6 @@
 //! Headless projection fixture. No signed service or model is used here.
 //! It has no submit endpoint. Reads come from a private Actor or the observed
-//! Core. Only the image edit test can hand a withdrawal to the isolated owner.
+//! Core. Queue controls use the private writer and its original receipts.
 use super::{owner::QueueOwner, *};
 use crate::state::worker_queue::stop_regression::view_reader;
 use peer_contract::{
@@ -35,6 +35,10 @@ impl QueueOwner {
     }
 
     pub fn attach_view(&self, bridge: &RuntimeBridge) {
+        self.attach_queue_controls(bridge, false);
+    }
+
+    pub(crate) fn attach_queue_controls(&self, bridge: &RuntimeBridge, all: bool) {
         use peer_store::{AcquireLease, HostIdentity, HostLeaseStore, HostSurface};
         let host = HostIdentity::new(
             "writer",
@@ -58,9 +62,11 @@ impl QueueOwner {
             panic!("test requires an unused private workspace");
         };
         let take = TrayAction::WithdrawToEdit.method();
-        let (rpc, mut wire) = self
-            .worker
-            .block_on(view_reader(true, &[QUEUE_CHANGE_READ, take]));
+        let mut methods = vec![QUEUE_CHANGE_READ, take];
+        if all {
+            methods.extend([TrayAction::Cancel.method(), TrayAction::SendNow.method()]);
+        }
+        let (rpc, mut wire) = self.worker.block_on(view_reader(true, &methods));
         let _entered = self.worker.enter();
         install(bridge, &rpc);
         let (root, ws, reg, logical) = (
@@ -86,11 +92,11 @@ impl QueueOwner {
                         assert_eq!(q.target_kind, WorkerDeliveryTargetKind::MainChat);
                         json!(supervisor.list_worker_queue(&q, Some(&reg)).unwrap())
                     }
-                    method if method == take => {
+                    method if method != QUEUE_CHANGE_READ && methods.contains(&method) => {
                         let req: TrayChange = serde_json::from_value(params).unwrap();
                         let key = &req.key;
                         assert!(req.valid());
-                        assert_eq!(key.action, TrayAction::WithdrawToEdit);
+                        assert_eq!(key.action.method(), method);
                         assert_eq!(key.target_kind, WorkerDeliveryTargetKind::MainChat);
                         assert_eq!(
                             (&key.workspace_id, &key.target_id, &key.registration_id),

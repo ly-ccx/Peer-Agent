@@ -97,6 +97,9 @@ impl ControlTool {
                 }
                 "limit" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
 
+                "text" if self == Self::WorkerSend => v
+                    .as_str()
+                    .is_some_and(peer_protocol::orchestration::valid_worker_send_text),
                 "spec_body" => v.as_str().is_some_and(|s| nonblank(v) && s.len() <= 32768),
                 "runtime_spec" => super::tools::decode_runtime_spec(input, k)?.is_some(),
                 "questions" => v
@@ -594,6 +597,27 @@ async fn managed_transport(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn worker_send_schema_and_host_share_the_character_limit_and_receipt_semantics() {
+        let tool = ControlTool::WorkerSend;
+        let max = tool.orchestration_schema()["properties"]["text"]["maxLength"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(max, 8_000);
+        let validate = |text: &str| {
+            tool.validate_orchestration(&json!({
+                "run_id": "first", "text": text, "operation_id": "followup"
+            }))
+        };
+        for unit in ["a", "核", "𠀀"] {
+            assert!(validate(&unit.repeat(max)).is_ok());
+            assert!(validate(&unit.repeat(max + 1)).is_err());
+        }
+        assert!(validate("  ").is_err());
+        assert!(peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE.contains(tool.description()));
+        assert!(tool.description().contains("new run_id"));
+    }
 
     #[test]
     fn installed_schemas_and_dispatch_reject_the_same_missing_and_invalid_fields() {

@@ -303,9 +303,8 @@ impl Input {
             return Err(Error::Conflict);
         }
         let slot = &original.slot;
-        if original.head.is_some()
-            && (slot.owner_epoch.as_deref() != Some(owner_epoch) || slot.state_revision <= 0)
-        {
+        let takeover = original.head.is_some() && slot.owner_epoch.as_deref() != Some(owner_epoch);
+        if original.head.is_some() && slot.state_revision <= 0 {
             return Err(Error::Fenced);
         }
         if let Some(h) = &original.head
@@ -328,8 +327,25 @@ impl Input {
                 cmd,
                 logical_hint: Some(&self.logical),
                 hint_active_in_memory: active,
+                require_idle: takeover,
             },
         )?;
+        if takeover {
+            let head = original.head.as_ref().ok_or(Error::Fenced)?;
+            if head.state != DeliveryHeadState::Idle
+                || head.version <= 0
+                || head.run_id.is_some()
+                || head.matter_id.is_some()
+                || head.superseded_by_run_id.is_some()
+                || !matches!(&decision, Admission::IdleDirectEligible { canonical_logical, bot_id }
+                    if canonical_logical == &self.logical && bot_id == &self.registration)
+            {
+                return Err(Error::Fenced);
+            }
+            let now = chrono::Utc::now().timestamp_millis();
+            Fence { now, ..fence }.check(db)?;
+            v11::take_idle_main_chat_slot(db, slot, owner_epoch, now)?;
+        }
         if matches!(decision, Admission::IdleDirectEligible { .. }) {
             return Ok(QueueDecision::DirectEligible);
         }

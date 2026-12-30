@@ -4,8 +4,9 @@ use super::{
     followup_query, followup_request,
 };
 pub use peer_contract::delivery_receipt::{
-    FOLLOWUP_PLAN, FollowupPlan, FollowupSubject, FollowupTarget, FollowupVersion,
-    QUEUE_CHANGE_READ, QUEUE_CHANGES, STANDALONE_FOLLOWUP, STANDALONE_FOLLOWUP_READ,
+    CONTINUE_MATTER_WORKER, ContinuationOrigin, ContinuationReceipt, FOLLOWUP_PLAN, FollowupPlan,
+    FollowupSubject, FollowupTarget, FollowupVersion, MatterContinuation, QUEUE_CHANGE_READ,
+    QUEUE_CHANGES, READ_MATTER_CONTINUATION, STANDALONE_FOLLOWUP, STANDALONE_FOLLOWUP_READ,
     StandaloneFollowup, StandaloneKey, StandaloneOrigin, StandaloneReceipt, TrayAction, TrayChange,
     TrayEditor, TrayKey, TrayReceipt,
 };
@@ -17,6 +18,17 @@ use serde_json::Value;
 fn exact<T: serde::de::DeserializeOwned + serde::Serialize>(value: &Value) -> Option<T> {
     let parsed = serde_json::from_value(value.clone()).ok()?;
     (serde_json::to_value(&parsed).ok()? == *value).then_some(parsed)
+}
+
+pub fn continuation_query(params: &Value) -> Option<super::FollowupKey> {
+    exact::<super::FollowupKey>(params).filter(|k| k.predecessor_epoch().is_some())
+}
+pub fn continuation_request(params: &Value) -> Option<MatterContinuation> {
+    exact::<MatterContinuation>(params).filter(|req| {
+        req.origin.valid()
+            && FollowupImage::valid_message(&req.text, &[])
+            && req.origin.content_sha256 == followup_digest(&req.text, &[])
+    })
 }
 
 pub fn followup_subject(params: &Value) -> Option<FollowupSubject> {
@@ -69,6 +81,10 @@ pub fn required_followup_read(
     } if c == client.to_string() && n == connection.to_string())
     };
     match method {
+        READ_MATTER_CONTINUATION => continuation_query(params).map(|_| READ_MATTER_CONTINUATION),
+        CONTINUE_MATTER_WORKER => {
+            same(continuation_request(params)?.origin.sender).then_some(READ_MATTER_CONTINUATION)
+        }
         MATTER_FOLLOWUP_READ => followup_query(params).map(|_| MATTER_FOLLOWUP_READ),
         MATTER_FOLLOWUP => {
             same(followup_request(params)?.origin.sender).then_some(MATTER_FOLLOWUP_READ)
@@ -87,6 +103,17 @@ pub fn required_followup_read(
 }
 
 pub(super) fn matches_reply(method: &str, params: &Value, value: &Value) -> bool {
+    if matches!(method, READ_MATTER_CONTINUATION | CONTINUE_MATTER_WORKER) {
+        let Some(reply) = exact::<ContinuationReceipt>(value) else {
+            return false;
+        };
+        return if method == READ_MATTER_CONTINUATION {
+            continuation_query(params).is_some_and(|k| reply.matches(&k))
+        } else {
+            continuation_request(params)
+                .is_some_and(|r| reply.original == r.origin && reply.matches(&r.origin.key))
+        };
+    }
     if method == QUEUE_CHANGE_READ || QUEUE_CHANGES.contains(&method) {
         let Some(reply) = exact::<TrayReceipt>(value) else {
             return false;
@@ -119,6 +146,61 @@ mod tests {
     use super::*;
     use crate::delivery_receipt::followup_matches;
     use serde_json::json;
+
+    #[test]
+    fn continuation_receipts_require_the_exact_original_and_a_single_next_run() {
+        let key = json!({"workspaceId":"w","registrationId":"reg","logicalConversationId":"L",
+            "matterId":"m","sessionId":"s","runId":"prior","epoch":"4","operationId":"o"});
+        let origin = json!({"key":key,"inputInstance":"1","draftRevision":"3",
+            "contentSha256":followup_digest(" exact ",&[]),
+            "sender":{"source":"desktop","client":"9","connection":"7","generation":"1",
+                "attachment":"2","accessRevision":"0","incarnation":"0"}});
+        let req = json!({"origin":origin,"text":" exact "});
+        let receipt =
+            json!({"original":origin,"reservedRunId":"next","reservedEpoch":"5","queueSeq":"1"});
+        let write = CONTINUE_MATTER_WORKER;
+        let read = READ_MATTER_CONTINUATION;
+        assert_eq!(required_followup_read(write, &req, 9, 7), Some(read));
+        assert_eq!(required_followup_read(write, &req, 9, 8), None);
+        assert_eq!(required_followup_read(read, &key, 9, 8), Some(read));
+        assert!(followup_matches(write, &req, &receipt) && followup_matches(read, &key, &receipt));
+        assert!(
+            !followup_matches(read, &req, &receipt) && !followup_matches(write, &key, &receipt)
+        );
+        assert!(!followup_matches(MATTER_FOLLOWUP, &req, &receipt));
+        assert!(!followup_matches(MATTER_FOLLOWUP_READ, &key, &receipt));
+        for n in ["-1", "04", "4.0", "9223372036854775807"] {
+            let mut k = key.clone();
+            k["epoch"] = json!(n);
+            assert!(continuation_query(&k).is_none());
+        }
+        for (field, v) in [
+            ("attachments", json!(["image"])),
+            ("text", json!("exact")),
+            ("extra", Value::Null),
+        ] {
+            let mut wrong = req.clone();
+            wrong[field] = v;
+            assert!(continuation_request(&wrong).is_none());
+        }
+        for (field, v) in [
+            ("reservedRunId", "s"),
+            ("reservedRunId", "prior"),
+            ("queueSeq", "0"),
+            ("reservedEpoch", "4"),
+            ("reservedEpoch", "6"),
+            ("extra", ""),
+        ] {
+            let mut wrong = receipt.clone();
+            wrong[field] = json!(v);
+            assert!(!followup_matches(write, &req, &wrong));
+            assert!(!followup_matches(read, &key, &wrong));
+        }
+        let mut foreign = receipt.clone();
+        foreign["original"]["key"]["registrationId"] = json!("another");
+        assert!(!followup_matches(read, &key, &foreign));
+        assert!(!followup_matches(write, &req, &foreign));
+    }
 
     #[test]
     fn standalone_cannot_borrow_a_task_identity_or_change_the_draft() {

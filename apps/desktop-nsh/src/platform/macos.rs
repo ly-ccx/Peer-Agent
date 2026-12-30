@@ -476,8 +476,13 @@ fn run_silent_perf_probe() -> ExitCode {
     let focused = window.isKeyWindow();
     let active = app.isActive();
     let snap = bridge.snapshot();
+    #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+    let continuation = bridge.matter_continuation_negotiated();
+    #[cfg(not(all(feature = "local-daily", not(feature = "local-acceptance"))))]
+    let continuation = false;
     let report = json!({
         "mode": "perf_probe",
+        "matterContinuationNegotiated": continuation,
         "pid": std::process::id(),
         "windowVisible": visible,
         "windowFocused": focused,

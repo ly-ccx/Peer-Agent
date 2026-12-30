@@ -16,8 +16,8 @@ pub(crate) fn suite(suffix: &str) -> bool {
                                 | "r44-native-task-workspace-siblings"
                                 | "r45-native-task-workspace-siblings"
                         )))
-                || (suffix == "r45g-subworker-followup-and-queue"
-                    && v == "r45g-subworker-followup-and-queue")
+                || (matches!(suffix, "r45g-subworker-followup-and-queue" | "r46-worker-claim-unconfirmed")
+                    && v == suffix)
                 || (suffix == "task-workspace-completed-delivery"
                     && matches!(
                         v.as_str(),
@@ -89,6 +89,17 @@ pub(super) fn worker_with_tail() -> (Value, Value, Value) {
 }
 
 pub(super) fn worker() -> (Value, Value) {
+    if suite("r46-worker-claim-unconfirmed") {
+        return (
+            json!({"sessionId":"r28-run","followUpEpoch":0}),
+            json!({"window":[
+                {"id":"brief","role":"user","senderKind":"task_brief",
+                 "content":"Delegated Task: 核对附件和报告\nObjective:\ndeliveryContract=\"code_patch\"\n核对附件和报告。"},
+                {"id":"progress","role":"assistant","createdAt":"2026-12-25T12:20:00Z",
+                 "content":"附件布局已调整。编译检查尚未结束，结果仍需核对。"}
+            ]}),
+        );
+    }
     if suite("r45g-subworker-followup-and-queue") {
         let window = json!([
             {

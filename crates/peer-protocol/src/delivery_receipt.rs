@@ -1,7 +1,7 @@
 //! Use the same bounded, duplicate-free JSON-RPC envelope on both ends.
 pub use peer_contract::delivery_receipt::{
     FollowupDecision, FollowupImage, FollowupKey, FollowupOrigin, FollowupReceipt, MATTER_FOLLOWUP,
-    MATTER_FOLLOWUP_READ, MatterFollowup, FollowupSender,
+    MATTER_FOLLOWUP_READ, MatterFollowup, FollowupSender, MAX_DELIVERY_BODY_BYTES,
 };
 use peer_contract::delivery_receipt::{AdmissionReceipt, ReceiptQuery};
 use serde_json::Value;
@@ -31,6 +31,37 @@ pub fn matches_reply(params: &Value, value: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn continuation_frame_matches_its_method_and_does_not_shrink_the_body_budget() {
+        let frame = |method: &str, text: &str| {
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": {"text": text}
+            }))
+            .unwrap()
+        };
+        let long = "验".repeat(8_000);
+        let send = CONTINUE_MATTER_WORKER;
+        let read = READ_MATTER_CONTINUATION;
+        let wire = frame(send, &long);
+        assert!(request_frame(send, &wire));
+        assert!(!crate::directory::frame(&wire, false));
+        assert!(!request_frame(read, &frame(read, &long)));
+        assert!(!request_frame(send, &frame(read, &long)));
+        assert!(!request_frame(send, &frame(read, "short")));
+        let escaped = "\x01".repeat(MAX_DELIVERY_BODY_BYTES);
+        assert!(FollowupImage::valid_message(&escaped, &[]));
+        assert!(request_frame(send, &frame(send, &escaped)));
+        assert!(!FollowupImage::valid_message(&(escaped + "x"), &[]));
+        assert!(!request_frame(
+            send,
+            &frame(send, &"\x01".repeat(MAX_DELIVERY_BODY_BYTES + 3_000))
+        ));
+        let duplicate = String::from_utf8(wire)
+            .unwrap()
+            .replace(r#""text":"#, r#""\u0074ext":"x","text":"#);
+        assert!(!request_frame(send, duplicate.as_bytes()));
+    }
 
     #[test]
     fn receipt_binds_scope_and_never_defaults_counts_or_versions() {
@@ -139,9 +170,23 @@ pub fn followup_digest(text: &str, images: &[FollowupImage]) -> String {
     format!("{:x}", state.finalize())
 }
 
+pub fn request_frame(method: &str, bytes: &[u8]) -> bool {
+    crate::rpc_frame::valid(bytes, false, Some(method))
+}
+
 pub fn followup_method(method: &str) -> bool {
-    QUEUE_CHANGES.contains(&method) || matches!(method, QUEUE_CHANGE_READ | MATTER_FOLLOWUP | MATTER_FOLLOWUP_READ | FOLLOWUP_PLAN
-        | STANDALONE_FOLLOWUP | STANDALONE_FOLLOWUP_READ)
+    QUEUE_CHANGES.contains(&method)
+        || matches!(
+            method,
+            CONTINUE_MATTER_WORKER
+                | READ_MATTER_CONTINUATION
+                | QUEUE_CHANGE_READ
+                | MATTER_FOLLOWUP
+                | MATTER_FOLLOWUP_READ
+                | FOLLOWUP_PLAN
+                | STANDALONE_FOLLOWUP
+                | STANDALONE_FOLLOWUP_READ
+        )
 }
 
 pub fn followup_request(params: &Value) -> Option<MatterFollowup> {

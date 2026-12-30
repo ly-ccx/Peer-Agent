@@ -205,6 +205,9 @@ impl MatterKernelV10 {
             }
             one(db.execute("UPDATE matter_runs SET state='settled',ended_at=?,version=version+1 WHERE run_id=? AND state='reserved' AND version=? AND started_at IS NULL",
                 params![f.now,r.run,r.version])?)?;
+            if r.epoch > 0 {
+                super::worker_redispatch::handoff::close(db, r.run, f.now, outcome == "cancelled")?;
+            }
             let paired=db.prepare("SELECT 1 FROM frozen_review_pairs WHERE scope=? AND matter_id=? AND (review_run=?3 OR primary_run=?3)")?.exists(params![f.workspace,r.matter,r.run])?;
             let l:String=if paired {
                 db.query_row("UPDATE matters SET revision=revision+1,changed_at=? WHERE scope=? AND matter_id=?

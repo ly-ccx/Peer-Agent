@@ -18,6 +18,7 @@ pub struct PreparedWorker<'a> {
     generation: i64,
     fingerprint: String,
     previous: Option<(String, String, u64)>,
+    failed_report: Option<super::worker_redispatch::FailedReport>,
 }
 pub struct WorkerPresence {
     pub session: String,
@@ -97,6 +98,8 @@ impl WorkerCheckpoint {
                             | "activeAttemptId"
                             | "continueWorkerConversation"
                             | "followUpPrompt"
+                            | "followUpDeliveryId"
+                            | "followUpSender"
                             | "followUpDirectHandoff"
                             | "pendingSteerSeq"
                             | "pendingSteerEpoch"
@@ -143,6 +146,14 @@ impl MatterWrite<'_> {
         &self,
         p: DispatchPreparation<'a>,
     ) -> Stored<PreparedWorker<'a>> {
+        self.prepare_after_report(p, None)
+    }
+
+    pub(super) fn prepare_after_report<'a>(
+        &self,
+        p: DispatchPreparation<'a>,
+        failed_report: Option<super::worker_redispatch::FailedReport>,
+    ) -> Stored<PreparedWorker<'a>> {
         let f = self.fence.ok_or(E::Unavailable)?;
         f.check(self.db).map_err(|_| E::Unavailable)?;
         if p.operation.is_empty() || p.session.is_empty() || p.attempt==0 || !self.db.prepare(
@@ -160,7 +171,7 @@ impl MatterWrite<'_> {
         let previous = if p.epoch == 0 {
             None
         } else {
-            Some(self.previous_checkpoint(&p)?)
+            Some(self.previous_checkpoint(&p, failed_report.as_ref())?)
         };
         let fingerprint = hash(json!([self.scope, p, previous]).to_string().as_bytes());
         if self.db.execute("INSERT INTO control_operations VALUES(?,'worker-prepare',?,'prepare_worker',?,'unknown',?,NULL,?) ON CONFLICT DO NOTHING",
@@ -173,12 +184,17 @@ impl MatterWrite<'_> {
             generation: f.generation,
             fingerprint,
             previous,
+            failed_report,
         })
     }
 
     // A completed run may hand its plan to exactly the next epoch. A
     // pending finalization, lease or changed checkpoint fences the handoff.
-    fn previous_checkpoint(&self, p: &DispatchPreparation<'_>) -> Stored<(String, String, u64)> {
+    fn previous_checkpoint(
+        &self,
+        p: &DispatchPreparation<'_>,
+        failed: Option<&super::worker_redispatch::FailedReport>,
+    ) -> Stored<(String, String, u64)> {
         self.db.query_row("SELECT c.plan_id,c.run_id,c.version FROM worker_plan_heads h
             JOIN worker_checkpoints c USING(plan_id,run_id) JOIN authorized_run_slots r USING(run_id)
             WHERE r.scope=? AND r.matter_id=? AND r.session_id=? AND r.epoch+1=? AND r.brief_revision=?
@@ -188,6 +204,8 @@ impl MatterWrite<'_> {
                 SELECT 1 FROM worker_mailbox b
                 WHERE b.run_id=r.run_id
                   AND b.state NOT IN ('acked','cancelled')
+                  AND NOT (b.state='unknown' AND b.kind='settled'
+                       AND b.run_id IS ?6 AND b.epoch=r.epoch AND b.seq IS ?7)
                   AND NOT (
                       b.kind='settled' AND b.state='leased' AND EXISTS(
                           SELECT 1 FROM turn_attempts a
@@ -203,7 +221,7 @@ impl MatterWrite<'_> {
                       )
                   )
             )",
-            params![self.scope,p.matter,p.session,p.epoch,p.brief_revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(E::OperationConflict)
+            params![self.scope,p.matter,p.session,p.epoch,p.brief_revision,failed.map(|p| p.run()),failed.map(|p| p.seq())],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(E::OperationConflict)
     }
 
     pub fn reserve_prepared_worker(
@@ -228,7 +246,9 @@ impl MatterWrite<'_> {
           {return Err(E::OperationConflict)}
         let mut run = run.clone();
         if let Some(previous) = &token.previous {
-            if previous.0 != checkpoint.plan_id || &self.previous_checkpoint(&p)? != previous {
+            if previous.0 != checkpoint.plan_id
+                || &self.previous_checkpoint(&p, token.failed_report.as_ref())? != previous
+            {
                 return Err(E::OperationConflict);
             }
             run["runId"] = json!(id());

@@ -70,7 +70,7 @@ fn take_prefix(records: &ConversationRecords<'_>) -> Option<AppendPrefix> {
 
 fn same_message(row: &Value, candidate: &Value) -> bool {
     row == candidate
-        || peer_protocol::javascript_json_string(row)
+        || peer_protocol::javascript_json_string_with_limit(row, log::RECORD_LIMITS.bytes)
             .ok()
             .and_then(|encoded| serde_json::from_str::<Value>(&encoded).ok())
             .as_ref()

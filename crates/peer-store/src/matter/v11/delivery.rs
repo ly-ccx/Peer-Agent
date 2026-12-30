@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-pub const MAX_DELIVERY_BODY_BYTES: usize = 200_000;
+pub use peer_protocol::delivery_receipt::MAX_DELIVERY_BODY_BYTES;
 pub const MAX_COALESCED_ATTACHMENTS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -714,6 +714,7 @@ pub fn enqueue_main_chat_if_active(
             cmd,
             logical_hint: logical_conversation_id,
             hint_active_in_memory,
+            require_idle: false,
         },
     )?;
     match outcome {
@@ -831,7 +832,7 @@ fn validate_attachments_array(raw: &str) -> Result<Vec<Value>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_user_matter_followup_and_reset_retries(
+pub(in crate::matter) fn record_user_matter_followup_and_reset_retries(
     db: &Connection,
     scope: &str,
     matter_id: &str,
@@ -2211,7 +2212,9 @@ pub fn reclaim_expired_claimed_deliveries(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for id in ids {
         let row = get_delivery_by_id(db, &id)?.ok_or(Error::Conflict)?;
-        block_unconfirmed_delivery(db, &row, now_ms)?;
+        if !row.reserved_checkpoint(db)? {
+            block_unconfirmed_delivery(db, &row, now_ms)?;
+        }
     }
     // Expiration is not a negative dispatch receipt.
     Ok(Vec::new())

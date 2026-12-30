@@ -562,6 +562,8 @@ pub(in crate::matter) enum MainChatDecisionMode<'a> {
         cmd: &'a EnqueueDeliveryCmd,
         logical_hint: Option<&'a str>,
         hint_active_in_memory: bool,
+        // Across a host change we may only prove idle, never enqueue on behalf of the old host.
+        require_idle: bool,
     },
     TrayOrClaimIdle {
         cmd: &'a EnqueueDeliveryCmd,
@@ -1196,6 +1198,7 @@ pub(in crate::matter) fn decide_and_apply(
             cmd,
             logical_hint,
             hint_active_in_memory,
+            ..
         } => {
             if cmd.target_kind != DeliveryTargetKind::MainChat {
                 return Err(Error::Invalid);
@@ -1743,6 +1746,15 @@ pub(in crate::matter) fn decide_and_apply(
         };
 
     if must_enqueue {
+        if matches!(
+            mode,
+            MainChatDecisionMode::TrayIfActiveOrEnqueue {
+                require_idle: true,
+                ..
+            }
+        ) {
+            return Err(Error::Fenced);
+        }
         if is_legacy_direct_only {
             return Ok(MainChatAdmissionOutcome::Conflict(
                 MainChatConflictKind::BusyDirectDisallowed,

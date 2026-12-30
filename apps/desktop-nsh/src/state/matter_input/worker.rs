@@ -4,6 +4,18 @@ use super::*;
 use crate::state::{RuntimeSnapshot, send_check::Origin};
 #[cfg(feature = "local-acceptance")]
 pub(super) mod bound;
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+mod continuation;
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+pub(crate) use continuation::Refusal;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -11,6 +23,12 @@ use std::sync::{
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct WorkerInput {
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    continuation: Option<peer_contract::delivery_receipt::ContinuationOrigin>,
     #[cfg(feature = "local-acceptance")]
     observed: Option<Arc<bound::Observed>>,
     instance: u64,
@@ -43,12 +61,16 @@ impl Target {
                 && detail.matter_id == *mid
                 && !run.is_empty()
                 && !detail.is_terminal()
+                && !(cfg!(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance")))
+                    && detail.runs.iter().any(|r| r.session_id == self.session
+                        && r.run_id != *run && r.follow_up_epoch >= self.epoch))
                 && runs.next().is_some_and(|r| {
                     r.session_id == self.session
                         && r.follow_up_epoch == self.epoch
                         // A read-only research run may receive an owner's
                         // question. Only the bound path can establish that.
-                        && (!r.is_read_only || cfg!(feature = "local-acceptance"))
+                        && (!r.is_read_only || cfg!(feature = "local-acceptance")
+                            || (cfg!(all(feature = "local-daily", target_os = "macos", not(feature = "local-acceptance"))) && r.state=="settled"))
                 })
                 && runs.next().is_none()
         } else {
@@ -201,13 +223,31 @@ impl Draft {
                 None,
             ),
         };
+        let origin = Origin::capture(snapshot, &target.workspace)?;
         let original = Arc::new(WorkerInput {
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            continuation: if let Some((mid, run)) = &target.task
+                && snapshot
+                    .matter_details
+                    .get(mid)?
+                    .runs
+                    .iter()
+                    .any(|r| r.run_id == *run && r.state == "settled")
+            {
+                Some(self.continuation(snapshot, target, mid, run, &origin, &op)?)
+            } else {
+                None
+            },
             #[cfg(feature = "local-acceptance")]
             observed: self.observed.clone(),
             instance,
             revision: self.revision,
             files: self.files.clone(),
-            origin: Origin::capture(snapshot, &target.workspace)?,
+            origin,
             session: target.session.clone(),
             request: WorkerSendRequest {
                 workspace_id: target.workspace.clone(),
@@ -240,13 +280,25 @@ impl Draft {
         original: &Arc<WorkerInput>,
         reply: &WorkerReply,
         zh: bool,
-    ) {
-        #[cfg(feature = "local-acceptance")]
-        if let WorkerReply::Acquired(_) = reply {
+    ) -> bool {
+        #[cfg(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))]
+        if let WorkerReply::Reserved(receipt) = reply
+            && !original
+                .continuation
+                .as_ref()
+                .is_some_and(|source| receipt.original == *source && receipt.matches(&source.key))
+        {
+            return false;
+        }
+        if reply.recorded() {
             if self.instance != original.instance
                 || !self.originals.iter().any(|o| Arc::ptr_eq(o, original))
             {
-                return;
+                return false;
             }
             // A confirmed older original no longer occupies a pending slot.
             // It never owns an edit made after the press, even an edit-back.
@@ -262,8 +314,9 @@ impl Draft {
                 self.files = Arc::default();
                 self.changed();
                 self.status = reply.label(zh);
+                return true;
             }
-            return;
+            return false;
         }
         if self.instance != original.instance
             || self.revision != original.revision
@@ -274,15 +327,16 @@ impl Draft {
             || !Arc::ptr_eq(&self.files, &original.files)
             || !self.originals.iter().any(|o| Arc::ptr_eq(o, original))
         {
-            return;
+            return false;
         }
         self.pending = false;
-        if matches!(reply, WorkerReply::Unsupported) {
+        if !matches!(reply, WorkerReply::Unknown | WorkerReply::Queued(_)) {
             // Only the local write fence, with the entire original still in place.
             self.op.clear();
             self.originals.retain(|o| !Arc::ptr_eq(o, original));
         }
         self.status = reply.label(zh);
+        false
     }
 }
 

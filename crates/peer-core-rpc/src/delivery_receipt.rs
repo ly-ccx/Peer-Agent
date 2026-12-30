@@ -64,4 +64,13 @@ pub(crate) use followup::FollowupOffer;
 #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 pub(crate) mod tray;
 #[cfg(feature = "local-acceptance")]
-pub(crate) use followup::{queue_followup, read_followup, read_plan, read_standalone, queue_standalone};
+pub(crate) use followup::{
+    queue_followup, queue_standalone, read_followup, read_plan, read_standalone,
+};
+
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+pub(crate) mod continuation;

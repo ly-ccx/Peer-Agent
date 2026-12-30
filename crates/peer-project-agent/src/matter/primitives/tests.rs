@@ -719,7 +719,7 @@ fn expired_run_lease_does_not_release_unknown_claims() {
     std::fs::write(&resources, br#"{"unknownCalls":["call-1"]}"#).unwrap();
     let before = std::fs::read(&resources).unwrap();
     assert_eq!(
-        store.reclaim_expired_run_leases(now_ms() + 60_000).unwrap(),
+        store.reclaim_expired_run_leases(SCOPE, now_ms() + 60_000).unwrap(),
         1
     );
     assert_eq!(std::fs::read(&resources).unwrap(), before);

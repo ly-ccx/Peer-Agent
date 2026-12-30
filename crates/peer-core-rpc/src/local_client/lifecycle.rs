@@ -490,6 +490,17 @@ pub(super) async fn handshake_initialize(
     if config.client_name == "peer-desktop" {
         params_val["deliveryReceipt"] = json!(peer_contract::delivery_receipt::ADMISSION_QUERY);
         params_val["desktopInput"] = json!(peer_contract::delivery_receipt::SCOPED_INPUT);
+        #[cfg(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))]
+        {
+            params_val["matterContinuationRead"] =
+                json!(peer_contract::delivery_receipt::READ_MATTER_CONTINUATION);
+            params_val["continueMatterWorker"] =
+                json!(peer_contract::delivery_receipt::CONTINUE_MATTER_WORKER);
+        }
         #[cfg(feature = "local-acceptance")]
         {
             params_val["matterFollowupRead"] = json!(peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ);

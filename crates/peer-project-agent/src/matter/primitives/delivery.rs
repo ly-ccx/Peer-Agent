@@ -237,13 +237,18 @@ impl MatterService {
                 return Err(MatterError::Rejected("WORKTREE_FENCED"))
             }
             let mut doc = tx.get(id)?;
+            // The public address is the session. The active slot and its
+            // fencing token name the physical run for this epoch.
+            let bound = if fencing_token.is_some() {Some(tx.run(id,run,epoch)?)}else{None};
             if let Some(token) = fencing_token {
+                let physical = bound.as_ref().and_then(|r|r["runId"].as_str())
+                    .ok_or(MatterError::Rejected("LEASE_REQUIRED"))?;
                 if !tx.worker_run_lease_is_current(id, run, epoch, token, now_ms())?
                     || meta["epoch"].as_u64() != Some(epoch)
                     || meta["leaseToken"].as_i64() != Some(token)
                     // The dossier path binds runs in the registry, and does not
                     // assign the collaboration bus's single active-run pointer.
-                    || doc["activeRunId"].as_str().is_some_and(|active| active != run)
+                    || doc["activeRunId"].as_str().is_some_and(|active| active != physical)
                     || doc["cancelSettling"] == true
                     || matches!(doc["status"].as_str(), Some("cancelled" | "delivered"))
                     || meta["closed"] == true
@@ -271,7 +276,10 @@ impl MatterService {
             };
             let diff = self.collect_diff(&meta);
             let diff_text = serde_json::to_string(&diff).map_err(|_| invalid())?;
-            let diff_file = files.write_run_diff(id, run, &diff_text).map_err(file_error)?;
+            // diff.json is not versioned like report.vN.md. Keep the registry
+            // keyed by thread but never overwrite an earlier physical run's file.
+            let diff_run = bound.as_ref().and_then(|r|r["runId"].as_str()).unwrap_or(run);
+            let diff_file = files.write_run_diff(id, diff_run, &diff_text).map_err(file_error)?;
             let diff_version = tx.max_artifact_version(id, "diff", run)? + 1;
             for (kind, written, version) in [
                 ("report", &report, version),
@@ -309,7 +317,7 @@ impl MatterService {
                 event_id:&event_id(&crate::sha256_json(&json!([scope,id,run,epoch])), "submit"),
             }.into())?;
             let versions = current_versions(&doc);
-            let mut run_doc = match tx.run(id, run, epoch) {
+            let mut run_doc = match bound.map_or_else(||tx.run(id,run,epoch),Ok) {
                 Ok(run_doc) => run_doc,
                 Err(MatterStoreError::NotFound) if fencing_token.is_none() => {
                     let mode = meta["executionMode"].as_str().unwrap_or("write");

@@ -218,6 +218,13 @@ pub(crate) fn queue_strip_slot(
             let p = theme.get().palette();
             let zh = strings.locale.is_zh();
             let count = st.queued_count();
+            let claimed = st
+                .items
+                .iter()
+                .filter(|item| item.status == "claimed")
+                .count();
+            let unconfirmed =
+                st.drain_pause_reason.as_deref() == Some("worker_delivery_unconfirmed");
             let is_collapsed = collapsed.get();
             let is_paused = st.is_paused();
             let header_title = if zh {
@@ -249,8 +256,8 @@ pub(crate) fn queue_strip_slot(
                 }
             };
             let count_text = match (count, zh) {
-                (Some(n), true) => format!("现在 {n} 条"),
-                (Some(n), false) => format!("{n} now"),
+                (Some(n), true) => format!("现在 {} 条", n + claimed),
+                (Some(n), false) => format!("{} now", n + claimed),
                 (None, true) => "数量待核对".into(),
                 (None, false) => "Count unknown".into(),
             };
@@ -258,7 +265,25 @@ pub(crate) fn queue_strip_slot(
             #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
             let view_only = view_only && bound.as_ref().is_none_or(|b| !b.enabled());
             let header_subtitle = if st.needs_refresh {
-                if zh { "正在等待完整队列" } else { "Waiting for the full queue" }
+                if zh {
+                    "正在等待完整队列"
+                } else {
+                    "Waiting for the full queue"
+                }
+            } else if unconfirmed {
+                if zh {
+                    "上次未确认启动，已保留原文"
+                } else {
+                    "Start unconfirmed · original kept"
+                }
+            } else if is_paused {
+                header_subtitle
+            } else if claimed > 0 {
+                if zh {
+                    "等待接收"
+                } else {
+                    "Awaiting pickup"
+                }
             } else if view_only {
                 if zh { "当前版本仅支持查看" } else { "View only in this version" }
             } else { header_subtitle };
@@ -318,6 +343,8 @@ pub(crate) fn queue_strip_slot(
                     )
                     .child(
                         text(header_subtitle)
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(FONT_SIZE_META))
                             .text_color(p.graphite_mute)
                             .truncate(),
@@ -340,15 +367,16 @@ pub(crate) fn queue_strip_slot(
                 .gap(px(4.0))
                 .child(toggle_btn);
 
-            if st.slot_phase
-                == peer_contract::worker_delivery::ExecutionSlotPhaseWire::RecoveryBlocked
+            if !unconfirmed
+                && st.slot_phase
+                    == peer_contract::worker_delivery::ExecutionSlotPhaseWire::RecoveryBlocked
             {
                 header = header.child(
                     text(if zh { "待核对" } else { "Check delivery" })
                         .text_size(px(12.))
                         .text_color(p.graphite_mute),
                 );
-            } else if is_paused && !st.needs_refresh && !bridge.has_rpc_client() {
+            } else if is_paused && !unconfirmed && !st.needs_refresh && !bridge.has_rpc_client() {
                 let key_resume = target_key.clone();
                 let b_resume = Arc::clone(&bridge);
                 let bus_resume = notice_bus;
@@ -438,6 +466,7 @@ pub(crate) fn queue_strip_slot(
                         zh,
                         idx,
                         item.clone(),
+                        unconfirmed,
                         &target_key,
                         Arc::clone(&bridge),
                         notice_bus,
@@ -470,7 +499,22 @@ fn watch_worker_source(
 }
 
 #[cfg(test)]
+mod continuation;
+#[cfg(test)]
 mod reconnect;
+
+fn readonly_row(idx: usize, left: View) -> View {
+    view()
+        .test_id(&format!("queued-row-{idx}"))
+        .w_full()
+        .min_w_0()
+        .h(px(38.0))
+        .px(px(12.0))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(left.overflow_hidden())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn queued_message_row(
@@ -478,6 +522,7 @@ fn queued_message_row(
     zh: bool,
     idx: usize,
     item: QueuedMessageItem,
+    unconfirmed: bool,
     target_key: &QueueTargetKey,
     bridge: Arc<RuntimeBridge>,
     notice_bus: Option<NoticeBus>,
@@ -517,6 +562,8 @@ fn queued_message_row(
 
     left = left.child(
         text(preview)
+            .test_id(&format!("queued-row-{idx}-preview"))
+            .min_w_0()
             .text_size(px(13.5))
             .text_color(p.graphite_base)
             .truncate()
@@ -524,8 +571,17 @@ fn queued_message_row(
     );
 
     if item.status == "claimed" || (item.version == 0 && bridge.has_rpc_client()) {
-        return view().w_full().flex_row().items_center().child(left).child(
-            text(if zh { "准备中" } else { "Preparing" })
+        let label = match (unconfirmed || item.version == 0, zh) {
+            (true, true) => "待核对",
+            (true, false) => "Check delivery",
+            (false, true) => "准备中",
+            (false, false) => "Preparing",
+        };
+        return readonly_row(idx, left).child(
+            text(label)
+                .test_id(&format!("queued-row-{idx}-status"))
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(12.))
                 .text_color(p.graphite_mute),
         );
@@ -537,7 +593,7 @@ fn queued_message_row(
     // The legacy wire cannot identify a frozen batch or a durable
     // withdraw hand-off. Keep the original row without exposing those actions.
     if bridge.has_rpc_client() || item.version != 0 || item.status != "queued" {
-        return view().w_full().flex_row().items_center().child(left);
+        return readonly_row(idx, left);
     }
     let can_live = item.can_steer_live
         && matches!(
@@ -870,7 +926,15 @@ mod draftguard {
             .child(editor)
             .child(nsh_core::element::input().test_id("other-editor"))
             .child(queued_message_row(
-                theme, true, 0, row, &key, bridge, None, signal(None),
+                theme,
+                true,
+                0,
+                row,
+                false,
+                &key,
+                bridge,
+                None,
+                signal(None),
                 QueueStripCallbacks {
                     editor: "L".into(), guard,
                     accept: Rc::new(|_| panic!("old editor was used")),

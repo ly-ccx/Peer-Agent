@@ -4022,6 +4022,30 @@ fn execute_project_capability(
                 let matter_id = plan["delegationOrigin"]["matterId"]
                     .as_str()
                     .map(str::to_owned);
+                // A retry of this tool call must refer to the same delivery,
+                // even after the plan head has moved to a later epoch.
+                if let Some(attachments) = args.get("attachments") {
+                    let ids = attachments
+                        .as_array()
+                        .ok_or_else(|| ProjectError::code("invalid_input"))?;
+                    if !ids.is_empty() {
+                        return Err(ProjectError::code("worker_attachments_unsupported").into());
+                    }
+                }
+                let epoch = args
+                    .get("expectedEpoch")
+                    .unwrap_or(&plan["delegationOrigin"]["followUpEpoch"])
+                    .as_u64()
+                    .ok_or_else(|| ProjectError::code("invalid_input"))?;
+                if tool_call_id.trim().is_empty() || state.turn_id.trim().is_empty() {
+                    return Err(ProjectError::code("invalid_input").into());
+                }
+                let operation = crate::sha256_json(&json!([
+                    state.workspace_id,
+                    state.conversation_id,
+                    state.turn_id,
+                    tool_call_id
+                ]));
                 let resp = supervisor.deliver_worker_message(
                     &peer_contract::worker_delivery::WorkerSendRequest {
                         workspace_id: state.workspace_id.clone(),
@@ -4029,21 +4053,22 @@ fn execute_project_capability(
                             peer_contract::worker_delivery::WorkerDeliveryTargetKind::MatterRun,
                         target_id: run_id,
                         matter_id,
-                        operation_id: format!("lead-msg-{}", uuid::Uuid::new_v4()),
+                        operation_id: format!("lead-msg-{operation}"),
                         text: text.to_owned(),
                         intent: Some(
                             peer_contract::worker_delivery::WorkerDeliveryIntent::Followup,
                         ),
                         attachments: Vec::new(),
-                        expected_epoch: args.get("expectedEpoch").and_then(Value::as_u64),
+                        expected_epoch: Some(epoch),
                         ack_unknown_risk: None,
                         interrupt_current: None,
                     },
                     peer_store::matter::v11::DeliverySenderKind::ParentBot,
-                    &state.conversation_id,
+                    &format!("bot:{}:{}", state.workspace_id, state.conversation_id),
                     true,
                 )?;
-                return Ok(serde_json::to_value(resp).unwrap_or_else(|_| json!({"ok": true})));
+                return Ok(serde_json::to_value(resp)
+                    .map_err(|_| ProjectError::code("OUTCOME_UNKNOWN"))?);
             }
             let autonomous = state.current_input_anchors.is_empty();
             if autonomous && state.kind != "wake" {

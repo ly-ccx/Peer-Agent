@@ -41,17 +41,22 @@ fn git(repo: &Path, args: &[&str]) -> String {
 
 #[tokio::test]
 async fn offline_acp_handoff_worker_submits_and_preflight_failure_settles_once() {
-    exercise_checkout(false).await;
+    exercise_checkout(false, None).await;
 }
 
 #[tokio::test]
 async fn worker_effort_is_worker_local_and_applies_only_on_the_next_acp_admission() {
-    exercise_checkout(true).await;
+    exercise_checkout(true, None).await;
 }
 
 mod effort;
+#[cfg(all(target_os = "macos", feature = "local-daily"))]
+mod redispatch;
 
-async fn exercise_checkout(effort_case: bool) {
+async fn exercise_checkout(
+    effort_case: bool,
+    again: Option<peer_store::matter::v11::DeliverySenderKind>,
+) {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("data");
     std::fs::create_dir_all(&home).unwrap();
@@ -101,6 +106,12 @@ async fn exercise_checkout(effort_case: bool) {
             pathlib.Path("worker-prompt-observed").touch()"#);
     let fixture = if effort_case {
         effort::with_options(fixture)
+    } else {
+        fixture
+    };
+    #[cfg(all(target_os = "macos", feature = "local-daily"))]
+    let fixture = if again.is_some() {
+        redispatch::fixture(fixture)
     } else {
         fixture
     };
@@ -164,6 +175,13 @@ async fn exercise_checkout(effort_case: bool) {
     }
 
     // ADR 164: external runtimes are admitted for in-place execution without forcing a worktree.
+    #[cfg(all(target_os = "macos", feature = "local-daily"))]
+    if let Some(sender) = again {
+        redispatch::exercise(&home, &workspace, &host, scope, handoff, &service, sender).await;
+        return;
+    }
+    #[cfg(not(all(target_os = "macos", feature = "local-daily")))]
+    let _ = again;
     let in_place = service
         .dispatch_supervised(
             host.supervisor(),

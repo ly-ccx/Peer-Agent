@@ -1202,6 +1202,7 @@ mod tests {
             .expect("set desktop viewport");
         app.wait_for("项目工作台").expect("work panel open");
 
+        shell::wait_for_shell_controls(&mut app);
         let toggle_width = |app: &nsh_testing::Headless| {
             app.screen()
                 .layout_nodes()

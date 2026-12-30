@@ -183,7 +183,11 @@ for (const [file, raw] of sources(contract)) {
     }
   }
 }
-assert.equal(extra.length, 10, "unexpected receipt method count");
+assert.equal(extra.length, 12, "unexpected receipt method count");
+for (const [marker, request] of [["ContinueMatterWorker", "MatterContinuation"], ["ReadMatterContinuation", "FollowupKey"]]) {
+  assert(extra.some(([, name, , , types]) => name === marker && types === request + " => ContinuationReceipt"),
+    "missing typed continuation endpoint " + marker);
+}
 assert.deepEqual(aliases.map(m => m[1]).sort(), ["BoundSubmit", "ScopedInput"]);
 const allMethods = rpcs.concat(extra);
 assert.equal(new Set(allMethods.concat(aliases).map(m => m[1])).size, allMethods.length + aliases.length);
@@ -294,6 +298,8 @@ if (process.env.NODE_TEST_CONTEXT) {
   rejects("raw JSON envelope", core + "/server.rs", s => 'writer.send_value(&json!({"method":peer_contract::registry::BUS_EVENT,"params":{}}));\n' + s, /raw method constant/);
   rejects("missing receipt route", core + "/project_io.rs",
     s => s.replace("QUEUE_REMOVE =>", "MISSING =>"), /missing receipt route QUEUE_REMOVE/);
+  rejects("missing continuation read", desktop + "/state/matter_input/worker/continuation.rs",
+    s => s.replace("call::<ReadMatterContinuation>", "missing::<ReadMatterContinuation>"), /orphan registration ReadMatterContinuation/);
   rejects("missing receipt call", desktop + "/state/worker_queue/controls.rs",
     s => s.replace("call::<CancelQueued>", "missing::<CancelQueued>"), /orphan registration CancelQueued/);
   rejects("raw call after an inline test", desktop + "/state/workspace_link.rs",

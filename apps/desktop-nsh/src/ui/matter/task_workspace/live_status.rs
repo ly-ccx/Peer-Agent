@@ -7,6 +7,7 @@ use serde_json::Value;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui::matter) struct Status {
     pub capsule: (StatusTone, &'static str),
+    pub settled_for_followup: bool,
     pub can_stop: bool,
     pub stopping: bool,
     pub interrupted: bool,
@@ -27,8 +28,20 @@ fn project(run: &MatterRunItem, terminal: bool) -> Status {
     } else {
         run_status_capsule(run, active)
     };
+    let capsule = match capsule {
+        (StatusTone::Success, _) if !terminal && run.state == "settled" => {
+            (StatusTone::Success, "本轮已结束")
+        }
+        other => other,
+    };
     Status {
         capsule,
+        settled_for_followup: cfg!(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        )) && !terminal
+            && run.state == "settled",
         can_stop: active && !stopping,
         stopping,
         interrupted: run.stop_outcome() == Some("interrupted"),
@@ -49,7 +62,13 @@ fn from_detail(
         if let Some(r) = d.runs.iter().find(|r| {
             r.run_id == rid && r.session_id == key.session && r.follow_up_epoch == key.epoch
         }) {
-            return project(r, d.is_terminal());
+            let mut status = project(r, d.is_terminal());
+            status.settled_for_followup &= !d.runs.iter().any(|other| {
+                other.session_id == key.session
+                    && other.run_id != rid
+                    && other.follow_up_epoch >= key.epoch
+            });
+            return status;
         }
         // A compact snapshot can retain a terminal summary only. Never use
         // that fallback to enable a stop or to override a newer run epoch.
@@ -70,6 +89,7 @@ fn from_detail(
     }
     Status {
         capsule: (StatusTone::Idle, "执行记录"),
+        settled_for_followup: false,
         can_stop: false,
         stopping: false,
         interrupted: false,
@@ -137,7 +157,29 @@ fn mounted_stop_is_bound_to_one_run_session_and_epoch() {
     d.runs[0].host_status = Some("interrupted".into());
     assert!(status(&d).interrupted);
     assert!(!status(&d).can_stop);
-    d.runs[0].host_status = None;
+    d.runs[0].state = "settled".into();
+    d.runs[0].host_status = Some("completed".into());
+    assert_eq!(status(&d).capsule.1, "本轮已结束");
+    assert_eq!(
+        status(&d).settled_for_followup,
+        cfg!(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))
+    );
+    d.runs.push(MatterRunItem {
+        session_id: "s".into(),
+        run_id: "next".into(),
+        follow_up_epoch: 4,
+        state: "running".into(),
+        ..Default::default()
+    });
+    assert!(!status(&d).settled_for_followup);
+    d.runs.pop();
     d.status = "delivered".into();
+    assert!(!status(&d).settled_for_followup);
+    d.runs[0].state = "running".into();
+    d.runs[0].host_status = None;
     assert!(!status(&d).can_stop);
 }

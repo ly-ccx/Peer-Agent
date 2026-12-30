@@ -9,6 +9,12 @@ pub(super) struct WorkerEditor {
     key: String,
     pub(super) instance: u64,
     fields: Option<crate::ui::runtime_fields::RuntimeFields>,
+    #[cfg(all(
+        feature = "local-daily",
+        target_os = "macos",
+        not(feature = "local-acceptance")
+    ))]
+    slot: Option<crate::ui::shell::TaskWorkspaceSlot>,
 }
 
 impl WorkerEditor {
@@ -67,6 +73,12 @@ impl WorkerEditor {
             key,
             instance,
             fields: use_context(),
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            slot: use_context(),
         }
     }
 
@@ -152,11 +164,31 @@ impl WorkerEditor {
             if ime.try_get().is_none_or(|g| g.is_composing()) || owner.drafts.try_get().is_none() {
                 return;
             }
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            let mut cleared = None;
             owner.update(|row| {
                 let current = original.current(&b)
                     && session
                         .is_none_or(|s| s.try_get().is_some_and(|v| target.session_matches(&v)));
-                row.worker_reply(
+                #[cfg(all(
+                    feature = "local-daily",
+                    target_os = "macos",
+                    not(feature = "local-acceptance")
+                ))]
+                let current = current
+                    || (matches!(reply, WorkerReply::Reserved(_))
+                        && original.same_thread_source(&b)
+                        && session.is_some_and(|s| {
+                            s.try_get().is_some_and(|v| {
+                                v["workspaceId"] == target.workspace
+                                    && v["sessionId"] == target.session
+                            })
+                        }));
+                let _consumed = row.worker_reply(
                     &original,
                     if current {
                         &reply
@@ -165,10 +197,33 @@ impl WorkerEditor {
                     },
                     zh,
                 );
+                #[cfg(all(
+                    feature = "local-daily",
+                    target_os = "macos",
+                    not(feature = "local-acceptance")
+                ))]
+                if _consumed {
+                    cleared = Some(row.revision);
+                }
             });
+            #[cfg(all(
+                feature = "local-daily",
+                target_os = "macos",
+                not(feature = "local-acceptance")
+            ))]
+            if let (Some(revision), WorkerReply::Reserved(receipt)) = (cleared, reply) {
+                owner.follow_confirmed(*receipt, revision, original, b, ime);
+            }
         };
         // Reserving the draft rebuilds the task button. Both submit gestures
         // belong to this editor and must still be cancelled when it unmounts.
         let _job = self.mount_owner.run(|| spawn(submit));
     }
 }
+
+#[cfg(all(
+    feature = "local-daily",
+    target_os = "macos",
+    not(feature = "local-acceptance")
+))]
+mod continuation;

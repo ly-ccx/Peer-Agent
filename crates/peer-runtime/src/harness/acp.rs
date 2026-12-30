@@ -23,6 +23,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "acp_prompt.rs"]
+mod prompt;
+
 const FRAME_LIMIT: usize = 1024 * 1024;
 const SETUP_BUDGET: Duration = Duration::from_secs(5);
 /// Cold `initialize` on a managed engine can sit close to the ordinary setup budget.
@@ -830,33 +833,6 @@ impl GenericAcpClientDriver {
         Ok(id)
     }
 
-    async fn call_multimodal(
-        &mut self,
-        method: &'static str,
-        params: Value,
-    ) -> Result<u64, &'static str> {
-        self.sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or("runtime_message_limit")?;
-        let id = self.sequence;
-        let start = tokio::time::Instant::now();
-        let payload = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        self.cli
-            .send_with_limit(&payload, MULTIMODAL_FRAME_LIMIT, MULTIMODAL_WRITE_TIMEOUT)
-            .await
-            .map_err(|err| {
-                if err.kind() == std::io::ErrorKind::TimedOut {
-                    self.timed_out(method, "write", MULTIMODAL_WRITE_TIMEOUT, start)
-                } else if err.to_string().contains("oversize") {
-                    "CONVERSATION_ATTACHMENT_TOO_LARGE"
-                } else {
-                    "runtime_disconnected"
-                }
-            })?;
-        Ok(id)
-    }
-
     async fn request(
         &mut self,
         method: &'static str,
@@ -1119,59 +1095,9 @@ impl GenericAcpClientDriver {
         input: &str,
         images: &[ExternalImageAttachment],
     ) -> Result<(), &'static str> {
-        if self.turn.is_some() || self.pending.is_some() || input.len() > FRAME_LIMIT / 8 {
-            return Err("runtime_invalid_transition");
-        }
-        if !images.is_empty() && !self.supports_image_prompt() {
-            return Err("CONVERSATION_RUNTIME_IMAGE_UNSUPPORTED");
-        }
-        let session = self
-            .session
-            .as_deref()
-            .ok_or("runtime_invalid_transition")?;
-        let prompt_blocks = if images.is_empty() {
-            vec![json!({"type":"text","text":input})]
-        } else {
-            let mut blocks = Vec::with_capacity(images.len() + 1);
-            for image in images {
-                blocks.push(json!({
-                    "type": "image",
-                    "mimeType": image.mime_type,
-                    "data": image.base64(),
-                }));
-            }
-            if !input.trim().is_empty() {
-                blocks.push(json!({"type":"text","text":input}));
-            }
-            blocks
-        };
-        let mut params = json!({"sessionId":session,"prompt":prompt_blocks});
-        if self.wire_version == 2 {
-            params["idempotencyKey"] = json!(identity.attempt_id);
-        }
-        // Keep the frozen identity immutable after `freeze()` so `transcript.receipt()`
-        // always matches `last_frozen` even when speed negotiation differs (r45 Chain B).
-        transcript.begin(&identity, session)?;
-        self.prompt_rpc_error_code = None;
-        self.usage_fields = json!({});
-        // Record dispatch before the interruptible write. A partially sent
-        // prompt never returns this connection to the idle pool.
-        self.turn = Some(Turn {
-            request_id: self.sequence + 1,
-            acknowledged: false,
-            running: false,
-            terminal: None,
-            keep_process: true,
-            seen_approvals: HashSet::new(),
-            identity,
-            transcript,
-        });
-        if images.is_empty() {
-            self.call("session/prompt", params).await?;
-        } else {
-            self.call_multimodal("session/prompt", params).await?;
-        }
-        Ok(())
+        self.prepare_prompt(identity, input, images)?
+            .send(transcript)
+            .await
     }
 
     pub async fn next(&mut self) -> Result<AcpEvent, &'static str> {

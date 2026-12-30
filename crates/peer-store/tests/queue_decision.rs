@@ -13,6 +13,31 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+fn message(logical: &str, id: &str, text: &str) -> EnqueueDeliveryCmd {
+    EnqueueDeliveryCmd {
+        delivery_id: id.into(),
+        scope: "w".into(),
+        target_kind: KIND,
+        target_id: logical.to_owned(),
+        matter_id: None,
+        run_id: None,
+        session_id: Some(logical.to_owned()),
+        sender_kind: DeliverySenderKind::User,
+        sender_ref: "owner:desktop".into(),
+        intent: DeliveryIntent::Followup,
+        body_text: text.into(),
+        attachments_json: "[]".into(),
+        engine_kind: DeliveryEngineKind::Peer,
+        supports_mid_turn_steer: true,
+        ack_unknown_risk: false,
+        interrupt_requested: false,
+        write_mode: false,
+        claim_owner: "submit_input".into(),
+        claim_ttl_ms: 120000,
+        now_ms: now(),
+    }
+}
+
 #[test]
 fn scoped_queue_decision_survives_reopen_without_reissuing() {
     let home = tempfile::tempdir().unwrap();
@@ -50,28 +75,7 @@ fn scoped_queue_decision_survives_reopen_without_reissuing() {
     };
     let send = |id: &str, text: &str| {
         actor.decide_desktop_queue(
-            EnqueueDeliveryCmd {
-                delivery_id: id.into(),
-                scope: "w".into(),
-                target_kind: KIND,
-                target_id: logical.clone(),
-                matter_id: None,
-                run_id: None,
-                session_id: Some(logical.clone()),
-                sender_kind: DeliverySenderKind::User,
-                sender_ref: "owner:desktop".into(),
-                intent: DeliveryIntent::Followup,
-                body_text: text.into(),
-                attachments_json: "[]".into(),
-                engine_kind: DeliveryEngineKind::Peer,
-                supports_mid_turn_steer: true,
-                ack_unknown_risk: false,
-                interrupt_requested: false,
-                write_mode: false,
-                claim_owner: "submit_input".into(),
-                claim_ttl_ms: 120000,
-                now_ms: now(),
-            },
+            message(&logical, id, text),
             "bot".into(),
             "host".into(),
             "owner".into(),
@@ -196,4 +200,133 @@ fn scoped_queue_decision_survives_reopen_without_reissuing() {
     assert_eq!(scoped("bot").unwrap(), blocked);
     assert!(read("legacy", "bot").is_err());
     assert_eq!(v, count("PRAGMA data_version"));
+}
+
+#[test]
+fn cold_desktop_first_message_only_adopts_an_unambiguously_idle_slot() {
+    let home = tempfile::tempdir().unwrap();
+    let logical = MatterKernelV10::open_live(home.path())
+        .unwrap()
+        .initialize_workspace(
+            Fence {
+                workspace: "w",
+                owner: "host",
+                generation: 1,
+                now: now(),
+            },
+            now() + 120_000,
+            "bot",
+        )
+        .unwrap();
+    let engine = DeliveryEngineKind::Acp;
+    let seed = |actor: &MatterActor, policy, phase, visible, reason: Option<&str>| {
+        actor
+            .set_slot_phase(
+                "w".into(),
+                KIND,
+                logical.clone(),
+                phase,
+                None,
+                Some(visible),
+                Some(policy),
+                Some(reason.map(str::to_owned)),
+                Some("prior".into()),
+                engine,
+                false,
+                now(),
+            )
+            .unwrap()
+    };
+    use ExecutionSlotPhase as Phase;
+    use QueueDrainPolicy as Policy;
+    let actor = MatterActor::open(home.path()).unwrap();
+    seed(&actor, Policy::Auto, Phase::Idle, false, None);
+    actor.shutdown();
+    drop(actor);
+    let actor = MatterActor::open(home.path()).unwrap();
+    actor
+        .write(Durability::Strong, |db| {
+            db.execute(
+                "UPDATE workspace_writer SET generation=2, owner='current' WHERE workspace_id='w'",
+                [],
+            )
+            .unwrap();
+            Ok(((), false))
+        })
+        .unwrap();
+    let view = || read_current_queue(home.path(), "w".into(), KIND, logical.clone()).unwrap();
+    let submit = |bot: &str, writer: &str, epoch: &str, active, kind: DeliveryEngineKind| {
+        let mut cmd = message(&logical, "new", "？");
+        cmd.engine_kind = kind;
+        cmd.supports_mid_turn_steer = false;
+        actor.decide_desktop_queue(cmd, bot.into(), writer.into(), epoch.into(), active)
+    };
+    let send = || submit("bot", "current", "fresh", false, engine);
+    let first = view();
+    assert!(submit("bot", "host", "fresh", false, engine).is_err());
+    assert!(submit("other", "current", "fresh", false, engine).is_err());
+    assert!(submit("bot", "current", "fresh", false, DeliveryEngineKind::Peer).is_err());
+    assert!(submit("bot", "current", "fresh", true, engine).is_err());
+    assert_eq!(view(), first);
+    assert_eq!(send().unwrap(), QueueDecision::DirectEligible);
+    let owned = view();
+    assert_eq!(owned.slot.owner_epoch.as_deref(), Some("fresh"));
+    assert_eq!(owned.slot.state_revision, first.slot.state_revision + 1);
+    assert_eq!(
+        owned.head.as_ref().unwrap().next_seq,
+        first.head.as_ref().unwrap().next_seq
+    );
+    assert!(owned.items.is_empty());
+    assert_eq!(send().unwrap(), QueueDecision::DirectEligible);
+    assert_eq!(view(), owned);
+    assert_eq!(
+        read_queue_answer(
+            home.path(),
+            "w".into(),
+            "bot".into(),
+            logical.clone(),
+            "new".into(),
+            Instant::now() + Duration::from_secs(2)
+        )
+        .unwrap(),
+        None
+    );
+    for (policy, phase, visible, reason) in [
+        (Policy::PausedAfterStop, Phase::Idle, false, None),
+        (Policy::PausedAfterFailure, Phase::Idle, false, None),
+        (Policy::Auto, Phase::Preparing, false, None),
+        (Policy::Auto, Phase::AwaitingApproval, true, None),
+        (Policy::Auto, Phase::Idle, true, None),
+        (Policy::Auto, Phase::Idle, false, Some("pause")),
+    ] {
+        seed(&actor, policy, phase, visible, reason);
+        let before = view();
+        assert!(send().is_err());
+        assert_eq!(view(), before);
+    }
+    // A retained queued item defeats an otherwise idle-looking head.
+    seed(&actor, Policy::Auto, Phase::Preparing, false, None);
+    let mut older = message(&logical, "older", "older");
+    older.engine_kind = engine;
+    older.supports_mid_turn_steer = false;
+    assert!(matches!(
+        actor.decide_desktop_queue(older, "bot".into(), "current".into(), "prior".into(), true),
+        Ok(QueueDecision::Committed(QueueAnswer::Queued { .. }))
+    ));
+    seed(&actor, Policy::Auto, Phase::Idle, false, None);
+    let queued = view();
+    assert_eq!(queued.items.len(), 1);
+    assert!(send().is_err());
+    assert_eq!(view(), queued);
+    seed(
+        &actor,
+        Policy::Auto,
+        Phase::RecoveryBlocked,
+        false,
+        Some("effect_unknown"),
+    );
+    let blocked = view();
+    assert!(send().is_err());
+    assert_eq!(view(), blocked);
+    actor.shutdown();
 }

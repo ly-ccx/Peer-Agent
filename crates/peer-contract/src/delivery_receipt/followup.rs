@@ -2,7 +2,9 @@
 //! negotiates this operation. A queue receipt conveys no dispatch authority.
 use serde::{Deserialize, Serialize};
 
+mod continuation;
 mod desktop;
+pub use continuation::*;
 pub use desktop::*;
 
 pub const MATTER_FOLLOWUP: &str = "deliveryReceipt.matterFollowup";
@@ -34,18 +36,20 @@ fn positive(s: &str) -> bool {
 }
 impl FollowupKey {
     pub fn valid(&self) -> bool {
-        self.epoch == "0"
-            && [
-                &self.workspace_id,
-                &self.registration_id,
-                &self.logical_conversation_id,
-                &self.matter_id,
-                &self.run_id,
-                &self.session_id,
-                &self.operation_id,
-            ]
-            .iter()
-            .all(|s| token(s))
+        self.epoch == "0" && self.has_address()
+    }
+    fn has_address(&self) -> bool {
+        [
+            &self.workspace_id,
+            &self.registration_id,
+            &self.logical_conversation_id,
+            &self.matter_id,
+            &self.run_id,
+            &self.session_id,
+            &self.operation_id,
+        ]
+        .iter()
+        .all(|s| token(s))
     }
 }
 
@@ -164,9 +168,12 @@ impl MatterFollowup {
     }
 }
 
+/// Maximum UTF-8 size of a delivery body after JSON decoding.
+pub const MAX_DELIVERY_BODY_BYTES: usize = 200_000;
+
 impl FollowupImage {
     pub fn valid_message(text: &str, attachments: &[Self]) -> bool {
-        text.len() <= 200_000
+        text.len() <= MAX_DELIVERY_BODY_BYTES
             && !text.contains('\0')
             && (!text.trim().is_empty() || !attachments.is_empty())
             && attachments.len() <= 100

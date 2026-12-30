@@ -52,6 +52,18 @@ impl QueueTargetKey {
         }
     }
 
+    /// Daily continuation keeps the delivery queue of the original session.
+    /// The physical run still identifies the selected execution and its controls.
+    pub(crate) fn for_matter_worker(workspace: &str, run: &crate::rpc::MatterRunItem) -> Self {
+        let continued = cfg!(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        )) && run.follow_up_epoch > 0;
+        let address = if continued { &run.session_id } else { &run.run_id };
+        Self::matter_run(workspace, address)
+    }
+
     pub fn standalone_worker(
         workspace_id: impl Into<String>,
         session_id: impl Into<String>,

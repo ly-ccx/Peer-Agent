@@ -189,17 +189,37 @@ pub(crate) fn operation(method: &str, params: &Value) -> Option<(Lane, Handler)>
                 let is_matter =
                     val.get("targetKind").and_then(Value::as_str) != Some("standalone_worker");
                 crate::worker_delivery_rpc::emit_worker_send_delta_from_control(
-                    ctx, ws, run_id, is_matter,
+                    ctx,
+                    ws,
+                    val["targetId"].as_str().unwrap_or(run_id),
+                    is_matter,
                 );
                 if matches!(
                     val.get("outcome").and_then(Value::as_str),
                     Some("resumed_in_place" | "continued_with_context_handoff")
-                ) {
+                ) || val["reason"] == "worker_followup_reserved"
+                {
                     ctx.project_host.promote_and_spawn_queued_workers(ws);
                 }
             }
             out
         }),
+        #[cfg(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))]
+        peer_contract::delivery_receipt::READ_MATTER_CONTINUATION => {
+            (Interactive, crate::delivery_receipt::continuation::read)
+        }
+        #[cfg(all(
+            feature = "local-daily",
+            target_os = "macos",
+            not(feature = "local-acceptance")
+        ))]
+        peer_contract::delivery_receipt::CONTINUE_MATTER_WORKER => {
+            (Write, crate::delivery_receipt::continuation::submit)
+        }
         #[cfg(feature = "local-acceptance")]
         peer_contract::delivery_receipt::MATTER_FOLLOWUP_READ => (Interactive, crate::delivery_receipt::read_followup),
         #[cfg(feature = "local-acceptance")]
@@ -628,6 +648,7 @@ impl ProjectIo {
                 | peer_contract::delivery_receipt::STANDALONE_FOLLOWUP_READ
                 | peer_contract::delivery_receipt::FOLLOWUP_PLAN
                 | peer_contract::delivery_receipt::QUEUE_CHANGE_READ
+                | peer_contract::delivery_receipt::READ_MATTER_CONTINUATION
                 | peer_contract::registry::WORKER_QUEUE_LIST
         ) {
             // No file-token coalescing: a later get requires its own WAL view.

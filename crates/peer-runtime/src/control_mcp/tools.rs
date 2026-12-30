@@ -373,9 +373,7 @@ impl ControlTool {
             Self::WorkerShow => "Read a worker and its stop disposition.",
             Self::WorkerRead => "Read a page of worker events and report pointers.",
             Self::WorkerStart => peer_protocol::orchestration::START_DESCRIPTION,
-            Self::WorkerSend => {
-                "Send a follow-up question, instruction, or in-place continuation to an existing running or settled Worker run on the same run_id and workspace."
-            }
+            Self::WorkerSend => peer_policy::WORKER_SEND_DESCRIPTION,
             Self::WorkerStop => {
                 "Stop an attempt. For a fenced worker, request host exit verification with its latest version. exitPending means isolation remains."
             }
