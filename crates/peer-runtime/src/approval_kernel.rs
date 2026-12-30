@@ -51,6 +51,43 @@ pub fn command_accesses_protected_with_roots(
         || peer_policy::command_accesses_protected_with_roots(command, attachment_root, read_roots)
 }
 
+/// Decoded shell requests have the same command and cwd on the Codex and Claude bridges.
+pub(crate) fn evaluate_shell(ctx: &ApprovalContext, args: &Value) -> ApprovalVerdict {
+    evaluate_with_secret_guard(
+        ctx,
+        ApprovalRequest::new(ActionKind::RunCommand {
+            command: args["command"].as_str().unwrap_or_default().to_owned(),
+            cwd: args["cwd"].as_str().map(PathBuf::from).unwrap_or_default(),
+            argv: Vec::new(),
+        }),
+    )
+}
+
+/// Multi-file requests are one approval. No allowed path or approval prompt
+/// can override a denied destination, and every path is checked as supplied.
+pub(crate) fn evaluate_file_actions(
+    ctx: &ApprovalContext,
+    actions: impl IntoIterator<Item = ActionKind>,
+    requires_explicit_review: bool,
+) -> ApprovalVerdict {
+    let mut decision = None;
+    for action in actions {
+        let mut request = ApprovalRequest::new(action);
+        request.requires_explicit_review = requires_explicit_review;
+        let result = evaluate_with_secret_guard(ctx, request);
+        match &result {
+            ApprovalVerdict::Deny { .. } => return result,
+            ApprovalVerdict::PromptUser { .. } => decision = Some(result),
+            ApprovalVerdict::Allow { .. } if decision.is_none() => decision = Some(result),
+            _ => {}
+        }
+    }
+    decision.unwrap_or(ApprovalVerdict::Deny {
+        code: "protected_tool_target_denied",
+        user_message: "缺少操作目标。",
+    })
+}
+
 pub fn evaluate_with_secret_guard(
     ctx: &ApprovalContext,
     mut req: ApprovalRequest,

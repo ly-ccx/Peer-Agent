@@ -40,6 +40,7 @@ pub struct ClaudePermissions {
     pub allowed_tools: &'static str,
     pub disallowed_tools: &'static str,
     policy: RuntimePermissionTranslator,
+    pub(super) host_review: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,25 +107,36 @@ impl RuntimePermissionTranslator {
         }
     }
 
+    /// Standalone launches have no host to receive a shell proposal.
     pub fn claude(self) -> ClaudePermissions {
+        self.claude_for(None)
+    }
+
+    pub fn claude_for(self, bridge: Option<&super::ClaudeApprovalBridge>) -> ClaudePermissions {
+        let host_review = bridge.is_some() && self != Self::ReadOnly;
+        let (tools, disallowed_tools) = if self == Self::ReadOnly {
+            (
+                "Read,Glob,Grep,LS",
+                "Write,Edit,NotebookEdit,Bash,PowerShell",
+            )
+        } else if host_review {
+            (
+                "Read,Glob,Grep,LS,Write,Edit,Bash",
+                "NotebookEdit,PowerShell",
+            )
+        } else {
+            (
+                "Read,Glob,Grep,LS,Write,Edit",
+                "NotebookEdit,Bash,PowerShell",
+            )
+        };
         ClaudePermissions {
-            // A failed or absent hook must not auto-approve a sensitive tool.
             permission_mode: "dontAsk",
             allowed_tools: "",
-            tools: match self {
-                Self::ReadOnly => "Read,Glob,Grep,LS",
-                Self::Ask | Self::AutoWorkspace | Self::FullAccess => {
-                    "Read,Glob,Grep,LS,Write,Edit,Bash"
-                }
-            },
-            // Non-ReadOnly turns enable Bash strictly behind the Core PreToolUse hook
-            // (fast-passing pure managed `peer` CLI calls and gating all other shell
-            // commands through `ClaudeApprovalBridge`). `ReadOnly` locks down Bash.
-            disallowed_tools: match self {
-                Self::ReadOnly => "Write,Edit,NotebookEdit,Bash,PowerShell",
-                Self::Ask | Self::AutoWorkspace | Self::FullAccess => "NotebookEdit,PowerShell",
-            },
+            tools,
+            disallowed_tools,
             policy: self,
+            host_review,
         }
     }
 
@@ -155,6 +167,10 @@ impl RuntimePermissionTranslator {
 }
 
 impl ClaudePermissions {
+    pub(super) fn translator(self) -> RuntimePermissionTranslator {
+        self.policy
+    }
+
     pub fn decide(
         self,
         access: RuntimeToolAccess,
@@ -195,15 +211,26 @@ impl ClaudePermissions {
         command: &str,
         attachment_root: Option<&Path>,
     ) -> bool {
-        matches!(
-            self.policy,
-            RuntimePermissionTranslator::Ask
-                | RuntimePermissionTranslator::AutoWorkspace
-                | RuntimePermissionTranslator::FullAccess
-        ) && !command.trim().is_empty()
-            && !crate::providers::tool_security::command_accesses_protected_with_attachments(
+        self.admits_bash_for_approval_with_roots(command, attachment_root, &[])
+    }
+
+    pub(super) fn admits_bash_for_approval_with_roots(
+        self,
+        command: &str,
+        attachment_root: Option<&Path>,
+        read_roots: &[std::path::PathBuf],
+    ) -> bool {
+        // An eligible proposal alone never exposes the native tool.
+        (self.host_review
+            || matches!(
+                self.policy,
+                RuntimePermissionTranslator::Ask | RuntimePermissionTranslator::AutoWorkspace
+            ))
+            && !command.trim().is_empty()
+            && !crate::approval_kernel::command_accesses_protected_with_roots(
                 command,
                 attachment_root,
+                read_roots,
             )
     }
 }
@@ -372,7 +399,12 @@ mod tests {
                     approvals_reviewer: "user",
                 }
             );
-            let claude = level.claude();
+            let bridge = crate::harness::ClaudeApprovalBridge::default();
+            let claude = level.claude_for(Some(&bridge));
+            let standalone = level.claude();
+            assert!(!standalone.host_review);
+            assert!(!standalone.tools.split(',').any(|t| t == "Bash"));
+            assert!(standalone.disallowed_tools.split(',').any(|t| t == "Bash"));
             assert_eq!(claude.permission_mode, "dontAsk");
             assert_eq!(claude.tools, tools);
             assert_eq!(claude.disallowed_tools, disallowed);

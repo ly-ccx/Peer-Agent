@@ -76,7 +76,7 @@ impl CapabilityProvider for GitProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
-        self.prepare_in_scope(capability, args, workspace, home, None)
+        self.prepare_in_scope(capability, args, workspace, home, None, &[])
             .map_err(|err| err.error)
     }
 
@@ -86,18 +86,18 @@ impl CapabilityProvider for GitProvider {
         args: Value,
         workspace: &Path,
         home: &Path,
-        scope: Option<&write_scope::WriteScope>,
+        _scope: Option<&write_scope::WriteScope>,
+        read_roots: &[PathBuf],
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         if capability != "local.git.query" {
             return Err(HostError("tool_not_projected").into());
         }
-        let read_roots = scope.map(|s| s.read_roots().to_vec()).unwrap_or_default();
         let path = crate::git_read::input(&args)
             .map(|i| {
                 let raw = i.path.to_str().unwrap_or("");
                 if !raw.is_empty()
                     && let Ok(resolved) =
-                        super::local_access::literal_in_roots(workspace, raw, &read_roots)
+                        super::local_access::literal_in_roots(workspace, raw, read_roots)
                 {
                     resolved
                 } else if i.path.is_absolute() {
@@ -111,7 +111,7 @@ impl CapabilityProvider for GitProvider {
             args,
             path,
             home: home.into(),
-            verified_read_roots: read_roots,
+            verified_read_roots: read_roots.to_vec(),
             handle: format!("native-git-{}", uuid::Uuid::new_v4()),
             port: None,
         }))

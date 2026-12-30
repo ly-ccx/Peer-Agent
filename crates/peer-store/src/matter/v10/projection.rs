@@ -204,6 +204,29 @@ timeline_message_id:Option<String>,
 needs_user_action_kind:Option<String>,
 needs_user_action_json:Option<String>,
 version:i64});
+/// Older schedulers froze only the mail. Derive the read model from the
+/// matching settlement in the same snapshot, even when mail is not paged in.
+/// Never patch a durable result or use this view for a writer CAS.
+fn presented_results(
+    db: &Connection,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<ResultRecord>> {
+    let condition = autonomous::recovery::UNCONFIRMED_RESULT;
+    let sql = format!(
+        "SELECT r.*, ({condition}) AS delivery_unconfirmed FROM matter_results r WHERE {filter}"
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let rows = stmt.query_map(args, |row| {
+        let mut res = ResultRecord::read(row)?;
+        if row.get::<_, bool>("delivery_unconfirmed")? {
+            res.finalization_status = "unknown".to_owned();
+        }
+        Ok(res)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 record!(ResourceRecord {
 run_id:String,
 resource_revision:i64,
@@ -449,11 +472,9 @@ pub(crate) fn read_matter_presentation_records_batch(
         // finished late, even after its replacement began.
         let mut result_by_matter = HashMap::with_capacity(ids_vec.len());
         {
-            let sql = format!("SELECT * FROM matter_results WHERE matter_id IN ({m_ph})");
-            let mut stmt = db.prepare(&sql)?;
-            let mut qrows = stmt.query(m_params.as_slice())?;
-            while let Some(r) = qrows.next()? {
-                let rec = ResultRecord::read(r)?;
+            for rec in
+                presented_results(db, &format!("matter_id IN ({m_ph})"), m_params.as_slice())?
+            {
                 if run_by_matter
                     .get(&rec.matter_id)
                     .is_some_and(|run| run.run_id == rec.run_id)
@@ -1342,9 +1363,9 @@ fn hydrate_selected_matters(
         "SELECT * FROM matter_runs WHERE matter_id IN (SELECT value FROM json_each(?1)) ORDER BY matter_id, started_at DESC, run_id",
         [&ids_json],
     )?;
-    let results = rows(
+    let results = presented_results(
         tx,
-        "SELECT * FROM matter_results WHERE workspace_id=?1 AND matter_id IN (SELECT value FROM json_each(?2)) ORDER BY ended_at DESC, result_id",
+        "workspace_id=?1 AND matter_id IN (SELECT value FROM json_each(?2)) ORDER BY ended_at DESC, result_id",
         params![w, &ids_json],
     )?;
     let resources = if compact_payloads {

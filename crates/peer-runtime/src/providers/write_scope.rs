@@ -124,13 +124,12 @@ impl WriteScope {
     }
 
     pub fn contains_verified_read_root(&self, path: &Path) -> bool {
+        Self::in_read_roots(&self.read_roots, path)
+    }
+
+    pub(crate) fn in_read_roots(roots: &[PathBuf], path: &Path) -> bool {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.read_roots.iter().any(|root| {
-            let Ok(rel) = canon.strip_prefix(root) else {
-                return false;
-            };
-            rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
-        })
+        peer_policy::verified_read_relative(roots, &canon).is_some()
     }
 
     /// A verified origin workspace or sibling worktree may be read. Writes stay on the execution root.

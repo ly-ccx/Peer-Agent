@@ -106,10 +106,6 @@ fn engine_state_is_distinct_from_work_products_in_all_tiers() {
             ..ctx.clone()
         },
         ApprovalContext {
-            is_worktree_isolated: true,
-            ..ctx.clone()
-        },
-        ApprovalContext {
             managed_bot_sandbox: true,
             ..ctx.clone()
         },
@@ -126,4 +122,121 @@ fn engine_state_is_distinct_from_work_products_in_all_tiers() {
             ApprovalVerdict::Deny { .. }
         ));
     }
+}
+
+#[test]
+fn full_local_worktree_isolates_writes_without_downgrading_ordinary_reads() {
+    let mut ctx = ApprovalContext::new(AccessTier::FullLocal, false, "/fixture".into());
+    ctx.is_worktree_isolated = true;
+    let log = "/other/.gemini/antigravity-cli/brain/session/.system_generated/tasks/task-104.log";
+    assert!(matches!(
+        run(&ctx, &format!("tail -n 40 '{log}'")),
+        ApprovalVerdict::Allow { .. }
+    ));
+    let file = |action| ApprovalKernel.evaluate(&ctx, &ApprovalRequest::new(action));
+    assert!(matches!(
+        file(ActionKind::ReadFile { path: log.into() }),
+        ApprovalVerdict::Allow { .. }
+    ));
+    for target in [log, "/other/notes.rs"] {
+        assert!(matches!(
+            file(ActionKind::WriteFile {
+                path: target.into(),
+                is_delete: false
+            }),
+            ApprovalVerdict::Deny { .. }
+        ));
+    }
+    assert!(matches!(
+        file(ActionKind::WriteFile {
+            path: "src/main.rs".into(),
+            is_delete: false
+        }),
+        ApprovalVerdict::Allow { .. }
+    ));
+    assert!(matches!(
+        run(&ctx, "cat ~/.gemini/settings.json"),
+        ApprovalVerdict::Deny { .. }
+    ));
+}
+
+#[test]
+fn tier_defaults_match_the_real_target_and_do_not_cancel_review() {
+    use AccessTier::*;
+    use ApprovalVerdict::*;
+    for tier in [RestrictedLocal, AskBeforeLocal, SessionLocal, FullLocal] {
+        let ctx = ApprovalContext::new(tier, false, "/fixture".into());
+        let decide = |target: &str, write: bool, review: bool| {
+            let path = target.into();
+            let mut req = ApprovalRequest::new(if write {
+                ActionKind::WriteFile {
+                    path,
+                    is_delete: false,
+                }
+            } else {
+                ActionKind::ReadFile { path }
+            });
+            req.requires_explicit_review = review;
+            match ApprovalKernel.evaluate(&ctx, &req) {
+                Allow { .. } => "allow",
+                PromptUser { .. } => "prompt",
+                Deny { .. } => "deny",
+            }
+        };
+        let inside = "src/main.rs";
+        let outside = "/other/note.md";
+        assert_eq!(decide(inside, false, false), "allow");
+        assert_eq!(decide(inside, false, true), "prompt");
+        assert_eq!(
+            decide(inside, true, false),
+            match tier {
+                RestrictedLocal => "deny",
+                AskBeforeLocal => "prompt",
+                SessionLocal | FullLocal => "allow",
+            }
+        );
+        assert_eq!(
+            decide(outside, false, false),
+            match tier {
+                RestrictedLocal => "deny",
+                AskBeforeLocal | SessionLocal => "prompt",
+                FullLocal => "allow",
+            }
+        );
+        assert_eq!(
+            decide(outside, true, false),
+            if tier == FullLocal { "allow" } else { "deny" }
+        );
+        assert_eq!(
+            decide(outside, true, true),
+            match tier {
+                AskBeforeLocal | SessionLocal => "prompt",
+                RestrictedLocal | FullLocal => "deny",
+            }
+        );
+        for write in [true, false] {
+            assert_eq!(decide(".env", write, false), "deny");
+        }
+    }
+}
+
+#[test]
+fn read_mount_tracks_quoted_checkout_paths_and_complete_variable_names() {
+    let root = std::path::Path::new("/some project/task checkout");
+    let command = |args: &str| command_mutates_root(args, root);
+    assert!(!command(
+        r#"git -C "/some project/task checkout" status -sb"#
+    ));
+    assert!(command(
+        r#"git -C "/some project/task checkout" reset --hard"#
+    ));
+    assert!(command(
+        r#"WT="/some project/task checkout"; rm "$WT/file""#
+    ));
+    assert!(command(
+        r#"WT="/some project/task checkout"; rm "${WT}/file""#
+    ));
+    assert!(!command(
+        r#"WT="/some project/task checkout"; touch "$WT_OTHER/file""#
+    ));
 }

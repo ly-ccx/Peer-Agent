@@ -256,6 +256,7 @@ pub trait CapabilityProvider {
         workspace: &Path,
         home: &Path,
         _scope: Option<&write_scope::WriteScope>,
+        _read_roots: &[PathBuf],
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         self.prepare_with_diagnostic(capability, args, workspace, home)
     }
@@ -290,6 +291,7 @@ pub struct ProviderRegistry {
     pub(crate) browser_targets: Option<Arc<peer_browser::managed::TargetManager>>,
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
+    direct_reads: Vec<PathBuf>,
     matter_reads: Option<PathBuf>,
     attachment_reads: Option<PathBuf>,
     pub(crate) image: file::ImageSlot,
@@ -341,6 +343,7 @@ impl ProviderRegistry {
             browser_targets: None,
             data_home: None,
             write_scope: None,
+            direct_reads: Vec::new(),
             matter_reads: None,
             attachment_reads: None,
             image: Default::default(),
@@ -378,6 +381,22 @@ impl ProviderRegistry {
             self.providers.push(provider);
         }
         self
+    }
+
+    /// Host-owned read-only roots. Never create a temporary write scope to
+    /// run a read-only query and never follow a replacement symlink.
+    pub fn mount_direct_reads(&mut self, roots: &[PathBuf]) {
+        self.direct_reads = roots
+            .iter()
+            .filter(|r| peer_policy::current_read_root(r))
+            .cloned()
+            .collect();
+    }
+
+    pub(crate) fn verified_read_roots(&self) -> &[PathBuf] {
+        self.write_scope
+            .as_ref()
+            .map_or(&self.direct_reads, WriteScope::read_roots)
     }
 
     pub(crate) fn mount_matter_reads(&mut self, root: PathBuf) {
@@ -561,6 +580,10 @@ impl ProviderRegistry {
         let tool = projection
             .lookup(alias)
             .ok_or(HostError("tool_not_projected"))?;
+        let read_roots = self
+            .write_scope
+            .as_ref()
+            .map_or(&self.direct_reads[..], WriteScope::read_roots);
         tool_security::check_target(
             &tool.capability,
             &args,
@@ -568,10 +591,7 @@ impl ProviderRegistry {
             home,
             self.matter_reads.as_deref(),
             self.attachment_reads.as_deref(),
-            self.write_scope
-                .as_ref()
-                .map(WriteScope::read_roots)
-                .unwrap_or(&[]),
+            read_roots,
         )?;
         let provider = self
             .providers
@@ -588,6 +608,7 @@ impl ProviderRegistry {
             workspace,
             home,
             self.write_scope.as_ref(),
+            read_roots,
         )?;
         effect.projection(&projection.id);
         Ok(effect)

@@ -127,14 +127,6 @@ impl ProjectAgentRunner {
             .map_err(|_| ProjectError::code("invalid_workspace"))?;
         let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
         let policy = access.snapshot().map_err(|err| ProjectError::code(err.0))?;
-        let still_admitted = || {
-            logical.as_ref().is_none_or(|t| t.check().is_ok())
-                && self
-                    .coordination
-                    .holds_generation(opts.workspace_id, &epoch)
-                && !self.coordination.takeover_requested(opts.workspace_id)
-                && access.snapshot().is_ok_and(|current| current == policy)
-        };
         let turn_id = prepared_input.turn_id.clone();
         let transcript = || {
             let transcript = HarnessTranscript::new(
@@ -264,6 +256,31 @@ impl ProjectAgentRunner {
             .user_inputs
             .iter()
             .any(|input| input.surface == "remote");
+        let read_roots = self
+            .lead_read_roots(
+                opts,
+                Some(&profile),
+                admission.isolated,
+                logical.as_ref(),
+                policy.0,
+            )
+            .await;
+        let has_task_reads = !read_roots.is_empty();
+        let still_admitted = || {
+            logical.as_ref().is_none_or(|t| t.check().is_ok())
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &epoch)
+                && !self.coordination.takeover_requested(opts.workspace_id)
+                && access.snapshot().is_ok_and(|current| current == policy)
+                && (!has_task_reads
+                    || BotProfileStore::new(&self.data_home)
+                        .read(opts.workspace_id)
+                        .is_some_and(|current| {
+                            super::context_build::local_project_owner(&current, opts.workspace_id)
+                                == profile.registration_id.as_deref()
+                        }))
+        };
         let launched = external_launch::ExternalTurn {
             home: &self.data_home,
             workspace: opts.workspace_id,
@@ -289,7 +306,7 @@ impl ProjectAgentRunner {
                 effects: Arc::clone(&content.matter_effects),
             }),
             task_commit: None,
-            verified_read_roots: Vec::new(),
+            verified_read_roots: read_roots.clone(),
         }
         .launch_resources(&selection.instance, &frozen, cancel)
         .await;
@@ -346,6 +363,7 @@ impl ProjectAgentRunner {
                 });
                 let resume = prepared.resume_session_id;
                 let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+                    .with_direct_read_roots(read_roots.clone())
                     .with_foreground_session(logical.as_ref().map(|t| t.session.clone()));
                 let approval_cancel = cancel.child_token();
                 let mut port =
@@ -398,7 +416,10 @@ impl ProjectAgentRunner {
                             result = CodexLease::acquire(&self.data_home, &workspace, instance, binding, sandbox_ceiling) => result,
                         }.map_err(|denial| ProjectError::new(denial.code, json!(denial).to_string()))?;
                         let harness = lease.driver();
-                        let bridge = CodexApprovalBridge::default();
+                        harness.set_verified_read_roots(read_roots.clone());
+                        let bridge = CodexApprovalBridge::with_access(policy.0)
+                            .with_managed_bot_sandbox(profile.managed);
+                        bridge.set_verified_read_roots(read_roots.clone());
                         guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
                         let opened = tokio::select! {
                             biased;
@@ -426,7 +447,8 @@ impl ProjectAgentRunner {
                         let requested_model = gateway_model.clone().or_else(|| frozen.model.clone());
                         let requested_effort = frozen.effort.clone();
 
-                        let driver = loop {
+                        let bridge = ClaudeApprovalBridge::default().with_managed_bot_sandbox(profile.managed);
+                        let mut driver = loop {
                             let admitted = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return Err(ProjectError::code("CANCELLED")),
@@ -436,7 +458,7 @@ impl ProjectAgentRunner {
                             };
                             guard.revalidate(&still_admitted).map_err(ProjectError::code)?;
                             let connection = ClaudeStreamJsonDriver::connect_configured(
-                                admitted,
+                                admitted.with_approval_bridge(&bridge),
                                 &selection.instance,
                                 &workspace,
                                 &self.data_home,
@@ -479,7 +501,7 @@ impl ProjectAgentRunner {
                                 }
                             };
                         };
-                        let bridge = ClaudeApprovalBridge::default();
+                        driver.set_verified_read_roots(read_roots.clone());
                         (
                             Session::Claude(Box::new(driver), bridge.clone()),
                             ClaudeApprovalBridge::capabilities().into(),
@@ -594,7 +616,9 @@ impl ProjectAgentRunner {
                             }
                             return Err(ProjectError::code(code));
                         }
-                        let bridge = AcpApprovalBridge::for_workspace(&self.data_home, opts.workspace_id);
+                        let bridge = AcpApprovalBridge::for_workspace(&self.data_home, opts.workspace_id)
+                            .with_managed_bot_sandbox(profile.managed);
+                        bridge.set_verified_read_roots(read_roots.clone());
                         (
                             Session::Acp(
                                 lease.ok_or_else(|| ProjectError::code("runtime_invalid_transition"))?,

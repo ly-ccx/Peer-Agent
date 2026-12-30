@@ -541,6 +541,7 @@ pub struct NativeConversationRuntime {
         Option<String>,
     )>,
     delegated_write_scope: Option<crate::providers::WriteScope>,
+    direct_read_roots: Vec<PathBuf>,
     parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,6 +596,7 @@ impl NativeConversationRuntime {
             worker_launch: None,
             worker_runtime: None,
             delegated_write_scope: None,
+            direct_read_roots: Vec::new(),
             parent_notice: None,
         }
     }
@@ -660,6 +662,13 @@ impl NativeConversationRuntime {
             .ok_or(HostError("write_scope_changed"))?;
         scope.task_repository = Some(repository.to_owned());
         Ok(self)
+    }
+
+    /// Per-turn, host-verified task checkouts of the same project Bot.
+    /// Never create a delegated write scope for a lead.
+    pub fn with_direct_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.direct_read_roots = roots;
+        self
     }
 
     /// Read-only access to the origin project. Writes remain on the execution root.

@@ -1286,6 +1286,17 @@ async fn e2e_3b_total_six_hop_breaker_halts_and_owner_message_resets() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_4_external_engine_autonomous_wake_quiet_settle_and_final_reply_parity() {
+    external_wake(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_acp_wake_keeps_unconfirmed_result_without_replay() {
+    external_wake(true).await;
+}
+
+#[cfg(unix)]
+async fn external_wake(interrupt: bool) {
     use peer_protocol::runtime_manifest::RuntimeInstanceUpsertInput;
     use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
     use std::os::unix::fs::PermissionsExt;
@@ -1328,6 +1339,17 @@ for raw in sys.stdin:
               "availableModels": [{"modelId": "fixture-model", "name": "Fixture"}]})
     elif method == "session/prompt":
         text = "".join(part.get("text", "") for part in frame["params"]["prompt"])
+        if "[Autonomous Progression Wake]" in text and "matterId: ext-interrupted" in text:
+            # Only request the decision. No file or shell operation is run.
+            prompt = id_
+            call = {"toolCallId":"review-check", "kind":"execute", "title":"Run command",
+                    "name":"run_command", "rawInput":{"CommandLine":"cat .env"}, "status":"pending"}
+            update("tool_call", **call)
+            emit(id="check",method="session/request_permission",params={
+                "sessionId":session, "toolCall":call, "options":[
+                    {"optionId":"accept","name":"Accept","kind":"allow_once"},
+                    {"optionId":"deny","name":"Deny","kind":"reject_once"}]})
+            continue
         if "[Autonomous Progression Wake]" in text and "matterId: ext-step-2" in text:
             out = "外部引擎最终汇报：两步已全部完成。"
         elif "[Autonomous Progression Wake]" in text and "matterId: ext-step-1" in text:
@@ -1336,6 +1358,11 @@ for raw in sys.stdin:
             out = "外部引擎收到，开始处理。"
         update("agent_message_chunk", content={"type": "text", "text": out})
         reply(id_, stopReason="end_turn")
+    elif id_ == "check":
+        assert frame["result"]["outcome"]["optionId"] == "deny"
+        update("tool_call_update", toolCallId="review-check", status="failed",
+               rawOutput={"error":"permission denied"})
+        reply(prompt, stopReason="end_turn")
     elif method == "session/cancel":
         pass
     elif id_ is not None:
@@ -1423,6 +1450,81 @@ for raw in sys.stdin:
     })
     .await
     .expect("initial external engine user turn must answer");
+
+    if interrupt {
+        let result =
+            super::wake_tests::scoped_settlement(rt, &workspace, &bot_id, "ext-interrupted");
+        let wake = peer_project_agent::vnext::input::autonomous_wake_input_id(&result);
+        rt.emit_changed(vec![workspace.clone()]);
+        let snapshot = || {
+            MatterKernelV10::open_live_readonly(home.path())
+                .unwrap()
+                .read_bot_projection_snapshot(&workspace, &bot_id, &logical, None, 32)
+                .unwrap()
+        };
+        // Must settle before the 180s lease would expire.
+        timeout(E2E_DEADLINE, async {
+            loop {
+                if snapshot().mailbox.iter().any(|m| {
+                    m.run_id == "ext-interrupted" && m.kind == "settled" && m.state == "unknown"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let s = snapshot();
+            panic!(
+                "wake did not settle: {:?} / {:?} / {:?}",
+                s.attempts, s.results, s.mailbox
+            )
+        });
+        rt.notify_due_work_and_wake(&workspace);
+        // An ordinary follow-up must not resend this wake or claim delivery.
+        rt.host
+            .submit_user_input(&workspace, "ext-owner-next", "下一条", None)
+            .unwrap();
+        rt.wake_workspace_for_user_input(&workspace);
+        timeout(E2E_DEADLINE, async {
+            while !snapshot()
+                .attempts
+                .iter()
+                .any(|a| a.input_id == "ext-owner-next" && a.state == "answered")
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("subsequent owner message must be admitted");
+        let s = snapshot();
+        let a = s.attempts.iter().find(|a| a.input_id == wake).unwrap();
+        assert_eq!(s.attempts.iter().filter(|a| a.input_id == wake).count(), 1);
+        assert_eq!(a.state, "failed");
+        assert!(a.model_turn_id.is_some() && a.timeline_message_id.is_none());
+        assert_eq!(
+            s.confirmed_rejections.get(&a.attempt_id),
+            Some(&db::ConfirmedRejection::AcpCommand)
+        );
+        let mail = s
+            .mailbox
+            .iter()
+            .find(|m| m.run_id == "ext-interrupted" && m.kind == "settled")
+            .unwrap();
+        assert_eq!(mail.state, "unknown");
+        assert_eq!(mail.attempts, 1);
+        assert!(mail.ack_at.is_none());
+        let r = s.results.iter().find(|r| r.result_id == result).unwrap();
+        assert_eq!(r.finalization_status, "unknown");
+        assert_eq!(r.timeline_delivery_status, "none");
+        assert!(r.finalization_reply_message_id.is_none());
+        let _ = peer_runtime::harness::RuntimePool::global()
+            .release(home.path(), None)
+            .await;
+        engine.shutdown_and_drain().await;
+        return;
+    }
 
     // 2. Settle Step 1 -> external engine wakes with autonomous_wake and replies NO_REPLY -> QuietSettled!
     let res1 = super::wake_tests::scoped_settlement(rt, &workspace, &bot_id, "ext-step-1");

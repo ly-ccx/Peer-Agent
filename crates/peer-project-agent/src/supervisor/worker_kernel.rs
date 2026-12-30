@@ -293,7 +293,7 @@ pub(super) struct WorkerExecutionPlan {
     pub(super) permissions: RuntimePermissionTranslator,
     pub(super) allowlist: Vec<String>,
     pub(super) verified_read_roots: Vec<PathBuf>,
-    pub(super) external_non_protected_reads: bool,
+    pub(super) managed_bot_sandbox: bool,
 }
 
 impl WorkerExecutionPlan {
@@ -331,7 +331,10 @@ impl WorkerExecutionPlan {
         for read_root in &self.verified_read_roots {
             runtime = runtime.with_verified_read_root(read_root);
         }
-        if self.external_non_protected_reads {
+        if !self.read_only
+            && self.permissions == RuntimePermissionTranslator::FullAccess
+            && !self.managed_bot_sandbox
+        {
             runtime = runtime.with_external_non_protected_reads(true);
         }
         Ok(runtime)
@@ -558,15 +561,13 @@ impl SessionSupervisor {
         }
         let verified_read_roots =
             self.compute_worker_verified_read_roots(plan, workspace_id, &execution_root);
-        let external_non_protected_reads = !read_only
-            && permissions == RuntimePermissionTranslator::FullAccess
-            && !self.is_managed_bot_workspace(
-                workspace_id,
-                plan["originWorkspacePath"]
-                    .as_str()
-                    .map(Path::new)
-                    .or(Some(execution_root.as_path())),
-            );
+        let managed_bot_sandbox = self.is_managed_bot_workspace(
+            workspace_id,
+            plan["originWorkspacePath"]
+                .as_str()
+                .map(Path::new)
+                .or(Some(execution_root.as_path())),
+        );
         Ok(WorkerExecutionPlan {
             driver,
             workspace_id: workspace_id.to_owned(),
@@ -585,7 +586,7 @@ impl SessionSupervisor {
             permissions,
             allowlist,
             verified_read_roots,
-            external_non_protected_reads,
+            managed_bot_sandbox,
         })
     }
 

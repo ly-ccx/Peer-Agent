@@ -394,7 +394,7 @@ impl CapabilityProvider for FileProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, HostError> {
-        self.prepare_in_scope(capability, args, workspace, home, None)
+        self.prepare_in_scope(capability, args, workspace, home, None, &[])
             .map_err(|error| error.error)
     }
 
@@ -405,6 +405,7 @@ impl CapabilityProvider for FileProvider {
         workspace: &Path,
         _home: &Path,
         scope: Option<&write_scope::WriteScope>,
+        read_roots: &[PathBuf],
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         let operation = match capability {
             "local.file.read" => Operation::Read,
@@ -433,9 +434,6 @@ impl CapabilityProvider for FileProvider {
             string(&args, "path")?
         };
         let literal;
-        let read_roots = scope
-            .map(write_scope::WriteScope::read_roots)
-            .unwrap_or(&[]);
         let raw_path = if !operation.write() && !matter_alias(raw_path) {
             literal = super::local_access::literal_in_roots(
                 &canonical_workspace,
@@ -482,13 +480,8 @@ impl CapabilityProvider for FileProvider {
                     && mounted_attachment_read(root, Path::new(raw_path.trim()), allow_dir).as_ref()
                         == Some(&path)
             });
-        let mounted_verified_read_root = !operation.write()
-            && read_roots.iter().any(|root| {
-                let Ok(rel) = path.strip_prefix(root) else {
-                    return false;
-                };
-                rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
-            });
+        let mounted_verified_read_root =
+            !operation.write() && peer_policy::verified_read_relative(read_roots, &path).is_some();
         if !mounted
             && !mounted_attachment
             && !mounted_verified_read_root

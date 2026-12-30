@@ -150,7 +150,25 @@ pub(super) fn capabilities() -> RuntimeCapabilities {
     }
 }
 
-pub struct AdmittedClaudeLaunch(pub(super) ResolvedLaunch);
+pub struct AdmittedClaudeLaunch {
+    launch: ResolvedLaunch,
+    bridge: Option<ClaudeApprovalBridge>,
+}
+
+impl AdmittedClaudeLaunch {
+    pub(super) fn new(launch: ResolvedLaunch) -> Self {
+        Self {
+            launch,
+            bridge: None,
+        }
+    }
+
+    /// Bind this launch to the same provider that will review its proposals.
+    pub fn with_approval_bridge(mut self, bridge: &ClaudeApprovalBridge) -> Self {
+        self.bridge = Some(bridge.clone());
+        self
+    }
+}
 
 #[derive(Debug)]
 pub enum ClaudeObservation {
@@ -233,6 +251,7 @@ pub struct ClaudeStreamJsonDriver {
     attachment_root: Option<PathBuf>,
     verified_read_roots: Vec<PathBuf>,
     permissions: ClaudePermissions,
+    review_bridge: Option<ClaudeApprovalBridge>,
     shell_denial: peer_sandbox::claude_shell_gate::DenialReason,
     session: String,
     attempt: Option<(RuntimeFrozenIdentity, HarnessTranscript)>,
@@ -333,21 +352,44 @@ impl ClaudeStreamJsonDriver {
     pub fn set_verified_read_roots(&mut self, roots: Vec<PathBuf>) {
         self.verified_read_roots = roots
             .into_iter()
-            .filter_map(|r| r.canonicalize().ok())
+            .filter(|r| peer_policy::current_read_root(r))
             .collect();
+    }
+
+    fn shell_context(&self, managed: bool) -> crate::approval_kernel::ApprovalContext {
+        use crate::approval_kernel::{ApprovalContext, access_tier};
+        let mut ctx = ApprovalContext::new(
+            access_tier(self.permissions.translator().peer_native()),
+            self.permissions.is_read_only(),
+            self.scope.clone(),
+        );
+        ctx.data_home = Some(self.home.clone());
+        ctx.write_roots.push(self.scope.clone());
+        ctx.managed_bot_sandbox =
+            managed || self.scope.parent() == Some(self.home.join("projects/managed").as_path());
+        ctx.is_worktree_isolated = self
+            .scope
+            .starts_with(self.home.join("goal-plans/worktrees"));
+        ctx.verified_read_roots = self.verified_read_roots.clone();
+        ctx.attachment_root = self.attachment_root.clone();
+        ctx
+    }
+
+    fn admits_shell_review(&self, command: &str) -> bool {
+        self.permissions.host_review
+            && self.permissions.admits_bash_for_approval_with_roots(
+                command,
+                self.attachment_root.as_deref(),
+                &self.verified_read_roots,
+            )
     }
 
     fn is_allowed_verified_read(&self, target: &Path) -> bool {
         let Ok(canon) = target.canonicalize() else {
             return false;
         };
-        self.verified_read_roots.iter().any(|root| {
-            let Ok(rel) = canon.strip_prefix(root) else {
-                return false;
-            };
-            rel.as_os_str().is_empty()
-                || (!protected_runtime_path(rel)
-                    && !crate::manifest::contains_high_confidence_secret(&rel.to_string_lossy()))
+        peer_policy::verified_read_relative(&self.verified_read_roots, &canon).is_some_and(|rel| {
+            !crate::manifest::contains_high_confidence_secret(&rel.to_string_lossy())
         })
     }
 
@@ -373,7 +415,8 @@ impl ClaudeStreamJsonDriver {
         requested_effort: Option<&str>,
         worker: bool,
     ) -> Result<Self, &'static str> {
-        let mut launch = launch.0;
+        let mut admitted = launch;
+        let launch = &mut admitted.launch;
         let config = if let Some(dir) = super::launch_resources::gateway_config_dir() {
             dir
         } else if let Some((_, path)) = &launch.config_override {
@@ -412,7 +455,7 @@ impl ClaudeStreamJsonDriver {
         // Keep the private HOME and protected paths for all tool execution.
         launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), config.clone()));
         Self::spawn(
-            launch,
+            admitted,
             workspace,
             data_home,
             config,
@@ -427,7 +470,7 @@ impl ClaudeStreamJsonDriver {
 
     #[allow(clippy::too_many_arguments)]
     async fn spawn(
-        launch: ResolvedLaunch,
+        admitted: AdmittedClaudeLaunch,
         workspace: &Path,
         data_home: &Path,
         config: PathBuf,
@@ -461,10 +504,11 @@ impl ClaudeStreamJsonDriver {
         let probe = peer_sandbox::sandbox::OsExecutionSandbox::probe().await;
         // CLI startup has no claimed Shell action. A directory spelling
         // alone cannot attest the Worktree condition.
+        let AdmittedClaudeLaunch { launch, bridge } = admitted;
+        let permissions = permission.claude_for(bridge.as_ref());
         let shell_facts =
             RuntimeSandboxFacade::claude_shell_facts(permission, &probe.availability, false);
         let shell_denial = permission.claude_shell_denial(&shell_facts);
-        let permissions = permission.claude();
         let mounted_control = super::launch_resources::control_endpoint();
         let mut args = [
             FLAGS,
@@ -566,6 +610,7 @@ impl ClaudeStreamJsonDriver {
             attachment_root: None,
             verified_read_roots: Vec::new(),
             permissions,
+            review_bridge: bridge,
             shell_denial,
             session,
             attempt: None,
@@ -771,15 +816,12 @@ impl ClaudeStreamJsonDriver {
                     .unwrap_or_else(|| sanitize_claude_tool_input(&request.tool_input));
                 let summary = summarize_claude_input(tool, Some(&sanitized_input));
                 let command = request.tool_input["command"].as_str();
+                let eligible = command.is_some_and(|cmd| self.admits_shell_review(cmd));
                 if tool == "Bash"
-                    && !self.permissions.is_read_only()
+                    && eligible
                     && !cancel.is_cancelled()
                     && let Some(cmd) = command
                     && let Some(digest) = param_hash.as_deref()
-                    && !crate::providers::tool_security::command_accesses_protected_with_attachments(
-                        cmd,
-                        self.attachment_root.as_deref(),
-                    )
                 {
                     // Fast-pass strictly validated pure managed `peer` CLI invocations;
                     // the Core control server enforces token, role, policy, and Evidence.
@@ -792,32 +834,26 @@ impl ClaudeStreamJsonDriver {
                             .map_err(|_| "runtime_private_hook_unavailable")?;
                         return Ok(None);
                     }
-                    if self.permissions.admits_bash_for_approval_with_attachments(
-                        cmd,
-                        self.attachment_root.as_deref(),
-                    ) {
-                        return Ok(Some(ClaudeToolRequest {
-                            stream,
-                            id: request.tool_use_id,
-                            tool,
-                            kind: ClaudeToolTarget::Shell {
-                                command: cmd.to_owned(),
-                                cwd: self.scope.clone(),
-                            },
-                            input: Some(sanitized_input),
-                            digest: digest.to_owned(),
-                            force_approval: true,
-                        }));
-                    }
+                    return Ok(Some(ClaudeToolRequest {
+                        stream,
+                        id: request.tool_use_id,
+                        tool,
+                        kind: ClaudeToolTarget::Shell {
+                            command: cmd.to_owned(),
+                            cwd: self.scope.clone(),
+                        },
+                        input: Some(sanitized_input),
+                        digest: digest.to_owned(),
+                        force_approval: true,
+                    }));
                 }
                 if self.permissions.is_read_only() {
                     denial_reason = "runtime_shell_permission_tier_denied";
-                } else if tool == "Bash" && command.is_some_and(|cmd| {
-                    crate::providers::tool_security::command_accesses_protected_with_attachments(
-                        cmd,
-                        self.attachment_root.as_deref(),
-                    )
-                }) {
+                } else if tool == "Bash"
+                    && self.permissions.host_review
+                    && command.is_some()
+                    && !eligible
+                {
                     denial_reason = "protected_command_denied";
                 }
                 self.denied.insert(request.tool_use_id.clone());
@@ -1178,10 +1214,7 @@ impl ClaudeStreamJsonDriver {
                 allowed
                     && cwd == &self.scope
                     && self.scope.is_dir()
-                    && self.permissions.admits_bash_for_approval_with_attachments(
-                        command,
-                        self.attachment_root.as_deref(),
-                    )
+                    && self.admits_shell_review(command)
             }
         };
         let summary = summarize_claude_input(request.tool, request.input.as_ref());

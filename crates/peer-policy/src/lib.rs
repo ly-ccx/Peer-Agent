@@ -689,6 +689,36 @@ fn is_readonly_git(args: &[String]) -> CommandVerdict {
     }
 }
 
+/// Hosts hand the adapters canonical directory names. A replacement symlink
+/// is a loss of that mount, never a grant for the new destination.
+pub fn current_read_root(root: &Path) -> bool {
+    root.is_dir() && root.canonicalize().as_deref().ok() == Some(root)
+}
+
+/// Return the safe relative portion of a resolved target in a live read mount.
+/// Test containment first, so a normal call does not stat unrelated checkouts.
+pub fn verified_read_relative<'a>(roots: &[PathBuf], target: &'a Path) -> Option<&'a Path> {
+    roots.iter().find_map(|root| {
+        let rel = target.strip_prefix(root).ok()?;
+        (current_read_root(root) && (rel.as_os_str().is_empty() || classify_path(rel).is_allowed()))
+            .then_some(rel)
+    })
+}
+
+fn mask_authorized_root_in_arg(arg: &str, authorized_roots: &[PathBuf]) -> Option<String> {
+    let path = Path::new(arg);
+    if authorized_roots.is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        return None;
+    }
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    verified_read_relative(authorized_roots, &resolved)?
+        .to_str()
+        .map(str::to_owned)
+}
+
 /// Single authoritative read-only inspection command classifier shared across
 /// `diagnostic.rs`, `codex_approval.rs`, `acp_approval.rs`, `claude/approval.rs`,
 /// and `peer-sandbox` (`INV-11`).
@@ -698,81 +728,6 @@ fn is_readonly_git(args: &[String]) -> CommandVerdict {
 /// `rg`/`grep` (incl. `-C`/`-l`/`--glob`), `sed -n`, `awk` (no `system()`),
 /// `nl`, `cut`, `uniq`, `cat -n`, `head`, `tail`, `sort`, `wc`, `ls`, `stat`,
 /// `pwd`, `find` (no `-exec`/`-delete`), and pipes between them.
-/// Mask non-traversal exact prefixes of host-authorized roots (such as a
-/// verified managed worktree under `data_home/goal-plans/worktrees/`) inside a
-/// command inspection copy before checking path blacklists.
-fn mask_authorized_root_in_arg(arg: &str, authorized_roots: &[PathBuf]) -> Option<String> {
-    if authorized_roots.is_empty() {
-        return None;
-    }
-    let arg_path = Path::new(arg);
-    if arg_path.components().any(|c| c == Component::ParentDir) {
-        return None;
-    }
-    let canon_arg = arg_path.canonicalize().ok();
-    for root in authorized_roots {
-        let canon_root = root.canonicalize().unwrap_or_else(|_| root.clone());
-        let candidates = [root.as_path(), canon_root.as_path()];
-        for prefix in candidates {
-            if let Ok(rest) = arg_path.strip_prefix(prefix) {
-                return Some(rest.to_str().unwrap_or("").to_owned());
-            }
-            if let Some(ref c_arg) = canon_arg
-                && let Ok(rest) = c_arg.strip_prefix(prefix)
-            {
-                return Some(rest.to_str().unwrap_or("").to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn mask_authorized_roots_in_command(command: &str, authorized_roots: &[PathBuf]) -> String {
-    let mut masked = command.to_owned();
-    let boundary = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';' | '&' | '|');
-    for root in authorized_roots {
-        let canon = root.canonicalize().unwrap_or_else(|_| root.clone());
-        for candidate in [root.as_path(), canon.as_path()] {
-            let Some(prefix) = candidate
-                .to_str()
-                .map(|s| s.trim_end_matches(std::path::is_separator))
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let mut out = String::with_capacity(masked.len());
-            let mut cursor = 0;
-            for (start, _) in masked.match_indices(prefix) {
-                if masked[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| !boundary(c) && !matches!(c, '=' | '<' | '>' | '('))
-                {
-                    continue;
-                }
-                let end = start + prefix.len();
-                let suffix = &masked[end..];
-                if let Some(rest) = suffix.strip_prefix(['/', '\\']) {
-                    let path = rest.split(boundary).next().unwrap_or_default();
-                    if rest.starts_with("..") || path.split(['/', '\\']).any(|part| part == "..") {
-                        continue;
-                    }
-                } else if !suffix.is_empty() && !suffix.starts_with(boundary) {
-                    continue;
-                }
-                out.push_str(&masked[cursor..start]);
-                out.push('.');
-                cursor = end;
-            }
-            if cursor > 0 {
-                out.push_str(&masked[cursor..]);
-                masked = out;
-            }
-        }
-    }
-    masked
-}
-
 pub fn classify_readonly_command(command: &str) -> CommandVerdict {
     classify_readonly_command_with_roots(command, &[])
 }
@@ -999,11 +954,7 @@ pub fn command_references_protected_path_with_roots(
     command: &str,
     authorized_roots: &[PathBuf],
 ) -> bool {
-    if authorized_roots.is_empty() {
-        return command_references_protected_path(command);
-    }
-    let masked = mask_authorized_roots_in_command(command, authorized_roots);
-    command_references_protected_path(&masked)
+    approval::command_accesses_protected_with_roots(command, None, authorized_roots)
 }
 
 /// Gentle localized Chinese explanation for a read-only sandbox denial.
@@ -1125,24 +1076,27 @@ mod tests {
         assert!(command_references_protected_path(
             "cat /tmp/.peer-agent/credentials.vault.json"
         ));
-        let mounted = vec![PathBuf::from(
-            "/tmp/.peer-agent/goal-plans/worktrees/plan-68/plan-68",
-        )];
-        assert!(!command_references_protected_path_with_roots(
-            "cat /tmp/.peer-agent/goal-plans/worktrees/plan-68/plan-68/untracked_68_patch.txt",
-            &mounted
-        ));
-        assert!(command_references_protected_path_with_roots(
-            "cat /tmp/.peer-agent/goal-plans/worktrees/plan-68/plan-68/../other-secret.txt",
-            &mounted
-        ));
+        let parent = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("peer-mount-test-{}", std::process::id()));
+        let root = parent.join(".peer-agent/goal-plans/worktrees/plan-68/plan-68");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let check = |suffix: &str| {
+            command_references_protected_path_with_roots(
+                &format!("cat {}/{suffix}", root.display()),
+                std::slice::from_ref(&root),
+            )
+        };
+        assert!(!check("untracked_68_patch.txt"));
+        assert!(check("../other-secret.txt"));
         assert!(command_references_protected_path_with_roots(
             "cat /tmp/.peer-agent/other-secret.txt",
-            &mounted
+            std::slice::from_ref(&root)
         ));
-        assert!(command_references_protected_path_with_roots(
-            "cat /tmp/.peer-agent/goal-plans/worktrees/plan-68/plan-68/.git/config",
-            &mounted
-        ));
+        assert!(check(".git/config"));
+        std::fs::remove_dir_all(parent).unwrap();
+        assert!(check("untracked_68_patch.txt"));
     }
 }

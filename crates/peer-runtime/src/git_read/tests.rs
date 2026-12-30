@@ -276,6 +276,36 @@ fn error_code(code: &str) -> &'static str {
     }
 }
 #[test]
+fn diff_accepts_an_omitted_pair_but_never_an_unbound_or_invalid_revision() {
+    let query = |options: Value| {
+        let mut args = json!({"path": ".", "operation":"diff"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        input(&args)
+    };
+    let unstaged = query(json!({"stat_only":true})).unwrap();
+    assert!(unstaged.stat_only && unstaged.base_rev.is_none() && unstaged.target_rev.is_none());
+    assert!(query(json!({"base_rev":"HEAD"})).is_ok());
+    assert!(query(json!({"base_rev":"main","target_rev":"HEAD"})).is_ok());
+    for invalid in [
+        json!({"target_rev":"HEAD"}),
+        json!({"base_rev":null}),
+        json!({"base_rev":""}),
+        json!({"base_rev":"-c"}),
+        json!({"base_rev":"main","target_rev":"--ext-diff"}),
+        json!({"paths":["../outside"]}),
+        json!({"stat_only":"yes"}),
+    ] {
+        assert_eq!(
+            query(invalid.clone()).err().unwrap().code,
+            "git_query_invalid_input",
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn actual_invalid_inputs_remain_invalid_without_clamping_or_extra_arguments() {
     let data: Value = serde_json::from_str(include_str!(
         "../../../../packages/protocol/contracts/native-cli/git-query-cases.json"

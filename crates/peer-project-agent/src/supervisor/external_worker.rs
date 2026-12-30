@@ -144,7 +144,8 @@ impl SessionSupervisor {
             permissions.peer_native(),
             read_only,
         )
-        .map_err(ProjectError::code)?;
+        .map_err(ProjectError::code)?
+        .with_managed_bot_sandbox(exec.managed_bot_sandbox);
         let (bridge_caps, provider) = bridge.projection();
         let mut allowed = filter_worker_bridge_capabilities_for_kind(
             instance.kind(),

@@ -3,6 +3,7 @@
 use super::{ClaudeObservation, ClaudeStreamJsonDriver, ClaudeToolRequest, ClaudeToolTarget, hook};
 use crate::{
     CancellationToken,
+    approval_kernel::{ApprovalVerdict, evaluate_shell},
     capability::{CapabilityError, CapabilityError as HostError, ProviderPermission},
     conversation_host::DirectTurnToolExecutor,
     model::ModelToolCall,
@@ -27,18 +28,27 @@ const WRITE_ALIAS: &str = "claude_review_edit";
 const SHELL_ALIAS: &str = "claude_review_shell";
 
 #[derive(Clone, Default)]
-pub struct ClaudeApprovalBridge(Arc<Mutex<Option<Call>>>);
+pub struct ClaudeApprovalBridge {
+    pending: Arc<Mutex<Option<Call>>>,
+    managed: bool,
+}
 
 struct Call {
     args: Value,
     target: PathBuf,
     capability: &'static str,
     force_approval: bool,
+    shell_context: Option<crate::approval_kernel::ApprovalContext>,
     admitted: oneshot::Sender<()>,
     settlement: oneshot::Receiver<EffectOutcome>,
 }
 
 impl ClaudeApprovalBridge {
+    pub fn with_managed_bot_sandbox(mut self, managed: bool) -> Self {
+        self.managed = managed;
+        self
+    }
+
     pub fn capabilities() -> [String; 3] {
         [READ.into(), WRITE.into(), SHELL.into()]
     }
@@ -52,43 +62,45 @@ impl ClaudeApprovalBridge {
         authority: &(dyn Fn() -> bool + Sync),
         observe: &mut (dyn FnMut(ClaudeObservation) + Send),
     ) -> Result<(), &'static str> {
+        if !driver.review_bridge.as_ref().is_some_and(|bound| {
+            Arc::ptr_eq(&bound.pending, &self.pending) && bound.managed == self.managed
+        }) {
+            driver.decide(request, false).await?;
+            return Err("runtime_approval_missing");
+        }
         let id = request.id.clone();
         let tool_name = request.tool;
         let tool_input = request.input.clone();
-        let (capability, alias, target, args) = match &request.kind {
+        let (capability, alias, target, mut args) = match &request.kind {
             ClaudeToolTarget::File { target, .. } => {
-                let read = request.tool == "Read";
-                (
-                    if read { READ } else { WRITE },
-                    if read { READ_ALIAS } else { WRITE_ALIAS },
-                    target.clone(),
-                    json!({
-                        "path": target,
-                        "operation": request.tool,
-                        "inputDigest": request.digest,
-                    }),
-                )
+                let (id, alias) = if request.tool == "Read" {
+                    (READ, READ_ALIAS)
+                } else {
+                    (WRITE, WRITE_ALIAS)
+                };
+                (id, alias, target.clone(), json!({"path": target}))
             }
             ClaudeToolTarget::Shell { command, cwd } => (
                 SHELL,
                 SHELL_ALIAS,
                 cwd.clone(),
-                json!({
-                    "command": command,
-                    "cwd": cwd,
-                    "operation": request.tool,
-                    "inputDigest": request.digest,
-                }),
+                json!({"command": command, "cwd": cwd}),
             ),
         };
+        args["operation"] = request.tool.into();
+        args["inputDigest"] = request.digest.clone().into();
         let (admitted, admission) = oneshot::channel();
         let (outcome, settlement) = oneshot::channel();
         let projection = host.projection_guard().map_err(|error| error.0)?;
-        *self.0.lock().map_err(|_| "runtime_approval_unavailable")? = Some(Call {
+        *self
+            .pending
+            .lock()
+            .map_err(|_| "runtime_approval_unavailable")? = Some(Call {
             args: args.clone(),
             target,
             capability,
             force_approval: request.force_approval,
+            shell_context: (capability == SHELL).then(|| driver.shell_context(self.managed)),
             admitted,
             settlement,
         });
@@ -200,7 +212,7 @@ impl ClaudeApprovalBridge {
             }
         }
         .await;
-        if let Ok(mut call) = self.0.lock() {
+        if let Ok(mut call) = self.pending.lock() {
             call.take();
         }
         if !finished {
@@ -267,34 +279,18 @@ impl CapabilityProvider for ClaudeApprovalBridge {
         _: &Path,
     ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
         let call = self
-            .0
+            .pending
             .lock()
             .map_err(|_| CapabilityError("runtime_approval_unavailable"))?
             .take()
             .filter(|call| call.args == args && call.capability == capability)
             .ok_or(CapabilityError("runtime_approval_missing"))?;
         if capability == SHELL {
-            use crate::approval_kernel::{
-                AccessTier, ActionKind, ApprovalContext, ApprovalRequest, ApprovalVerdict,
-                evaluate_with_secret_guard,
-            };
-            let command = args["command"].as_str().unwrap_or_default();
-            let mut ctx =
-                ApprovalContext::new(AccessTier::AskBeforeLocal, false, call.target.clone());
-            ctx.write_roots.push(call.target.clone());
-            let req = ApprovalRequest::new(ActionKind::RunCommand {
-                command: command.to_owned(),
-                cwd: call.target.clone(),
-                argv: Vec::new(),
-            });
-            if !call.target.is_dir()
-                || command.is_empty()
-                || matches!(
-                    evaluate_with_secret_guard(&ctx, req),
-                    ApprovalVerdict::Deny { .. }
-                )
-            {
+            let Some(ctx) = call.shell_context.as_ref().filter(|_| call.target.is_dir()) else {
                 return Err(CapabilityError("runtime_scope_mismatch"));
+            };
+            if let ApprovalVerdict::Deny { code, .. } = evaluate_shell(ctx, &args) {
+                return Err(CapabilityError(code));
             }
         }
         Ok(Box::new(Effect { call, gate: None }))

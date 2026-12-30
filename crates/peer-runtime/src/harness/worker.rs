@@ -78,44 +78,18 @@ impl ReadOnlyCommandScope {
                 .unwrap_or_else(|_| workspace.to_path_buf()),
             verified_read_roots: verified_read_roots
                 .iter()
-                .filter_map(|r| r.canonicalize().ok())
+                .filter(|r| peer_policy::current_read_root(r))
+                .cloned()
                 .collect(),
         }
     }
 
     pub(crate) fn covers(&self, proposed: &Value) -> bool {
-        if proposed["type"].as_str() != Some("commandExecution") {
-            return false;
-        }
-        let Some(command) = proposed["command"].as_str() else {
-            return false;
-        };
-        if !super::codex_approval::is_readonly_inspection_command_with_roots(
-            command,
+        super::codex_approval::is_readonly_inspection(
+            &self.workspace,
+            proposed,
             &self.verified_read_roots,
-        ) {
-            return false;
-        }
-        let Some(cwd_raw) = proposed["cwd"].as_str() else {
-            return false;
-        };
-        let cwd = Path::new(cwd_raw);
-        let Ok(canon) = cwd.canonicalize() else {
-            return false;
-        };
-        if !cwd.is_absolute() || !cwd.is_dir() || canon.as_path() != cwd {
-            return false;
-        }
-        if canon.starts_with(&self.workspace) {
-            let rel = canon.strip_prefix(&self.workspace).unwrap_or(&canon);
-            return rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed();
-        }
-        self.verified_read_roots.iter().any(|root| {
-            let Ok(rel) = canon.strip_prefix(root) else {
-                return false;
-            };
-            rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
-        })
+        )
     }
 }
 
@@ -194,6 +168,16 @@ impl WorkerBridge {
             RuntimeKind::ClaudeCode => Ok(Self::Claude(ClaudeApprovalBridge::default())),
             RuntimeKind::Acp => Ok(Self::Acp(AcpApprovalBridge::worker())),
             RuntimeKind::Peer => Err("runtime_instance_manifest_mismatch"),
+        }
+    }
+
+    /// A managed Bot stays sandboxed when its worker runs in a separate
+    /// checkout. The checkout path itself does not identify the Bot.
+    pub fn with_managed_bot_sandbox(self, managed: bool) -> Self {
+        match self {
+            Self::Codex(b) => Self::Codex(b.with_managed_bot_sandbox(managed)),
+            Self::Acp(b) => Self::Acp(b.with_managed_bot_sandbox(managed)),
+            Self::Claude(b) => Self::Claude(b.with_managed_bot_sandbox(managed)),
         }
     }
 
@@ -346,9 +330,7 @@ impl WorkerTransport<'_> {
         };
         let run = async {
             match bridge {
-                WorkerBridge::Codex(bridge) => {
-                    Box::pin(self.codex(bridge, episode)).await
-                }
+                WorkerBridge::Codex(bridge) => Box::pin(self.codex(bridge, episode)).await,
                 WorkerBridge::Claude(bridge) => Box::pin(self.claude(bridge, episode)).await,
                 WorkerBridge::Acp(bridge) => Box::pin(self.acp(bridge, episode)).await,
             }
@@ -548,7 +530,7 @@ impl WorkerTransport<'_> {
                     .as_deref()
                     .and_then(|value| uuid::Uuid::parse_str(value).ok());
                 ClaudeStreamJsonDriver::connect_worker(
-                    launch,
+                    launch.with_approval_bridge(bridge),
                     self.instance,
                     self.cwd,
                     self.home,

@@ -15,7 +15,7 @@ mod commit_provider;
 mod hook_scan;
 mod read_roots;
 pub(crate) use lifecycle::targets::*;
-pub(crate) use read_roots::resolve_verified_sibling_worktrees;
+pub(crate) use read_roots::{resolve_lead_worktrees, resolve_verified_sibling_worktrees};
 mod lifecycle;
 mod structured_diff;
 pub(crate) mod workbench;

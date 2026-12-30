@@ -254,9 +254,7 @@ impl MatterKernelV10 {
         let receipt = self.write_tx(op, "reclaim", None, limit, |db| {
             let mut left = limit.min(32);
             let recovered=worker_recovery::recover_unstarted_finalizers(db,f,left)?;
-            let mail = recovered + db.execute("UPDATE worker_mailbox SET state='unknown',version=version+1 WHERE rowid IN (SELECT b.rowid FROM
-            worker_mailbox b JOIN matter_runs r USING(run_id) WHERE b.state='leased' AND lease_until<=? AND
-            scope=? ORDER BY lease_until LIMIT ?)", params![f.now, f.workspace, left-recovered])?;
+            let mail = recovered + autonomous::recovery::expire_mail(db,f,left-recovered)?;
             left -= mail;
             let ids = db.prepare("SELECT t.attempt_id FROM turn_attempts t JOIN logical_conversations
             USING(logical_conversation_id) WHERE state IN ('running','preparing','parked') AND lease_until<=?1 AND

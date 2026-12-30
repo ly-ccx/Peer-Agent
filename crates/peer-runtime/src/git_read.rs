@@ -394,7 +394,7 @@ pub(crate) fn input(value: &Value) -> Result<Input, GitReadError> {
         None
     };
     let base_rev = if operation == "diff" {
-        Some(validate_rev(opt_str("base_rev")?.ok_or_else(invalid)?)?)
+        opt_str("base_rev")?.map(validate_rev).transpose()?
     } else if map.contains_key("base_rev") {
         return Err(invalid());
     } else {
@@ -407,6 +407,9 @@ pub(crate) fn input(value: &Value) -> Result<Input, GitReadError> {
     } else {
         None
     };
+    if target_rev.is_some() && base_rev.is_none() {
+        return Err(invalid());
+    }
     let paths = if operation == "diff" {
         opt_str_vec("paths", 32)?
             .into_iter()
@@ -550,7 +553,8 @@ fn parse_worktree_porcelain(
     let canon_home = data_home.and_then(|h| h.canonicalize().ok());
     let canon_roots: Vec<PathBuf> = verified_read_roots
         .iter()
-        .filter_map(|r| r.canonicalize().ok())
+        .filter(|r| peer_policy::current_read_root(r))
+        .cloned()
         .collect();
     let mut worktrees = Vec::new();
     let mut current: Option<serde_json::Map<String, Value>> = None;
@@ -1154,12 +1158,15 @@ impl GitRead {
                     }
                 }
                 "diff" => {
-                    let base = input.base_rev.as_deref().expect("validated base_rev");
                     let mut args = vec!["diff", "--no-textconv", "--no-ext-diff"];
                     if input.stat_only {
                         args.push("--stat");
                     }
-                    args.push(base);
+                    // No revisions means index vs. working tree, exactly as
+                    // in git diff. Do not default to HEAD (includes staged changes).
+                    if let Some(base) = input.base_rev.as_deref() {
+                        args.push(base);
+                    }
                     if let Some(target) = input.target_rev.as_deref() {
                         args.push(target);
                     }
@@ -1173,7 +1180,7 @@ impl GitRead {
                     }
                     let (content, _, _, _, truncated) =
                         slice_content_lines(&out.stdout, None, None);
-                    result["baseRev"] = json!(base);
+                    result["baseRev"] = json!(input.base_rev);
                     result["targetRev"] = json!(input.target_rev);
                     result["statOnly"] = json!(input.stat_only);
                     result["paths"] = json!(input.paths);

@@ -274,9 +274,14 @@ fn automatic(
     risk: Option<ShellRisk>,
     inside: Option<bool>,
 ) -> bool {
-    use crate::approval_kernel::{
-        ActionKind, ApprovalContext, ApprovalKernel, ApprovalRequest, ApprovalVerdict, access_tier,
-    };
+    let tier = crate::approval_kernel::access_tier(level);
+    // Scope was resolved by the provider. Never synthesize a filesystem
+    // target to recover the tier default for an already prepared operation.
+    match permission {
+        ProviderPermission::Read => return tier.read_grant(inside != Some(false)).is_some(),
+        ProviderPermission::FileWrite => return tier.write_grant(inside != Some(false)).is_some(),
+        _ => {}
+    }
     if matches!(
         permission,
         ProviderPermission::ConversationGoal
@@ -303,53 +308,24 @@ fn automatic(
                 )
             ));
     }
-    if permission == ProviderPermission::Shell
-        && level != LocalAccessLevel::FullLocal
-        && !matches!(
-            risk,
-            Some(
-                ShellRisk::Inert
-                    | ShellRisk::LocalRead
-                    | ShellRisk::LocalWrite
-                    | ShellRisk::ExternalWrite
-            )
-        )
-    {
-        return false;
-    }
     if level == LocalAccessLevel::FullLocal {
         return true;
     }
-    let root = PathBuf::from("/peer-virtual-root");
-    let target = if inside == Some(false) {
-        PathBuf::from("/peer-virtual-outside/item")
-    } else {
-        root.join("item")
-    };
-    let mut ctx = ApprovalContext::new(access_tier(level), false, root.clone());
-    ctx.write_roots.push(root.clone());
-    let action = match permission {
-        ProviderPermission::Read => ActionKind::ReadFile { path: target },
-        ProviderPermission::FileWrite => ActionKind::WriteFile {
-            path: target,
-            is_delete: false,
-        },
-        ProviderPermission::Shell => {
-            if level == LocalAccessLevel::SessionLocal {
-                return true;
-            }
-            ActionKind::RunCommand {
-                command: "echo ok".into(),
-                cwd: root,
-                argv: vec![],
-            }
-        }
-        _ => return false,
-    };
-    matches!(
-        ApprovalKernel.evaluate(&ctx, &ApprovalRequest::new(action)),
-        ApprovalVerdict::Allow { .. }
-    )
+    // The real command has already been evaluated. Only the interactive
+    // session's grant and risk determine automatic handling here.
+    if permission == ProviderPermission::Shell {
+        return level == LocalAccessLevel::SessionLocal
+            && matches!(
+                risk,
+                Some(
+                    ShellRisk::Inert
+                        | ShellRisk::LocalRead
+                        | ShellRisk::LocalWrite
+                        | ShellRisk::ExternalWrite
+                )
+            );
+    }
+    false
 }
 
 fn evaluate_automation_policy(
@@ -550,9 +526,7 @@ impl Host<'_> {
     }
 
     fn is_verified_read_root_path(&self, path: &Path) -> bool {
-        self.providers
-            .write_scope()
-            .is_some_and(|scope| scope.contains_verified_read_root(path))
+        crate::providers::WriteScope::in_read_roots(self.providers.verified_read_roots(), path)
     }
 
     pub(super) async fn authorize(

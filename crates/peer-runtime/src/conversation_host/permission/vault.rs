@@ -331,16 +331,25 @@ mod stage2_tests {
             .expect("policy observation failure must fail closed");
             assert_eq!(err.0, "STORE_LOCK_BUSY");
 
-            // Existing Deny rule lookup in vault.sqlite still returns Deny independently of policy lock.
+            // The joint observation of bot authority and Vault must fail closed.
+            // A busy policy DB can neither authorize nor yield a false rule miss.
             assert_eq!(
                 store
                     .match_vault_rule(ws, "local.file.read", &deny_scope)
-                    .unwrap()
-                    .map(|r| r.decision),
-                Some(VaultRuleDecision::Deny)
+                    .unwrap_err()
+                    .code(),
+                "STORE_LOCK_BUSY"
             );
             lock_conn.execute_batch("ROLLBACK;").unwrap();
         }
+        // Releasing the lock restores the exact pre-existing decision.
+        assert_eq!(
+            store
+                .match_vault_rule(ws, "local.file.read", &deny_scope)
+                .unwrap()
+                .map(|r| r.decision),
+            Some(VaultRuleDecision::Deny)
+        );
 
         // 3. Unlocked genuine inapplicable (/tmp path) -> Ok(None).
         assert!(

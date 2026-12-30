@@ -1,7 +1,62 @@
 use super::native_loop::*;
 use super::turn_commit::{CommitContext, TurnScope};
 use super::*;
+pub(super) fn local_project_owner<'a>(profile: &'a BotProfile, workspace: &str) -> Option<&'a str> {
+    if profile.workspace_id != workspace
+        || !profile.is_active()
+        || profile.is_global()
+        || profile.managed
+    {
+        return None;
+    }
+    profile
+        .registration_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+}
+
 impl ProjectAgentRunner {
+    /// The dispatcher owns the subject and the turn kind. A user message and
+    /// its automatic follow-up see the same task roots, never a wider tier.
+    pub(crate) async fn lead_read_roots(
+        &self,
+        opts: &RunTurnOptions<'_>,
+        profile: Option<&BotProfile>,
+        isolated: Option<&IsolatedBotContext>,
+        turn: Option<&logical::LogicalTurn>,
+        level: peer_protocol::LocalAccessLevel,
+    ) -> Vec<PathBuf> {
+        if level != peer_protocol::LocalAccessLevel::FullLocal
+            || !opts.holds_lease
+            || !matches!(opts.kind, "user" | "wake")
+            || isolated.is_some()
+            || turn.is_some_and(|turn| turn.isolated_wake)
+            || opts
+                .user_inputs
+                .iter()
+                .any(|input| input.surface == "remote")
+        {
+            return Vec::new();
+        }
+        let Some(owner) = profile.and_then(|p| local_project_owner(p, opts.workspace_id)) else {
+            return Vec::new();
+        };
+        // The store is synchronous and verifying linked checkouts invokes Git.
+        // Keep both off the executor servicing turn events and revocation.
+        let home = self.data_home.clone();
+        let workspace = opts.workspace_path.to_owned();
+        let scope = opts.workspace_id.to_owned();
+        let owner = owner.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::worktree::resolve_lead_worktrees(&home, &scope, &owner, &workspace)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            eprintln!("peer: managed_worktree_read_scope_interrupted");
+            Vec::new()
+        })
+    }
+
     pub(super) async fn run_thread_turn(
         &self,
         opts: &RunTurnOptions<'_>,
@@ -80,9 +135,21 @@ impl ProjectAgentRunner {
             .coordination
             .lease_epoch(opts.workspace_id)
             .ok_or_else(|| ProjectError::code("LEASE_REQUIRED"))?;
+        let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
+        let policy = access.snapshot()?;
+        let read_roots = self
+            .lead_read_roots(opts, profile.as_ref(), isolated, logical.as_ref(), policy.0)
+            .await;
+        let has_task_reads = !read_roots.is_empty();
+        let task_owner = profile
+            .as_ref()
+            .and_then(|p| local_project_owner(p, opts.workspace_id))
+            .map(str::to_owned);
         let still_owns_turn = || {
-            self.coordination
-                .holds_generation(opts.workspace_id, &host_epoch)
+            (!has_task_reads || access.snapshot().is_ok_and(|current| current == policy))
+                && self
+                    .coordination
+                    .holds_generation(opts.workspace_id, &host_epoch)
                 && !self.coordination.takeover_requested(opts.workspace_id)
                 && (!global
                     || crate::global_bot::validate_published(
@@ -97,10 +164,13 @@ impl ProjectAgentRunner {
                         profile.is_active()
                             && profile.is_global() == global
                             && profile.capability_policy == capability_policy
+                            && (!has_task_reads
+                                || local_project_owner(&profile, opts.workspace_id)
+                                    == task_owner.as_deref())
                     })
         };
-        let access = crate::verifier::delegated_access(&self.data_home, opts.workspace_id)?;
-        let runtime = NativeConversationRuntime::new(&self.data_home, access)
+        let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+            .with_direct_read_roots(read_roots)
             .with_foreground_session(logical.as_ref().map(|t| t.session.clone()))
             .with_capability_overrides(overrides);
         let intake_digest = crate::sha256_json(&json!({

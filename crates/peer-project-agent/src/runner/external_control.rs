@@ -263,17 +263,10 @@ impl CapabilityProvider for ExternalControlProvider {
             let canon_home = home
                 .canonicalize()
                 .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
-            let canon_roots: Vec<PathBuf> = self
-                .verified_read_roots
-                .iter()
-                .filter_map(|r| r.canonicalize().ok())
-                .collect();
-            let normalized = peer_runtime::providers::literal_in_roots(
-                &canon_workspace,
-                requested,
-                &canon_roots,
-            )
-            .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let canon_roots = &self.verified_read_roots;
+            let normalized =
+                peer_runtime::providers::literal_in_roots(&canon_workspace, requested, canon_roots)
+                    .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
             let canonical = normalized
                 .canonicalize()
                 .map_err(|_| CapabilityError("file_unavailable"))?;
@@ -302,14 +295,7 @@ impl CapabilityProvider for ExternalControlProvider {
                 _ => ("local.file.search", "search_files"),
             };
             let mut providers = ProviderRegistry::for_project_agent();
-            if let Ok(scope) = peer_runtime::providers::WriteScope::open_for_read_roots(
-                &canon_home,
-                &canon_workspace,
-                &self.run_id,
-                &canon_roots,
-            ) {
-                providers.confine_writes(scope);
-            }
+            providers.mount_direct_reads(canon_roots);
             let allow = [native_cap.to_owned()];
             let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
             let rel_str = if rel.as_os_str().is_empty() {
@@ -341,14 +327,10 @@ impl CapabilityProvider for ExternalControlProvider {
             let canon_home = home
                 .canonicalize()
                 .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
-            let canon_roots: Vec<PathBuf> = self
-                .verified_read_roots
-                .iter()
-                .filter_map(|r| r.canonicalize().ok())
-                .collect();
+            let canon_roots = &self.verified_read_roots;
             let raw_path = args["path"].as_str().unwrap_or(".");
             let normalized =
-                peer_runtime::providers::literal_in_roots(&canon_workspace, raw_path, &canon_roots)
+                peer_runtime::providers::literal_in_roots(&canon_workspace, raw_path, canon_roots)
                     .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
             let canonical = normalized
                 .canonicalize()
@@ -361,14 +343,7 @@ impl CapabilityProvider for ExternalControlProvider {
             let mut git_args = args.clone();
             git_args["path"] = json!(canonical);
             let mut providers = ProviderRegistry::for_project_agent();
-            if let Ok(scope) = peer_runtime::providers::WriteScope::open_for_read_roots(
-                &canon_home,
-                &canon_workspace,
-                &self.run_id,
-                &canon_roots,
-            ) {
-                providers.confine_writes(scope);
-            }
+            providers.mount_direct_reads(canon_roots);
             let allow = ["local.git.query".to_owned()];
             let projection = providers.project_for_mode(RuntimeMode::ProjectAgent, Some(&allow))?;
             return providers.prepare(
@@ -386,11 +361,7 @@ impl CapabilityProvider for ExternalControlProvider {
             let canon_home = home
                 .canonicalize()
                 .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
-            let canon_roots: Vec<PathBuf> = self
-                .verified_read_roots
-                .iter()
-                .filter_map(|r| r.canonicalize().ok())
-                .collect();
+            let canon_roots = &self.verified_read_roots;
             let mut shell_args = json!({
                 "command": args["command"].clone(),
             });
@@ -398,7 +369,7 @@ impl CapabilityProvider for ExternalControlProvider {
                 let normalized = peer_runtime::providers::literal_in_roots(
                     &canon_workspace,
                     raw_cwd,
-                    &canon_roots,
+                    canon_roots,
                 )
                 .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
                 let canonical = normalized
@@ -413,14 +384,7 @@ impl CapabilityProvider for ExternalControlProvider {
             }
             let mut providers =
                 ProviderRegistry::for_project_agent().with_readonly_shell_provider();
-            if let Ok(scope) = peer_runtime::providers::WriteScope::open_for_read_roots(
-                &canon_home,
-                &canon_workspace,
-                &self.run_id,
-                &canon_roots,
-            ) {
-                providers.confine_writes(scope);
-            }
+            providers.mount_direct_reads(canon_roots);
             let allow = ["local.shell.exec".to_owned()];
             let projection = providers.project_for_mode(RuntimeMode::Chat, Some(&allow))?;
             return providers.prepare(

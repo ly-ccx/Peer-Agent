@@ -816,11 +816,7 @@ impl crate::NativeProjectHost {
                 .map(Arc::new))
             })?;
         }
-        ctx.task_account = Some((
-            a.policy_revision,
-            effective_account,
-            a.binding.clone(),
-        ));
+        ctx.task_account = Some((a.policy_revision, effective_account, a.binding.clone()));
         if let Some(id) = checked.matter {
             ctx.task = Some((id, checked.brief_revision.ok_or_else(denied)?));
         }
@@ -990,7 +986,7 @@ impl LogicalTurn {
     pub(crate) fn session_handle(&self) -> db::ForegroundSession {
         self.session.clone()
     }
-    pub(super) fn fixture_for(
+    pub(crate) fn fixture_for(
         host: &crate::NativeProjectHost,
         w: &str,
         turn: &str,

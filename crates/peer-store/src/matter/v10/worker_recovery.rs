@@ -76,7 +76,54 @@ pub struct ReconciledControlOp {
     pub reason: &'static str,
 }
 
+/// The persisted assignment identifies both the linked checkout and its
+/// repository. Consumers must still check the live Git registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedWorktreeBinding {
+    pub worktree: PathBuf,
+    pub repo_root: PathBuf,
+    pub repo_common_dir: PathBuf,
+}
+
 impl MatterKernelV10 {
+    /// A workspace can outlive one Bot registration. Link previews can list
+    /// workspace paths, but a task read grant needs an exact owner and binding.
+    pub fn owned_worktree_bindings(
+        &self,
+        scope: &str,
+        owner: &str,
+    ) -> Result<Vec<ManagedWorktreeBinding>> {
+        let mut stmt = self.db.prepare(
+            "SELECT DISTINCT
+                    x.resource_json->>'$.deliveryBinding.worktreePath',
+                    x.resource_json->>'$.deliveryBinding.repoRoot',
+                    x.resource_json->>'$.deliveryBinding.repoCommonDir'
+             FROM matters m
+             JOIN matter_runs r USING(scope, matter_id)
+             JOIN run_resources x USING(run_id)
+             WHERE m.scope=?1 AND m.owner_bot_id=?2 AND r.isolation='worktree'
+               AND x.worktree_cleanup_state IN ('live','blocked','unknown')",
+        )?;
+        let mut rows = stmt.query(params![scope, owner])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let path = |index: usize| {
+                let p = PathBuf::from(row.get_ref(index).ok()?.as_str().ok()?);
+                p.is_absolute().then_some(p)
+            };
+            if let (Some(worktree), Some(repo_root), Some(repo_common_dir)) =
+                (path(0), path(1), path(2))
+            {
+                out.push(ManagedWorktreeBinding {
+                    worktree,
+                    repo_root,
+                    repo_common_dir,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Read-only list of retained managed worktree paths recorded for `scope`
     /// in v10 `run_resources` (excluding already-cleaned worktrees). Used by
     /// read-only Markdown link resolution without scanning legacy `goal-plans/`.

@@ -1,0 +1,432 @@
+use super::*;
+
+fn fence(now: i64) -> Fence<'static> {
+    Fence {
+        workspace: "ws-r46",
+        owner: "host-r46",
+        generation: 1,
+        now,
+    }
+}
+
+fn fixture() -> (tempfile::TempDir, MatterKernelV10, String, InputAdmission) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut k = MatterKernelV10::open_isolated(dir.path()).unwrap();
+    let now = 1_000_i64;
+    let run = Run {
+        matter: "m-r46",
+        run: "r-r46",
+        epoch: 0,
+        version: 1,
+    };
+    let logical = k
+        .initialize_workspace(fence(now), 1_000_000, "bot-r46")
+        .unwrap();
+    k.initialize_run(
+        Operation {
+            key: "init-run",
+            fence: fence(now),
+        },
+        &logical,
+        run,
+        "s-r46",
+        &json!({"deliveryContract":"code_patch","executionMode":"write","isolation":"worktree"}),
+        60_000,
+    )
+    .unwrap();
+    k.settle_run(
+        Operation {
+            key: "settle-run",
+            fence: fence(now),
+        },
+        run,
+        Evidence {
+            report_digest: "rep-sha",
+            commit: Some("abc1234"),
+            evidence_refs: vec!["proof".into()],
+            outcome: "completed",
+            lease_token: 1,
+        },
+    )
+    .unwrap();
+
+    let admission = InputAdmission {
+        bot: "bot-r46".into(),
+        generation: 0,
+        policy_revision: 1,
+        provider_digest: "prov-1".into(),
+        locked: peer_protocol::runtime_harness::LockedConversationRuntime {
+            kind: peer_protocol::runtime_harness::RuntimeKind::Peer,
+            instance_id: "peer-default".into(),
+            manifest_id: "peer".into(),
+            account_scope_fingerprint: "fp-1".into(),
+            locked_at: "2026-12-26T00:00:00Z".into(),
+            handoff_origin: None,
+        },
+        binding: peer_protocol::runtime_harness::RuntimeBinding::default(),
+        memory_admission: Value::Null,
+        memory_epoch: None,
+    };
+
+    (dir, k, logical, admission)
+}
+
+fn handoff(
+    k: &mut MatterKernelV10,
+    logical: &str,
+    admission: &InputAdmission,
+    now: i64,
+    expected_attempt: i64,
+) -> String {
+    let ctx = k
+        .claim_task_turn(
+            Operation {
+                key: &format!("claim-{expected_attempt}"),
+                fence: fence(now),
+            },
+            "bot-r46",
+            r#"["r-r46",0,1]"#,
+            now + 30_000,
+        )
+        .unwrap();
+    let claimed_run = ctx.authority.run;
+    let mail = ctx.target.expect("settled mail");
+    let result = ctx.result.expect("settled result");
+    assert_eq!(mail.attempts, expected_attempt);
+    let input_id = format!("auto-wake:r-r46:a{expected_attempt}");
+    k.handoff_settled_to_autonomous_wake(
+        Operation {
+            key: &format!("handoff-{expected_attempt}"),
+            fence: fence(now),
+        },
+        AutonomousWakeHandoff {
+            bot: "bot-r46",
+            logical,
+            run: Run {
+                matter: &claimed_run.matter_id,
+                run: &claimed_run.run_id,
+                epoch: claimed_run.epoch,
+                version: claimed_run.version,
+            },
+            lease: Lease {
+                seq: mail.seq,
+                owner: "host-r46",
+                generation: mail.lease_generation,
+                version: mail.version,
+            },
+            result_id: &result.result_id,
+            result_version: result.version,
+            input_id: &input_id,
+            prompt_text: "Review settled worker",
+            evidence_digest: &result.evidence_digest,
+            source_progress: true,
+            progress_reason: "new_commit",
+            counts_as_idle: false,
+            worktree_fingerprint: None,
+            verification_status: &result.verification_status,
+            admission,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn r46_two_phase_mailbox_retry_and_fallback_card_never_evaporates() {
+    let (_dir, mut k, logical, admission) = fixture();
+    let mut now = 1_000;
+    // Attempts 1 & 2: handoff keeps mailbox LEASED (never prematurely acked!),
+    // and failure releases lease back to `pending` with bounded retry backoff.
+    for expected_attempt in 1..=2_i64 {
+        now += 60_000;
+
+        let attempt_id = handoff(&mut k, &logical, &admission, now, expected_attempt);
+        // INV-18 Phase 1 assertion: mailbox MUST still be `leased` before wake settles!
+        let state: String =
+            k.db.query_row(
+                "SELECT state FROM worker_mailbox WHERE run_id='r-r46' AND kind='settled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            state, "leased",
+            "attempt {expected_attempt} must keep mailbox leased"
+        );
+
+        // Simulate failed wake attempt -> must release back to `pending`, NOT drop!
+        let rec = k
+            .reconcile_failed_autonomous_wake(
+                fence(now + 100),
+                &logical,
+                &attempt_id,
+                "store_lock_busy",
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                rec,
+                AutonomousWakeRecoveryOutcome::ReleasedForRetry { attempts, .. }
+                    if attempts == expected_attempt
+            ),
+            "attempt {expected_attempt} must release for retry, got {rec:?}"
+        );
+        let state_after: String =
+            k.db.query_row(
+                "SELECT state FROM worker_mailbox WHERE run_id='r-r46' AND kind='settled'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_after, "pending");
+    }
+
+    // Attempt 3: failure exhausts bounded retry budget -> MUST atomically ack
+    // mailbox AND emit a deterministic MainChat fallback review card!
+    now += 60_000;
+
+    let attempt_id = handoff(&mut k, &logical, &admission, now, 3);
+    let rec3 = k
+        .reconcile_failed_autonomous_wake(fence(now + 100), &logical, &attempt_id, "provider_down")
+        .unwrap();
+    assert!(
+        matches!(
+            rec3,
+            AutonomousWakeRecoveryOutcome::EmittedFallbackCard { .. }
+        ),
+        "attempt 3 exhaustion must emit deterministic fallback review card, got {rec3:?}"
+    );
+    let (mail_final, res_final): (String, String) =
+        k.db.query_row(
+            "SELECT b.state, r.finalization_status
+             FROM worker_mailbox b JOIN matter_results r USING(run_id)
+             WHERE b.run_id='r-r46' AND b.kind='settled'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(mail_final, "acked");
+    assert_eq!(res_final, "completed");
+    let visible: i64 =
+        k.db.query_row(
+            "SELECT count(*) FROM timeline_outbox t JOIN matter_results r
+        ON t.deterministic_message_id=r.finalization_reply_message_id AND t.entity_id=r.result_id
+        WHERE r.run_id='r-r46' AND t.entity_kind='result' AND t.purpose='reply'
+          AND t.payload_json->>'fallbackReviewCard'=1 AND length(t.payload_json->>'summary')>0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(visible, 1);
+}
+// The model accepted the wake and stopped after tool use. Its input receipt
+// cannot be used as a receipt for the missing answer.
+fn interrupted() -> (tempfile::TempDir, MatterKernelV10, String, String) {
+    let (dir, mut k, l, admission) = fixture();
+    let a = handoff(&mut k, &l, &admission, 61_000, 1);
+    assert_eq!(
+        k.db.execute(
+            "UPDATE turn_attempts SET state='failed',model_turn_id='model-run',
+        failure_stage='acp_turn',failure_cause_code='ENGINE_ERROR',user_safe_message='interrupted',
+        updated_at=62000,version=version+1 WHERE attempt_id=?",
+            [&a]
+        )
+        .unwrap(),
+        1
+    );
+    (dir, k, l, a)
+}
+
+fn pair(k: &MatterKernelV10) -> (String, String, i64, i64) {
+    k.db.query_row(
+        "SELECT b.state,r.finalization_status,b.version,r.version FROM worker_mailbox b
+        JOIN matter_results r USING(matter_id,run_id,epoch)
+        WHERE b.kind='settled' AND b.run_id='r-r46' AND b.attempts=1 AND b.ack_at IS NULL
+        AND r.execution_outcome='completed' AND r.timeline_delivery_status='none'
+        AND r.finalization_reply_message_id IS NULL AND r.timeline_message_id IS NULL
+        AND NOT EXISTS(SELECT 1 FROM timeline_outbox WHERE purpose IN ('reply','answer'))",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn interrupted_after_dispatch_preserves_result_without_retry_or_ack() {
+    let (_dir, mut k, l, a) = interrupted();
+    let before = pair(&k);
+    let outcome = k
+        .reconcile_failed_autonomous_wake(fence(63_000), &l, &a, "store_lock_busy")
+        .unwrap();
+    assert_eq!(
+        pair(&k),
+        (
+            "unknown".into(),
+            "unknown".into(),
+            before.2 + 1,
+            before.3 + 1
+        )
+    );
+    let again = k
+        .reconcile_failed_autonomous_wake(fence(63_100), &l, &a, "ENGINE_ERROR")
+        .unwrap();
+    assert_eq!(outcome, AutonomousWakeRecoveryOutcome::Unconfirmed);
+    assert_eq!(again, outcome);
+    assert_eq!(
+        pair(&k),
+        (
+            "unknown".into(),
+            "unknown".into(),
+            before.2 + 1,
+            before.3 + 1
+        )
+    );
+    assert_eq!(
+        k.db.query_row(
+            "SELECT count(*) FROM turn_attempts WHERE state='failed' AND model_turn_id='model-run'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn expiry_freezes_unconfirmed_settlement_with_its_mail() {
+    let (_dir, mut k, _l, _a) = interrupted();
+    let before = pair(&k);
+    k.reclaim_expired_leases_batch(
+        Operation {
+            key: "expire",
+            fence: fence(242_000),
+        },
+        32,
+    )
+    .unwrap();
+    assert_eq!(
+        pair(&k),
+        (
+            "unknown".into(),
+            "unknown".into(),
+            before.2 + 1,
+            before.3 + 1
+        )
+    );
+    k.reclaim_expired_leases_batch(
+        Operation {
+            key: "later",
+            fence: fence(245_000),
+        },
+        32,
+    )
+    .unwrap();
+    assert_eq!(
+        pair(&k),
+        (
+            "unknown".into(),
+            "unknown".into(),
+            before.2 + 1,
+            before.3 + 1
+        )
+    );
+}
+
+#[test]
+fn historical_unknown_mail_is_visible_without_rewriting_running_or_loading_mail_page() {
+    let (_dir, k, l, _a) = interrupted();
+    k.db.execute(
+        "UPDATE worker_mailbox SET state='unknown' WHERE kind='settled'",
+        [],
+    )
+    .unwrap();
+    let before = pair(&k);
+    assert_eq!(before.1, "running");
+    let mut opts = ProjectionSnapshotOptions::for_limit(1);
+    opts.mailbox_limit = 0;
+    let snap = k
+        .read_bot_projection_snapshot_with_options("ws-r46", "bot-r46", &l, None, opts)
+        .unwrap();
+    assert!(snap.mailbox.is_empty());
+    assert_eq!(snap.results[0].finalization_status, "unknown");
+    let records = projection::read_matter_presentation_records(&k.db, "ws-r46", "m-r46")
+        .unwrap()
+        .unwrap();
+    assert_eq!(records.result.unwrap().finalization_status, "unknown");
+    assert_eq!(pair(&k), before);
+    k.db.execute(
+        "UPDATE worker_mailbox SET payload_json='{}' WHERE kind='settled'",
+        [],
+    )
+    .unwrap();
+    let mismatch = k
+        .read_bot_projection_snapshot_with_options("ws-r46", "bot-r46", &l, None, opts)
+        .unwrap();
+    assert_eq!(mismatch.results[0].finalization_status, "running");
+}
+
+#[test]
+fn unconfirmed_is_not_a_grant_for_stale_writers_or_changed_results() {
+    let (_dir, mut k, l, a) = interrupted();
+    let before = pair(&k);
+    for stale in [
+        Fence {
+            owner: "other-host",
+            ..fence(64_000)
+        },
+        fence(242_000),
+    ] {
+        assert!(matches!(
+            k.reconcile_failed_autonomous_wake(stale, &l, &a, "ENGINE_ERROR"),
+            Err(Error::Fenced)
+        ));
+        assert_eq!(pair(&k), before);
+    }
+    k.db.execute("UPDATE matter_results SET version=version+1", [])
+        .unwrap();
+    let newer = pair(&k);
+    assert!(matches!(
+        k.reconcile_failed_autonomous_wake(fence(64_000), &l, &a, "ENGINE_ERROR"),
+        Err(Error::Fenced)
+    ));
+    assert_eq!(pair(&k), newer);
+}
+
+#[test]
+fn unknown_mail_and_result_are_atomic_even_if_the_result_cannot_be_changed() {
+    let (_dir, mut k, l, a) = interrupted();
+    let before = pair(&k);
+    k.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_result BEFORE UPDATE OF finalization_status ON matter_results
+        BEGIN SELECT RAISE(ABORT,'fixture abort'); END;",
+    )
+    .unwrap();
+    assert!(matches!(
+        k.reconcile_failed_autonomous_wake(fence(64_000), &l, &a, "ENGINE_ERROR"),
+        Err(Error::Sql(_))
+    ));
+    assert_eq!(pair(&k), before);
+    k.db.execute_batch("DROP TRIGGER fail_result").unwrap();
+    assert_eq!(
+        k.reconcile_failed_autonomous_wake(fence(64_001), &l, &a, "ENGINE_ERROR")
+            .unwrap(),
+        AutonomousWakeRecoveryOutcome::Unconfirmed
+    );
+    assert_eq!(pair(&k).1, "unknown");
+}
+
+#[test]
+fn unknown_effect_cannot_gain_a_retry_even_on_a_transient_error_code() {
+    let (_dir, mut k, l, a) = interrupted();
+    k.db.execute(
+        "UPDATE turn_attempts SET state='effect_unknown',model_turn_id=NULL WHERE attempt_id=?",
+        [&a],
+    )
+    .unwrap();
+    assert_eq!(
+        k.reconcile_failed_autonomous_wake(fence(64_000), &l, &a, "runtime_probe_timeout")
+            .unwrap(),
+        AutonomousWakeRecoveryOutcome::Unconfirmed
+    );
+    let (mail, result, _, _) = pair(&k);
+    assert_eq!((mail.as_str(), result.as_str()), ("unknown", "unknown"));
+}

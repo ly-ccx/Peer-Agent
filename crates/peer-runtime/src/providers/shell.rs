@@ -276,7 +276,7 @@ impl CapabilityProvider for ShellProvider {
         workspace: &Path,
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
-        self.prepare_in_scope(capability, args, workspace, home, None)
+        self.prepare_in_scope(capability, args, workspace, home, None, &[])
     }
 
     fn prepare_in_scope(
@@ -286,6 +286,7 @@ impl CapabilityProvider for ShellProvider {
         workspace: &Path,
         home: &Path,
         scope: Option<&write_scope::WriteScope>,
+        read_roots: &[PathBuf],
     ) -> Result<Box<dyn PreparedEffect>, PrepareError> {
         if self.background && capability == "local.shell.stop" {
             return ShellStop::prepare(args, workspace).map_err(Into::into);
@@ -316,9 +317,6 @@ impl CapabilityProvider for ShellProvider {
             .transpose()?;
         let builtin = diagnostic::needs_projection(&command);
         let diagnostics_only = self.diagnostics_only || builtin;
-        let read_roots = scope
-            .map(write_scope::WriteScope::read_roots)
-            .unwrap_or(&[]);
         let scoped = scope
             .filter(|_| !diagnostics_only)
             .map(|scope| scoped::ScopedCommand::prepare(scope, &command, cwd_input, background))
@@ -368,13 +366,8 @@ impl CapabilityProvider for ShellProvider {
                 HostError("invalid_cwd").into()
             }
         };
-        let cwd_in_verified_read_root = diagnostics_only
-            && read_roots.iter().any(|root| {
-                let Ok(rel) = cwd.strip_prefix(root) else {
-                    return false;
-                };
-                rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
-            });
+        let cwd_in_verified_read_root =
+            diagnostics_only && peer_policy::verified_read_relative(read_roots, &cwd).is_some();
         if !cwd_in_verified_read_root
             && crate::harness::permissions::protected_runtime_path(
                 cwd.strip_prefix(workspace).unwrap_or(&cwd),

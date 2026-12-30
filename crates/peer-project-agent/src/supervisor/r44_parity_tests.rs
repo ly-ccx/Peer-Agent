@@ -36,6 +36,8 @@ use std::{
     process::Command,
 };
 
+mod lead_read_roots;
+
 struct DenyEscalate;
 
 impl PermissionInput for DenyEscalate {

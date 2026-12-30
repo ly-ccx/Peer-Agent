@@ -1045,7 +1045,7 @@ impl CodexAppServerHarness {
     pub fn set_verified_read_roots(&mut self, roots: Vec<PathBuf>) {
         self.verified_read_roots = roots
             .into_iter()
-            .filter_map(|r| r.canonicalize().ok())
+            .filter(|r| peer_policy::current_read_root(r))
             .collect();
     }
 
@@ -1058,29 +1058,12 @@ impl CodexAppServerHarness {
                 if !cmd_ok {
                     return false;
                 }
-                if super::codex_approval::command_cwd(&self.cwd, item).is_some() {
-                    return true;
-                }
-                let cmd_str = item["command"].as_str().unwrap_or_default();
-                super::codex_approval::is_readonly_inspection_command_with_roots(
-                    cmd_str,
-                    &self.verified_read_roots,
-                ) && item["cwd"].as_str().is_some_and(|raw| {
-                    let cwd = std::path::Path::new(raw);
-                    let Ok(canon) = cwd.canonicalize() else {
-                        return false;
-                    };
-                    cwd.is_absolute()
-                        && cwd.is_dir()
-                        && canon.as_path() == cwd
-                        && (canon.starts_with(&self.cwd)
-                            || self
-                                .verified_read_roots
-                                .iter()
-                                .any(|root| canon.starts_with(root))
-                            || (self.verified_read_roots.is_empty()
-                                && !super::permissions::protected_runtime_path(&canon)))
-                })
+                super::codex_approval::command_cwd(&self.cwd, item).is_some()
+                    || super::codex_approval::is_readonly_inspection(
+                        &self.cwd,
+                        item,
+                        &self.verified_read_roots,
+                    )
             }
             Some("fileChange") => {
                 matches!(self.sandbox, Sandbox::WorkspaceWrite)

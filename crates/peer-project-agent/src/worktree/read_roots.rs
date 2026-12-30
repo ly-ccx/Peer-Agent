@@ -4,7 +4,7 @@
 //! `MatterStore` ownership verification. Model input can never add a root.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -110,6 +110,102 @@ fn sterile_git_output(cwd: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+/// A lead may review its own retained task checkouts even when the new
+/// message contains no task number. Read only the workspace's registered run
+/// resources. No directory scan, prompt parsing or implicit write scope.
+pub(crate) fn resolve_lead_worktrees(
+    home: &Path,
+    scope: &str,
+    owner: &str,
+    workspace: &Path,
+) -> Vec<PathBuf> {
+    use peer_store::matter::{MATTER_DATABASE, v10::MatterKernelV10};
+    if !home.join(MATTER_DATABASE).is_file() {
+        return vec![];
+    }
+    let candidates = MatterKernelV10::open_live_readonly(home)
+        .and_then(|store| store.owned_worktree_bindings(scope, owner));
+    match candidates {
+        Ok(trees) => verified_lead_trees(home, workspace, trees),
+        Err(_) => {
+            eprintln!("peer: managed_worktree_read_scope_unavailable");
+            vec![]
+        }
+    }
+}
+
+fn verified_lead_trees(
+    home: &Path,
+    workspace: &Path,
+    trees: Vec<peer_store::matter::v10::ManagedWorktreeBinding>,
+) -> Vec<PathBuf> {
+    let (Ok(home), Ok(workspace)) = (home.canonicalize(), workspace.canonicalize()) else {
+        return vec![];
+    };
+    let parent = home.join("goal-plans/worktrees");
+    let mut by_repo = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    for binding in trees {
+        let tree = binding.worktree;
+        if !tree
+            .strip_prefix(&parent)
+            .is_ok_and(|p| p.components().count() >= 2)
+            || tree.canonicalize().as_ref().ok() != Some(&tree)
+            || !tree
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        let Some(git) = peer_policy::resolve_git_shim_paths(&tree, None) else {
+            continue;
+        };
+        let Some(repo) = git.common_git_dir.parent() else {
+            continue;
+        };
+        // A project may contain several repositories. The physical common
+        // directory, not the process cwd, identifies the repository.
+        if repo != binding.repo_root
+            || git.common_git_dir != binding.repo_common_dir
+            || !repo.starts_with(&workspace)
+            || repo.starts_with(&home)
+            || git.common_git_dir != repo.join(".git")
+            || git.worktree_git_dir.parent() != Some(git.common_git_dir.join("worktrees").as_path())
+            || !registered_checkout(&git.worktree_git_dir, &tree)
+        {
+            continue;
+        }
+        by_repo.entry(repo.to_owned()).or_default().insert(tree);
+    }
+    let mut verified = Vec::new();
+    for (repo, mut owned) in by_repo {
+        let Some(list) = sterile_git_output(&repo, &["worktree", "list", "--porcelain", "-z"])
+        else {
+            continue;
+        };
+        for path in list
+            .split('\0')
+            .filter_map(|line| line.strip_prefix("worktree "))
+        {
+            if let Some(tree) = owned.take(Path::new(path)) {
+                verified.push(tree);
+            }
+        }
+    }
+    verified
+}
+
+/// Git records the path to the checkout's .git file in the registration.
+/// A stale directory or a .git file copied from another checkout is not proof.
+fn registered_checkout(git_dir: &Path, tree: &Path) -> bool {
+    let backref = git_dir.join("gitdir");
+    backref.symlink_metadata().is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(backref)
+            .ok()
+            .and_then(|raw| git_dir.join(raw.trim_end()).canonicalize().ok())
+            .is_some_and(|path| path == tree.join(".git"))
 }
 
 fn resolve_authorized_managed_worktrees(

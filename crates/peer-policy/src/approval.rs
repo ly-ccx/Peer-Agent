@@ -51,6 +51,26 @@ pub enum AccessTier {
     FullLocal,
 }
 
+impl AccessTier {
+    /// Tier defaults after the host has resolved the actual target. These
+    /// decisions cannot override a denial, sandbox, hook or explicit review.
+    pub fn read_grant(self, in_scope: bool) -> Option<&'static str> {
+        if in_scope {
+            Some("host_policy_read")
+        } else {
+            (self == Self::FullLocal).then_some("local_access_level_full")
+        }
+    }
+
+    pub fn write_grant(self, in_scope: bool) -> Option<&'static str> {
+        match self {
+            Self::FullLocal => Some("local_access_level_full"),
+            Self::SessionLocal if in_scope => Some("local_access_level_session"),
+            _ => None,
+        }
+    }
+}
+
 /// Current OS sandbox proof backing read-only shell command execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SandboxBackend {
@@ -106,10 +126,11 @@ pub struct ApprovalContext {
 }
 
 impl ApprovalContext {
-    fn full_local_owner(&self) -> bool {
+    /// A linked checkout constrains writes, not the owning Bot's read tier.
+    /// Managed Bot sandboxes and explicitly read-only tasks remain separate.
+    pub fn full_local_owner(&self) -> bool {
         self.access_level == AccessTier::FullLocal
             && !self.is_read_only_worker
-            && !self.is_worktree_isolated
             && !self.managed_bot_sandbox
             && !self.is_remote
     }
@@ -361,42 +382,35 @@ impl ApprovalKernel {
         let Some(scope) = resolve_scope(ctx, path, true) else {
             return deny("protected_tool_target_denied", read_denial_message(path));
         };
-        match scope {
-            ResolvedScope::InsideAuthorized => {
-                if req.requires_explicit_review {
-                    prompt("local_approval_required", None)
-                } else {
-                    allow("host_policy_read", false)
-                }
-            }
-            ResolvedScope::Outside => {
-                if ctx.is_read_only_worker {
-                    deny(
-                        "read_only_tool_denied",
-                        "只读任务禁止访问未授权工作区外路径。",
-                    )
-                } else if ctx.is_remote {
-                    deny(
-                        "desktop_approval_required",
-                        "远程会话禁止读取工作区外路径。",
-                    )
-                } else if ctx.access_level == AccessTier::FullLocal
-                    && !ctx.managed_bot_sandbox
-                    && !req.requires_explicit_review
-                {
-                    allow("local_access_level_full", false)
-                } else if ctx.access_level == AccessTier::RestrictedLocal {
-                    deny(
-                        "read_only_scope_denied",
-                        "受限只读模式禁止读取工作区外路径。",
-                    )
-                } else {
-                    prompt(
-                        "outside_workspace_read",
-                        Some(format!("read:{}", path.display())),
-                    )
-                }
-            }
+        let inside = matches!(scope, ResolvedScope::InsideAuthorized);
+        if !req.requires_explicit_review
+            && (inside || ctx.full_local_owner())
+            && let Some(reason) = ctx.access_level.read_grant(inside)
+        {
+            return allow(reason, false);
+        }
+        if inside {
+            prompt("local_approval_required", None)
+        } else if ctx.is_read_only_worker {
+            deny(
+                "read_only_tool_denied",
+                "只读任务禁止访问未授权工作区外路径。",
+            )
+        } else if ctx.is_remote {
+            deny(
+                "desktop_approval_required",
+                "远程会话禁止读取工作区外路径。",
+            )
+        } else if ctx.access_level == AccessTier::RestrictedLocal {
+            deny(
+                "read_only_scope_denied",
+                "受限只读模式禁止读取工作区外路径。",
+            )
+        } else {
+            prompt(
+                "outside_workspace_read",
+                Some(format!("read:{}", path.display())),
+            )
         }
     }
 
@@ -447,36 +461,31 @@ impl ApprovalKernel {
         if ctx.is_remote {
             return deny("desktop_approval_required", "远程会话需要桌面端审批。");
         }
-        match scope {
-            ResolvedScope::InsideAuthorized => {
-                if req.requires_explicit_review {
-                    return prompt(
-                        "local_approval_required",
-                        Some(format!("write:{}", path.display())),
-                    );
-                }
-                match ctx.access_level {
-                    AccessTier::FullLocal => allow("local_access_level_full", false),
-                    AccessTier::SessionLocal => allow("local_access_level_session", false),
-                    AccessTier::AskBeforeLocal => prompt(
-                        "ask_before_local",
-                        Some(format!("write:{}", path.display())),
-                    ),
-                    AccessTier::RestrictedLocal => {
-                        deny("read_only_scope_denied", "受限只读模式禁止写入文件。")
-                    }
-                }
-            }
-            ResolvedScope::Outside => {
-                if ctx.access_level == AccessTier::FullLocal
-                    && !ctx.managed_bot_sandbox
-                    && !req.requires_explicit_review
-                {
-                    allow("local_access_level_full", false)
-                } else {
-                    deny("runtime_scope_mismatch", "目标路径超出允许的写入作用域。")
-                }
-            }
+        let inside = matches!(scope, ResolvedScope::InsideAuthorized);
+        if !req.requires_explicit_review
+            && (inside || (ctx.full_local_owner() && !ctx.is_worktree_isolated))
+            && let Some(reason) = ctx.access_level.write_grant(inside)
+        {
+            return allow(reason, false);
+        }
+        if inside {
+            let reason = if req.requires_explicit_review {
+                "local_approval_required"
+            } else {
+                "ask_before_local"
+            };
+            prompt(reason, Some(format!("write:{}", path.display())))
+        } else if req.requires_explicit_review
+            && !ctx.is_worktree_isolated
+            && !ctx.managed_bot_sandbox
+            && matches!(
+                ctx.access_level,
+                AccessTier::AskBeforeLocal | AccessTier::SessionLocal
+            )
+        {
+            prompt("outside_workspace_write", None)
+        } else {
+            deny("runtime_scope_mismatch", "目标路径超出允许的写入作用域。")
         }
     }
 
@@ -510,24 +519,16 @@ impl ApprovalKernel {
         }
         let readonly_mode =
             ctx.is_read_only_worker || ctx.access_level == AccessTier::RestrictedLocal;
-        let is_readonly_cmd =
-            classify_readonly_command_with_roots(cmd, &ctx.verified_read_roots).is_allowed();
-        let cwd_ok = if readonly_mode || is_readonly_cmd {
-            matches!(
-                resolve_scope(ctx, cwd, true),
-                Some(ResolvedScope::InsideAuthorized)
-            )
-        } else {
-            matches!(
-                resolve_scope(ctx, cwd, false),
-                Some(ResolvedScope::InsideAuthorized)
-            )
-        };
+        let inspection = classify_readonly_command_with_roots(cmd, &ctx.verified_read_roots);
+        let cwd_ok = matches!(
+            resolve_scope(ctx, cwd, readonly_mode || inspection.is_allowed()),
+            Some(ResolvedScope::InsideAuthorized)
+        );
         if !cwd_ok {
             return deny("runtime_scope_mismatch", "命令工作目录超出授权范围。");
         }
         if readonly_mode {
-            return match classify_readonly_command_with_roots(cmd, &ctx.verified_read_roots) {
+            return match inspection {
                 crate::CommandVerdict::AllowedReadOnly => match ctx.sandbox_backend {
                     SandboxBackend::SeatbeltReadOnly => allow("seatbelt_readonly_command", true),
                     SandboxBackend::FallbackTypedTools => deny(
@@ -732,11 +733,6 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
     };
     if let Some(root) = write_roots.iter().find(|r| canon_target.starts_with(r)) {
         let rel = canon_target.strip_prefix(root).unwrap_or(&canon_target);
-        if !for_read && rel.as_os_str().is_empty() {
-            // Writing directly onto the workspace root directory itself is denied.
-            // Commands with cwd == workspace_root use `for_read = true` or handle
-            // directory checks cleanly; wait: allow cwd == workspace_root!
-        }
         if !rel.as_os_str().is_empty() && !classify_path(rel).is_allowed() {
             return None;
         }
@@ -763,18 +759,18 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
             return (rel.as_os_str().is_empty() || classify_path(rel).is_allowed())
                 .then_some(ResolvedScope::InsideAuthorized);
         }
-        for root in &ctx.verified_read_roots {
-            let canon_root = best_effort_canonical(root);
-            if canon_target.starts_with(&canon_root) {
-                let rel = canon_target
-                    .strip_prefix(&canon_root)
-                    .unwrap_or(&canon_target);
-                if !rel.as_os_str().is_empty() && !classify_path(rel).is_allowed() {
-                    return None;
-                }
-                return Some(ResolvedScope::InsideAuthorized);
-            }
+        if crate::verified_read_relative(&ctx.verified_read_roots, &canon_target).is_some() {
+            return Some(ResolvedScope::InsideAuthorized);
         }
+    }
+    // A verified mount never conveys write authority, even in a custom home
+    // with no reserved directory name.
+    if ctx
+        .verified_read_roots
+        .iter()
+        .any(|root| canon_target.starts_with(root) || joined.starts_with(root))
+    {
+        return None;
     }
 
     // Outside all authorized roots.
@@ -852,10 +848,43 @@ pub fn command_mutates_root(command: &str, root: &Path) -> bool {
     if !command.contains(prefix) {
         return false;
     }
+    if mutates_operand(command, prefix) {
+        return true;
+    }
+    // Inspect literal shell assignments without expanding or executing the script.
+    // A mount used as DIR="/.../checkout" retains its read-only identity in
+    // subsequent operands such as "$DIR/file" and "${DIR}/file".
+    command.match_indices(prefix).any(|(at, _)| {
+        let Some(lhs) = command[..at]
+            .trim_end_matches(['\'', '"'])
+            .strip_suffix('=')
+        else {
+            return false;
+        };
+        let name = lhs
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
+            return false;
+        }
+        mutates_operand(command, &format!("${name}"))
+            || mutates_operand(command, &format!("${{{name}}}"))
+    })
+}
+
+fn mutates_operand(command: &str, prefix: &str) -> bool {
+    // An unbraced variable ends at the first non-identifier character.
+    let unbraced = prefix.starts_with('$') && !prefix.starts_with("${");
+    let references = |text: &str| {
+        text.strip_prefix(prefix).is_some_and(|rest| {
+            !unbraced || !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
     let mut rest = command;
     while let Some(pos) = rest.find('>') {
         let after = rest[pos + 1..].trim_start_matches(['>', '&', ' ', '\t', '\'', '"']);
-        if after.starts_with(prefix) {
+        if references(after) {
             return true;
         }
         rest = &rest[pos + 1..];
@@ -864,14 +893,23 @@ pub fn command_mutates_root(command: &str, root: &Path) -> bool {
         .split([';', '\n', '|', '(', ')', '`'])
         .flat_map(|s| s.split("&&"))
     {
-        if !segment.contains(prefix) {
+        if !segment
+            .match_indices(prefix)
+            .any(|(i, _)| references(&segment[i..]))
+        {
             continue;
         }
-        let tokens: Vec<&str> = segment
-            .split_whitespace()
-            .map(|t| t.trim_matches(['\'', '"']))
-            .filter(|t| !t.is_empty())
-            .collect();
+        // Preserve quoted paths containing spaces for Git's -C argument.
+        // Variable references are deliberately not expanded by the lexer.
+        let parsed = crate::split_pipeline_stages(segment);
+        let tokens: Vec<&str> = match parsed.as_deref() {
+            Ok([args]) => args.iter().map(String::as_str).collect(),
+            _ => segment
+                .split_whitespace()
+                .map(|t| t.trim_matches(['\'', '"']))
+                .filter(|t| !t.is_empty())
+                .collect(),
+        };
         let Some(head_idx) = tokens
             .iter()
             .position(|tok| !tok.contains('=') || tok.starts_with('/') || tok.starts_with('.'))
@@ -884,8 +922,22 @@ pub fn command_mutates_root(command: &str, root: &Path) -> bool {
             .unwrap_or(tokens[head_idx])
             .to_ascii_lowercase();
         let head = head.strip_suffix(".exe").unwrap_or(&head);
-        if is_mutating_command_verb(head) {
+        if is_mutating_command_verb(head)
+            || tokens.iter().any(|arg| {
+                arg.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.split(['/', '\\']).any(|part| part == ".."))
+            })
+        {
             return true;
+        }
+        if head == "git" {
+            let args = tokens[head_idx + 1..]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>();
+            if !crate::is_readonly_git(&args).is_allowed() {
+                return true;
+            }
         }
         if matches!(
             head,
@@ -913,13 +965,13 @@ pub fn command_mutates_root(command: &str, root: &Path) -> bool {
                 .iter()
                 .rev()
                 .find(|arg| !arg.starts_with('-'))
-                .is_some_and(|dest| dest.starts_with(prefix))
+                .is_some_and(|dest| references(dest))
         {
             return true;
         }
         if tokens
             .windows(2)
-            .any(|pair| matches!(pair[0], "-o" | "--output" | "-O") && pair[1].starts_with(prefix))
+            .any(|pair| matches!(pair[0], "-o" | "--output" | "-O") && references(pair[1]))
         {
             return true;
         }
@@ -982,7 +1034,10 @@ pub fn command_accesses_protected_with_roots(
         }
     }
     for root in read_roots {
-        if command_mutates_root(command, root) {
+        if !root.to_str().is_some_and(|path| command.contains(path)) {
+            continue;
+        }
+        if !crate::current_read_root(root) || command_mutates_root(command, root) {
             return true;
         }
         if let Some(masked) = mask_workspace_root(&inspected, root) {

@@ -28,15 +28,16 @@ pub(super) const ACP_FILE_ALIAS: &str = "acp_review_file_change";
 pub(super) const ACP_ACCESS_ALIAS: &str = "acp_review_access";
 
 #[derive(Clone, Default)]
-pub struct CodexApprovalBridge(
-    Arc<Mutex<Option<Call>>>,
-    bool,
-    bool,
-    Option<LocalAccessLevel>,
-    Arc<Mutex<Option<PathBuf>>>,
-    Arc<Mutex<Vec<PathBuf>>>,
-    bool,
-);
+pub struct CodexApprovalBridge {
+    pending: Arc<Mutex<Option<Call>>>,
+    acp: bool,
+    pub(super) worker: bool,
+    policy: Option<LocalAccessLevel>,
+    attachment: Arc<Mutex<Option<PathBuf>>>,
+    read_roots: Arc<Mutex<Vec<PathBuf>>>,
+    read_only_worker: bool,
+    pub(super) managed_bot_sandbox: bool,
+}
 
 type ApprovalChannels = (oneshot::Receiver<()>, oneshot::Sender<EffectOutcome>);
 
@@ -52,76 +53,57 @@ impl CodexApprovalBridge {
     }
 
     pub fn with_access(level: LocalAccessLevel) -> Self {
-        Self(
-            Arc::default(),
-            false,
-            false,
-            Some(level),
-            Arc::default(),
-            Arc::default(),
-            false,
-        )
+        Self {
+            policy: Some(level),
+            ..Self::default()
+        }
     }
 
-    pub(super) fn for_worker(level: Option<LocalAccessLevel>) -> Self {
-        Self(
-            Arc::default(),
-            false,
-            true,
-            level,
-            Arc::default(),
-            Arc::default(),
-            false,
-        )
+    pub(super) fn for_worker(policy: Option<LocalAccessLevel>) -> Self {
+        Self {
+            worker: true,
+            policy,
+            ..Self::default()
+        }
     }
 
-    pub(super) fn for_worker_readonly(level: Option<LocalAccessLevel>) -> Self {
-        Self(
-            Arc::default(),
-            false,
-            true,
-            level,
-            Arc::default(),
-            Arc::default(),
-            true,
-        )
+    pub(super) fn for_worker_readonly(policy: Option<LocalAccessLevel>) -> Self {
+        Self {
+            read_only_worker: true,
+            ..Self::for_worker(policy)
+        }
     }
 
     pub(super) fn for_acp() -> Self {
-        Self(
-            Arc::default(),
-            true,
-            false,
-            None,
-            Arc::default(),
-            Arc::default(),
-            false,
-        )
+        Self {
+            acp: true,
+            ..Self::default()
+        }
     }
 
     pub(super) fn for_acp_worker() -> Self {
-        Self(
-            Arc::default(),
-            true,
-            true,
-            None,
-            Arc::default(),
-            Arc::default(),
-            false,
-        )
+        Self {
+            worker: true,
+            ..Self::for_acp()
+        }
+    }
+
+    pub fn with_managed_bot_sandbox(mut self, managed: bool) -> Self {
+        self.managed_bot_sandbox = managed;
+        self
     }
 
     pub fn set_verified_read_roots(&self, roots: Vec<PathBuf>) {
-        if let Ok(mut slot) = self.5.lock() {
+        if let Ok(mut slot) = self.read_roots.lock() {
             *slot = roots
                 .into_iter()
-                .filter_map(|r| r.canonicalize().ok())
+                .filter(|r| peer_policy::current_read_root(r))
                 .collect();
         }
     }
 
     pub(super) fn verified_read_roots(&self) -> Vec<PathBuf> {
-        self.5
+        self.read_roots
             .lock()
             .ok()
             .map(|slot| slot.clone())
@@ -129,13 +111,16 @@ impl CodexApprovalBridge {
     }
 
     pub(super) fn attachment_root(&self) -> Option<PathBuf> {
-        self.4.lock().ok().and_then(|slot| slot.clone())
+        self.attachment.lock().ok().and_then(|slot| slot.clone())
     }
 
     pub(super) fn stage(&self, item: Value) -> Result<ApprovalChannels, &'static str> {
         let (allowed, admission) = oneshot::channel();
         let (outcome, settlement) = oneshot::channel();
-        let mut staged = self.0.lock().map_err(|_| "runtime_approval_unavailable")?;
+        let mut staged = self
+            .pending
+            .lock()
+            .map_err(|_| "runtime_approval_unavailable")?;
         if staged.is_some() {
             return Err("runtime_approval_interleaved");
         }
@@ -148,7 +133,7 @@ impl CodexApprovalBridge {
     }
 
     pub(super) fn clear(&self) {
-        if let Ok(mut staged) = self.0.lock() {
+        if let Ok(mut staged) = self.pending.lock() {
             staged.take();
         }
     }
@@ -175,8 +160,10 @@ impl CodexApprovalBridge {
         cancel: &CancellationToken,
         observe: &mut (dyn FnMut(CodexObservation) + Send),
     ) -> Result<Option<CodexObservation>, &'static str> {
-        self.review_checked(harness, host, ticket, item, cancel, observe, &|_| !self.2)
-            .await
+        self.review_checked(harness, host, ticket, item, cancel, observe, &|_| {
+            !self.worker
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -211,7 +198,11 @@ impl CodexApprovalBridge {
             harness.resolve_direct_ticket(ticket, false).await?;
             return Ok(Some(declined_codex_item_with_reason(item, reason)));
         }
-        if super::managed_cli::can_fast_pass_codex_peer_cli(self.6, self.3, &item) {
+        if super::managed_cli::can_fast_pass_codex_peer_cli(
+            self.read_only_worker,
+            self.policy,
+            &item,
+        ) {
             return super::managed_cli::fast_pass_codex_managed_peer_cli(
                 harness, ticket, &id, cancel, observe,
             )
@@ -285,7 +276,7 @@ impl CodexApprovalBridge {
                         harness.resolve_direct_ticket(*ticket, false).await?;
                     }
                     CodexObservation::Item{completed:true,item}
-                        if self.2 && self.3==Some(LocalAccessLevel::AskBeforeLocal)
+                        if self.worker && self.policy==Some(LocalAccessLevel::AskBeforeLocal)
                         && matches!(item["type"].as_str(),Some("fileChange"|"commandExecution"))
                         && item["status"]!="declined" => return Err("runtime_approval_missing"),
                     _ => observe(observation),
@@ -357,7 +348,7 @@ impl CodexApprovalBridge {
 
 impl CapabilityProvider for CodexApprovalBridge {
     fn manifests(&self) -> Vec<(String, Value)> {
-        let entries: &[_] = if self.1 {
+        let entries: &[_] = if self.acp {
             &[
                 (ACP_FILE_ALIAS, FILE, "Review ACP file change"),
                 (ACP_ACCESS_ALIAS, FILE, "Review ACP tool access"),
@@ -375,7 +366,7 @@ impl CapabilityProvider for CodexApprovalBridge {
     }
 
     fn mount_attachment_reads(&mut self, root: &Path) {
-        if let Ok(mut slot) = self.4.lock() {
+        if let Ok(mut slot) = self.attachment.lock() {
             *slot = Some(root.to_path_buf());
         }
     }
@@ -388,7 +379,7 @@ impl CapabilityProvider for CodexApprovalBridge {
         home: &Path,
     ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
         let call = self
-            .0
+            .pending
             .lock()
             .map_err(|_| CapabilityError("runtime_approval_unavailable"))?
             .take()
@@ -397,34 +388,43 @@ impl CapabilityProvider for CodexApprovalBridge {
         let home = home
             .canonicalize()
             .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
-        let managed = self.2
+        let isolated = self.worker
             && (workspace.starts_with(home.join("goal-plans/worktrees"))
                 || workspace == home.join("global-workspace"));
-        let attachment_root = self.4.lock().ok().and_then(|slot| slot.clone());
+        let attachment_root = self.attachment.lock().ok().and_then(|slot| slot.clone());
         let read_roots = self.verified_read_roots();
-        let level = self.3.unwrap_or(LocalAccessLevel::AskBeforeLocal);
+        let level = self.policy.unwrap_or(LocalAccessLevel::AskBeforeLocal);
         let ctx_for = |ro: bool| {
-            make_codex_ctx(
+            let mut ctx = make_codex_ctx(
                 level,
                 ro,
                 workspace,
                 read_roots.clone(),
                 Some(home.clone()),
                 attachment_root.clone(),
-                managed,
-            )
+                isolated,
+            );
+            ctx.managed_bot_sandbox = self.managed_bot_sandbox;
+            ctx
         };
+        use crate::approval_kernel::{ActionKind, ApprovalVerdict, evaluate_file_actions};
+        // Preserve the verdict for this exact operation. The permission port
+        // must not reclassify a synthetic command or a different target.
+        let mut requires_review = self.acp;
         let mut readonly_verified_diagnostic: Option<Value> = None;
         let (permission, scopes) = match capability {
             COMMAND => {
-                let verdict = eval_codex_command(&ctx_for(self.6), &args);
+                let verdict =
+                    crate::approval_kernel::evaluate_shell(&ctx_for(self.read_only_worker), &args);
+                requires_review |=
+                    self.policy.is_some() && !matches!(verdict, ApprovalVerdict::Allow { .. });
                 if let crate::approval_kernel::ApprovalVerdict::Deny { code, .. } = verdict
-                    && (self.6
+                    && (self.read_only_worker
                         || !matches!(code, "read_only_scope_denied" | "read_only_shell_denied"))
                 {
                     return Err(CapabilityError(code));
                 }
-                if self.6 {
+                if self.read_only_worker {
                     readonly_verified_diagnostic = Some(json!({
                         "kind": "codex_readonly",
                         "verifiedByPolicy": true,
@@ -435,11 +435,11 @@ impl CapabilityProvider for CodexApprovalBridge {
                 (ProviderPermission::Shell, Vec::new())
             }
             FILE => {
-                if self.6 {
+                if self.read_only_worker {
                     return Err(CapabilityError("read_only_tool_denied"));
                 }
                 if args["type"] == "acpCommand" {
-                    let verdict = eval_codex_command(&ctx_for(false), &args);
+                    let verdict = crate::approval_kernel::evaluate_shell(&ctx_for(false), &args);
                     if let crate::approval_kernel::ApprovalVerdict::Deny { code, .. } = verdict
                         && !matches!(code, "read_only_scope_denied" | "read_only_shell_denied")
                     {
@@ -457,25 +457,21 @@ impl CapabilityProvider for CodexApprovalBridge {
                 } else {
                     let ctx = ctx_for(false);
                     let scopes = file_scopes(workspace, &args)
-                        .filter(|scopes| {
-                            scopes.iter().all(|scope| match scope {
-                                ExecutionResourceScope::File { path } => !matches!(
-                                    crate::approval_kernel::evaluate_with_secret_guard(
-                                        &ctx,
-                                        crate::approval_kernel::ApprovalRequest::new(
-                                            crate::approval_kernel::ActionKind::WriteFile {
-                                                path: PathBuf::from(path),
-                                                is_delete: false,
-                                            },
-                                        ),
-                                    ),
-                                    crate::approval_kernel::ApprovalVerdict::Deny { code, .. }
-                                        if code != "read_only_scope_denied"
-                                ),
-                                _ => true,
-                            })
-                        })
                         .ok_or(CapabilityError("runtime_scope_mismatch"))?;
+                    let actions = scopes.iter().filter_map(|scope| match scope {
+                        ExecutionResourceScope::File { path } => Some(ActionKind::WriteFile {
+                            path: PathBuf::from(path),
+                            is_delete: false,
+                        }),
+                        _ => None,
+                    });
+                    match evaluate_file_actions(&ctx, actions, false) {
+                        ApprovalVerdict::Allow { .. } => {}
+                        ApprovalVerdict::Deny { code, .. } if code != "read_only_scope_denied" => {
+                            return Err(CapabilityError("runtime_scope_mismatch"));
+                        }
+                        _ => requires_review |= self.policy.is_some(),
+                    }
                     (ProviderPermission::FileWrite, scopes)
                 }
             }
@@ -486,8 +482,7 @@ impl CapabilityProvider for CodexApprovalBridge {
             permission,
             scopes,
             admission: None,
-            acp: self.1,
-            policy: self.3,
+            requires_review,
             readonly_diagnostic: readonly_verified_diagnostic,
         }))
     }
@@ -498,8 +493,7 @@ struct CodexEffect {
     permission: ProviderPermission,
     scopes: Vec<ExecutionResourceScope>,
     admission: Option<EffectAdmission>,
-    acp: bool,
-    policy: Option<LocalAccessLevel>,
+    requires_review: bool,
     readonly_diagnostic: Option<Value>,
 }
 
@@ -522,42 +516,7 @@ impl PreparedEffect for CodexEffect {
         self.permission
     }
     fn requires_once_approval(&self) -> bool {
-        if self.acp {
-            return true;
-        }
-        if self.readonly_diagnostic.is_some() {
-            return false;
-        }
-        let Some(level) = self.policy else {
-            return false;
-        };
-        let root = PathBuf::from("/peer-virtual-root");
-        let mut ctx = crate::approval_kernel::ApprovalContext::new(
-            crate::approval_kernel::access_tier(level),
-            false,
-            root.clone(),
-        );
-        ctx.write_roots.push(root.clone());
-        let action = match self.permission {
-            ProviderPermission::FileWrite => crate::approval_kernel::ActionKind::WriteFile {
-                path: root.join("item"),
-                is_delete: false,
-            },
-            ProviderPermission::Shell => crate::approval_kernel::ActionKind::RunCommand {
-                command: "echo ok".into(),
-                cwd: root,
-                argv: Vec::new(),
-            },
-            ProviderPermission::Read => crate::approval_kernel::ActionKind::ReadFile {
-                path: root.join("item"),
-            },
-            _ => return true,
-        };
-        !matches!(
-            crate::approval_kernel::ApprovalKernel
-                .evaluate(&ctx, &crate::approval_kernel::ApprovalRequest::new(action),),
-            crate::approval_kernel::ApprovalVerdict::Allow { .. }
-        )
+        self.requires_review
     }
     fn scopes(&self) -> Result<Vec<ExecutionResourceScope>, CapabilityError> {
         Ok(self.scopes.clone())
@@ -635,47 +594,33 @@ fn make_codex_ctx(
     ctx
 }
 
-fn eval_codex_command(
-    ctx: &crate::approval_kernel::ApprovalContext,
-    args: &Value,
-) -> crate::approval_kernel::ApprovalVerdict {
-    crate::approval_kernel::evaluate_with_secret_guard(
-        ctx,
-        crate::approval_kernel::ApprovalRequest::new(
-            crate::approval_kernel::ActionKind::RunCommand {
-                command: args["command"].as_str().unwrap_or_default().to_owned(),
-                cwd: args["cwd"].as_str().map(PathBuf::from).unwrap_or_default(),
-                argv: Vec::new(),
-            },
-        ),
-    )
-}
-
-pub(super) fn is_readonly_inspection_command_with_roots(
-    command: &str,
+/// Validate the proposed command and cwd together, including for a read-only
+/// worker inspecting a sibling checkout. No invented working directory.
+pub(super) fn is_readonly_inspection(
+    workspace: &Path,
+    item: &Value,
     verified_read_roots: &[PathBuf],
 ) -> bool {
-    let cwd = Path::new("/peer-virtual-root");
+    if item["type"] != "commandExecution" {
+        return false;
+    }
+    let Some(cwd) = item["cwd"].as_str().map(Path::new) else {
+        return false;
+    };
+    if !cwd.is_absolute() || !peer_policy::current_read_root(cwd) {
+        return false;
+    }
     let ctx = make_codex_ctx(
         LocalAccessLevel::RestrictedLocal,
         true,
-        cwd,
+        workspace,
         verified_read_roots.to_vec(),
         None,
         None,
         false,
     );
     matches!(
-        crate::approval_kernel::evaluate_with_secret_guard(
-            &ctx,
-            crate::approval_kernel::ApprovalRequest::new(
-                crate::approval_kernel::ActionKind::RunCommand {
-                    command: command.to_owned(),
-                    cwd: cwd.to_path_buf(),
-                    argv: Vec::new(),
-                },
-            ),
-        ),
+        crate::approval_kernel::evaluate_shell(&ctx, item),
         crate::approval_kernel::ApprovalVerdict::Allow { .. }
     )
 }

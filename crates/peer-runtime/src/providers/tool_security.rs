@@ -1,20 +1,11 @@
 //! Non-overridable restrictions apply before preparation (which can inspect
 //! the target), and before any approval or session grant can take effect.
 use super::HostError;
-use crate::harness::permissions::{command_accesses_protected_resource, protected_runtime_path};
+use crate::harness::permissions::protected_runtime_path;
 use peer_policy::{command_mutates_root, mask_workspace_root as mask_workspace};
 use peer_store::memory_markdown::redact_credential_text;
 use serde_json::{Value, json};
 use std::path::{Component, Path};
-
-/// Mask a read-only attachment root inside a shell command inspection copy when
-/// the command references it without `..` traversal and without mutating/deleting it.
-pub(crate) fn mask_read_only_attachment_root(command: &str, root: &Path) -> Option<String> {
-    if peer_policy::command_mutates_root(command, root) {
-        return None;
-    }
-    peer_policy::mask_workspace_root(command, root)
-}
 
 /// Check whether a shell command accesses protected resources, allowing strictly
 /// read-only, non-traversal references to the workspace's managed attachment root.
@@ -33,7 +24,6 @@ pub(crate) fn command_accesses_protected_with_roots(
     attachment_root: Option<&Path>,
     read_roots: &[std::path::PathBuf],
 ) -> bool {
-    let _ = command_accesses_protected_resource;
     crate::approval_kernel::command_accesses_protected_with_roots(
         command,
         attachment_root,
@@ -75,12 +65,7 @@ pub(super) fn check_target(
     );
     let in_verified_read_root = |path: &Path| -> bool {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        read_roots.iter().any(|root| {
-            let Ok(rel) = canon.strip_prefix(root) else {
-                return false;
-            };
-            rel.as_os_str().is_empty() || peer_policy::classify_path(rel).is_allowed()
-        })
+        peer_policy::verified_read_relative(read_roots, &canon).is_some()
     };
     if let Some(root) = matter {
         if matches!(capability, "local.file.read" | "local.image.read")
@@ -258,23 +243,7 @@ fn denial_with_attachments_and_roots(
                 inspected = std::borrow::Cow::Owned(masked);
             }
         }
-        if let Some(att_root) = attachment_root {
-            if command_mutates_root(command, att_root) {
-                return Some("protected_command_denied");
-            }
-            if let Some(masked) = mask_read_only_attachment_root(&inspected, att_root) {
-                inspected = std::borrow::Cow::Owned(masked);
-            }
-        }
-        for root in read_roots {
-            if command_mutates_root(command, root) {
-                return Some("protected_command_denied");
-            }
-            if let Some(masked) = mask_read_only_attachment_root(&inspected, root) {
-                inspected = std::borrow::Cow::Owned(masked);
-            }
-        }
-        if command_accesses_protected_resource(&inspected) {
+        if command_accesses_protected_with_roots(&inspected, attachment_root, read_roots) {
             return Some("protected_command_denied");
         }
     }
@@ -288,9 +257,7 @@ fn denial_with_attachments_and_roots(
             std::fs::canonicalize(workspace.join(path))
                 .ok()
                 .and_then(|canon| {
-                    read_roots
-                        .iter()
-                        .find_map(|root| canon.strip_prefix(root).ok().map(|rel| rel.to_path_buf()))
+                    peer_policy::verified_read_relative(read_roots, &canon).map(Path::to_path_buf)
                 })
         } else {
             None

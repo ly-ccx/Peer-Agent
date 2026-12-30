@@ -1377,6 +1377,7 @@ mod tests {
                 root.path(),
                 home.path(),
                 Some(&scope),
+                scope.read_roots(),
             )
             .err()
             .unwrap();

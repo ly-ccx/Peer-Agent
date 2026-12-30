@@ -388,10 +388,9 @@ impl Turn {
             effect_unknown_code = Some(format!("effect_unknown:{}", self.a.attempt_id));
         }
 
-        // ADR 176 §4.2 (INV-18): if an `autonomous_wake` attempt failed, stopped,
-        // lost execution, or hit `effect_unknown` without acking its leased
-        // `worker_mailbox` row, release for bounded retry (< 3) or emit a
-        // deterministic MainChat fallback review card (>= 3). Never silently drop.
+        // ADR 177 §4.3. Dispatch evidence excludes retries. Surface a
+        // reconciliation failure after the ordinary foreground cleanup.
+        let mut recovery_error = None;
         let is_auto_wake = self.was_autonomous_wake || self.a.input_id.starts_with("auto-wake:");
         if is_auto_wake && !self.turn_still_active {
             let wake_err_code: Option<String> = effect_unknown_code
@@ -409,20 +408,22 @@ impl Turn {
                     }
                     _ => None,
                 });
-            if let Some(code) = wake_err_code
-                && let Ok(recovery) = k.reconcile_failed_autonomous_wake(
+            if let Some(code) = wake_err_code {
+                match k.reconcile_failed_autonomous_wake(
                     self.fence(now),
                     &logical,
                     &self.a.attempt_id,
                     &code,
-                )
-            {
-                match recovery {
-                    db::AutonomousWakeRecoveryOutcome::ReleasedForRetry { .. } => {
+                ) {
+                    Ok(db::AutonomousWakeRecoveryOutcome::ReleasedForRetry { .. }) => {
                         self.rt.notify_due_work_and_wake(&ws);
                     }
-                    db::AutonomousWakeRecoveryOutcome::EmittedFallbackCard { .. }
-                    | db::AutonomousWakeRecoveryOutcome::AlreadySettled => {}
+                    Ok(
+                        db::AutonomousWakeRecoveryOutcome::EmittedFallbackCard { .. }
+                        | db::AutonomousWakeRecoveryOutcome::AlreadySettled
+                        | db::AutonomousWakeRecoveryOutcome::Unconfirmed,
+                    ) => {}
+                    Err(err) => recovery_error = Some(err),
                 }
             }
         }
@@ -467,6 +468,9 @@ impl Turn {
                     disposition,
                 );
             });
+        }
+        if let Some(err) = recovery_error {
+            return Err(err.into());
         }
         Ok(())
     }

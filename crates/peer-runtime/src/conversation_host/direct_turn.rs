@@ -308,6 +308,8 @@ impl NativeConversationRuntime {
                 let _ = confined.allow_read_root(root);
             }
             providers.confine_writes(confined);
+        } else if external_worker.is_none() {
+            providers.mount_direct_reads(&self.direct_read_roots);
         }
         if let Some(root) = self
             .delegated_contract

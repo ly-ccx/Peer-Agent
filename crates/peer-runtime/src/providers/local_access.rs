@@ -56,7 +56,8 @@ pub fn literal_in_roots(
     let canon_base = std::fs::canonicalize(base).unwrap_or_else(|_| local(base));
     let canon_roots: Vec<PathBuf> = read_roots
         .iter()
-        .filter_map(|r| std::fs::canonicalize(r).ok())
+        .filter(|r| peer_policy::current_read_root(r))
+        .cloned()
         .collect();
     let path = if let Some(rest) = raw.strip_prefix("~/") {
         if rest.starts_with('/') {

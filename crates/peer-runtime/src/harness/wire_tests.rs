@@ -834,7 +834,7 @@ for line in sys.stdin:
         fs::create_dir(&cfg_dir).unwrap();
         launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
         let mut driver = super::ClaudeStreamJsonDriver::connect(
-            super::AdmittedClaudeLaunch(launch),
+            super::AdmittedClaudeLaunch::new(launch),
             &frozen_inst,
             &ws,
             &home,
@@ -974,7 +974,7 @@ for raw in sys.stdin:
     launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
 
     let mut driver = super::ClaudeStreamJsonDriver::connect_configured(
-        super::AdmittedClaudeLaunch(launch),
+        super::AdmittedClaudeLaunch::new(launch),
         &frozen_inst,
         &ws,
         &home,
@@ -1163,7 +1163,7 @@ for raw in sys.stdin:
             fs::create_dir_all(&cfg_dir).unwrap();
             launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
             let mut driver = super::ClaudeStreamJsonDriver::connect_configured(
-                super::AdmittedClaudeLaunch(launch),
+                super::AdmittedClaudeLaunch::new(launch),
                 &frozen_inst,
                 &ws,
                 &home,
@@ -1415,7 +1415,7 @@ for raw in sys.stdin:
             fs::create_dir_all(&cfg_dir).unwrap();
             launch.config_override = Some(("CLAUDE_CONFIG_DIR".into(), cfg_dir));
             let mut driver = super::ClaudeStreamJsonDriver::connect_worker(
-                super::AdmittedClaudeLaunch(launch),
+                super::AdmittedClaudeLaunch::new(launch),
                 &frozen_inst,
                 &ws,
                 &home,

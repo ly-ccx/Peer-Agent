@@ -159,6 +159,27 @@ pub(super) fn acp_raw_command(tool: &serde_json::Value) -> Option<&str> {
     None
 }
 
+/// ACP omits the cwd when the command inherits the host launch directory.
+pub(super) fn acp_command_cwd(workspace: &Path, tool: &serde_json::Value) -> Option<PathBuf> {
+    let mut cwd = None;
+    for input in [&tool["rawInput"], &tool["args"]] {
+        for key in ["cwd", "Cwd", "workingDirectory", "working_directory"] {
+            if let Some(value) = input.get(key) {
+                let raw = value.as_str()?.trim();
+                if raw.is_empty() || raw.chars().any(char::is_control) {
+                    return None;
+                }
+                let path = workspace.join(raw);
+                if cwd.as_ref().is_some_and(|other| other != &path) {
+                    return None;
+                }
+                cwd = Some(path);
+            }
+        }
+    }
+    Some(cwd.unwrap_or_else(|| workspace.to_owned()))
+}
+
 pub(super) fn admits_acp_managed_peer_cli(
     read_only: bool,
     is_execute: bool,
@@ -224,9 +245,7 @@ pub(super) fn is_pure_managed_peer_cli_command_with_alias(
     if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
         return false;
     }
-    if crate::providers::tool_security::command_accesses_protected_with_attachments(trimmed, None)
-        || trimmed.to_ascii_lowercase().contains(".gemini")
-    {
+    if crate::providers::tool_security::command_accesses_protected_with_attachments(trimmed, None) {
         return false;
     }
     let unwrapped = unwrap_single_shell_wrapper(trimmed);

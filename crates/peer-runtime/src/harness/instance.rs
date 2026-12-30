@@ -633,7 +633,7 @@ pub async fn admit_claude_instance(
     let (_, admission, launch) = observe_instance(instance, Some(binding), true).await;
     admission?;
     launch
-        .map(claude::AdmittedClaudeLaunch)
+        .map(claude::AdmittedClaudeLaunch::new)
         .ok_or_else(mismatch)
 }
 

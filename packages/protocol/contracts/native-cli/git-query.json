@@ -3,7 +3,7 @@
   "manifest": {
     "capabilityId": "local.git.query",
     "displayName": "Read Git repository",
-    "description": "Read local Git facts without shell writes or branch switches. Operations: snapshot (default: origin, branch, full HEAD, latest commit, tracked/untracked status), status (working-tree state), log (up to limit commits), rev_parse (resolve rev to full 40-char SHA and object type), cat_file (type, size, or pretty content for rev), ls_tree (list tree entries at rev with optional subpath/recursive/limit), show (read commit summary or file contents at rev and optional subpath with start_line/end_line), diff (compare base_rev with optional target_rev or working tree, with optional paths/stat_only), grep (search code at rev defaulting to HEAD with pattern and optional subpath/globs/ignore_case/limit), and worktree_list (list all linked worktrees with HEAD, branch, and status; unauthorized data_home managed worktrees are redacted). External filters, hooks, ext-diff, textconv, lazy fetch, and network protocols are disabled. Sensitive paths are denied while source directories such as src/credentials/, src/vault/, and .env.example remain readable. Use read_file on artifactPath or read_tool_result for omitted entries; do not treat truncated output as complete.",
+    "description": "Read local Git facts without shell writes or branch switches. Operations: snapshot (default: origin, branch, full HEAD, latest commit, tracked/untracked status), status (working-tree state), log (up to limit commits), rev_parse (resolve rev to full 40-char SHA and object type), cat_file (type, size, or pretty content for rev), ls_tree (list tree entries at rev with optional subpath/recursive/limit), show (read commit summary or file contents at rev and optional subpath with start_line/end_line), diff (omit both revisions for unstaged changes, or compare base_rev with target_rev or the working tree, with optional paths/stat_only), grep (search code at rev defaulting to HEAD with pattern and optional subpath/globs/ignore_case/limit), and worktree_list (list all linked worktrees with HEAD, branch, and status; unauthorized data_home managed worktrees are redacted). External filters, hooks, ext-diff, textconv, lazy fetch, and network protocols are disabled. Sensitive paths are denied while source directories such as src/credentials/, src/vault/, and .env.example remain readable. Use read_file on artifactPath or read_tool_result for omitted entries; do not treat truncated output as complete.",
     "riskLevel": "L1_readonly",
     "modeScopes": [
       "chat",
@@ -51,13 +51,13 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "Base revision for diff."
+          "description": "Optional base revision for diff. Omit both revisions for unstaged changes."
         },
         "target_rev": {
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "Optional target revision for diff; omit to compare against working tree."
+          "description": "Requires base_rev. Omit to compare with the working tree."
         },
         "mode": {
           "type": "string",

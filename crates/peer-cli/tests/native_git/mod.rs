@@ -73,6 +73,39 @@ fn repository(f: &Fixture) -> String {
     git(f, "workspace", &["rev-parse", "HEAD"])
 }
 #[test]
+fn public_native_git_global_filter_is_not_an_effective_repository_filter() {
+    let server = Server::new(vec![
+        reply_tool("git_query", json!({"path":".","limit":2})),
+        reply_text("Observation saved."),
+    ]);
+    let f = Fixture::new(&server);
+    repository(&f);
+    std::fs::write(
+        f.root.path().join(".gitconfig"),
+        "[filter \"native-fixture\"]\nclean = touch never-run-filter\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.root.path().join("workspace/.git/info/attributes"),
+        "input.txt filter=native-fixture\n",
+    )
+    .unwrap();
+    std::fs::write(f.root.path().join("workspace/untracked.txt"), "untracked\n").unwrap();
+    success(&f.run());
+    let m = f
+        .history()
+        .into_iter()
+        .find(|m| m["segments"][0]["tool"] == "git_query")
+        .unwrap();
+    let result = &m["segments"][0]["result"];
+    assert_eq!(result["status"], "success", "{result}");
+    assert_eq!(result["output"]["status"]["untracked"], 1);
+    assert_eq!(result["output"]["status"]["filtersDisabled"], false);
+    assert_eq!(result["output"]["status"]["clean"], false);
+    assert!(!f.root.path().join("workspace/never-run-filter").exists());
+}
+
+#[test]
 fn public_native_git_snapshot_keeps_the_real_child_artifact_and_evidence_chain() {
     let server = Server::new(vec![
         reply_tool("git_query", json!({"path":".","limit":2})),
@@ -80,12 +113,21 @@ fn public_native_git_snapshot_keeps_the_real_child_artifact_and_evidence_chain()
     ]);
     let f = Fixture::new(&server);
     let head = repository(&f);
-    // Explicitly reproduce runners with an existing global Git filter. The
-    // actual product strips GIT_* overrides, so fixture-only NOSYSTEM during
-    // repository setup cannot imply a filter-free query environment.
+    // The fixed runner excludes global Git config. Use a repository setting
+    // that the real child can observe, and keep the sentinel for non-execution.
+    git(
+        &f,
+        "workspace",
+        &[
+            "config",
+            "--local",
+            "filter.native-fixture.clean",
+            "touch never-run-filter",
+        ],
+    );
     std::fs::write(
-        f.root.path().join(".gitconfig"),
-        "[filter \"native-fixture\"]\nclean = touch never-run-filter\n",
+        f.root.path().join("workspace/.git/info/attributes"),
+        "input.txt filter=native-fixture\n",
     )
     .unwrap();
     std::fs::write(
@@ -411,8 +453,12 @@ fn public_native_git_invalid_input_and_unavailable_external_approval_never_spawn
                 .exists()
         );
     }
+    // The workspace parent is PEER_AGENT_HOME. A real external approval
+    // requires an ordinary target outside both that private home and the workspace.
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().canonicalize().unwrap();
     let server = Server::new(vec![
-        reply_tool("git_query", json!({"path":".."})),
+        reply_tool("git_query", json!({"path":target})),
         reply_text("Denied."),
     ]);
     let f = Fixture::new(&server);
@@ -433,6 +479,63 @@ fn public_native_git_invalid_input_and_unavailable_external_approval_never_spawn
     let last: Value = serde_json::from_str(approvals.lines().last().unwrap()).unwrap();
     assert_eq!(last["decidedBy"], "policy");
     assert_eq!(last["decisionReason"], "permission_unavailable");
+}
+
+#[test]
+fn public_native_git_data_home_is_never_an_external_approval_candidate() {
+    let server = Server::new(vec![reply_tool("git_query", json!({"path":".."}))]);
+    let f = Fixture::new(&server);
+    repository(&f);
+    ask(&f);
+    let run = f.run();
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("protected_tool_target_denied"));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    assert!(
+        !f.root
+            .path()
+            .join("project-runtime/w/approvals.jsonl")
+            .exists()
+    );
+    assert!(!f.root.path().join("conversations/c.tool-results").exists());
+}
+
+#[test]
+fn public_native_git_diff_without_revisions_reports_only_unstaged_changes() {
+    let server = Server::new(vec![
+        reply_tool(
+            "git_query",
+            json!({"path":".","operation":"diff","stat_only":true}),
+        ),
+        reply_text("Observation saved."),
+    ]);
+    let f = Fixture::new(&server);
+    repository(&f);
+    let ws = f.root.path().join("workspace");
+    std::fs::write(ws.join("staged.txt"), "staged\n").unwrap();
+    git(&f, "workspace", &["add", "staged.txt"]);
+    std::fs::write(ws.join("input.txt"), "changed\n").unwrap();
+    std::fs::write(ws.join("untracked.txt"), "untracked\n").unwrap();
+    let index = std::fs::read(ws.join(".git/index")).unwrap();
+    success(&f.run());
+    let m = f
+        .history()
+        .into_iter()
+        .find(|m| m["segments"][0]["tool"] == "git_query")
+        .unwrap();
+    let result = &m["segments"][0]["result"];
+    assert_eq!(result["status"], "success", "{result}");
+    assert_eq!(result["output"]["statOnly"], true);
+    let stat = result["output"]["content"].as_str().unwrap();
+    assert!(
+        stat.contains("input.txt")
+            && !stat.contains("staged.txt")
+            && !stat.contains("untracked.txt"),
+        "{stat}"
+    );
+    assert_eq!(m["permissionGrants"][0]["granted"], true);
+    assert_eq!(result["evidence"]["nativeProcess"]["state"], "ended");
+    assert_eq!(std::fs::read(ws.join(".git/index")).unwrap(), index);
 }
 
 fn readonly(f: &Fixture) {

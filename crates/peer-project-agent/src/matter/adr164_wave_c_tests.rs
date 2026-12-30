@@ -1432,7 +1432,9 @@ fn r07e_5_claude_permission_matrix_and_restricted_lockdown() {
         RuntimePermissionTranslator::AutoWorkspace,
         RuntimePermissionTranslator::FullAccess,
     ] {
-        let perms = tier.claude();
+        let bridge = peer_runtime::harness::ClaudeApprovalBridge::default();
+        let perms = tier.claude_for(Some(&bridge));
+        assert!(!tier.claude().tools.split(',').any(|tool| tool == "Bash"));
         assert_eq!(perms.permission_mode, "dontAsk");
         assert_eq!(perms.allowed_tools, "");
         assert!(perms.tools.split(',').any(|t| t == "Bash"), "{tier:?}");
