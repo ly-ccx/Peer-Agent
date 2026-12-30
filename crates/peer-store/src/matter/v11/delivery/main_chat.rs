@@ -26,6 +26,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod images;
+pub use images::DeliveryPayload;
+
 const TIMELINE_JSON_LIMIT: usize = 64 * 1024 * 1024;
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -572,8 +575,7 @@ pub(in crate::matter) enum MainChatDecisionMode<'a> {
     DirectOrTray(MainChatDirectOrTray<'a>),
     ClaimedHandoff {
         submission: ForegroundSubmission<'a>,
-        message: Option<&'a Value>,
-        claim: &'a WorkerDeliveryRow,
+        payload: DeliveryPayload<'a>,
     },
     DirectOnlyLegacy {
         submission: ForegroundSubmission<'a>,
@@ -1288,10 +1290,10 @@ pub(in crate::matter) fn decide_and_apply(
         }
         MainChatDecisionMode::ClaimedHandoff {
             submission,
-            message,
-            claim,
+            payload,
         } => {
-            validate_ordinary_inputs(submission, *message)?;
+            let claim = payload.claim().ok_or(Error::Invalid)?;
+            validate_ordinary_inputs(submission, payload.message())?;
             (
                 submission.workspace,
                 Some(submission.bot),
@@ -1301,8 +1303,8 @@ pub(in crate::matter) fn decide_and_apply(
                 None,
                 Vec::new(),
                 Some(submission),
-                *message,
-                Some(*claim),
+                payload.message(),
+                Some((claim, payload)),
                 false,
                 false,
                 None,
@@ -1459,7 +1461,7 @@ pub(in crate::matter) fn decide_and_apply(
     // -------------------------------------------------------------------------
     // D09: Legal `claim` conditional handoff (`claim = Some(row)`)
     // -------------------------------------------------------------------------
-    if let Some(claim) = claim_opt {
+    if let Some((claim, payload)) = claim_opt {
         let sub = submission_opt.ok_or(Error::Invalid)?;
         // Never allow a claim to overwrite an existing ordinary attempt or stale delivered row.
         if existing_ordinary.is_some() {
@@ -1484,15 +1486,22 @@ pub(in crate::matter) fn decide_and_apply(
             None => stored.is_empty(),
             Some(Value::Array(items)) => {
                 items.len() == stored.len()
-                    && (items.iter().zip(stored).all(|(item, tray)| {
-                        tray_attachment_matches_ordinary(item, tray)
-                    }) || (message_opt.is_some_and(|m| m["surface"] == "desktop")
-                        && items.iter().zip(stored).all(|(item, tray)| {
-                            normalized_inline_image(item, tray)
-                        })
-                        && crate::matter::v10::actor::send_record::original_desktop_row(
-                            db, &bot_id, claim, slot.state_revision,
-                        )?))
+                    && (items
+                        .iter()
+                        .zip(stored)
+                        .all(|(item, tray)| tray_attachment_matches_ordinary(item, tray))
+                        || (message_opt.is_some_and(|m| m["surface"] == "desktop")
+                            && (payload.verified_spills()
+                                || items
+                                    .iter()
+                                    .zip(stored)
+                                    .all(|(item, tray)| normalized_inline_image(item, tray)))
+                            && crate::matter::v10::actor::send_record::original_desktop_row(
+                                db,
+                                &bot_id,
+                                claim,
+                                slot.state_revision,
+                            )?))
             }
             Some(_) => false,
         };

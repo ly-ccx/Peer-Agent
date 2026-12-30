@@ -10,8 +10,14 @@ fn fence(now: i64) -> Fence<'static> {
 }
 
 fn fixture() -> (tempfile::TempDir, MatterKernelV10, String, InputAdmission) {
+    mailbox_fixture(MatterKernelV10::open_isolated)
+}
+
+fn mailbox_fixture(
+    open: fn(&std::path::Path) -> Result<MatterKernelV10>,
+) -> (tempfile::TempDir, MatterKernelV10, String, InputAdmission) {
     let dir = tempfile::tempdir().unwrap();
-    let mut k = MatterKernelV10::open_isolated(dir.path()).unwrap();
+    let mut k = open(dir.path()).unwrap();
     let now = 1_000_i64;
     let run = Run {
         matter: "m-r46",
@@ -459,7 +465,7 @@ fn live_parent_keeps_the_original_mail_until_the_real_terminal() {
         },
         &a,
         claim.version,
-        Transition::Running("turn".into()),
+        Transition::Running("turn"),
     )
     .unwrap();
     let execution = |now| ForegroundExecution {
@@ -646,5 +652,165 @@ fn expired_wake_relinks_exact_stopped_answer_in_both_commit_orders() -> Result<(
         assert!(k.restore_confirmed_reports(f, "bot-r46", &l)?.is_empty());
         assert_eq!(delivered(&k)?, after);
     }
+    Ok(())
+}
+
+#[test]
+fn main_chat_end_settles_the_bound_mail_even_before_launch() -> Result<()> {
+    use crate::matter::v11::{ExecutionSlotPhase, FinalizeAndAdvanceOutcome};
+    use peer_protocol::projection::{CauseCode, FailureFacts, FailureStage, FailureSubjectV1};
+    for (code, phase, mail, result) in [
+        (
+            "store_lock_busy",
+            ExecutionSlotPhase::Idle,
+            "pending",
+            "pending",
+        ),
+        (
+            "provider_down",
+            ExecutionSlotPhase::Idle,
+            "acked",
+            "completed",
+        ),
+        ("dispatched", ExecutionSlotPhase::Idle, "unknown", "unknown"),
+        (
+            "unknown",
+            ExecutionSlotPhase::RecoveryBlocked,
+            "unknown",
+            "unknown",
+        ),
+        ("stop", ExecutionSlotPhase::Idle, "unknown", "unknown"),
+    ] {
+        let (_dir, mut k, l, admission) = mailbox_fixture(MatterKernelV10::open_live);
+        let id = handoff(&mut k, &l, &admission, 61_000, 1);
+        let f = fence(61_001);
+        let op = |key| Operation { key, fence: f };
+        let mut a = k.claim_next_due_input(op("take"), &l, 90_000)?.unwrap();
+        assert_eq!(a.attempt_id, id);
+        let mut end = MainChatEnd::new(f, "bot-r46", &l, "host-epoch", &a);
+        if matches!(code, "dispatched" | "unknown" | "stop") {
+            k.transition_attempt(op("running"), &id, a.version, Transition::Running("t"))?;
+            a.version += 1;
+        }
+        let failure = FailureFacts::new(FailureStage::Admission, CauseCode::AdmissionDenied)
+            .bind(
+                FailureSubjectV1::Attempt {
+                    attempt_id: id.clone(),
+                },
+                None,
+                false,
+                true,
+            )
+            .unwrap();
+        end.failure_code(code);
+        let exit = match code {
+            "unknown" => Transition::EffectUnknown,
+            "stop" => Transition::Cancelled,
+            _ => Transition::Failed(&failure),
+        };
+        k.transition_attempt_with_end(op("terminal"), &id, a.version, exit, Some(&mut end))?;
+        let Some(FinalizeAndAdvanceOutcome::Idle { slot, .. }) = end.into_decision() else {
+            panic!("unexpected successor on {code}");
+        };
+        assert_eq!(slot.slot_phase, phase);
+        let row: (String, String, bool) = k.db.query_row(
+            "SELECT b.state,r.finalization_status, b.ack_at IS NOT NULL
+             FROM worker_mailbox b JOIN matter_results r USING(matter_id,run_id,epoch)
+             WHERE b.run_id='r-r46' AND b.kind='settled'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(
+            row,
+            (mail.to_string(), result.to_string(), mail == "acked"),
+            "{code}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_live_wakes_own_verified_successor_can_explain_a_run_change() -> Result<()> {
+    let (_dir, mut k, logical, admission) = fixture();
+    let id = handoff(&mut k, &logical, &admission, 61_000, 1);
+    let before = pair(&k);
+    let f = fence(62_000);
+    let claim = k
+        .claim_next_due_input(
+            Operation {
+                key: "wake",
+                fence: f,
+            },
+            &logical,
+            182_000,
+        )?
+        .unwrap();
+    k.transition_attempt(
+        Operation {
+            key: "wake-start",
+            fence: f,
+        },
+        &id,
+        claim.version,
+        Transition::Running("turn"),
+    )?;
+    let execution = ForegroundExecution {
+        fence: f,
+        bot: "bot-r46",
+        logical: &logical,
+        generation: admission.generation,
+        attempt: &id,
+        turn: "turn",
+        lease_generation: claim.lease_generation,
+    };
+    k.db.execute_batch(
+        "INSERT INTO matter_session_owners(scope,session_id,matter_id) VALUES('ws-r46','next','m-r46');
+         INSERT INTO matter_runs(run_id,scope,matter_id,brief_revision,session_id,epoch,attempt_no,
+             execution_mode,isolation,delivery_contract,contract_json,contract_digest,state)
+         SELECT 'next',scope,matter_id,brief_revision,'next',0,1,execution_mode,isolation,
+             delivery_contract,contract_json,contract_digest,'reserved' FROM matter_runs WHERE run_id='r-r46';
+         UPDATE matters SET active_run_id='next' WHERE matter_id='m-r46';
+         INSERT INTO matter_successors VALUES('ws-r46','r-r46','op','activated','next');
+         INSERT INTO control_operations SELECT scope,'worker-prepare','op','prepare_worker','fp','committed',
+             matter_id,json_object('runId',run_id,'contractDigest',contract_digest),62000
+             FROM matter_runs WHERE run_id='next';
+         INSERT INTO dispatch_preparations(scope,matter_id,brief_revision,operation_id,session_id,epoch,
+             attempt_no,generation,state,run_id) SELECT scope,matter_id,brief_revision,'op',session_id,epoch,
+             attempt_no,1,'committed',run_id FROM matter_runs WHERE run_id='next';"
+    )?;
+    let renew =
+        |k: &mut MatterKernelV10| k.renew_input_claim(f, &id, claim.lease_generation, 120_000);
+    assert!(matches!(renew(&mut k), Err(Error::Fenced)));
+    let receipt = json!({
+        "id":"good", "kind":"direct_tool_step", "turnId":"turn",
+        "segments":[{"type":"tool-call","toolCallId":"call","args":{"operationId":"op","matterId":"m-r46"},
+            "result":{"toolCallId":"call","capabilityId":"local.matter.handoff_run","status":"success",
+             "evidence":{"toolCallId":"call","permissionGrantId":"grant","evidenceId":"e"},
+             "output":{"ok":true,"deduped":false,"matterId":"m-r46","runId":"next"}}}],
+        "permissionGrants":[{"toolCallId":"call","grantId":"grant","granted":true,
+            "scope":"local.matter.handoff_run"}]
+    });
+    for (n, (pointer, changed)) in [
+        ("/segments/0/result/output/deduped", json!(true)),
+        ("/segments/0/result/output/runId", json!("different")),
+        ("/segments/0/args/operationId", json!("other-op")),
+        ("/segments/0/result/evidence/toolCallId", json!("other")),
+        ("/permissionGrants/0/granted", json!(false)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad = receipt.clone();
+        bad["id"] = format!("bad-{n}").into();
+        *bad.pointer_mut(pointer).unwrap() = changed;
+        k.record_foreground_execution(execution, &bad, &[])?;
+        assert!(matches!(renew(&mut k), Err(Error::Fenced)), "{pointer}");
+    }
+    k.record_foreground_execution(execution, &receipt, &[])?;
+    assert!(renew(&mut k)?);
+    assert_eq!(pair(&k), before, "the handoff itself is not a disposition");
+    k.db.execute("UPDATE foreground_execution_records SET digest=lower(hex(zeroblob(32))) WHERE record_id='good'",[])?;
+    assert!(matches!(renew(&mut k), Err(Error::DigestConflict)));
+    assert_eq!(pair(&k), before);
     Ok(())
 }

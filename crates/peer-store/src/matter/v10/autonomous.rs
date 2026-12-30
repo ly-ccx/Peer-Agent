@@ -2,6 +2,7 @@
 //! settlement, and finalization reply back-link on top of the ADR 163 v10 kernel.
 use super::*;
 pub(super) mod confirmed;
+mod successor;
 pub(super) mod recovery;
 
 pub const AUTONOMOUS_IDLE_LIMIT: u32 = 3;
@@ -998,6 +999,14 @@ impl MatterKernelV10 {
     /// to `surface = 'autonomous_wake'`, zero pending artifacts/approvals,
     /// closed execution state (if opened), and persisted private `agent_turn`.
     pub fn finish_quiet_autonomous_turn(&mut self, c: ForegroundExecution) -> Result<()> {
+        self.finish_quiet_autonomous_turn_with_end(c, None)
+    }
+
+    pub fn finish_quiet_autonomous_turn_with_end(
+        &mut self,
+        c: ForegroundExecution,
+        end: Option<&mut MainChatEnd>,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1053,9 +1062,10 @@ impl MatterKernelV10 {
             params![c.fence.now, c.attempt, c.lease_generation, c.turn],
         )?)?;
         finish_parent_wake(&tx, c, true)?;
-        c.fence.advance(&tx)?;
-        tx.commit()?;
-        Ok(())
+        if end.is_none() {
+            c.fence.advance(&tx)?;
+        }
+        main_chat_end::commit(tx, c, end)
     }
 
     /// Check whether a gate was created by the host autonomous chain circuit breaker.
@@ -1225,7 +1235,7 @@ pub(super) fn renew_parent_wake(tx: &Connection, f: Fence, attempt: &str) -> Res
     if p["input"] != input || hash(p["text"].as_str().ok_or(Error::Fenced)?.as_bytes()) != fp {
         return Err(Error::DigestConflict);
     }
-    validate_wake_lease(tx, f, &logical, &p)?;
+    validate_wake_lease(tx, f, &logical, attempt, &p)?;
     one(tx.execute(
         "UPDATE worker_mailbox SET lease_until=max(lease_until,?1)
          WHERE run_id=?2 AND epoch=?3 AND seq=?4 AND lease_generation=?5 AND lease_owner=?6
@@ -1247,20 +1257,37 @@ pub(super) fn renew_parent_wake(tx: &Connection, f: Fence, attempt: &str) -> Res
 
 // Validate on the same IMMEDIATE transaction as the terminal attempt,
 // result and mailbox writes. A successor or a pending mail is not an ack.
-fn validate_wake_lease(tx: &Connection, f: Fence, logical: &str, p: &Value) -> Result<()> {
-    if !tx.prepare("SELECT 1 FROM worker_mailbox b JOIN matter_results r USING(matter_id,run_id,epoch)
+fn validate_wake_lease(
+    tx: &Connection,
+    f: Fence,
+    logical: &str,
+    attempt: &str,
+    p: &Value,
+) -> Result<()> {
+    let active: Option<String> = tx.query_row(
+        "SELECT m.active_run_id FROM worker_mailbox b
+        JOIN matter_results r USING(matter_id,run_id,epoch)
         JOIN matters m ON m.matter_id=r.matter_id AND m.scope=r.workspace_id
         WHERE r.workspace_id=?1 AND m.logical_conversation_id=?2 AND r.result_id=?3
         AND r.version=?4 AND r.finalization_status='running' AND b.kind='settled' AND b.state='leased'
         AND b.run_id=?5 AND b.epoch=?6 AND b.seq=?7 AND b.lease_generation=?8
         AND b.lease_owner=?9 AND b.lease_until>?10 AND b.matter_id=?11 AND b.ack_at IS NULL
         AND b.payload_json->>'result'=r.result_id AND r.evidence_digest=?12 AND r.run_id=?13
-        AND r.brief_revision=m.brief_revision AND m.active_run_id=r.run_id
-        AND coalesce(m.cancel_json->>'settling',0)=0")?.exists(params![
-        f.workspace,logical,p["sourceResultId"].as_str(),p["sourceResultVersion"].as_i64(),p["sourceMailboxRunId"].as_str(),
-        p["sourceMailboxEpoch"].as_i64(),p["sourceMailboxSeq"].as_i64(),p["sourceLeaseGeneration"].as_i64(),f.owner,f.now,p["sourceMatterId"].as_str(),
-        p["sourceEvidenceDigest"].as_str(),p["sourceRunId"].as_str()])?{
-        return Err(Error::Fenced)
+        AND r.brief_revision=m.brief_revision AND coalesce(m.cancel_json->>'settling',0)=0",
+        params![
+            f.workspace, logical, p["sourceResultId"].as_str(), p["sourceResultVersion"].as_i64(),
+            p["sourceMailboxRunId"].as_str(), p["sourceMailboxEpoch"].as_i64(),
+            p["sourceMailboxSeq"].as_i64(), p["sourceLeaseGeneration"].as_i64(),
+            f.owner, f.now, p["sourceMatterId"].as_str(), p["sourceEvidenceDigest"].as_str(),
+            p["sourceRunId"].as_str()
+        ],
+        |row| row.get(0),
+    ).optional()?.flatten();
+    let active = active.ok_or(Error::Fenced)?;
+    if p["sourceRunId"] != active
+        && !successor::activated_by_wake(tx, f, logical, attempt, p, &active)?
+    {
+        return Err(Error::Fenced);
     }
     Ok(())
 }
@@ -1285,7 +1312,7 @@ pub(super) fn finish_parent_wake(
     if p.get("sourceMailboxRunId").is_none() && p.get("sourceResultId").is_none() {
         return Ok(());
     }
-    validate_wake_lease(tx, c.fence, c.logical, &p)?;
+    validate_wake_lease(tx, c.fence, c.logical, c.attempt, &p)?;
     let rid = p["sourceResultId"].as_str().ok_or(Error::Fenced)?;
     if quiet {
         one(tx.execute("UPDATE matter_results SET finalization_status='no_reply',timeline_delivery_status='none',version=version+1

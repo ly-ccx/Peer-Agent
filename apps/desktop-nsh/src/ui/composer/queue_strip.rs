@@ -150,6 +150,41 @@ impl QueueStripCallbacks {
     }
 }
 
+/// The receipt proves non-admission. The current queue can explain which
+/// action is available, but cannot itself prove that an input was refused.
+pub(super) fn refused_send_hint(
+    bridge: &RuntimeBridge,
+    key: &QueueTargetKey,
+    zh: bool,
+) -> &'static str {
+    let state = bridge.worker_queues.get(key);
+    if state.is_paused() && state.queued_count().is_some_and(|n| n > 0) {
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        if bridge.tray_frame(key, &state).is_some_and(|frame| {
+            frame.offers(
+                bridge,
+                peer_contract::delivery_receipt::TrayAction::ResumeQueue,
+            )
+        }) {
+            return if zh {
+                "队列已暂停。“继续发送”只发送排队消息，完成后请再发送草稿。"
+            } else {
+                " Queue paused. Resume only sends queued messages. Send this draft afterwards."
+            };
+        }
+        return if zh {
+            "队列已暂停，请先处理排队消息再发送。"
+        } else {
+            " Queue paused. Resolve the queued messages first."
+        };
+    }
+    if zh {
+        "请在会话空闲后重新发送。"
+    } else {
+        " Send it again when the conversation is idle."
+    }
+}
+
 /// Renders the fine-grained reactive `排队消息` tray slot directly above the composer
 /// input card. Collapses to 0 height when the queue is empty so no empty placeholder
 /// frame ever appears.

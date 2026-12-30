@@ -3041,7 +3041,7 @@ fn center_paper_card(
                     let Some(point) = click.point else {
                         return false;
                     };
-                    b_send.submit_editor(point, next_op_id("inp"), click.draft)
+                    b_send.submit_editor(point, click.input_id, click.draft)
                 }),
                 on_stop_response: Rc::new(move |turn_id: Option<String>| {
                     b_stop.send_worker_command(AppCommand::StopBotResponse {

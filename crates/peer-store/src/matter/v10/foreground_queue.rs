@@ -146,18 +146,36 @@ impl MatterKernelV10 {
         claim: Option<&WorkerDeliveryRow>,
         on_direct: impl FnOnce(&str),
     ) -> Result<Option<String>> {
+        self.admit_prepared_delivery(
+            request,
+            v11::DeliveryPayload::new(message, claim),
+            on_direct,
+        )
+    }
+
+    /// A claim with spilled uploads carries its checked representation into
+    /// exactly the same admission transaction as a fully inline input.
+    pub fn admit_prepared_delivery(
+        &mut self,
+        request: ForegroundSubmission<'_>,
+        payload: v11::DeliveryPayload<'_>,
+        on_direct: impl FnOnce(&str),
+    ) -> Result<Option<String>> {
+        let claim = payload.claim();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(row) = claim {
+            main_chat_end::check_reservation_writer(&tx, row, request.now)?;
+        }
         let mode = match claim {
-            Some(row) => v11::delivery::MainChatDecisionMode::ClaimedHandoff {
+            Some(_) => v11::delivery::MainChatDecisionMode::ClaimedHandoff {
                 submission: request,
-                message,
-                claim: row,
+                payload,
             },
             None => v11::delivery::MainChatDecisionMode::DirectOnlyLegacy {
                 submission: request,
-                message,
+                message: payload.message(),
             },
         };
         let outcome = v11::delivery::decide_and_apply(&tx, mode)?;
@@ -375,13 +393,25 @@ impl MatterKernelV10 {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !v11::delivery::check_schema_and_v11_completeness(&tx)? {
+        main_chat_end::check_reservation_writer(&tx, row, now)?;
+        Self::return_unadmitted(&tx, row, ClaimReturn::Refused(reason), now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn return_unadmitted(
+        tx: &Connection,
+        row: &WorkerDeliveryRow,
+        cause: ClaimReturn<'_>,
+        now: i64,
+    ) -> Result<()> {
+        if !v11::delivery::check_schema_and_v11_completeness(tx)? {
             return Err(Error::Version(10));
         }
         let kind = DeliveryTargetKind::MainChat;
-        let slot = v11::read_scheduler_slot(&tx, &row.scope, kind, &row.target_id)?;
-        let head = v11::get_delivery_head(&tx, &row.scope, kind, &row.target_id)?
-            .ok_or(Error::Conflict)?;
+        let slot = v11::read_scheduler_slot(tx, &row.scope, kind, &row.target_id)?;
+        let head =
+            v11::get_delivery_head(tx, &row.scope, kind, &row.target_id)?.ok_or(Error::Conflict)?;
         if slot.slot_phase != ExecutionSlotPhase::Preparing
             || slot.active_turn_id.is_some()
             || head.active_turn_id.is_some()
@@ -389,7 +419,7 @@ impl MatterKernelV10 {
             || row.target_kind != kind
             || row.target_epoch != head.current_epoch
             || row.delivery_mode == Some(v11::DeliveryMode::SteeredLive)
-            || v11::get_delivery_by_id(&tx, &row.delivery_id)?.as_ref() != Some(row)
+            || v11::get_delivery_by_id(tx, &row.delivery_id)?.as_ref() != Some(row)
             || row.claim_owner.as_deref()
                 != slot
                     .owner_epoch
@@ -400,23 +430,41 @@ impl MatterKernelV10 {
             return Err(Error::Fenced);
         }
         one(tx.execute("UPDATE worker_deliveries SET delivery_status='queued',claim_owner=NULL,claim_lease_until=NULL,version=version+1,updated_at=?1 WHERE delivery_id=?2 AND scope=?3 AND target_kind='main_chat' AND target_id=?4 AND claim_owner=?5 AND delivery_status='claimed' AND version=?6 AND claim_lease_until>?1 AND ack_unknown_risk=0 AND NOT EXISTS(SELECT 1 FROM turn_attempts WHERE logical_conversation_id=?4 AND input_id=?2)",params![now,row.delivery_id,row.scope,row.target_id,row.claim_owner,row.version])?)?;
+        let (phase, policy, reason, owner) = match cause {
+            ClaimReturn::Refused(reason) => (
+                ExecutionSlotPhase::Idle,
+                QueueDrainPolicy::PausedAfterFailure,
+                Some(reason),
+                slot.owner_epoch.as_deref(),
+            ),
+            ClaimReturn::Restart(epoch) => (
+                ExecutionSlotPhase::Preparing,
+                QueueDrainPolicy::Auto,
+                None,
+                Some(epoch),
+            ),
+        };
         v11::set_slot_phase(
-            &tx,
+            tx,
             &row.scope,
             kind,
             &row.target_id,
-            ExecutionSlotPhase::Idle,
+            phase,
             None,
             Some(false),
-            Some(QueueDrainPolicy::PausedAfterFailure),
-            Some(Some(reason)),
-            slot.owner_epoch.as_deref(),
+            Some(policy),
+            Some(reason),
+            owner,
             head.engine_kind,
             head.supports_mid_turn_steer,
             now,
         )?;
-        super::queue_control::record_return(&tx, row, slot.state_revision, now)?;
-        tx.commit()?;
+        super::queue_control::record_return(tx, row, slot.state_revision, now)?;
         Ok(())
     }
+}
+
+pub(super) enum ClaimReturn<'a> {
+    Refused(&'a str),
+    Restart(&'a str),
 }

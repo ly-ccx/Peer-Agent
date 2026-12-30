@@ -225,7 +225,15 @@ impl MatterKernelV10 {
                 evidence_ref: &message,
                 effect_confirmed: true,
             };
-            match self.move_attempt(op, &id, version, Transition::Answered, Some(proof), true) {
+            match self.move_attempt(
+                op,
+                &id,
+                version,
+                Transition::Answered,
+                Some(proof),
+                true,
+                None,
+            ) {
                 Ok(_) => changes.push(matter),
                 Err(Error::Conflict) => continue,
                 Err(err) => return Err(err),

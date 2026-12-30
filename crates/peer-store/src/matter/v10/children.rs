@@ -154,6 +154,16 @@ impl MatterKernelV10 {
         count: usize,
         ids: &[String],
     ) -> Result<()> {
+        self.wait_for_children_with_end(c, count, ids, None)
+    }
+
+    pub fn wait_for_children_with_end(
+        &mut self,
+        c: ForegroundExecution,
+        count: usize,
+        ids: &[String],
+        end: Option<&mut MainChatEnd>,
+    ) -> Result<()> {
         let mut tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -177,7 +187,7 @@ impl MatterKernelV10 {
                 peer_protocol::projection::CauseCode::ExecutionInterrupted,
             )?;
         }
-        tx.commit()?;
+        main_chat_end::commit(tx, c, end)?;
         if ok { Ok(()) } else { Err(Error::Unknown) }
     }
 }

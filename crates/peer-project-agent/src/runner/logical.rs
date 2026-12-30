@@ -46,6 +46,9 @@ pub(crate) struct LogicalTurn {
     lease: i64,
     pub(super) session: db::ForegroundSession,
     phase: Arc<AtomicU8>,
+    // Scheduled MainChat seals the reply first. Hold only its final private
+    // record until the runner has relinquished the cancellation handle.
+    terminal: Option<Arc<std::sync::OnceLock<Value>>>,
     pub(super) interruption: Arc<Mutex<Option<peer_protocol::projection::FailureV1>>>,
     pub(super) model_rejected: Arc<AtomicBool>,
 }
@@ -143,6 +146,7 @@ impl LogicalTurn {
             generation,
             lease: 1,
             session,
+            terminal: None,
             phase: Arc::new(AtomicU8::new(0)),
             interruption: Default::default(),
             model_rejected: Arc::new(AtomicBool::new(false)),
@@ -187,6 +191,7 @@ impl LogicalTurn {
                 },
             )
             .map_err(map_kernel_err)?,
+            terminal: None,
             phase: Arc::new(AtomicU8::new(0)),
             interruption: Default::default(),
             model_rejected: Arc::new(AtomicBool::new(false)),
@@ -228,6 +233,7 @@ impl LogicalTurn {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn end_external(&self, end: db::ExternalExit) -> Result<(), ProjectError> {
         self.with_kernel(true, |k| k.end_external_foreground(self.token(), end))
     }
@@ -315,6 +321,9 @@ impl LogicalTurn {
     }
     pub(super) fn private(&self, m: &Value) -> Result<(), ProjectError> {
         let finish_reply = m["kind"] == "agent_turn" && self.phase.load(Ordering::Acquire) == 1;
+        if finish_reply && let Some(terminal) = &self.terminal {
+            return terminal.set(m.clone()).map_err(|_| denied());
+        }
         self.with_kernel(true, |k| {
             let c = self.token();
             if finish_reply {
@@ -722,6 +731,19 @@ impl crate::NativeProjectHost {
         verifier: Option<&NativeModel>,
         cancel: &CancellationToken,
     ) -> Result<AgentTurnOutcome, ProjectError> {
+        self.run_logical_input_with_end(t, renewal, model, verifier, cancel, None)
+            .await
+    }
+
+    pub async fn run_logical_input_with_end(
+        &self,
+        t: LogicalInputTurn<'_>,
+        renewal: Option<&peer_runtime::model::AccountRenewal>,
+        model: Option<&NativeModel>,
+        verifier: Option<&NativeModel>,
+        cancel: &CancellationToken,
+        mut handoff: Option<&mut db::MainChatEnd>,
+    ) -> Result<AgentTurnOutcome, ProjectError> {
         let w = t.fence.workspace;
         if self.host_id() != t.fence.owner || !self.holds_lease(w) {
             return Err(denied());
@@ -837,7 +859,8 @@ impl crate::NativeProjectHost {
         };
         let running = cancel.child_token();
         let original = ctx.with_kernel(false, |k| k.original_turn(ctx.token()))?;
-        let _active_input = self.active_input_guard(w, original, t.turn, running.clone())?;
+        let active = self.active_input_guard(w, original, t.turn, running.clone())?;
+        ctx.terminal = handoff.is_some().then(Default::default);
         let runner = LOGICAL.scope(
             ctx.clone(),
             self.runner().run_foreground_turn(
@@ -851,6 +874,21 @@ impl crate::NativeProjectHost {
         );
         // Both scheduler adapters retain AttemptLease from claim through settlement.
         let result = runner.await;
+        drop(active);
+        // No in-memory ownership check can race a post-commit successor.
+        // Sealing alone still never establishes an answered attempt.
+        if let Some(record) = ctx.terminal.as_ref().and_then(|cell| cell.get()) {
+            ctx.with_kernel(true, |k| {
+                k.finish_native_reply_with_end(
+                    ctx.token(),
+                    &ctx.session,
+                    record,
+                    &[],
+                    handoff.as_deref_mut(),
+                )
+            })?;
+            ctx.phase.store(2, Ordering::Release);
+        }
         if a.binding.kind != peer_protocol::runtime_harness::RuntimeKind::Peer {
             // No currently mounted external driver attests an exhaustive list of
             // effects. The kernel therefore requires a pre-launch refusal.
@@ -882,6 +920,16 @@ impl crate::NativeProjectHost {
                 }
                 Err(error) => return Err(error),
             };
+            if let TurnEndKind::Failed { code } = &out.end
+                && let Some(h) = handoff.as_deref_mut()
+            {
+                h.failure_code(code);
+            }
+            let mut external = |exit| {
+                ctx.with_kernel(true, |k| {
+                    k.end_external_foreground_with_end(ctx.token(), exit, handoff.as_deref_mut())
+                })
+            };
             match &out.end {
                 TurnEndKind::ReplyCommitted { .. } if ctx.phase.load(Ordering::Acquire) == 2 => {}
                 TurnEndKind::ReplyCommitted { .. } => return Err(denied()),
@@ -889,9 +937,11 @@ impl crate::NativeProjectHost {
                     if wake_surface == "autonomous_wake"
                         && ctx.phase.load(Ordering::Acquire) == 0 =>
                 {
-                    ctx.with_kernel(true, |k| k.finish_quiet_autonomous_turn(ctx.token()))?;
+                    ctx.with_kernel(true, |k| {
+                        k.finish_quiet_autonomous_turn_with_end(ctx.token(), handoff.as_deref_mut())
+                    })?;
                 }
-                TurnEndKind::UserStopped => ctx.end_external(db::ExternalExit::Stopped)?,
+                TurnEndKind::UserStopped => external(db::ExternalExit::Stopped)?,
                 TurnEndKind::Failed { code }
                     if matches!(
                         code.as_str(),
@@ -903,11 +953,11 @@ impl crate::NativeProjectHost {
                             | "invalid_runtime_input"
                     ) =>
                 {
-                    ctx.end_external(db::ExternalExit::RejectedBeforeLaunch)?
+                    external(db::ExternalExit::RejectedBeforeLaunch)?
                 }
                 _ => {
                     let failure = ctx.interruption.lock().ok().and_then(|slot| slot.clone());
-                    ctx.end_external(db::ExternalExit::Unconfirmed(failure.as_ref()))?
+                    external(db::ExternalExit::Unconfirmed(failure.as_ref()))?
                 }
             }
             return Ok(out);
@@ -915,7 +965,12 @@ impl crate::NativeProjectHost {
         let result = result?;
         if let TurnEndKind::AwaitingChildren { session_ids } = &result.end {
             ctx.with_kernel(true, |k| {
-                k.wait_for_children(ctx.token(), result.tool_calls, session_ids)?;
+                k.wait_for_children_with_end(
+                    ctx.token(),
+                    result.tool_calls,
+                    session_ids,
+                    handoff.as_deref_mut(),
+                )?;
                 Ok(())
             })?;
         }
@@ -928,7 +983,7 @@ impl crate::NativeProjectHost {
                     db::Transition::Suspend(result.tool_calls)
                 };
                 let f = ctx.token().fence;
-                k.transition_attempt(
+                k.transition_attempt_with_end(
                     db::Operation {
                         fence: f,
                         key: &format!("slice-end:{}", t.turn),
@@ -936,6 +991,7 @@ impl crate::NativeProjectHost {
                     &t.claim.attempt_id,
                     t.claim.version,
                     transition,
+                    handoff.as_deref_mut(),
                 )?;
                 if !stop
                     && k.suspended_turn(f, t.logical, &t.claim.attempt_id)?
@@ -948,7 +1004,9 @@ impl crate::NativeProjectHost {
         }
         if matches!(result.end, TurnEndKind::QuietSettled { .. }) {
             if wake_surface == "autonomous_wake" && ctx.phase.load(Ordering::Acquire) == 0 {
-                ctx.with_kernel(true, |k| k.finish_quiet_autonomous_turn(ctx.token()))?;
+                ctx.with_kernel(true, |k| {
+                    k.finish_quiet_autonomous_turn_with_end(ctx.token(), handoff.as_deref_mut())
+                })?;
             } else {
                 return Err(denied());
             }

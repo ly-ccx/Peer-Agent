@@ -45,6 +45,8 @@ mod foreground_effects;
 mod foreground_records;
 pub use external_exit::ExternalExit;
 pub use foreground_records::*;
+mod main_chat_end;
+pub use main_chat_end::MainChatEnd;
 mod foreground_queue;
 pub use foreground_queue::*;
 mod foreground;

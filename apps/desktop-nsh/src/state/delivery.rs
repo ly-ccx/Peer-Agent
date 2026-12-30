@@ -102,6 +102,8 @@ pub(crate) fn safe_message(raw: &str) -> String {
 pub enum Scope {
     Bot(String, String),
     Group(String),
+    // A direct refusal belongs to the exact mounted submit, not a global banner.
+    Composer(String, Box<send_check::ClickSource>),
 }
 impl Scope {
     pub fn bot(s: &RuntimeSnapshot, ws: &str) -> Self {

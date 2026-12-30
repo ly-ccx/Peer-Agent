@@ -109,8 +109,19 @@ pub(in crate::matter::v10) fn record_return(
         |r| r.get(0),
     )?;
     let snap = v11::read_projected_slot_snapshot(db, &row.scope, Kind::MainChat, &row.target_id)?;
-    if snap.slot.slot_phase != Phase::Idle
-        || snap.slot.drain_policy != v11::QueueDrainPolicy::PausedAfterFailure
+    // Restart may roll one *proved unadmitted* old claim into the same
+    // preparation on a new owner. It never resumes a paused queue.
+    let retained = snap.slot.slot_phase == Phase::Idle
+        && snap.slot.drain_policy == v11::QueueDrainPolicy::PausedAfterFailure;
+    let takeover = snap.slot.slot_phase == Phase::Preparing
+        && snap.slot.drain_policy == v11::QueueDrainPolicy::Auto
+        && snap.slot.pause_reason.is_none()
+        && snap
+            .slot
+            .owner_epoch
+            .as_ref()
+            .is_some_and(|epoch| row.claim_owner != Some(format!("main_chat:{epoch}")));
+    if !(retained || takeover)
         || row.delivery_status != Status::Claimed
         || row.claim_lease_until.is_none_or(|until| until <= now)
         || !snap.items.iter().any(|r| {

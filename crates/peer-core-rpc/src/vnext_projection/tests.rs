@@ -611,12 +611,17 @@ async fn archived_matter_pages_and_legacy_version_errors() {
     db.pragma_update(None, "user_version", 9).unwrap();
     drop(db);
     for err in [
-        read(&ctx, q).unwrap_err(),
         crate::project_bot_read::handle_bot_list(&ctx, json!({})).unwrap_err(),
+        crate::project_bot_read::handle_bot_list_attention(&ctx, json!({})).unwrap_err(),
+        crate::project_bot_read::handle_bot_get(&ctx, json!({"workspaceId":q["workspaceId"]}))
+            .unwrap_err(),
+        read(&ctx, q).unwrap_err(),
     ] {
         assert_eq!(
             err.data,
-            Some(json!({"code":"offline_cutover_required","userVersion":9}))
+            Some(json!({"code":"offline_cutover_required","userVersion":9})),
+            "{}",
+            err.message
         );
     }
 }

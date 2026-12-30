@@ -124,6 +124,15 @@ impl MatterKernelV10 {
         c: ForegroundExecution,
         end: ExternalExit,
     ) -> Result<()> {
+        self.end_external_foreground_with_end(c, end, None)
+    }
+
+    pub fn end_external_foreground_with_end(
+        &mut self,
+        c: ForegroundExecution,
+        end: ExternalExit,
+        handoff: Option<&mut MainChatEnd>,
+    ) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -199,8 +208,7 @@ impl MatterKernelV10 {
         if state == "effect_unknown" {
             tx.execute("UPDATE foreground_execution_state SET phase='unknown',revision=revision+1 WHERE attempt_id=? AND phase='running'",[c.attempt])?;
         }
-        tx.commit()?;
-        Ok(())
+        main_chat_end::commit(tx, c, handoff)
     }
 }
 

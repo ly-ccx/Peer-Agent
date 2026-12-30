@@ -66,6 +66,7 @@ pub(crate) fn now_ms() -> u64 {
 
 /// Typed callback emitted when the user submits text, an optional quote, and attachments.
 pub struct ComposerSubmission {
+    pub(crate) input_id: String,
     pub(crate) point: Option<crate::state::drafts::EditPoint>,
     pub(crate) draft: crate::state::drafts::Draft,
 }
@@ -213,10 +214,12 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
 
     let ime_guard = signal(ImeCompositionGuard::new());
     let editor_guard = queue_strip::EditorGuard::new();
+    let last_submit = signal(None::<String>);
     effect(move || {
         draft.with(|_| ());
         quote.with(|_| ());
         attachments.with(|_| ());
+        last_submit.set(None);
         editor_guard.changed();
     });
     let composing = signal(false);
@@ -368,7 +371,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 .as_ref()
                 .zip(source)
                 .and_then(|(editor, source)| bridge_send.edit_point(editor, source));
+            let input_id = crate::ui::shell::next_op_id("inp");
             if !on_send(ComposerSubmission {
+                input_id: input_id.clone(),
                 point,
                 draft: value,
             }) {
@@ -377,6 +382,7 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 )));
                 return;
             }
+            last_submit.set(Some(input_id));
             attachment_notice.set(None);
             pred_state.update(GhostPredictionState::dismiss);
             cancel_pred(cid.clone());
@@ -548,6 +554,43 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                 )
             })
         }))
+        // The shell frame is intentionally stable across receipts. Observe the
+        // exact negative reply here, without remounting or clearing the editor.
+        .child({
+            let bridge = bridge_for_send.clone();
+            let tick = use_context::<crate::state::worker_queue::WorkerQueueTick>();
+            let refusal = computed(move || {
+                let id = last_submit.get()?;
+                fields?
+                    .live
+                    .with(|s| crate::state::send_check::composer_refusal(s, &id))
+            });
+            dynamic(move || {
+                if !visible.get() || attachment_notice.get().is_some() {
+                    return None;
+                }
+                let message = refusal.get()?;
+                if let Some(tick) = &tick {
+                    tick.0.get();
+                }
+                let key = queue_target_key.get();
+                let hint = queue_strip::refused_send_hint(&bridge, &key, strings.locale.is_zh());
+                Some(
+                    view()
+                        .test_id("composer-send-refused")
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .child(
+                            text(format!("{message}{hint}"))
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(FONT_SIZE_META))
+                                .text_color(theme.get().palette().state_warn),
+                        ),
+                )
+            })
+        })
         // Optional attachment validation / staging error notice
         .child(dynamic(move || {
             let message = attachment_notice.get()?;

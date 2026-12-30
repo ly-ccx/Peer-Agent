@@ -279,7 +279,15 @@ async fn user_turn_pure_no_reply_without_work_triggers_repair_and_never_drops_us
                 .unwrap();
             assert_eq!(idle.bot_turns_run, 0);
             assert!(retry.requests.lock().unwrap().is_empty());
-            assert_eq!(host.retry_turn(ws, &turn.turn_id).unwrap()["requeued"], 1);
+            // Both the original dispatch and its one permitted repair reached
+            // the model. ADR 177 forbids replay via a generic turn retry.
+            assert!(host.holds_lease(ws));
+            assert!(host.retry_turn(ws, &turn.turn_id).is_err());
+            assert!(!host.inputs().has_pending(ws));
+            assert!(retry.requests.lock().unwrap().is_empty());
+            let next = "new-question";
+            host.submit_user_input(ws, next, "What changed since then?", None)
+                .unwrap();
             assert!(host.inputs().has_pending(ws));
             let recovered = host
                 .tick_foreground(ws, &model, json!({}), &cancel)
@@ -287,8 +295,16 @@ async fn user_turn_pure_no_reply_without_work_triggers_repair_and_never_drops_us
                 .unwrap();
             assert_ne!(recovered.last_turn.unwrap().turn_id, turn.turn_id);
             assert_eq!(
-                host.find_reply_for_input(ws, id).unwrap().unwrap()["content"],
+                host.find_reply_for_input(ws, next).unwrap().unwrap()["content"],
                 "Recovered answer."
+            );
+            assert!(host.find_reply_for_input(ws, id).unwrap().is_none());
+            assert_eq!(
+                visible(&host, ws)
+                    .iter()
+                    .filter(|m| m["inputId"] == id && m["content"] == "How is the project doing?")
+                    .count(),
+                1
             );
             assert!(!host.inputs().has_pending(ws));
             assert_eq!(retry.requests.lock().unwrap().len(), 1);

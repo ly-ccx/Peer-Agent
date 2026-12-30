@@ -124,6 +124,10 @@ impl ProjectHostRuntime {
         self: &Arc<Self>,
         row: peer_store::matter::v11::WorkerDeliveryRow,
     ) {
+        #[cfg(test)]
+        if self.lose_next_handoff.swap(false, Ordering::SeqCst) {
+            return;
+        }
         let host = Arc::clone(self);
         self.spawner.spawn_send(async move {
             // The synchronous host admission performs local I/O. Keep it off
@@ -352,6 +356,8 @@ pub struct ProjectHostRuntime {
     interaction_models: Mutex<Option<peer_store::InteractionModelSubscription>>,
     attention_expiries: Mutex<HashMap<String, (String, CancellationToken)>>,
     #[cfg(test)]
+    lose_next_handoff: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     model_publish_notices: AtomicUsize,
     #[cfg(test)]
     single_tick_count: AtomicUsize,
@@ -473,6 +479,8 @@ impl ProjectHostRuntime {
             presence_observation: Mutex::new(()),
             interaction_models: Mutex::new(None),
             attention_expiries: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            lose_next_handoff: Default::default(),
             #[cfg(test)]
             model_publish_notices: AtomicUsize::new(0),
             #[cfg(test)]
@@ -1084,8 +1092,14 @@ impl ProjectHostRuntime {
             .reconciled_startup_slots
             .lock()
             .is_ok_and(|mut set| set.insert(workspace_id.to_owned()));
-        if first_time {
-            crate::worker_delivery_rpc::reconcile_workspace_startup_slots(self, workspace_id);
+        if first_time
+            && crate::worker_delivery_rpc::reconcile_workspace_startup_slots(self, workspace_id)
+                .is_err()
+            && let Ok(mut set) = self.reconciled_startup_slots.lock()
+        {
+            // Failed admission is not a completed startup pass. A later
+            // activation of this workspace must still be able to reconcile.
+            set.remove(workspace_id);
         }
     }
 

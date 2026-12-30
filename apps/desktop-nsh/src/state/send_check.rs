@@ -410,6 +410,15 @@ pub(super) fn remove_local_echo(conv: &mut ConversationThreadState, id: &str) {
         .retain(|m| !(m.id == id && m.delivery_state == DeliveryReceiptState::Sending));
 }
 
+/// A busy refusal never acknowledges a tray item. Only show it on the
+/// editor that submitted that key and while its host binding is current.
+pub(crate) fn composer_refusal(s: &RuntimeSnapshot, id: &str) -> Option<String> {
+    let (delivery::Scope::Composer(input, source), message) = s.chat_error.as_ref()? else {
+        return None;
+    };
+    (input == id && source.matches(s, &source.origin.workspace)).then(|| message.clone())
+}
+
 pub(super) async fn publish(
     bridge: &RuntimeBridge,
     rpc: &PeerRpcClient,
@@ -442,12 +451,16 @@ pub(super) async fn publish(
             if let Some(conv) = s.conversations.get_mut(ws) {
                 remove_local_echo(conv, id);
             }
-            let message = if s.locale.starts_with("zh") {
-                "上一轮仍在回复，这条消息没有发出。草稿已保留，可在回复结束后发送。"
-            } else {
-                "Your message wasn’t sent. Your draft is saved. Send it after the current reply finishes."
+            let message = match (!input.quote_refs.is_empty(), s.locale.starts_with("zh")) {
+                (true, true) => "引用回复没有发出，草稿已保留。",
+                (true, false) => "Quoted reply not sent. Your draft is saved.",
+                (false, true) => "这条消息没有发出，草稿已保留。",
+                (false, false) => "Message not sent. Your draft is saved.",
             };
-            s.chat_error = Some((delivery::Scope::bot(s, ws), message.into()));
+            s.chat_error = Some((
+                delivery::Scope::Composer(id.to_owned(), Box::new(source.clone())),
+                message.into(),
+            ));
             handled = true;
         });
         return handled.then_some(false);

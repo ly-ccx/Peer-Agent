@@ -226,9 +226,14 @@ impl MatterQuery<Option<(String, i64)>> {
     pub fn turn_completion(bot: &str) -> Self {
         let bot = bot.to_owned();
         Self::new(move |r| {
-            r.bot_turn_presence(&bot)
-                .map(|v| v.2)
-                .map_err(|e| if e.is_busy() { E::Busy } else { E::Unavailable })
+            // Match bot_presence_facts on a damaged private record: never
+            // announce a completion. Keep operational read errors distinct.
+            match r.bot_turn_presence(&bot) {
+                Ok(v) => Ok(v.2),
+                Err(v10::Error::DigestConflict) => Ok(None),
+                Err(e) if e.is_busy() => Err(E::Busy),
+                Err(_) => Err(E::Unavailable),
+            }
         })
     }
 }

@@ -71,7 +71,7 @@ pub(crate) fn prepare_list(ctx: &ServerContext, params: Value) -> Result<Observa
     }
     let sessions_by_ws = SessionSupervisor::new(data_home, None)
         .checked_bot_sessions(None)
-        .map_err(|e| RpcError::internal_error(e.code))?;
+        .map_err(crate::vnext_projection::live::map_roster_error)?;
     let (items, isolated) = ctx
         .project_host
         .host()
@@ -115,7 +115,7 @@ pub fn handle_bot_list_attention(ctx: &ServerContext, params: Value) -> Result<V
     let data_home = &ctx.config.data_home;
     let sessions_by_ws = SessionSupervisor::new(data_home, None)
         .checked_bot_sessions(None)
-        .map_err(|e| RpcError::internal_error(e.code))?;
+        .map_err(crate::vnext_projection::live::map_roster_error)?;
     match ctx
         .project_host
         .host()
@@ -159,7 +159,7 @@ pub(crate) fn prepare_get(ctx: &ServerContext, params: Value) -> Result<Observat
     let data_home = &ctx.config.data_home;
     let sessions_by_ws = SessionSupervisor::new(data_home, None)
         .checked_bot_sessions(Some(workspace_id))
-        .map_err(|e| RpcError::internal_error(e.code))?;
+        .map_err(crate::vnext_projection::live::map_roster_error)?;
     match ctx
         .project_host
         .host()

@@ -252,13 +252,24 @@ impl Dispatcher for LiveDispatcher {
                 }
                 MailExpiry | InputExpiry | RunExpiry => {
                     let key = format!("reclaim:{}", uuid::Uuid::new_v4());
-                    k.reclaim_expired_leases_batch(
+                    let expired = k.reclaim_expired_leases_batch(
                         db::Operation {
                             fence: f,
                             key: &key,
                         },
                         32,
                     )?;
+                    if expired.inputs > 0
+                        && let Some(logical) = k.logical_for_bot(&workspace, &item.bot_id)?
+                    {
+                        crate::worker_delivery_rpc::emit_queue_delta(
+                            &rt,
+                            &workspace,
+                            peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat,
+                            &logical,
+                        );
+                        rt.emit_conversation_changed(&workspace, Some(&logical));
+                    }
                     rt.emit_changed(vec![workspace]);
                 }
                 _ => return Err(VNextError::Incompatible),

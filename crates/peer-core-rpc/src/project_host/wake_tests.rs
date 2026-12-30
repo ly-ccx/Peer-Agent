@@ -107,11 +107,21 @@ async fn heartbeat_fences_panicked_attempt_and_keeps_other_workspaces_running() 
 
     register_scoped(runtime, first);
     register_scoped(runtime, second);
-    schedule(&engine, &[first, second]);
+    // Keep an admitted sibling behind the first lease. Once preparation
+    // starts, a direct-only request must be rejected, never silently queued.
     submit(runtime, first, "interrupted");
+    submit(runtime, first, "coalesced");
+    schedule(&engine, &[first, second]);
     runtime.wake_workspace_for_user_input(first);
     timeout(DEADLINE, entered.notified()).await.unwrap();
-    submit(runtime, first, "coalesced");
+    assert_eq!(
+        runtime
+            .host
+            .submit_user_input(first, "busy", "test", None)
+            .expect_err("a live lease prevents a new direct admission")
+            .code,
+        "CONVERSATION_DIRECT_BUSY"
+    );
     runtime.wake_workspace_for_user_input(first);
     assert_eq!(attempt(home.path(), "coalesced").0, "queued");
     release.notify_one();

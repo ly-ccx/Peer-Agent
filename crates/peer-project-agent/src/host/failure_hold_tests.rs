@@ -296,25 +296,22 @@ async fn auth_held_matter_keeps_its_execution_slot_while_main_chat_completes() {
         serde_json::from_value(json!({"title": "Held Matter", "goal": "Demonstrate scoped admission", "doneMeans": "The thread replies"})).unwrap(),
     ).unwrap();
     let matter_id = matter.receipt["matterId"].as_str().unwrap();
-    host.submit_matter_input(
-        &SubmitInputRequest {
-            workspace_id: ws,
-            input_id: "matter-first",
-            surface: "desktop",
-            text: "First Matter input",
-            anchor_refs: vec![],
-            quote_refs: vec![],
-            task_refs: vec![],
-            attachment_refs: vec![],
-            attachments: vec![],
-            answer_to: None,
-            history_ref: None,
-            history_snapshot_id: None,
-            history_confirmed: None,
-        },
-        matter_id,
-    )
-    .unwrap();
+    let first = SubmitInputRequest {
+        workspace_id: ws,
+        input_id: "matter-first",
+        surface: "desktop",
+        text: "First Matter input",
+        anchor_refs: vec![],
+        quote_refs: vec![],
+        task_refs: vec![],
+        attachment_refs: vec![],
+        attachments: vec![],
+        answer_to: None,
+        history_ref: None,
+        history_snapshot_id: None,
+        history_confirmed: None,
+    };
+    host.submit_matter_input(&first, matter_id).unwrap();
     let rejected = start_http_mock_server(vec![
         Box::new(|_| {
             (
@@ -358,17 +355,44 @@ async fn auth_held_matter_keeps_its_execution_slot_while_main_chat_completes() {
             .code,
         "UPGRADE_REQUIRED"
     );
-    assert!(host.retry_stopped_input(ws, &held.0).unwrap());
+    // A 401 is a dispatched request, not proof of non-dispatch. The old
+    // generic retry must not create a child. A fresh owner input on that
+    // Matter can probe the thread again (ADR 138, 177).
+    assert!(host.holds_lease(ws));
+    assert!(host.retry_stopped_input(ws, &held.0).is_err());
+    assert_eq!(original(), held);
+    assert_eq!(rejected.requests.lock().unwrap().len(), 2);
+    let next = SubmitInputRequest {
+        input_id: "matter-next",
+        text: "New Matter input",
+        ..first
+    };
+    host.submit_matter_input(&next, matter_id).unwrap();
     let tick = host
         .tick_foreground(ws, &model, json!({}), &cancel)
         .await
         .unwrap();
     assert_eq!(tick.bot_turns_run, 1);
     assert_eq!(
-        host.find_reply_for_input(ws, "matter-first")
+        host.find_reply_for_input(ws, "matter-next")
             .unwrap()
             .unwrap()["content"],
         "Matter recovered"
+    );
+    assert!(
+        host.find_reply_for_input(ws, "matter-first")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(original(), held);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM turn_attempts WHERE input_id='matter-first'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
     );
     let requests = rejected.requests.lock().unwrap();
     assert_eq!(requests.len(), 3);

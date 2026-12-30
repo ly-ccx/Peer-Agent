@@ -18,7 +18,6 @@ struct Turn {
     a: db::ClaimedTurnAttempt,
     interrupted: Option<usize>,
     renewal: Option<peer_runtime::model::AccountRenewal>,
-    disposition: Option<peer_store::matter::v11::FinalizeTurnDisposition>,
     turn_still_active: bool,
     was_autonomous_wake: bool,
 }
@@ -72,23 +71,35 @@ impl Turn {
             })?;
         Ok(input)
     }
-    fn start(&mut self, turn: &str) -> Result<db::ClaimedInput, Cause> {
-        let mut k = db::MatterKernelV10::open_live(&self.rt.data_home)
+    fn read_current(&self) -> Result<db::ClaimedInput, Cause> {
+        let reader = db::MatterKernelV10::open_live_readonly(&self.rt.data_home)
             .map_err(|_| Cause::AdmissionDenied)?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let input = self.read(&k, now)?;
-        k.transition_attempt(
-            db::Operation {
-                key: &format!("start:{}:{}", self.a.attempt_id, self.a.lease_generation),
-                fence: self.fence(now),
-            },
-            &self.a.attempt_id,
-            self.a.version,
-            db::Transition::Running(turn),
-        )
-        .map_err(|_| Cause::AdmissionDenied)?;
+        self.read(&reader, chrono::Utc::now().timestamp_millis())
+    }
+
+    fn start(&mut self, turn: &str, end: &mut db::MainChatEnd) -> Result<db::ClaimedInput, Cause> {
+        let actor = db::actor_for(&self.rt.data_home).map_err(|_| Cause::AdmissionDenied)?;
+        // Account and profile checks can touch disk. Never run them on
+        // the actor's writer connection. The transition rechecks the CAS.
+        let input = self.read_current()?;
+        actor
+            .with_kernel(true, |k| {
+                k.transition_attempt_with_end(
+                    db::Operation {
+                        key: &format!("start:{}:{}", self.a.attempt_id, self.a.lease_generation),
+                        fence: self.fence(chrono::Utc::now().timestamp_millis()),
+                    },
+                    &self.a.attempt_id,
+                    self.a.version,
+                    db::Transition::Running(turn),
+                    Some(end),
+                )
+            })
+            .map_err(|_| Cause::AdmissionDenied)?;
+        if end.committed() {
+            return Err(Cause::AdmissionDenied);
+        }
         self.a.version += 1;
-        drop(k);
         crate::worker_delivery_rpc::sync_main_chat_slot(
             &self.rt,
             &self.item.workspace_id,
@@ -99,7 +110,12 @@ impl Turn {
         );
         Ok(input)
     }
-    async fn execute(&mut self, input: db::ClaimedInput, cancel: &CancellationToken) -> Outcome {
+    async fn execute(
+        &mut self,
+        input: db::ClaimedInput,
+        cancel: &CancellationToken,
+        end: &mut db::MainChatEnd,
+    ) -> Outcome {
         if input.surface == "autonomous_wake" {
             self.was_autonomous_wake = true;
         }
@@ -160,7 +176,7 @@ impl Turn {
             .reissue_turn
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let checked = self.start(&turn).map_err(failure)?;
+        let checked = self.start(&turn, end).map_err(failure)?;
         #[cfg(all(
             feature = "local-daily",
             target_os = "macos",
@@ -216,46 +232,28 @@ impl Turn {
             let result = self
                 .rt
                 .host
-                .run_logical_input(
+                .run_logical_input_with_end(
                     token,
                     self.renewal.as_ref(),
                     peer.as_ref(),
                     verifier.as_ref(),
                     cancel,
+                    Some(end),
                 )
                 .await
-                .map_err(|_| None)?;
+                .map_err(|error| {
+                    end.failure_code(error.code);
+                    None
+                })?;
             if self.current() {
                 self.rt
                     .promote_and_spawn_queued_workers(&self.item.workspace_id);
             }
             match &result.end {
-                TurnEndKind::Yielded => {
-                    self.turn_still_active = true;
-                }
-                TurnEndKind::UserStopped => {
-                    self.disposition =
-                        Some(peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser);
-                }
-                TurnEndKind::Failed { code } => {
-                    self.disposition =
-                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
-                            code: code.clone(),
-                        });
-                }
-                TurnEndKind::CircuitOpen => {
-                    self.disposition =
-                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
-                            code: "CIRCUIT_OPEN".to_owned(),
-                        });
-                }
-                TurnEndKind::ReplyCommitted { .. }
-                | TurnEndKind::QuietSettled { .. }
-                | TurnEndKind::AwaitingChildren { .. }
-                | TurnEndKind::Preempted => {
-                    self.disposition =
-                        Some(peer_store::matter::v11::FinalizeTurnDisposition::Completed);
-                }
+                TurnEndKind::Yielded => self.turn_still_active = true,
+                TurnEndKind::Failed { code } => end.failure_code(code),
+                TurnEndKind::CircuitOpen => end.failure_code("CIRCUIT_OPEN"),
+                _ => {}
             }
             // Non-Peer outcomes have already been fenced by run_logical_input.
             if checked.admission.binding.kind != RuntimeKind::Peer {
@@ -316,180 +314,109 @@ impl Turn {
         .map(Some)
         .map_err(|cause| cause.map(|c| fault(c, ())))
     }
-    fn finish(self, k: &mut db::MatterKernelV10, now: i64, outcome: Outcome) -> vnext::Result<()> {
+    // This callback runs after flight.release. The native runner may have
+    // committed an exact end even if unwinding later returned an error.
+    fn finish(self, now: i64, outcome: Outcome, mut end: db::MainChatEnd) -> vnext::Result<()> {
         if !self.current() {
             return Err(Error::StaleEpoch);
         }
-        let key = format!("input-finish:{}", self.a.attempt_id);
+        let ws = &self.item.workspace_id;
+        let logical = &self.item.key;
+        if !end.committed() && !self.turn_still_active {
+            let outcome = if matches!(outcome, Ok(Some(_))) && self.read_current().is_err() {
+                Err(None)
+            } else {
+                outcome
+            };
+            let actor = db::actor_for(&self.rt.data_home).map_err(|_| Error::InfraUnavailable)?;
+            actor.with_kernel(true, |k| self.settle(k, now, outcome, &mut end))?;
+        }
+        let is_wake = self.was_autonomous_wake || self.a.input_id.starts_with("auto-wake:");
+        let wake_finished = is_wake && end.committed();
+        // A sealed wake may already have its independent, indexed reply.
+        // This never re-runs the model or acknowledges an unproven result.
+        let recovery = if wake_finished && end.needs_reconciliation() {
+            db::actor_for(&self.rt.data_home)
+                .map_err(|_| Error::InfraUnavailable)?
+                .with_kernel(true, |k| {
+                    k.restore_confirmed_reports(self.fence(now), &self.item.bot_id, logical)
+                        .map(drop)
+                })
+        } else {
+            Ok(())
+        };
+        let rt = Arc::clone(&self.rt);
+        let (ws, logical) = (ws.clone(), logical.clone());
+        // No model, writer loan or attempt keeper survives into the successor.
+        drop(self);
+        if let Some(decision) = end.into_decision() {
+            crate::worker_delivery_rpc::publish_main_chat_advance(&rt, &ws, &logical, decision);
+        }
+        rt.emit_conversation_changed(&ws, Some(&logical));
+        rt.emit_changed(vec![ws.clone()]);
+        if wake_finished {
+            rt.notify_due_work_and_wake(&ws);
+        }
+        recovery?;
+        Ok(())
+    }
+
+    fn settle(
+        &self,
+        k: &mut db::MatterKernelV10,
+        now: i64,
+        outcome: Outcome,
+        end: &mut db::MainChatEnd,
+    ) -> db::Result<()> {
         let op = db::Operation {
             fence: self.fence(now),
-            key: &key,
+            key: &format!("input-finish:{}", self.a.attempt_id),
         };
-        let mut effect_unknown_code: Option<String> = None;
-        let mut failed_code: Option<String> = None;
-        match outcome {
-            Ok(None) => {}
-            _ if let Some(version) =
-                k.sealed_attempt_version(op.fence, &self.item.key, &self.a)? =>
-            {
-                effect_unknown_code = Some("effect_unknown".to_owned());
-                k.transition_attempt(
-                    op,
-                    &self.a.attempt_id,
-                    version,
-                    db::Transition::EffectUnknown,
-                )?;
-            }
-            Ok(Some(text)) if self.read(k, now).is_ok() => {
-                k.commit_turn_answer(op, &self.item.bot_id, &self.item.key, &self.a, &text)?;
-            }
-            Err(Some(f)) => {
-                failed_code = Some(format!("{:?}", f.cause));
-                let retry = f.default_retryable()
-                    && !matches!(
-                        f.cause,
-                        Cause::ModelMismatch | Cause::BindingInvalid | Cause::OauthFailed
-                    );
-                let failure = f
-                    .bind(
-                        FailureSubjectV1::Attempt {
-                            attempt_id: self.a.attempt_id.clone(),
-                        },
-                        None,
-                        retry,
-                        true,
-                    )
-                    .map_err(|_| Error::Incompatible)?;
-                k.transition_attempt(
-                    op,
-                    &self.a.attempt_id,
-                    self.a.version,
+        let (version, transition);
+        let failure;
+        if let Some(sealed) = k.sealed_attempt_version(op.fence, &self.item.key, &self.a)? {
+            version = sealed;
+            transition = db::Transition::EffectUnknown;
+        } else {
+            version = self.a.version;
+            transition = match outcome {
+                Ok(Some(text)) => {
+                    k.commit_turn_answer_with_end(
+                        op,
+                        &self.item.bot_id,
+                        &self.item.key,
+                        &self.a,
+                        &text,
+                        Some(end),
+                    )?;
+                    return Ok(());
+                }
+                Err(Some(f)) => {
+                    end.failure_code(&format!("{:?}", f.cause));
+                    let retry = f.default_retryable()
+                        && !matches!(
+                            f.cause,
+                            Cause::ModelMismatch | Cause::BindingInvalid | Cause::OauthFailed
+                        );
+                    failure = f
+                        .bind(
+                            FailureSubjectV1::Attempt {
+                                attempt_id: self.a.attempt_id.clone(),
+                            },
+                            None,
+                            retry,
+                            true,
+                        )
+                        .map_err(|_| db::Error::Invalid)?;
                     self.interrupted
                         .map_or(db::Transition::Failed(&failure), |n| {
                             db::Transition::Interrupted(&failure, n)
-                        }),
-                )?;
-            }
-            _ => {
-                failed_code = Some("lost_execution".to_owned());
-                k.transition_attempt(
-                    op,
-                    &self.a.attempt_id,
-                    self.a.version,
-                    db::Transition::LostExecution,
-                )?;
-            }
-        }
-        let ws = self.item.workspace_id.clone();
-        let logical = self.item.key.clone();
-
-        // Read the committed transition, including interruption promoted to unknown.
-        if !self.turn_still_active && k.foreground_effect_unknown(&logical, &self.a.attempt_id)? {
-            effect_unknown_code = Some(format!("effect_unknown:{}", self.a.attempt_id));
-        }
-
-        // ADR 177 §4.3. Dispatch evidence excludes retries. Surface a
-        // reconciliation failure after the ordinary foreground cleanup.
-        let mut recovery_error = None;
-        let is_auto_wake = self.was_autonomous_wake || self.a.input_id.starts_with("auto-wake:");
-        let restored = if is_auto_wake && !self.turn_still_active && effect_unknown_code.is_some() {
-            match k.restore_confirmed_reports(self.fence(now), &self.item.bot_id, &logical) {
-                Ok(changed) => {
-                    !changed.is_empty()
-                        && !k.foreground_effect_unknown(&logical, &self.a.attempt_id)?
+                        })
                 }
-                Err(err) => {
-                    recovery_error = Some(err);
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        if restored {
-            self.rt.notify_due_work_and_wake(&ws);
-        } else if is_auto_wake && !self.turn_still_active {
-            let wake_err_code: Option<String> = effect_unknown_code
-                .clone()
-                .or_else(|| failed_code.clone())
-                .or_else(|| match &self.disposition {
-                    Some(peer_store::matter::v11::FinalizeTurnDisposition::Failed {
-                        code, ..
-                    }) => Some(code.clone()),
-                    Some(peer_store::matter::v11::FinalizeTurnDisposition::EffectUnknown {
-                        code,
-                    }) => Some(code.clone()),
-                    Some(peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser) => {
-                        Some("stopped_by_user".to_owned())
-                    }
-                    _ => None,
-                });
-            if let Some(code) = wake_err_code {
-                match k.reconcile_failed_autonomous_wake(
-                    self.fence(now),
-                    &logical,
-                    &self.a.attempt_id,
-                    &code,
-                ) {
-                    Ok(db::AutonomousWakeRecoveryOutcome::ReleasedForRetry { .. }) => {
-                        self.rt.notify_due_work_and_wake(&ws);
-                    }
-                    Ok(
-                        db::AutonomousWakeRecoveryOutcome::EmittedFallbackCard { .. }
-                        | db::AutonomousWakeRecoveryOutcome::AlreadySettled
-                        | db::AutonomousWakeRecoveryOutcome::Unconfirmed,
-                    ) => {}
-                    Err(err) => recovery_error = Some(err),
-                }
-            }
-        }
-
-        self.rt.emit_conversation_changed(&ws, Some(&logical));
-        self.rt.emit_changed(vec![ws.clone()]);
-
-        // ADR 176 §3.2: atomic `FinalizeAndAdvance` after every logical MainChat
-        // turn settles (all 4 engines: Peer Core, Codex, Claude Code, ACP).
-        let still_active = self.turn_still_active
-            || self.rt.parked_turns.contains(&ws)
-            || peer_store::matter::v10::actor_for(&self.rt.data_home)
-                .ok()
-                .and_then(|actor| {
-                    actor
-                        .has_active_foreground_attempt(&ws, Some(&logical))
-                        .ok()
-                })
-                .unwrap_or(false);
-        if !still_active {
-            let steer_interrupt = self.rt.take_steer_interrupt(&ws);
-            let user_stopped = self.rt.take_user_stopped(&ws);
-            let disposition = if restored {
-                peer_store::matter::v11::FinalizeTurnDisposition::Completed
-            } else if let Some(code) = effect_unknown_code {
-                peer_store::matter::v11::FinalizeTurnDisposition::EffectUnknown { code }
-            } else if steer_interrupt {
-                peer_store::matter::v11::FinalizeTurnDisposition::Completed
-            } else if user_stopped {
-                peer_store::matter::v11::FinalizeTurnDisposition::StoppedByUser
-            } else if let Some(disp) = self.disposition {
-                disp
-            } else if let Some(code) = failed_code {
-                peer_store::matter::v11::FinalizeTurnDisposition::Failed { code }
-            } else {
-                peer_store::matter::v11::FinalizeTurnDisposition::Completed
+                _ => db::Transition::LostExecution,
             };
-            let rt_adv = Arc::clone(&self.rt);
-            self.rt.spawner.spawn_send(async move {
-                crate::worker_delivery_rpc::finalize_and_advance_main_chat(
-                    &rt_adv,
-                    &ws,
-                    Some(&logical),
-                    disposition,
-                );
-            });
         }
-        if let Some(err) = recovery_error {
-            return Err(err.into());
-        }
+        k.transition_attempt_with_end(op, &self.a.attempt_id, version, transition, Some(end))?;
         Ok(())
     }
 }
@@ -555,6 +482,7 @@ pub(super) fn claim(
         .ok_or(Error::Conflict)?;
     let _ = rt.take_user_stopped(&item.workspace_id);
     let _ = rt.take_steer_interrupt(&item.workspace_id);
+    let mut end = db::MainChatEnd::new(f, &item.bot_id, &item.key, rt.owner_epoch(), &a);
     let mut turn = Turn {
         _lease: rt
             .host
@@ -566,7 +494,6 @@ pub(super) fn claim(
         epoch,
         interrupted: None,
         renewal: None,
-        disposition: None,
         turn_still_active: false,
         was_autonomous_wake: false,
         a,
@@ -579,22 +506,22 @@ pub(super) fn claim(
             tokio::task::spawn_local(async move {
                 let _guard = guard;
                 let outcome = match input {
-                    Ok(input) => turn.execute(input, &cancel).await,
+                    Ok(input) => turn.execute(input, &cancel, &mut end).await,
                     Err(code) => Err(Some(fault(code, ()))),
                 };
-                let _ = send.send((turn, outcome));
+                let _ = send.send((turn, outcome, end));
             });
         })
         .map_err(|_| Error::Interrupted)?;
     Ok(Box::pin(async move {
         let result = receive.await;
-        let commit: Commit = Box::new(move |k, now| {
+        let commit: Commit = Box::new(move |_, now| {
             // A lost runner leaves its own attempt fenced until lease expiry.
             // Restarting the scheduler here would abort other Bots’ live jobs.
-            let Ok((turn, outcome)) = result else {
+            let Ok((turn, outcome, end)) = result else {
                 return Ok(());
             };
-            turn.finish(k, now, outcome)
+            turn.finish(now, outcome, end)
         });
         commit
     }))

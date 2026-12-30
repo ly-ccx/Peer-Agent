@@ -3,8 +3,8 @@
 
 mod main_chat;
 pub use main_chat::{
-    MainChatAdmissionOutcome, MainChatConflictKind, MainChatDirectOrTray, MainChatOrdinaryReceipt,
-    admit_main_chat_in_tx,
+    DeliveryPayload, MainChatAdmissionOutcome, MainChatConflictKind, MainChatDirectOrTray,
+    MainChatOrdinaryReceipt, admit_main_chat_in_tx,
 };
 pub(in crate::matter) use main_chat::{
     MainChatDecisionMode, check_erasure_fence, check_schema_and_v11_completeness, decide_and_apply,

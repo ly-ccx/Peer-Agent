@@ -66,6 +66,24 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         f.check(&tx)?;
+        let changes = tx.total_changes();
+        let outcome = Self::reconcile_failed_wake_in_tx(&tx, f, logical, attempt_id, error_code)?;
+        if tx.total_changes() != changes {
+            f.advance(&tx)?;
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    // The caller holds the writer and advances the projection once, in
+    // the same transaction as the attempt, the scheduler and these writes.
+    pub(in crate::matter::v10) fn reconcile_failed_wake_in_tx(
+        tx: &Connection,
+        f: Fence,
+        logical: &str,
+        attempt_id: &str,
+        error_code: &str,
+    ) -> Result<AutonomousWakeRecoveryOutcome> {
         let Some((raw_input, input_digest)) = tx
             .query_row(
                 "SELECT t.payload_json,t.payload_digest FROM turn_attempts a
@@ -80,7 +98,6 @@ impl MatterKernelV10 {
             )
             .optional()?
         else {
-            tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::AlreadySettled);
         };
         if hash(raw_input.as_bytes()) != input_digest {
@@ -92,7 +109,6 @@ impl MatterKernelV10 {
             payload["sourceMailboxEpoch"].as_i64(),
             payload["sourceMailboxSeq"].as_i64(),
         ) else {
-            tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::AlreadySettled);
         };
         let mail_row: Option<(String, i64)> = tx
@@ -104,21 +120,15 @@ impl MatterKernelV10 {
             )
             .optional()?;
         let Some((mail_state, attempts)) = mail_row else {
-            tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::AlreadySettled);
         };
         if mail_state == "acked" {
-            tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::AlreadySettled);
         }
         if mail_state == "unknown" {
-            tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::Unconfirmed);
         }
-        if matches!(error_code, "stopped_by_user" | "CANCELLED") {
-            return Err(Error::Unknown);
-        }
-        validate_wake_lease(&tx, f, logical, &payload)?;
+        validate_wake_lease(tx, f, logical, attempt_id, &payload)?;
         // Dispatch is a persisted fact. A transport error string alone cannot
         // decide whether the model should run again.
         let (state,dispatched):(String,bool)=tx.query_row(
@@ -130,7 +140,14 @@ impl MatterKernelV10 {
                 AND a.timeline_message_id IS NULL",
             params![attempt_id,logical],|row|Ok((row.get(0)?,row.get(1)?))
         ).optional()?.ok_or(Error::Fenced)?;
-        if state == "effect_unknown" || (state == "failed" && dispatched) {
+        // A user stop keeps the notice and the actual result, without
+        // manufacturing an ack, retry or failure card. Only the terminal
+        // writer can settle this case, after checking the bound lease.
+        if state == "effect_unknown"
+            || state == "cancelled"
+            || (state == "failed"
+                && (dispatched || matches!(error_code, "stopped_by_user" | "CANCELLED")))
+        {
             if payload["sourceRunId"].as_str() != Some(run_id) {
                 return Err(Error::Fenced);
             }
@@ -150,12 +167,13 @@ impl MatterKernelV10 {
                     payload["sourceResultId"].as_str()
                 ],
             )?)?;
-            one(freeze_result(&tx, f.workspace, run_id)?)?;
-            f.advance(&tx)?;
-            tx.commit()?;
+            one(freeze_result(tx, f.workspace, run_id)?)?;
             return Ok(AutonomousWakeRecoveryOutcome::Unconfirmed);
         }
-        if dispatched || !matches!(state.as_str(), "queued" | "failed") {
+        if matches!(error_code, "stopped_by_user" | "CANCELLED")
+            || dispatched
+            || !matches!(state.as_str(), "queued" | "failed")
+        {
             return Err(Error::Unknown);
         }
         // A queued internal attempt has no driver to produce a terminal diagnostic.
@@ -199,8 +217,6 @@ impl MatterKernelV10 {
                     params![f.workspace, rid],
                 )?;
             }
-            f.advance(&tx)?;
-            tx.commit()?;
             return Ok(AutonomousWakeRecoveryOutcome::ReleasedForRetry {
                 next_due_at: next_due,
                 attempts,
@@ -249,7 +265,7 @@ impl MatterKernelV10 {
             "errorCode": error_code,
         });
         let msg_id = v10_timeline::enqueue(
-            &tx,
+            tx,
             f,
             logical,
             "result",
@@ -270,8 +286,6 @@ impl MatterKernelV10 {
                 params![msg_id, summary, f.workspace, rid],
             )?;
         }
-        f.advance(&tx)?;
-        tx.commit()?;
         Ok(AutonomousWakeRecoveryOutcome::EmittedFallbackCard { message_id: msg_id })
     }
 }

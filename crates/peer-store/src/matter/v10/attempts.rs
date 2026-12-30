@@ -284,7 +284,18 @@ impl MatterKernelV10 {
         version: i64,
         next: Transition,
     ) -> Result<String> {
-        self.move_attempt(op, attempt, version, next, None, false)
+        self.transition_attempt_with_end(op, attempt, version, next, None)
+    }
+
+    pub fn transition_attempt_with_end(
+        &mut self,
+        op: Operation,
+        attempt: &str,
+        version: i64,
+        next: Transition,
+        end: Option<&mut MainChatEnd>,
+    ) -> Result<String> {
+        self.move_attempt(op, attempt, version, next, None, false, end)
     }
     pub fn has_skip_receipt(
         &self,
@@ -384,8 +395,9 @@ impl MatterKernelV10 {
         {
             return Err(Error::Invalid);
         }
-        self.move_attempt(op, attempt, version, next, Some(proof), false)
+        self.move_attempt(op, attempt, version, next, Some(proof), false, None)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn move_attempt(
         &mut self,
         op: Operation,
@@ -394,8 +406,10 @@ impl MatterKernelV10 {
         next: Transition,
         proof: Option<Reconciliation>,
         require_report: bool,
+        end: Option<&mut MainChatEnd>,
     ) -> Result<String> {
-        self.write_tx(
+        let mut pending = main_chat_end::PendingEnd::new(end);
+        let receipt = self.write_tx(
             op,
             "transition",
             None,
@@ -513,9 +527,16 @@ impl MatterKernelV10 {
                     db.execute("UPDATE turn_attempts SET superseded_by_attempt_id=?,version=version+1,updated_at=? WHERE
                       attempt_id=? AND state IN ('failed','cancelled') AND superseded_by_attempt_id IS NULL", params![attempt, op.fence.now, parent])?;
                 }
+                // Both start and yield can discover a broken slice and
+                // end the attempt. Use the persisted result in either case.
+                if !matches!(to, "preparing" | "running" | "suspended") {
+                    pending.prepare(db, op.fence, attempt)?;
+                }
                 Ok(attempt.into())
             },
-        )
+        )?;
+        pending.committed();
+        Ok(receipt)
     }
 }
 
@@ -618,11 +639,24 @@ impl MatterKernelV10 {
         a: &ClaimedTurnAttempt,
         text: &str,
     ) -> Result<String> {
+        self.commit_turn_answer_with_end(op, bot, l, a, text, None)
+    }
+
+    pub fn commit_turn_answer_with_end(
+        &mut self,
+        op: Operation,
+        bot: &str,
+        l: &str,
+        a: &ClaimedTurnAttempt,
+        text: &str,
+        end: Option<&mut MainChatEnd>,
+    ) -> Result<String> {
         if text.trim().is_empty() || text.len() > 200_000 {
             return Err(Error::Invalid);
         }
         let f = op.fence;
-        self.write_tx(op,"turn_answer",None,(bot,l,a,text),|db|{
+        let mut pending = main_chat_end::PendingEnd::new(end);
+        let receipt = self.write_tx(op,"turn_answer",None,(bot,l,a,text),|db|{
             let operation:String=db.query_row("UPDATE turn_attempts SET state='answered',version=version+1,updated_at=?,
                lease_owner=NULL,lease_until=NULL WHERE attempt_id=? AND version=? AND input_id=? AND input_ref=?
                AND lease_owner=? AND lease_generation=? AND lease_until>? AND state='running' AND model_turn_id IS NOT NULL AND timeline_message_id IS NULL
@@ -638,7 +672,10 @@ impl MatterKernelV10 {
                 VALUES(?,?,?,'turn_answer',?,'committed',?,?,?)",
                 params![f.workspace,bot,operation,digest,a.attempt_id,json!({"messageId":message,"digest":digest}).to_string(),f.now])?;
             one(db.execute("UPDATE turn_attempts SET timeline_message_id=? WHERE attempt_id=?",params![message,a.attempt_id])?)?;
+            pending.prepare(db, f, &a.attempt_id)?;
             Ok(message)
-        })
+        })?;
+        pending.committed();
+        Ok(receipt)
     }
 }

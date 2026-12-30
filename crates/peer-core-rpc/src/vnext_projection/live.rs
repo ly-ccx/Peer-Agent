@@ -13,6 +13,16 @@ fn map_kernel_error(error: peer_store::matter::v10::Error) -> RpcError {
     }
 }
 
+pub(crate) fn map_roster_error(error: peer_store::matter::MatterStoreError) -> RpcError {
+    match error {
+        peer_store::matter::MatterStoreError::Schema {
+            found: version @ 0..=9,
+            ..
+        } => map_kernel_error(peer_store::matter::v10::Error::Version(version)),
+        _ => RpcError::internal_error("ROSTER_UNAVAILABLE"),
+    }
+}
+
 fn open_kernel(ctx: &ServerContext) -> Result<MatterKernelV10, RpcError> {
     MatterKernelV10::open_live(&ctx.config.data_home).map_err(map_kernel_error)
 }

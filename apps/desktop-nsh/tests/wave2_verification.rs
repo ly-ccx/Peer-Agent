@@ -452,7 +452,6 @@ fn virtualized_10k_message_list_maintains_o1_work_counts_and_prepend_anchor() {
                 strings,
                 "Peer".to_owned(),
                 messages,
-                signal(false),
                 computed(|| false),
                 computed(|| (Some("peer".to_owned()), None)),
                 has_older,

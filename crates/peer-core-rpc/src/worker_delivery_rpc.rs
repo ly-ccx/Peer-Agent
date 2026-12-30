@@ -410,36 +410,32 @@ pub(crate) fn finalize_and_advance_main_chat(
     }) else {
         return;
     };
+    publish_main_chat_advance(host, workspace_id, target_id, outcome);
+}
+
+/// Dispatch only what the writer actually committed, outside its loan.
+pub(crate) fn publish_main_chat_advance(
+    host: &Arc<ProjectHostRuntime>,
+    workspace_id: &str,
+    target_id: &str,
+    outcome: FinalizeAndAdvanceOutcome,
+) {
+    emit_queue_delta(
+        host,
+        workspace_id,
+        WorkerDeliveryTargetKind::MainChat,
+        target_id,
+    );
     match outcome {
         FinalizeAndAdvanceOutcome::ClaimedNextUser { claimed, .. } => {
-            emit_queue_delta(
-                host,
-                workspace_id,
-                WorkerDeliveryTargetKind::MainChat,
-                target_id,
-            );
             if let Some(first) = claimed.into_iter().next() {
                 host.prepare_claimed_input(first);
             }
         }
         FinalizeAndAdvanceOutcome::ReadyParentWake { .. } => {
-            emit_queue_delta(
-                host,
-                workspace_id,
-                WorkerDeliveryTargetKind::MainChat,
-                target_id,
-            );
-            // Priority 3: only reached when user queue is empty & policy is Auto.
             host.notify_due_work_and_wake(workspace_id);
         }
-        FinalizeAndAdvanceOutcome::Idle { .. } => {
-            emit_queue_delta(
-                host,
-                workspace_id,
-                WorkerDeliveryTargetKind::MainChat,
-                target_id,
-            );
-        }
+        FinalizeAndAdvanceOutcome::Idle { .. } => {}
     }
 }
 
@@ -476,12 +472,19 @@ impl ProjectHostRuntime {
         self: &Arc<Self>,
         first: peer_store::matter::v11::WorkerDeliveryRow,
     ) {
+        let owner = format!("main_chat:{}", self.owner_epoch());
+        if first.claim_owner.as_deref() != Some(&owner) || !self.host().holds_lease(&first.scope) {
+            return;
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.prepare_claimed_input_inner(&first)
         }))
         .unwrap_or(Err("runtime_probe_failed"));
         let ws = &first.scope;
         if let Err(reason) = result {
+            if !self.host().holds_lease(ws) {
+                return;
+            }
             let actor = match actor_for(self.host().data_home()) {
                 Ok(actor) => actor,
                 Err(err) => {
@@ -530,36 +533,50 @@ impl ProjectHostRuntime {
 pub(crate) fn reconcile_workspace_startup_slots(
     host: &Arc<ProjectHostRuntime>,
     workspace_id: &str,
-) {
-    let Ok(actor) = actor_for(host.host().data_home()) else {
-        return;
-    };
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let Ok(targets) = actor.reconcile_startup_slots(
-        Some(workspace_id.to_owned()),
-        host.owner_epoch().to_owned(),
-        now_ms,
-    ) else {
-        return;
-    };
-    if targets.is_empty() {
-        let conv_id = resolve_main_chat_conversation_id(host, workspace_id, None);
+) -> peer_store::matter::v10::Result<()> {
+    use peer_store::matter::v10::{Error, Fence};
+    let service = host.host();
+    let bot = service
+        .profiles()
+        .read(workspace_id)
+        .filter(|p| p.is_active())
+        .and_then(|p| p.registration_id)
+        .ok_or(Error::Fenced)?;
+    let actor = actor_for(service.data_home()).map_err(|_| Error::Unknown)?;
+    let logical = actor
+        .read_logical_for_bot(workspace_id, &bot)
+        .map_err(|_| Error::Unknown)?
+        .ok_or(Error::Fenced)?;
+    let writer = actor
+        .with_kernel(false, |k| k.workspace_writer_state(workspace_id))?
+        .ok_or(Error::Fenced)?;
+    if writer.owner != service.host_id() || !service.holds_lease(workspace_id) {
+        return Err(Error::Fenced);
+    }
+    let result = actor.with_kernel(true, |k| {
+        k.recover_main_chat_startup(
+            Fence {
+                workspace: workspace_id,
+                owner: service.host_id(),
+                generation: writer.generation,
+                now: chrono::Utc::now().timestamp_millis(),
+            },
+            &bot,
+            &logical,
+            host.owner_epoch(),
+        )
+    })?;
+    if let Some(outcome) = result {
+        publish_main_chat_advance(host, workspace_id, &logical, outcome);
+    } else {
         emit_queue_delta(
             host,
             workspace_id,
             WorkerDeliveryTargetKind::MainChat,
-            &conv_id,
-        );
-        return;
-    }
-    for target in targets {
-        finalize_and_advance_main_chat(
-            host,
-            &target.scope,
-            Some(&target.target_id),
-            FinalizeTurnDisposition::Completed,
+            &logical,
         );
     }
+    Ok(())
 }
 
 pub(crate) fn handle_send(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {

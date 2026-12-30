@@ -114,7 +114,7 @@ impl MatterKernelV10 {
         record: &Value,
         refs: &[MemoryRef],
     ) -> Result<()> {
-        self.write_foreground_record(c, record, refs, false)
+        self.write_foreground_record(c, record, refs, false, None)
             .map(drop)
     }
     pub fn finish_foreground_reply(
@@ -126,7 +126,7 @@ impl MatterKernelV10 {
         if record["kind"] != "agent_turn" || record.get("nativeClosure").is_some() {
             return Err(Error::Invalid);
         }
-        self.write_foreground_record(c, record, refs, true)
+        self.write_foreground_record(c, record, refs, true, None)
             .map(drop)
     }
     pub fn finish_native_reply(
@@ -136,12 +136,23 @@ impl MatterKernelV10 {
         record: &Value,
         refs: &[MemoryRef],
     ) -> Result<()> {
+        self.finish_native_reply_with_end(c, session, record, refs, None)
+    }
+
+    pub fn finish_native_reply_with_end(
+        &mut self,
+        c: ForegroundExecution,
+        session: &ForegroundSession,
+        record: &Value,
+        refs: &[MemoryRef],
+        mut end: Option<&mut MainChatEnd>,
+    ) -> Result<()> {
         let result = (|| {
             if record["kind"] != "agent_turn" || record.get("nativeClosure").is_some() {
                 return Err(Error::Invalid);
             }
             let terminal = session.terminal(record).map_err(|_| Error::Fenced)?;
-            self.write_foreground_record(c, &terminal, refs, true)
+            self.write_foreground_record(c, &terminal, refs, true, end.as_deref_mut())
                 .map(drop)
         })();
         if result.is_err() {
@@ -152,8 +163,10 @@ impl MatterKernelV10 {
             let d = external_exit::unknown_diagnostic(&tx, c.attempt, None)?;
             one(tx.execute("UPDATE turn_attempts SET state='effect_unknown',failure_stage=?,failure_cause_code=?,diagnostic_json=?,user_safe_message=?,retryable=0,version=version+1,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE attempt_id=? AND state='running' AND timeline_message_id IS NOT NULL",params![d["failureStage"].as_str(),d["causeCode"].as_str(),d.to_string(),d["userSafeMessage"].as_str(),c.fence.now,c.attempt])?)?;
             tx.execute("UPDATE foreground_execution_state SET phase='unknown',revision=revision+1 WHERE attempt_id=? AND turn_id=? AND phase='running'",params![c.attempt,c.turn])?;
-            c.fence.advance(&tx)?;
-            tx.commit()?;
+            if end.is_none() {
+                c.fence.advance(&tx)?;
+            }
+            main_chat_end::commit(tx, c, end)?;
         }
         result
     }
@@ -171,7 +184,7 @@ impl MatterKernelV10 {
         {
             return Err(Error::Invalid);
         }
-        self.write_foreground_record(c, record, &[], false)
+        self.write_foreground_record(c, record, &[], false, None)
     }
     fn write_foreground_record(
         &mut self,
@@ -179,6 +192,7 @@ impl MatterKernelV10 {
         record: &Value,
         refs: &[MemoryRef],
         terminal: bool,
+        end: Option<&mut MainChatEnd>,
     ) -> Result<bool> {
         let id = record["id"]
             .as_str()
@@ -224,7 +238,7 @@ impl MatterKernelV10 {
                 params![c.fence.now,c.attempt,c.lease_generation,c.turn,c.fence.workspace,c.bot,c.logical])?)?;
             autonomous::finish_parent_wake(&tx, c, false)?;
         }
-        tx.commit()?;
+        main_chat_end::commit(tx, c, end)?;
         Ok(n == 1)
     }
     pub fn foreground_execution(&self, c: ForegroundExecution, id: &str) -> Result<Option<Value>> {

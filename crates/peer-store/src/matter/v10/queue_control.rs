@@ -314,6 +314,13 @@ impl MatterWrite<'_> {
                     },
                 )
                 .map_err(|_| E::SessionOwned)?;
+                super::main_chat_end::record_reservation(
+                    db,
+                    self.fence.ok_or(E::SessionOwned)?,
+                    &key.registration_id,
+                    &out,
+                )
+                .map_err(|_| E::Unavailable)?;
                 let v11::FinalizeAndAdvanceOutcome::ClaimedNextUser { mut claimed, .. } = out
                 else {
                     return Err(E::SessionOwned);

@@ -198,13 +198,29 @@ fn photo_readback(quoted: bool) {
 
 #[test]
 fn direct_busy_is_not_a_queue_receipt_and_only_releases_the_exact_editor_handoff() {
+    busy_quote(false, &[]);
+}
+
+#[test]
+fn direct_busy_paused_queue_explains_the_click_and_keeps_the_quote() {
+    busy_quote(true, &[]);
+}
+
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+#[test]
+fn direct_busy_shows_the_real_continue_action_without_consuming_the_quote() {
+    use peer_contract::delivery_receipt::{QUEUE_CHANGE_READ, TrayAction};
+    busy_quote(true, &[QUEUE_CHANGE_READ, TrayAction::ResumeQueue.method()]);
+}
+
+fn busy_quote(paused: bool, actions: &[&str]) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let (rpc, mut wire) = rt.block_on(view_reader(true, &[]));
+    let (rpc, mut wire) = rt.block_on(view_reader(true, actions));
     let b = bridge();
     let _context = rt.enter();
     b.attach_reader(&rpc);
@@ -223,23 +239,67 @@ fn direct_busy_is_not_a_queue_receipt_and_only_releases_the_exact_editor_handoff
     });
     let mut app = shell(&b);
     let mut inbox = b.test_worker();
-    b.update_snapshot(|s| {
-        merge_bot_activity(
-            s,
-            BotActivityNotification::from_params(&json!({
-                "workspaceId":"w","status":"active","activity":{
-                    "turnId":"previous","conversationId":"L","revision":1,
-                    "phase":"responding","replyText":"","replyTo":[]}
-            }))
-            .unwrap(),
-        );
-    });
-    app.wait_for("id:composer-stop").unwrap();
+    let set_queue = |paused: bool| {
+        use peer_contract::worker_delivery::{
+            ExecutionSlotPhaseWire, QueueDeltaNotification, QueueDrainPolicyWire,
+            QueuedMessageItem, WorkerDeliveryTargetKind::MainChat,
+        };
+        b.worker_queues.apply_delta(QueueDeltaNotification {
+            workspace_id: "w".into(),
+            target_kind: MainChat,
+            target_id: "L".into(),
+            slot_phase: Some(ExecutionSlotPhaseWire::Idle),
+            drain_policy: Some(if paused {
+                QueueDrainPolicyWire::PausedAfterFailure
+            } else {
+                QueueDrainPolicyWire::Auto
+            }),
+            drain_pause_reason: paused.then(|| "HANDOFF_SOURCE_CHANGED".into()),
+            state_revision: Some(if paused { 12 } else { 13 }),
+            has_visible_text: Some(false),
+            background: Some(Default::default()),
+            items: if paused {
+                vec![QueuedMessageItem {
+                    queue_id: "older-photo".into(),
+                    target_kind: MainChat,
+                    target_id: "L".into(),
+                    version: 3,
+                    seq: 4,
+                    status: "queued".into(),
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            },
+            ..Default::default()
+        });
+    };
+    if paused {
+        set_queue(true);
+        app.wait_for("id:queued-messages-header").unwrap();
+    } else {
+        b.update_snapshot(|s| {
+            merge_bot_activity(
+                s,
+                BotActivityNotification::from_params(&json!({
+                    "workspaceId":"w","status":"active","activity":{
+                        "turnId":"previous","conversationId":"L","revision":1,
+                        "phase":"responding","replyText":"","replyTo":[]}
+                }))
+                .unwrap(),
+            );
+        });
+        app.wait_for("id:composer-stop").unwrap();
+    }
     app.press("引用回复").unwrap();
     app.wait_for("移除引用").unwrap();
     let key = b.drafts.lock().unwrap().active.clone().unwrap().key;
     app.type_text(EDIT, "保留这条引用").unwrap();
-    app.press_key("Enter").unwrap();
+    if paused {
+        app.press("id:composer-send").unwrap();
+    } else {
+        app.press_key("Enter").unwrap();
+    }
     let cmd = one(&mut inbox);
     let (id, source, _) = parts(&cmd);
     let request = |cmd: &AppCommand| {
@@ -290,6 +350,44 @@ fn direct_busy_is_not_a_queue_receipt_and_only_releases_the_exact_editor_handoff
             .iter()
             .any(|m| m.id == id)
     );
+    app.wait_for("id:composer-send-refused").unwrap();
+    if paused {
+        if actions.is_empty() {
+            app.wait_for("引用回复没有发出，草稿已保留。队列已暂停，请先处理排队消息再发送。")
+                .unwrap();
+        } else {
+            app.wait_for("id:queued-messages-resume").unwrap();
+            app.wait_for("引用回复没有发出，草稿已保留。队列已暂停。“继续发送”只发送排队消息，完成后请再发送草稿。")
+                .unwrap();
+        }
+        assert!(!app.shows("上一轮仍在回复"));
+        for width in [1200., 900.] {
+            app.set_viewport(Size::new(px(width), px(820.))).unwrap();
+            let hint = app
+                .screen()
+                .layout("id:composer-send-refused")
+                .unwrap()
+                .unwrap();
+            let editor = app.screen().layout(EDIT).unwrap().unwrap();
+            assert!(
+                !hint.hidden
+                    && !hint.clipped
+                    && hint.bounds.size.height.0 > 0.
+                    && hint.bounds.origin.y.0 + hint.bounds.size.height.0
+                        <= editor.bounds.origin.y.0 + 0.5,
+                "the refusal must remain readable above the draft at {width}: {hint:?}, {editor:?}"
+            );
+            if !actions.is_empty() {
+                let resume = app
+                    .screen()
+                    .layout("id:queued-messages-resume")
+                    .unwrap()
+                    .unwrap();
+                assert!(!resume.hidden && !resume.clipped, "{width}: {resume:?}");
+            }
+        }
+        set_queue(false);
+    }
     assert!(b.snapshot().chat_error.unwrap().1.contains("没有发出"));
     assert!(!b.drafts.lock().unwrap().awaiting_bot("w", id));
     app.wait_for_gone("发送中", std::time::Duration::from_secs(1))
@@ -317,6 +415,11 @@ fn direct_busy_is_not_a_queue_receipt_and_only_releases_the_exact_editor_handoff
     assert!(drain(&mut inbox).is_empty());
     app.press("id:composer-send").unwrap();
     let retry = one(&mut inbox);
+    app.wait_for_gone(
+        "id:composer-send-refused",
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
     let (new_id, new_source, _) = parts(&retry);
     assert_ne!(new_id, id);
     let sent = request(&retry);

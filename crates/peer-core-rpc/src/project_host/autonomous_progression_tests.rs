@@ -1651,10 +1651,15 @@ async fn e2e_5_negative_security_fences_restricted_askbefore_zero_leak_and_idemp
         set_access_level(home.path(), &workspace, LocalAccessLevel::FullLocal);
         rt.host.ensure_lease(&workspace).unwrap();
 
-        // Seed real user history so autonomous_wake would otherwise be eligible.
-        rt.host
-            .submit_user_input(&workspace, "real-owner-5a", "真实用户输入", None)
-            .unwrap();
+        // A pending user owns priority over the mailbox. Seed *completed*
+        // history, so only the unknown attempt/run can fence this fixture.
+        super::logical_fixture::seed_reply(
+            &rt.host,
+            &workspace,
+            "real-owner-5a",
+            "真实用户输入",
+            json!({"content":"已收到","kind":"agent_reply","role":"assistant"}),
+        );
         let res_id = super::wake_tests::scoped_settlement(rt, &workspace, &bot_id, "guard-m1");
 
         // Case 5a-1: turn_attempts.state = 'effect_unknown' blocks eligibility AND atomic handoff.

@@ -1,5 +1,6 @@
 use super::*;
 mod cold_idle;
+mod handoff;
 use crate::{CoreEngine, CoreServerConfig};
 use peer_protocol::LocalAccessLevel;
 use peer_store::matter::v10::{self as db, MatterKernelV10, actor_for};
@@ -73,18 +74,24 @@ async fn start_gated_mock_server(
                     return;
                 }
                 let req_json: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
-                let last_user = req_json["messages"]
+                let content = req_json["messages"]
                     .as_array()
                     .and_then(|msgs| {
                         msgs.iter()
                             .rev()
                             .find(|m| m["role"] == "user")
-                            .and_then(|m| m["content"].as_str())
+                            .map(|m| &m["content"])
                     })
-                    .unwrap_or("")
-                    .to_owned();
+                    .unwrap_or(&Value::Null);
+                let last_user = content.as_str().unwrap_or("");
                 let idx = turn_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                seen_user_texts.lock().unwrap().push(last_user.clone());
+                // Keep multimodal parts for assertions without echoing an image in SSE.
+                let recorded = if content.is_array() {
+                    content.to_string()
+                } else {
+                    last_user.to_owned()
+                };
+                seen_user_texts.lock().unwrap().push(recorded);
                 if idx == 1 {
                     // Exactly one waiter. The mock can reach this point before
                     // submitInput returns, so the handshake needs a stored permit.
@@ -122,8 +129,12 @@ fn route_loader(endpoint: String) -> ModelLoader {
 }
 
 fn start_engine(home: &Path, endpoint: String) -> Arc<CoreEngine> {
+    start_with_loader(home, route_loader(endpoint))
+}
+
+fn start_with_loader(home: &Path, loader: ModelLoader) -> Arc<CoreEngine> {
     let mut config = CoreServerConfig::new("0.2.0-rc.1-test", home.to_owned());
-    config.model_loader = Some(route_loader(endpoint));
+    config.model_loader = Some(loader);
     let engine = CoreEngine::new(
         config,
         CancellationToken::new(),
@@ -137,6 +148,13 @@ fn start_engine(home: &Path, endpoint: String) -> Arc<CoreEngine> {
     *engine.project_host.loop_cancel.lock().unwrap() = Some(engine.shutdown.child_token());
     engine.project_host.enabled.store(true, Ordering::SeqCst);
     engine
+}
+
+// Each temporary data home represents a different process. Do not leave
+// readers in the process-wide registry or reuse them across a cold restart.
+async fn shutdown_engine(engine: &CoreEngine) {
+    engine.shutdown_and_drain().await;
+    db::evict_actor(engine.project_host.host().data_home());
 }
 
 async fn rpc_call(engine: &Arc<CoreEngine>, method: &str, params: Value) -> Value {
@@ -428,7 +446,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
         "{recorded:?}"
     );
 
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -550,53 +568,7 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
     .await;
     assert_eq!(legacy["error"]["message"], "UPGRADE_REQUIRED");
     #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
-    {
-        use peer_contract::{delivery_receipt::*, worker_delivery::QueueListResponse};
-        let snapshot = rpc_call(
-            &engine,
-            "worker.queue.list",
-            json!({
-                "workspaceId":ws,"targetKind":"main_chat","targetId":logical,
-            }),
-        )
-        .await;
-        let state: QueueListResponse = serde_json::from_value(snapshot["result"].clone()).unwrap();
-        let row = &state.items[0];
-        let access = PolicyStore::new(&home).read_existing(&ws).unwrap();
-        let original = TrayChange {
-            key: TrayKey {
-                workspace_id: ws.clone(),
-                registration_id: bot_id.clone(),
-                logical_conversation_id: logical.clone(),
-                target_id: logical.clone(),
-                target_kind: state.target_kind,
-                action: TrayAction::ResumeQueue,
-                operation_id: "r46-resume".into(),
-            },
-            sender: FollowupSender::Desktop {
-                client: "1".into(),
-                connection: "1".into(),
-                generation: "1".into(),
-                attachment: "1".into(),
-                access_revision: access.revision.to_string(),
-                incarnation: "1".into(),
-            },
-            state_revision: state.state_revision.unwrap(),
-            epoch: state.current_epoch,
-            active_turn_id: state.active_turn_id,
-            drain_policy: state.drain_policy.unwrap(),
-            pause_reason: state.drain_pause_reason,
-            queue_id: row.queue_id.clone(),
-            version: row.version,
-            seq: row.seq,
-            priority_rank: row.priority_rank,
-            content_sha256: crate::tray_digest(&row.full_text, &row.attachments),
-            editor: None,
-        };
-        assert!(original.valid());
-        let resumed = rpc_call(&engine, QUEUE_CONTINUE, json!(original)).await;
-        assert_eq!(resumed["result"]["original"], json!(original), "{resumed}");
-    }
+    handoff::resume(&engine, &home, &ws, &bot_id, &logical).await;
     #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
     {
         // The ordinary build offers no queue writes over RPC. Exercise the
@@ -656,7 +628,7 @@ async fn r46_stop_turn_pauses_queue_and_resume_queue_advances_in_order() {
     assert!(recorded[1].contains("paused one"), "{recorded:?}");
     assert!(recorded[2].contains("paused two"), "{recorded:?}");
 
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -782,7 +754,7 @@ async fn r46_startup_reconcile_heals_pre_r46_zombie_head_and_drains_stuck_queue(
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert!(recorded[0].contains("heal me on boot"), "{recorded:?}");
 
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 /// ADR 176 §3.2 Priority 2 > Priority 3: when BOTH a user queued follow-up and a
@@ -957,7 +929,7 @@ async fn r46_priority_user_queue_runs_before_ready_worker_mailbox_wake_then_wake
         ).expect("read final user and parent delivery facts");
         assert_eq!(counts, (1, 0, 0));
     }
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 fn idle_workspace() -> (
@@ -1042,7 +1014,7 @@ async fn r46_idle_closed_handoffs_are_history_not_workspace_wakes() {
     let retained = pending();
     assert_eq!(retained.len(), 1);
     assert_eq!(retained[0]["marker"], 4);
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1076,7 +1048,7 @@ async fn r46_idle_unresolved_matter_maintenance_does_not_claim_main_chat() {
         assert!(!rt.has_live_foreground_slot_in_memory(&ws));
         assert_eq!(facts(), prior);
     }
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1128,7 +1100,7 @@ async fn r46_idle_timer_settles_once_without_a_chat_turn() {
         .advance_background_work(&ws, &engine.shutdown)
         .unwrap();
     assert_eq!(state(), ("pending".to_string(), rev + 1, 0));
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1209,7 +1181,7 @@ async fn r46_idle_worker_promotion_preserves_the_only_start_notification() {
             .project_host
             .has_live_foreground_slot_in_memory(&workspace)
     );
-    engine.shutdown_and_drain().await;
+    shutdown_engine(&engine).await;
 }
 
 mod effort_rpc;

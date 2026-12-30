@@ -384,21 +384,29 @@ impl NativeProjectHost {
         }
         let mut message = row.conversation_message(row.attachments.as_deref())?;
         message.as_object_mut().unwrap().remove("lockedRuntime");
-        let submission = db::ForegroundSubmission {
-            workspace: w,
-            bot: &fg.bot,
-            logical: &fg.logical,
-            generation: fg.head.generation,
-            input: &row.input_id,
-            text: row.conversation_text(),
-            question,
-            admission: Some(&admission),
-            now: chrono::Utc::now().timestamp_millis(),
-        };
+        let payload = peer_store::matter::v11::DeliveryPayload::new(Some(&message), claim)
+            .verify_spills(|scope, item| {
+                if scope != w {
+                    return None;
+                }
+                crate::attachments::original::verified_spill(&self.data_home, w, item)
+            })
+            .map_err(|_| ProjectError::code("HANDOFF_SOURCE_CHANGED"))?;
         db::actor_for(&self.data_home)
             .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
             .with_kernel(true, |kernel| {
-                kernel.admit_delivery_observed(submission, Some(&message), claim, |id| {
+                let submission = db::ForegroundSubmission {
+                    workspace: w,
+                    bot: &fg.bot,
+                    logical: &fg.logical,
+                    generation: fg.head.generation,
+                    input: &row.input_id,
+                    text: row.conversation_text(),
+                    question,
+                    admission: Some(&admission),
+                    now: chrono::Utc::now().timestamp_millis(),
+                };
+                kernel.admit_prepared_delivery(submission, payload, |id| {
                     on_direct(id, &fg.logical, &admission)
                 })
             })
@@ -2657,9 +2665,17 @@ mod tests {
             Some(&RuntimeBinding::default()),
         )
         .unwrap();
+        // Two accepted inputs can precede the first claim. Once held,
+        // this direct-only API refuses a new key without taking custody.
+        host.submit_user_input_with_runtime(
+            &input(&workspace, "waiting", "This input has not been sent."),
+            Some(&RuntimeBinding::default()),
+        )
+        .unwrap();
         let mut fg = Foreground::open(&host, &profile).unwrap();
         let f = fg.fence(&host, &workspace).unwrap();
-        fg.kernel
+        let held = fg
+            .kernel
             .claim_next_due_input(
                 db::Operation {
                     key: "claim",
@@ -2670,14 +2686,17 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        host.submit_user_input_with_runtime(
-            &input(&workspace, "waiting", "This input has not been sent."),
-            Some(&RuntimeBinding::default()),
-        )
-        .unwrap();
+        assert_eq!(held.input_id, "held");
+        let refused = host
+            .submit_user_input_with_runtime(
+                &input(&workspace, "busy", "Do not take custody."),
+                Some(&RuntimeBinding::default()),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, peer_contract::delivery_receipt::DIRECT_BUSY);
         let before = host.inputs.diagnostic_snapshot(&workspace).unwrap();
-        assert!(before.execution_depth >= 1, "{before:?}");
-        assert!(before.depth >= 1, "{before:?}");
+        assert_eq!(before.execution_depth, 1, "{before:?}");
+        assert_eq!(before.depth, 1, "{before:?}");
         let preview = host
             .preview_conversation_handoff(&ConversationHandoffRequest {
                 workspace_id: workspace.clone(),
@@ -2712,6 +2731,18 @@ mod tests {
         assert_eq!(committed.code, "HANDOFF_SOURCE_NOT_SETTLED");
         let after = host.inputs.diagnostic_snapshot(&workspace).unwrap();
         assert_eq!(after.depth, before.depth, "{after:?}");
+        assert!(
+            fg.kernel
+                .foreground_submission(&workspace, &fg.bot, &fg.logical, "waiting")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            fg.kernel
+                .foreground_submission(&workspace, &fg.bot, &fg.logical, "busy")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(after.execution_depth, before.execution_depth, "{after:?}");
     }
 

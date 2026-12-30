@@ -507,10 +507,9 @@ impl SessionSupervisor {
     pub fn checked_bot_sessions(
         &self,
         workspace: Option<&str>,
-    ) -> Result<HashMap<String, Vec<BotListSession>>, ProjectError> {
-        let workers = checkpoint::worker_store(&self.data_home)
-            .worker_inventory(None)
-            .map_err(|_| ProjectError::code("ROSTER_UNAVAILABLE"))?;
+    ) -> peer_store::matter::MatterStoreResult<HashMap<String, Vec<BotListSession>>> {
+        // Preserve the version observed by this reader through to the RPC boundary.
+        let workers = checkpoint::worker_store(&self.data_home).worker_inventory(None)?;
         let classic = self.projected_classic_summaries();
         let (summaries, plans): (Vec<_>, Vec<_>) = classic
             .iter()

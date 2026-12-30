@@ -581,7 +581,7 @@ fn admitted_backlog(db: &Connection, kind: DeliveryTargetKind, logical: &str) ->
             .exists([logical])?)
 }
 
-fn can_advance(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+pub(in crate::matter) fn can_advance(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
     let guard = MainChatGuard::Advance.sql(true);
     Ok(db
         .prepare(&format!(
@@ -591,12 +591,16 @@ fn can_advance(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
         .exists(params![scope, logical])?)
 }
 
-pub(super) fn may_advance_tray(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+pub(in crate::matter) fn may_advance_tray(
+    db: &Connection,
+    scope: &str,
+    logical: &str,
+) -> Result<bool> {
     Ok(can_advance(db, scope, logical)?
         && !admitted_backlog(db, DeliveryTargetKind::MainChat, logical)?)
 }
 
-fn has_claim(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
+pub(in crate::matter) fn has_claim(db: &Connection, scope: &str, logical: &str) -> Result<bool> {
     Ok(db
         .prepare(
             "SELECT 1 FROM worker_deliveries WHERE scope=?1 AND target_kind='main_chat'
@@ -717,6 +721,20 @@ pub fn set_slot_phase(
         && phase != ExecutionSlotPhase::RecoveryBlocked
     {
         return Err(Error::Conflict);
+    }
+    // A direct send can announce its input placeholder after the due loop
+    // already started or finished that attempt. Never rewind its model turn
+    // or re-occupy a released lane. A retry owns its own unsuperseded row.
+    if target_kind == DeliveryTargetKind::MainChat
+        && phase == ExecutionSlotPhase::Preparing
+        && let Some(input) = active_turn_id.and_then(|id| id.strip_prefix("input-"))
+        && db.prepare(
+            "SELECT 1 FROM turn_attempts WHERE logical_conversation_id=? AND input_id=?
+             AND attempt_kind='foreground' AND superseded_by_attempt_id IS NULL
+             AND (model_turn_id IS NOT NULL OR state IN ('answered','failed','cancelled','effect_unknown'))",
+        )?.exists(params![target_id,input])?
+    {
+        return Err(Error::Fenced);
     }
     // A delayed activity edge can arrive after the next preparation.
     // A terminal predecessor cannot attach itself to its successor.
@@ -1002,6 +1020,8 @@ pub(in crate::matter) fn release_answered_turn(
     {
         return Ok(());
     }
+    let backlog = count_queued_for_target(db, scope, kind, logical)? > 0
+        || admitted_backlog(db, kind, logical)?;
     set_slot_phase(
         db,
         scope,
@@ -1010,8 +1030,8 @@ pub(in crate::matter) fn release_answered_turn(
         ExecutionSlotPhase::Idle,
         None,
         Some(false),
-        None,
-        None,
+        backlog.then_some(QueueDrainPolicy::PausedAfterFailure),
+        backlog.then_some(Some("reviewed")),
         slot.owner_epoch.as_deref(),
         head.engine_kind,
         head.supports_mid_turn_steer,
@@ -1141,6 +1161,24 @@ pub fn finalize_and_advance(
     db: &Connection,
     cmd: &FinalizeAndAdvanceCmd,
 ) -> Result<FinalizeAndAdvanceOutcome> {
+    advance(db, cmd, false)
+}
+
+/// Only the transaction that just closed its exact attempt can settle
+/// Preparing when a second admitted input is already waiting. An ambient
+/// callback may instead be looking at its successor's reservation.
+pub(in crate::matter) fn finalize_finished_attempt(
+    db: &Connection,
+    cmd: &FinalizeAndAdvanceCmd,
+) -> Result<FinalizeAndAdvanceOutcome> {
+    advance(db, cmd, true)
+}
+
+fn advance(
+    db: &Connection,
+    cmd: &FinalizeAndAdvanceCmd,
+    finished_here: bool,
+) -> Result<FinalizeAndAdvanceOutcome> {
     if !check_schema_and_v11_completeness(db)? {
         return Err(Error::Version(10));
     }
@@ -1245,7 +1283,7 @@ pub fn finalize_and_advance(
     let pending = admitted || queued_count > 0;
     if main
         && (!can_advance(db, &cmd.scope, &cmd.target_id)?
-            || (admitted && existing.slot_phase == ExecutionSlotPhase::Preparing))
+            || (!finished_here && admitted && existing.slot_phase == ExecutionSlotPhase::Preparing))
     {
         return Err(Error::Conflict);
     }
@@ -1361,6 +1399,10 @@ pub fn finalize_and_advance(
                 claimed,
             });
         }
+        // A counted MainChat row cannot evaporate inside this write.
+        if main {
+            return Err(Error::Conflict);
+        }
     }
 
     // Branch 2 & 3: Transition slot cleanly to `Idle`.
@@ -1403,6 +1445,16 @@ pub fn finalize_and_advance(
 pub fn reconcile_startup_slots(
     db: &Connection,
     scope_filter: Option<&str>,
+    current_owner_epoch: &str,
+    now_ms: i64,
+) -> Result<Vec<StartupReconcileTarget>> {
+    startup_slots(db, scope_filter, None, current_owner_epoch, now_ms)
+}
+
+pub(in crate::matter) fn startup_slots(
+    db: &Connection,
+    scope_filter: Option<&str>,
+    logical_filter: Option<&str>,
     current_owner_epoch: &str,
     now_ms: i64,
 ) -> Result<Vec<StartupReconcileTarget>> {
@@ -1461,6 +1513,9 @@ pub fn reconcile_startup_slots(
 
     let mut drain_targets = Vec::new();
     for (scope, target_id) in candidates {
+        if logical_filter.is_some_and(|logical| logical != target_id) {
+            continue;
+        }
         let head = get_delivery_head(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
         let slot = read_scheduler_slot(db, &scope, DeliveryTargetKind::MainChat, &target_id)?;
         let engine_kind = head
@@ -1472,6 +1527,12 @@ pub fn reconcile_startup_slots(
         let uncertain=db.prepare("SELECT 1 FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id) WHERE l.workspace_id=?1 AND l.logical_conversation_id=?2 AND a.state='effect_unknown' AND a.superseded_by_attempt_id IS NULL AND a.attempt_kind='foreground'")?.exists(params![scope,target_id])?;
         if has_unclaimed_dual_retention(db, &scope, &target_id)? {
             // Preserve both anomalous rows untouched and never auto-drain.
+            continue;
+        }
+        if slot.slot_phase == ExecutionSlotPhase::RecoveryBlocked
+            && slot.owner_epoch.as_deref() == Some(current_owner_epoch)
+            && slot.drain_policy == QueueDrainPolicy::PausedAfterFailure
+        {
             continue;
         }
         if stale_claim
@@ -1496,6 +1557,16 @@ pub fn reconcile_startup_slots(
                 supports_steer,
                 now_ms,
             )?;
+            continue;
+        }
+
+        // A different process cannot clear an outstanding approval or
+        // resurrect a superseded target by resetting its head to Idle.
+        if slot.slot_phase == ExecutionSlotPhase::AwaitingApproval
+            || head
+                .as_ref()
+                .is_some_and(|h| h.pending_approval || h.superseded_by_run_id.is_some())
+        {
             continue;
         }
 
