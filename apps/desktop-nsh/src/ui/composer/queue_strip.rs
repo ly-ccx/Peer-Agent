@@ -95,6 +95,11 @@ pub(crate) struct QueueStripCallbacks {
 
 pub(crate) struct TrayDraft<'a> {
     pub text: &'a str,
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    pub original: Option<(
+        &'a peer_contract::worker_delivery::MainChatOriginal,
+        Option<&'a crate::state::send_check::ClickSource>,
+    )>,
     // None for a never-submitted local text row. A delivery transfer
     // checks and applies the entire ordered draft, including image-only.
     pub files: Option<Vec<crate::rpc::ComposerAttachmentPayload>>,
@@ -103,6 +108,10 @@ pub(crate) struct TrayDraft<'a> {
 
 impl TrayDraft<'_> {
     pub(super) fn install(self, text: Signal<String>, attachments: Signal<Vec<crate::rpc::ComposerAttachmentPayload>>) -> bool {
+        #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+        if self.original.is_some() {
+            return false;
+        }
         let Some(files) = self.files else {
             return self.apply && text.try_set(self.text.to_owned());
         };
@@ -136,7 +145,15 @@ impl QueueStripCallbacks {
         {
             return false;
         }
-        let restore = |text: &str| (self.accept)(TrayDraft { text, files: None, apply: true });
+        let restore = |text: &str| {
+            (self.accept)(TrayDraft {
+                text,
+                files: None,
+                apply: true,
+                #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                original: None,
+            })
+        };
         let action = if delete {
             LocalAction::Delete
         } else {
@@ -279,7 +296,7 @@ pub(crate) fn queue_strip_slot(
                     if zh {
                         "已暂停，消息已保留"
                     } else {
-                        "Previous turn failed · queue paused"
+                        "Queue paused · messages kept"
                     }
                 }
                 QueueDrainPolicyWire::Auto => {
@@ -481,6 +498,19 @@ pub(crate) fn queue_strip_slot(
             if let Some(line) = bound.as_ref().and_then(|b| b.status(theme)) {
                 card = card.child(line);
             }
+            if st.drain_policy == QueueDrainPolicyWire::PausedAfterFailure
+                && !st.needs_refresh
+                && let Some(message) = missing_material(st.drain_pause_reason.as_deref(), zh)
+            {
+                card = card.child(
+                    view().w_full().px(px(12.)).py(px(4.)).child(
+                        text(message)
+                            .test_id("queue-missing-material")
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(p.graphite_soft),
+                    ),
+                );
+            }
             if blocked.get() {
                 card = card.child(
                     text(if zh {
@@ -538,6 +568,25 @@ mod continuation;
 #[cfg(test)]
 mod reconnect;
 
+fn missing_material(code: Option<&str>, zh: bool) -> Option<&'static str> {
+    use peer_contract::delivery_receipt::{
+        FOLDER_UNAVAILABLE, QUEUE_ATTACHMENT_UNAVAILABLE, QUEUE_QUOTE_UNAVAILABLE,
+    };
+    Some(match (code?, zh) {
+        (QUEUE_QUOTE_UNAVAILABLE, true) => "引用不可用。请编辑消息，重新选择引用。",
+        (QUEUE_QUOTE_UNAVAILABLE, false) => {
+            "Quote unavailable. Edit the message to select it again."
+        }
+        (FOLDER_UNAVAILABLE, true) => "文件夹不可用。请编辑消息，重新选择文件夹。",
+        (FOLDER_UNAVAILABLE, false) => "Folder unavailable. Edit the message to select it again.",
+        (QUEUE_ATTACHMENT_UNAVAILABLE, true) => "附件原件不可用。请编辑消息，重新选择附件。",
+        (QUEUE_ATTACHMENT_UNAVAILABLE, false) => {
+            "Attachment unavailable. Edit the message to reselect it."
+        }
+        _ => return None,
+    })
+}
+
 fn readonly_row(idx: usize, left: View) -> View {
     view()
         .test_id(&format!("queued-row-{idx}"))
@@ -576,6 +625,20 @@ fn queued_message_row(
         }
     } else {
         item.preview_text.clone()
+    };
+
+    let preview = if item
+        .main_original
+        .as_ref()
+        .is_some_and(|o| !o.quote_refs.is_empty())
+    {
+        if zh {
+            format!("引用回复 · {preview}")
+        } else {
+            format!("Reply · {preview}")
+        }
+    } else {
+        preview
     };
 
     let mut left = view()
@@ -862,10 +925,10 @@ fn queued_attachment_thumbnail(
                 .object_fit(nsh_core::ResizeMode::Cover),
         );
     } else {
-        let icon = if att.kind == "image" {
-            PeerIconName::Image
-        } else {
-            PeerIconName::FileText
+        let icon = match att.kind.as_str() {
+            "image" => PeerIconName::Image,
+            "folder" => PeerIconName::Folder,
+            _ => PeerIconName::FileText,
         };
         box_view = box_view.child(peer_icon(icon, 14.0, p.graphite_soft));
     }

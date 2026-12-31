@@ -1,14 +1,20 @@
 //! Real isolated Host and original writer. This is not a signed client.
 use super::*;
 use peer_contract::delivery_receipt::*;
-use peer_protocol::delivery_receipt::tray_digest;
+use peer_protocol::delivery_receipt::{MainChatOriginal, queued_item_digest, tray_digest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_tray_controls_keep_the_original_images_and_only_the_winner_gets_a_claim() {
-    let _ = sample(false).await;
+    let _ = sample(false, false).await;
 }
 
-async fn sample(keep: bool) -> Option<(std::path::PathBuf, TrayChange)> {
+#[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawal_digest_covers_the_quote_and_staged_originals() {
+    let _ = sample(false, true).await;
+}
+
+async fn sample(keep: bool, rich: bool) -> Option<(std::path::PathBuf, TrayChange)> {
     let (home, engine) = Serving::start("0.1.0-test").await;
     let ctx = engine.context_for_client(0);
     let work = tempfile::tempdir().unwrap();
@@ -56,6 +62,21 @@ async fn sample(keep: bool) -> Option<(std::path::PathBuf, TrayChange)> {
             .unwrap()
     };
     let parts = pictures();
+    let staged = MainChatOriginal {
+        quote_refs: vec!["msg-42".into(), "original quote".into()],
+        attachments: parts
+            .iter()
+            .enumerate()
+            .map(|(index, p)| {
+                let mut file: peer_contract::conversation::ComposerAttachmentPayload =
+                    serde_json::from_value(json!(p)).unwrap();
+                file.data_url = None;
+                file.blob_digest = Some(format!("{:064x}", index + 1));
+                file.draft_blob_digest = Some(format!("{:064x}", index + 3));
+                file
+            })
+            .collect(),
+    };
     for id in ["first", "second", "with-images", "last"] {
         let reply = actor
             .decide_desktop_queue(
@@ -71,7 +92,11 @@ async fn sample(keep: bool) -> Option<(std::path::PathBuf, TrayChange)> {
                     sender_ref: "owner:desktop".into(),
                     intent: DeliveryIntent::Followup,
                     body_text: format!("{BODY}{id} "),
-                    attachments_json: serde_json::to_string(&parts).unwrap(),
+                    attachments_json: if rich && id == "with-images" {
+                        staged.encode().unwrap()
+                    } else {
+                        serde_json::to_string(&parts).unwrap()
+                    },
                     engine_kind: DeliveryEngineKind::Peer,
                     supports_mid_turn_steer: true,
                     ack_unknown_risk: false,
@@ -122,7 +147,7 @@ async fn sample(keep: bool) -> Option<(std::path::PathBuf, TrayChange)> {
             version: row.version,
             seq: row.seq,
             priority_rank: row.priority_rank,
-            content_sha256: tray_digest(&row.full_text, &row.attachments),
+            content_sha256: queued_item_digest(row).unwrap(),
             editor: (action == TrayAction::WithdrawToEdit).then(|| TrayEditor {
                 instance: "mounted".into(),
                 revision: 2,
@@ -156,6 +181,27 @@ async fn sample(keep: bool) -> Option<(std::path::PathBuf, TrayChange)> {
     assert!(hint.items.is_empty() && hint.background.is_none() && hint.active_turn_id.is_none());
     assert_eq!(apply(&promote).unwrap(), (top.clone(), None));
     assert!(apply(&stale).is_err());
+    if rich {
+        let snapshot = list();
+        let row = snapshot
+            .items
+            .iter()
+            .find(|row| row.queue_id == "with-images")
+            .unwrap();
+        assert_eq!(row.main_original.as_ref(), Some(&staged));
+        let mut incomplete = press(TrayAction::WithdrawToEdit, "with-images", "only-previews");
+        incomplete.content_sha256 = tray_digest(&row.full_text, &row.attachments);
+        assert!(apply(&incomplete).is_err());
+        let mut different = row.clone();
+        different.main_original.as_mut().unwrap().quote_refs[0].push('1');
+        incomplete.content_sha256 = queued_item_digest(&different).unwrap();
+        assert!(apply(&incomplete).is_err());
+        let mut different = row.clone();
+        different.main_original.as_mut().unwrap().attachments[0].draft_blob_digest =
+            Some("b".repeat(64));
+        incomplete.content_sha256 = queued_item_digest(&different).unwrap();
+        assert!(apply(&incomplete).is_err());
+    }
     let mut wrong = press(TrayAction::WithdrawToEdit, "with-images", "retrieve");
     wrong.content_sha256 = "f".repeat(64);
     assert!(apply(&wrong).is_err());
@@ -302,7 +348,7 @@ async fn sample(keep: bool) -> Option<(std::path::PathBuf, TrayChange)> {
 async fn a_cold_read_of_the_transfer_requires_the_same_retained_image_order() {
     const SAMPLE: &str = "PEER_TEST_ORIGINAL_TRAY";
     if let Some(path) = std::env::var_os(SAMPLE) {
-        let (root, take) = sample(true).await.unwrap();
+        let (root, take) = sample(true, false).await.unwrap();
         fs::write(
             path,
             serde_json::to_vec(&(root, take, std::process::id())).unwrap(),

@@ -406,12 +406,20 @@ impl NativeProjectHost {
         let mut message = row.conversation_message(row.attachments.as_deref())?;
         message.as_object_mut().unwrap().remove("lockedRuntime");
         let payload = peer_store::matter::v11::DeliveryPayload::new(Some(&message), claim)
-            .verify_spills(|scope, item| {
-                if scope != w {
-                    return None;
-                }
-                crate::attachments::original::verified_spill(&self.data_home, w, item)
-            })
+            .verify_desktop(
+                |scope, target, original| {
+                    if scope != w || target != logical {
+                        return None;
+                    }
+                    self.prepare_desktop_original(scope, target, original).ok()
+                },
+                |scope, item| {
+                    if scope != w {
+                        return None;
+                    }
+                    crate::attachments::original::verified_spill(&self.data_home, w, item)
+                },
+            )
             .map_err(|_| ProjectError::code("HANDOFF_SOURCE_CHANGED"))?;
         db::actor_for(&self.data_home)
             .map_err(|_| ProjectError::code("MATTER_STORE_UNAVAILABLE"))?
@@ -698,6 +706,7 @@ pub(crate) fn thread_target(profile: &BotProfile, id: &str) -> ConversationThrea
 }
 
 mod handoff;
+mod queued;
 pub(crate) use handoff::{HandoffFacts, admit_model_summary};
 
 struct HandoffSource {

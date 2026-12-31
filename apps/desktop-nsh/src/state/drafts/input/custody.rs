@@ -46,7 +46,6 @@ fn original_row<'a>(
     if !state.has_authoritative_projection()
         || state.state_revision != revision
         || !unique_files(&draft.files)
-        || draft.quote.is_some()
         || !draft.images.is_empty()
         || !draft.mentions.is_empty()
     {
@@ -64,14 +63,100 @@ fn original_row<'a>(
         && row.target_kind == peer_contract::worker_delivery::WorkerDeliveryTargetKind::MainChat
         && row.target_id == source.logical
         && row.full_text == draft.text
-        && row.attachment_count as usize == draft.files.len()
-        && row.attachments.len() == draft.files.len()
-        && draft
-            .files
-            .iter()
-            .zip(&row.attachments)
-            .all(|(file, part)| complete_image(file, part)))
+        && match &row.main_original {
+            Some(original) => {
+                original.matches(row)
+                    && original.attachments.iter().cloned().eq(draft
+                        .files
+                        .iter()
+                        .cloned()
+                        .map(send_check::submit_attachment))
+                    && send_check::original::same_quote(draft.quote.as_ref(), &original.quote_refs)
+            }
+            None => {
+                draft.quote.is_none()
+                    && row.attachment_count as usize == draft.files.len()
+                    && row.attachments.len() == draft.files.len()
+                    && draft
+                        .files
+                        .iter()
+                        .zip(&row.attachments)
+                        .all(|(file, part)| complete_image(file, part))
+            }
+        })
     .then_some(row)
+}
+
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+impl RuntimeBridge {
+    /// A confirmed withdrawal returns *the same* staged occurrences and quote
+    /// to the owning empty editor. A later edit must invalidate this binding.
+    pub(crate) fn adopt_tray_original(
+        &self,
+        editor: &Editor,
+        source: &ClickSource,
+        text: &str,
+        original: &peer_contract::worker_delivery::MainChatOriginal,
+    ) -> Option<Draft> {
+        let snapshot = self.snapshot.lock().ok()?;
+        if !source.matches(&snapshot, &source.origin.workspace) {
+            return None;
+        }
+        self.drafts
+            .lock()
+            .ok()?
+            .adopt_original(editor, source, text, original)
+    }
+}
+
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+impl Book {
+    fn adopt_original(
+        &mut self,
+        editor: &Editor,
+        source: &ClickSource,
+        text: &str,
+        original: &peer_contract::worker_delivery::MainChatOriginal,
+    ) -> Option<Draft> {
+        if !self.can_take_back(editor)
+            || !self.target(editor, source)
+            || !original.valid()
+            || needs_staging(&original.attachments)
+            || (text.trim().is_empty() && original.attachments.is_empty())
+        {
+            return None;
+        }
+        let quote = match original.quote_refs.as_slice() {
+            [] => None,
+            [id, excerpt] => Some(QuoteReference {
+                message_id: id.clone(),
+                sender_name: String::new(),
+                excerpt: excerpt.clone(),
+            }),
+            _ => return None,
+        };
+        let draft = Draft {
+            text: text.into(),
+            quote,
+            files: original.attachments.clone(),
+            ..Default::default()
+        };
+        let key = &editor.key;
+        self.save(key.clone(), draft.clone());
+        if draft.quote.is_some() {
+            self.quotes
+                .insert(key.clone(), QuoteSelection::Bound(source.clone()));
+        }
+        for f in &draft.files {
+            if f.draft_blob_digest.is_some() {
+                self.managed
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(f.id.clone(), source.clone());
+            }
+        }
+        Some(draft)
+    }
 }
 
 impl QueueVersion {

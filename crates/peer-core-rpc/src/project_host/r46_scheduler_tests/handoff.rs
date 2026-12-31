@@ -1,5 +1,7 @@
 //! Exercise the real desktop receipt, staging, claim and model wire together.
 use super::*;
+#[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+mod staged;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 fn png(id: &str, bytes: usize) -> Value {
@@ -57,16 +59,43 @@ async fn r46_handoff_restart_after_explicit_resume_keeps_the_same_message() {
     through_queue(Handoff::Restart, true).await;
 }
 
+// The default build lacks the signed daily route. Keep a separate guard
+// for a legacy row: a normalized image must never be inferred from labels.
+#[cfg(not(any(feature = "local-daily", feature = "local-acceptance")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_queue_without_original_receipt_keeps_the_image_and_tail() {
+    through_queue(Handoff::Unproven, false).await;
+}
+
 enum Handoff {
+    #[cfg(not(any(feature = "local-daily", feature = "local-acceptance")))]
+    Unproven,
     Run,
     Restart,
 }
 
 async fn through_queue(handoff: Handoff, damaged: bool) {
+    let held_quote = damaged
+        && cfg!(all(
+            feature = "local-daily",
+            not(feature = "local-acceptance")
+        ));
+    let drained_turns = 3 + usize::from(held_quote);
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let project = dir.path().join("project");
-    std::fs::create_dir_all(&home).unwrap();
+    // A positive image handoff requires the original enqueue receipt.
+    // Outside the daily desktop, only an exclusively provisioned fixture
+    // produces that proof. Never upgrade a legacy directory in place.
+    #[cfg(not(any(feature = "local-daily", feature = "local-acceptance")))]
+    let scoped = !matches!(handoff, Handoff::Unproven);
+    #[cfg(any(feature = "local-daily", feature = "local-acceptance"))]
+    let scoped = cfg!(feature = "local-acceptance") || !cfg!(target_os = "macos");
+    if scoped {
+        peer_runtime::manifest::RuntimeInstanceStore::create_isolated_worker_root(&home).unwrap();
+    } else {
+        std::fs::create_dir_all(&home).unwrap();
+    }
     std::fs::create_dir_all(&project).unwrap();
     let turns = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(Notify::new());
@@ -130,6 +159,35 @@ async fn through_queue(handoff: Handoff, damaged: bool) {
             .store(true, Ordering::SeqCst);
     }
     release.notify_one();
+    #[cfg(not(any(feature = "local-daily", feature = "local-acceptance")))]
+    if matches!(handoff, Handoff::Unproven) {
+        let retained = timeout(Duration::from_secs(8), async {
+            loop {
+                let list = rpc_call(
+                    &engine,
+                    "worker.queue.list",
+                    json!({
+                       "workspaceId":ws,"targetKind":"main_chat","targetId":logical
+                    }),
+                )
+                .await;
+                if list["result"]["drainPolicy"] == "paused_after_failure" {
+                    break list["result"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("unproven legacy image must be retained");
+        assert_eq!(retained["drainPauseReason"], "HANDOFF_SOURCE_CHANGED");
+        assert_eq!(retained["items"].as_array().unwrap().len(), 2);
+        assert_eq!(retained["items"][0]["queueId"], "with-shot");
+        assert_eq!(retained["items"][0]["attachmentCount"], 2);
+        assert_eq!(retained["items"][1]["queueId"], "after-shot");
+        shutdown_engine(&engine).await;
+        assert_eq!(turns.load(Ordering::SeqCst), 1);
+        return;
+    }
     #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     if damaged {
         let paused = timeout(Duration::from_secs(8), async {
@@ -168,14 +226,21 @@ async fn through_queue(handoff: Handoff, damaged: bool) {
         let mut quote = submit("quote-on-hold");
         quote["quoteRefs"] = quote_refs(&engine, &ws);
         let answer = rpc_call(&engine, method, quote).await;
-        assert_eq!(
-            answer["result"],
-            json!({"ok":false,"code":peer_contract::delivery_receipt::DIRECT_BUSY,"inputId":"quote-on-hold"}),
-            "{answer}"
-        );
+        if held_quote {
+            assert_eq!(
+                answer["result"]["status"], "queued_for_next_turn",
+                "{answer}"
+            );
+        } else {
+            assert_eq!(
+                answer["result"],
+                json!({"ok":false,"code":peer_contract::delivery_receipt::DIRECT_BUSY,"inputId":"quote-on-hold"}),
+                "{answer}"
+            );
+        }
         assert_eq!(turns.load(Ordering::SeqCst), 1);
         // Remove only the corrupt fixture. Explicit resume re-stages the retained
-        // original. A rejected quote has no queue entry and cannot be sent here.
+        // original. Only the negotiated desktop also holds a quote behind it.
         assert_eq!(std::fs::read(&path).unwrap(), b"wrong content");
         std::fs::remove_file(&path).unwrap();
         if restart {
@@ -229,7 +294,8 @@ async fn through_queue(handoff: Handoff, damaged: bool) {
             );
             if slot["slotPhase"] == "idle"
                 && slot["items"] == json!([])
-                && turns.load(Ordering::SeqCst) >= 3
+                && turns.load(Ordering::SeqCst) >= drained_turns
+                && (!held_quote || engine.project_host.host().find_reply_for_input(&ws, "quote-on-hold").unwrap().is_some())
                 // Slot completion commits the outbox. Its separate, indexed
                 // history receipt may arrive later, especially after restart.
                 && engine.project_host.host().find_reply_for_input(&ws, "after-shot").unwrap().is_some()
@@ -252,11 +318,10 @@ async fn through_queue(handoff: Handoff, damaged: bool) {
             "{id}"
         );
     }
-    assert_eq!(turns.load(Ordering::SeqCst), 3);
+    assert_eq!(turns.load(Ordering::SeqCst), drained_turns);
     #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     if damaged {
-        // No response was sent for the busy key. The user now clicks Send with
-        // the same text and the same assistant quote, under a fresh operation.
+        // The same user text and quote under another input ID is a new send.
         let mut retry = submit("quote-by-user");
         retry["text"] = json!("quote-on-hold");
         retry["quoteRefs"] = quote_refs(&engine, &ws);
@@ -279,14 +344,28 @@ async fn through_queue(handoff: Handoff, damaged: bool) {
         let snap = k
             .read_bot_projection_snapshot(&ws, &bot, &logical, None, 32)
             .unwrap();
-        assert_eq!(snap.attempts.len(), 4);
-        assert!(!snap.attempts.iter().any(|a| a.input_id == "quote-on-hold"));
+        assert_eq!(snap.attempts.len(), drained_turns + 1);
+        assert_eq!(
+            snap.attempts
+                .iter()
+                .filter(|a| a.input_id == "quote-on-hold")
+                .count(),
+            usize::from(held_quote)
+        );
+        assert_eq!(
+            snap.attempts
+                .iter()
+                .filter(|a| a.input_id == "quote-by-user")
+                .count(),
+            1
+        );
     }
     shutdown_engine(&engine).await;
     let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), if damaged { 4 } else { 3 });
-    if damaged {
-        assert!(requests[3].contains("quote-on-hold"));
+    assert_eq!(requests.len(), drained_turns + usize::from(damaged));
+    for request in &requests[3..] {
+        assert!(request.contains("quote-on-hold"));
+        assert!(request.contains("before-shot"));
     }
     assert!(requests[0].contains("before-shot"));
     assert!(requests[1].contains("with-shot"));
@@ -362,7 +441,7 @@ pub(super) async fn resume(
         version: row.version,
         seq: row.seq,
         priority_rank: row.priority_rank,
-        content_sha256: crate::tray_digest(&row.full_text, &row.attachments),
+        content_sha256: crate::queued_item_digest(row).unwrap(),
         editor: None,
     };
     assert!(original.valid());

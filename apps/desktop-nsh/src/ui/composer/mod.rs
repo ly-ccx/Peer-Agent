@@ -1126,6 +1126,26 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                     {
                         return false;
                     }
+                    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+                    if let Some((original, source)) = take.original {
+                        if !take.apply {
+                            return true;
+                        }
+                        let (Some(editor), Some(source)) = (mounted.as_ref(), source) else {
+                            return false;
+                        };
+                        let Some(value) =
+                            bridge.adopt_tray_original(editor, source, take.text, original)
+                        else {
+                            return false;
+                        };
+                        batch(|| {
+                            quote.set(value.quote);
+                            attachments.set(value.files);
+                            draft.set(value.text);
+                        });
+                        return true;
+                    }
                     take.install(draft, attachments)
                 }),
             },

@@ -166,7 +166,7 @@ impl Frame {
             version: row.version,
             seq: row.seq,
             priority_rank: row.priority_rank,
-            content_sha256: peer_core_rpc::tray_digest(&row.full_text, &row.attachments),
+            content_sha256: peer_core_rpc::queued_item_digest(row)?,
             editor,
         };
         req.valid().then_some(req)
@@ -207,6 +207,9 @@ impl Press {
     pub(crate) fn action(&self) -> Action {
         self.req.key.action
     }
+    pub(crate) fn original_source(&self) -> &ClickSource {
+        &self.frame.source
+    }
     pub(crate) fn original(&self) -> Option<&QueuedMessageItem> {
         self.original.as_ref()
     }
@@ -233,8 +236,8 @@ impl Press {
                     && row.priority_rank == self.req.priority_rank
                     && row.version == receipt.version + 1
                     && row.attachment_count as usize == row.attachments.len()
-                    && peer_core_rpc::tray_digest(&row.full_text, &row.attachments)
-                        == self.req.content_sha256
+                    && peer_core_rpc::queued_item_digest(row).as_ref()
+                        == Some(&self.req.content_sha256)
             })
     }
 
@@ -258,16 +261,16 @@ impl Press {
                     && i.version == receipt.version
                     && i.seq == self.req.seq
                     && i.priority_rank == self.req.priority_rank
-                    && peer_core_rpc::tray_digest(&i.full_text, &i.attachments)
-                        == self.req.content_sha256
+                    && peer_core_rpc::queued_item_digest(i).as_ref()
+                        == Some(&self.req.content_sha256)
             }),
             Action::SendNow => match row {
                 Some(i) => {
                     i.seq == self.req.seq
                         && i.version >= receipt.version
                         && i.priority_rank >= receipt.priority_rank
-                        && peer_core_rpc::tray_digest(&i.full_text, &i.attachments)
-                            == self.req.content_sha256
+                        && peer_core_rpc::queued_item_digest(i).as_ref()
+                            == Some(&self.req.content_sha256)
                 }
                 None => state.state_revision > receipt.state_revision,
             },

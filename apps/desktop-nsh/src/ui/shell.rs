@@ -5911,6 +5911,7 @@ fn r46_paused_queue_after_stop_renders_resume_button_and_dispatches_resume_queue
             preview_text: "等我确认后再发的追问".into(),
             full_text: "等我确认后再发的追问".into(),
             attachment_count: 0,
+            main_original: None,
             attachments: Vec::new(),
             created_at_ms: 1_700_000_000_000,
             can_steer_live: false,

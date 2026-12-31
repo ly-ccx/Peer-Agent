@@ -1,6 +1,8 @@
 //! Live Project Agent Bot RPC handlers (`project.bot.*` mutations, session control,
 //! live approvals, obligations, familiarization, recovery, and host lease orchestration).
 
+mod main_chat_material;
+use main_chat_material::{desktop_original, needs_desktop_original, queue_material_complete};
 mod vault_approval;
 pub(crate) use vault_approval::explicit_vault_choice;
 
@@ -825,6 +827,8 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
         | "ATTACHMENT_LIMIT"
         | "ATTACHMENT_EMPTY"
         | "ATTACHMENT_TOO_LARGE"
+        | peer_contract::delivery_receipt::QUEUE_ATTACHMENT_UNAVAILABLE
+        | peer_contract::delivery_receipt::QUEUE_QUOTE_UNAVAILABLE
         | peer_contract::delivery_receipt::FOLDER_UNAVAILABLE
         | peer_contract::delivery_receipt::FOLDER_MAIN_ONLY
         | "PATH_DENIED"
@@ -875,35 +879,6 @@ pub fn handle_handoff_card(ctx: &ServerContext, params: Value) -> Result<Value, 
         .emit_conversation_changed(&request.workspace_id, None);
     ctx.project_host.emit_changed(vec![request.workspace_id]);
     Ok(result)
-}
-
-// The daily desktop also accepts documents and managed uploads. Take the
-// same direct-only path as quoted inputs, preserving the original body. The
-// writer checks busy/paused/backlogged slots in the admission transaction.
-fn direct_only_upload(surface: &str, params: &Value) -> bool {
-    cfg!(all(feature = "local-daily", not(feature = "local-acceptance")))
-        && surface == "desktop"
-        && params["attachments"].as_array().is_some_and(|items| {
-            items.iter().any(|item| {
-                item["kind"] != "image"
-                    || item.get("draftBlobDigest").is_some()
-                    || item.get("blobDigest").is_some()
-            })
-        })
-}
-
-// A text/file summary cannot stand in for its body. Only complete inline
-// images round-trip through this tray without another attachment owner.
-fn queue_material_complete(
-    params: &Value,
-    parts: &[peer_contract::worker_delivery::QueuedAttachmentMeta],
-) -> bool {
-    let originals = params["attachments"].as_array().map_or(&[][..], Vec::as_slice);
-    originals.len() == parts.len()
-        && peer_project_agent::supervisor::delivery::complete_main_images(parts)
-        && originals.iter().zip(parts).all(|(original, part)| {
-            serde_json::to_value(part).is_ok_and(|encoded| encoded == *original)
-        })
 }
 
 pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, RpcError> {
@@ -998,36 +973,57 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         }
     }
     let attachment_refs = string_vec(params.get("attachmentRefs"));
-    let raw_attachments = params
-        .get("attachments")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut attachments = Vec::with_capacity(raw_attachments.len());
-    for item in raw_attachments {
-        match crate::project_attachments_rpc::resolve_incoming_attachment(
-            ctx,
-            workspace_id,
-            Some(surface),
-            item,
-        ) {
-            Ok(hydrated) => attachments.push(hydrated),
-            Err(
-                code @ (peer_contract::delivery_receipt::FOLDER_UNAVAILABLE
-                | peer_contract::delivery_receipt::FOLDER_MAIN_ONLY),
-            ) => {
-                return Ok(json!({"ok":false,"inputId":input_id,"code":code}));
-            }
-            Err(code) => {
-                return Ok(json!({
-                    "ok": false,
-                    "code": submit_input_error_code(code),
-                    "message": code,
-                }));
+    let requires_original = !quote_refs.is_empty() || needs_desktop_original(surface, &params);
+    let original = if requires_original
+        && params.get("matterId").is_none()
+        && anchor_refs.is_empty()
+        && task_refs.is_empty()
+        && attachment_refs.is_empty()
+    {
+        desktop_original(ctx, &params)?
+    } else {
+        None
+    };
+    let attachments = if let Some(material) = &original {
+        let logical = params["conversationId"]
+            .as_str()
+            .ok_or_else(|| RpcError::invalid_params("INVALID_INPUT"))?;
+        match host.prepare_desktop_original(workspace_id, logical, material) {
+            Ok(items) => items,
+            Err(e) => return main_chat_material::unavailable(ctx, &params, e.code),
+        }
+    } else {
+        let raw_attachments = params
+            .get("attachments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut attachments = Vec::with_capacity(raw_attachments.len());
+        for item in raw_attachments {
+            match crate::project_attachments_rpc::resolve_incoming_attachment(
+                ctx,
+                workspace_id,
+                Some(surface),
+                item,
+            ) {
+                Ok(hydrated) => attachments.push(hydrated),
+                Err(
+                    code @ (peer_contract::delivery_receipt::FOLDER_UNAVAILABLE
+                    | peer_contract::delivery_receipt::FOLDER_MAIN_ONLY),
+                ) => {
+                    return Ok(json!({"ok":false,"inputId":input_id,"code":code}));
+                }
+                Err(code) => {
+                    return Ok(json!({
+                        "ok": false,
+                        "code": submit_input_error_code(code),
+                        "message": code,
+                    }));
+                }
             }
         }
-    }
-
+        attachments
+    };
     let matter_id = match params.get("matterId") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
@@ -1112,13 +1108,10 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         && answer_to.is_none()
         && !is_browser_attach
         && runtime_override.is_none()
-        // The legacy tray has nowhere to keep these references. Preserve
-        // them on ordinary direct admission. Its writer rejects busy slots.
         && anchor_refs.is_empty()
-        && quote_refs.is_empty()
         && task_refs.is_empty()
         && attachment_refs.is_empty()
-        && !direct_only_upload(surface, &params)
+        && (!requires_original || original.is_some())
         && (!text.trim().is_empty() || !attachments.is_empty())
     {
         let target_conv_id = conversation_id
@@ -1135,12 +1128,22 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
         {
             let actor = peer_store::matter::v10::actor_for(host.data_home())
                 .map_err(|_| RpcError::internal_error("MATTER_STORE_UNAVAILABLE".to_owned()))?;
-            let queued_atts: Vec<_> = attachments
-                .iter()
-                .map(crate::worker_delivery_rpc::hydrated_value_to_queued_meta)
-                .collect();
-            let attachments_json =
-                serde_json::to_string(&queued_atts).map_err(|_| RpcError::invalid_params("INVALID_ATTACHMENTS"))?;
+            let (attachments_json, complete) = match &original {
+                Some(o) => (
+                    o.encode()
+                        .ok_or_else(|| RpcError::invalid_params("INVALID_ATTACHMENTS"))?,
+                    true,
+                ),
+                None => {
+                    let parts: Vec<_> = attachments
+                        .iter()
+                        .map(crate::worker_delivery_rpc::hydrated_value_to_queued_meta)
+                        .collect();
+                    let raw = serde_json::to_string(&parts)
+                        .map_err(|_| RpcError::invalid_params("INVALID_ATTACHMENTS"))?;
+                    (raw, queue_material_complete(&params, &parts))
+                }
+            };
             let (engine_kind, supports_mid_turn_steer) =
                 crate::worker_delivery_rpc::resolve_workspace_engine(
                     &ctx.project_host,
@@ -1181,6 +1184,9 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             if !scoped {
                 return Err(unconfirmed());
             }
+            if original.is_some() && !scoped {
+                return Err(unconfirmed());
+            }
             let queued = if scoped {
                 use peer_store::matter::v10::actor::send_record::{QueueAnswer, QueueDecision};
                 let registration = params["registrationId"].as_str().ok_or_else(unconfirmed)?;
@@ -1191,9 +1197,7 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                         && !peer_store::ReadDeadline::expired()).then_some(revision)
                 };
                 let before = current().ok_or_else(unconfirmed)?;
-                if !peer_protocol::delivery_receipt::valid_input(&params)
-                    || !queue_material_complete(&params, &queued_atts)
-                {
+                if !peer_protocol::delivery_receipt::valid_input(&params) || !complete {
                     return Err(unconfirmed());
                 }
                 #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
@@ -1218,6 +1222,27 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
                 }
                 match decision {
                     QueueDecision::DirectEligible => false,
+                    QueueDecision::VerifyDirect => {
+                        if original.is_none() || current().as_ref() != Some(&before) {
+                            return Err(unconfirmed());
+                        }
+                        let input = host
+                            .read_desktop_duplicate(
+                                workspace_id,
+                                &target_conv_id,
+                                &input_id,
+                                text,
+                                &quote_refs,
+                                &attachments,
+                            )
+                            .ok_or_else(unconfirmed)?;
+                        if current().as_ref() != Some(&before) {
+                            return Err(unconfirmed());
+                        }
+                        return Ok(
+                            json!({"ok":true,"inputId":input_id,"input":input,"delivery":"queued","replayed":true}),
+                        );
+                    }
                     QueueDecision::Committed(QueueAnswer::Queued { .. }) => true,
                     QueueDecision::Committed(QueueAnswer::Refused { reason, .. })
                     | QueueDecision::Replay(QueueAnswer::Refused { reason, .. }) =>
@@ -2876,18 +2901,22 @@ mod tests {
 
     #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
     #[test]
-    fn daily_documents_use_direct_admission_without_degrading_to_tray_metadata() {
+    fn daily_documents_and_staged_images_need_the_complete_original() {
         let image = json!({"kind":"image", "id":"a", "dataUrl":"data:image/png;base64,eA=="});
-        let direct = |parts: Value| direct_only_upload("desktop", &json!({"attachments":parts}));
-        assert!(!direct(json!([])));
-        assert!(!direct(json!([image, image])));
+        let needs_original =
+            |parts: Value| needs_desktop_original("desktop", &json!({"attachments":parts}));
+        assert!(!needs_original(json!([])));
+        assert!(!needs_original(json!([image, image])));
         for part in [
             json!({"kind":"text", "text":"full text"}),
             json!({"kind":"file", "blobDigest":"a".repeat(64)}),
             json!({"kind":"image", "draftBlobDigest":"b".repeat(64)}),
         ] {
-            assert!(direct(json!([image, part])));
-            assert!(!direct_only_upload("tui", &json!({"attachments":[part]})));
+            assert!(needs_original(json!([image, part])));
+            assert!(!needs_desktop_original(
+                "tui",
+                &json!({"attachments":[part]})
+            ));
         }
     }
 

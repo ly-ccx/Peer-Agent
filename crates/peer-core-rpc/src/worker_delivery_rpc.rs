@@ -444,19 +444,33 @@ impl ProjectHostRuntime {
         self: &Arc<Self>,
         first: &peer_store::matter::v11::WorkerDeliveryRow,
     ) -> Result<(), &'static str> {
-        let metas: Vec<peer_contract::worker_delivery::QueuedAttachmentMeta> =
-            serde_json::from_str(&first.attachments_json)
-                .map_err(|_| "INVALID_QUEUED_ATTACHMENTS")?;
+        let (quote_refs, attachments) = if let Some(original) =
+            peer_contract::worker_delivery::MainChatOriginal::decode(&first.attachments_json)
+        {
+            let items = self
+                .host()
+                .prepare_desktop_original(&first.scope, &first.target_id, &original)
+                .map_err(|e| e.code)?;
+            (original.quote_refs, items)
+        } else {
+            let metas: Vec<peer_contract::worker_delivery::QueuedAttachmentMeta> =
+                serde_json::from_str(&first.attachments_json)
+                    .map_err(|_| "INVALID_QUEUED_ATTACHMENTS")?;
+            (
+                Vec::new(),
+                metas.iter().map(queued_meta_to_submit_attachment).collect(),
+            )
+        };
         let req = SubmitInputRequest {
             workspace_id: &first.scope,
             input_id: &first.delivery_id,
             surface: "desktop",
             text: &first.body_text,
             anchor_refs: Vec::new(),
-            quote_refs: Vec::new(),
+            quote_refs,
             task_refs: Vec::new(),
             attachment_refs: Vec::new(),
-            attachments: metas.iter().map(queued_meta_to_submit_attachment).collect(),
+            attachments,
             answer_to: None,
             history_ref: None,
             history_snapshot_id: None,

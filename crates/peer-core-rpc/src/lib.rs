@@ -59,7 +59,7 @@ mod vault;
 mod verification;
 mod delivery_receipt;
 #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
-pub use peer_protocol::delivery_receipt::{followup_digest, tray_digest};
+pub use peer_protocol::delivery_receipt::{followup_digest, queued_item_digest, tray_digest};
 mod worker_delivery_rpc;
 mod workspace;
 mod workspace_discover;

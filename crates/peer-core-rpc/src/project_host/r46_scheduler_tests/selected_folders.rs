@@ -123,6 +123,12 @@ async fn selected_folders_sibling_roots_plus_image_and_document() {
         json!({"workspaceId":ws,"conversationId":logical,"limit":50,"view":"interactions","includeQuietFeed":true})).await;
     release.notify_one();
     assert_eq!(duplicate["result"]["ok"], true, "{duplicate}");
+    assert_eq!(duplicate["result"]["replayed"], true);
+    let mut swapped = items.clone();
+    swapped.swap(0, 1);
+    let mismatch = rpc_call(&engine, submit, request("good-folders", &swapped)).await;
+    assert_ne!(mismatch["result"]["ok"], true);
+    assert_eq!(turns.load(Ordering::SeqCst), 1);
     let rows = page["result"]["messages"]
         .as_array()
         .unwrap_or_else(|| panic!("{page}"));
@@ -183,7 +189,7 @@ async fn selected_folders_sibling_roots_plus_image_and_document() {
     shutdown_engine(&engine).await;
 }
 
-async fn wait_for_answer(home: &Path, id: &str) {
+pub(super) async fn wait_for_answer(home: &Path, id: &str) {
     timeout(Duration::from_secs(22), async {
         loop {
             let n:i64=MatterKernelV10::open_live_readonly(home).unwrap().db_ref().query_row(
@@ -196,23 +202,62 @@ async fn wait_for_answer(home: &Path, id: &str) {
         }
     }).await.unwrap_or_else(|_|panic!("reply did not settle for {id}"));
 }
-/// Match the external ACP route used by the desktop. The local peer only
-/// receives labels. It must ask the real control server for each operation.
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn selected_folders_acp_reaches_control_tools_and_reads_only_the_requested_children() {
+pub(super) fn start_acp_fixture(
+    home: &Path,
+    repo: &Path,
+    script: &str,
+) -> (Arc<CoreEngine>, String, String, String) {
     use peer_protocol::{
         runtime_harness::{RuntimeBinding, RuntimeKind},
         runtime_manifest::RuntimeInstanceUpsertInput,
     };
     use peer_runtime::manifest::{ManifestCatalog, RuntimeInstanceStore, preset};
     use std::os::unix::fs::PermissionsExt;
+    let fake = home.join("fake-acp");
+    fs::write(&fake, script).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = RuntimeInstanceStore::new(home);
+    let product = "antigravity_acp";
+    let mut settings = preset(ManifestCatalog::get(product).unwrap()).settings;
+    settings.binary_path = Some(fake.to_str().unwrap().into());
+    let instance_id = settings.instance_id.clone();
+    store
+        .upsert(RuntimeInstanceUpsertInput {
+            expected_revision: Some(store.list().unwrap().revision),
+            instance: settings,
+        })
+        .unwrap();
+    let engine = start_engine(home, "http://127.0.0.1:1".into());
+    let (ws, bot, logical) = setup_workspace(home, repo, &engine);
+    engine
+        .project_host
+        .host
+        .set_direct_thread_runtime(
+            &ws,
+            Some(&logical),
+            &RuntimeBinding {
+                kind: RuntimeKind::Acp,
+                instance_id: Some(instance_id),
+                acp_product_id: Some(product.into()),
+                model: Some("fixture-model".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    (engine, ws, bot, logical)
+}
+
+/// Match the external ACP route used by the desktop. The local peer only
+/// receives labels. It must ask the real control server for each operation.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selected_folders_acp_reaches_control_tools_and_reads_only_the_requested_children() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let repo = root.path().join("project");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&repo).unwrap();
-    let fake = home.join("fake-acp");
     let script = concat!(
         "#!/usr/bin/env python3\n",
         include_str!("../../../../peer-runtime/tests/fixtures/control-discovery.py"),
@@ -268,36 +313,7 @@ for raw in sys.stdin:
         emit(id=reply,result={})
 "#
     );
-    fs::write(&fake, script).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let store = RuntimeInstanceStore::new(&home);
-    let product = "antigravity_acp";
-    let mut settings = preset(ManifestCatalog::get(product).unwrap()).settings;
-    settings.binary_path = Some(fake.to_str().unwrap().into());
-    let instance_id = settings.instance_id.clone();
-    store
-        .upsert(RuntimeInstanceUpsertInput {
-            expected_revision: Some(store.list().unwrap().revision),
-            instance: settings,
-        })
-        .unwrap();
-    let engine = start_engine(&home, "http://127.0.0.1:1".into());
-    let (ws, bot, logical) = setup_workspace(&home, &repo, &engine);
-    engine
-        .project_host
-        .host
-        .set_direct_thread_runtime(
-            &ws,
-            Some(&logical),
-            &RuntimeBinding {
-                kind: RuntimeKind::Acp,
-                instance_id: Some(instance_id),
-                acp_product_id: Some(product.into()),
-                model: Some("fixture-model".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    let (engine, ws, bot, logical) = start_acp_fixture(&home, &repo, script);
     let mut files = Vec::new();
     for (i, name) in ["actorcore", "actorcore_motions"].into_iter().enumerate() {
         let dir = root.path().join(name);

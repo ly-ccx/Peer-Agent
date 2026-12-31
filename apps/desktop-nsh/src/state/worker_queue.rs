@@ -402,6 +402,7 @@ impl WorkerQueueStore {
             preview_text,
             full_text: text,
             attachment_count: attachments.len() as u32,
+            main_original: None,
             attachments,
             created_at_ms,
             can_steer_live: supports_mid_turn_steer,
@@ -459,8 +460,11 @@ impl WorkerQueueStore {
         if let LocalAction::Withdraw(accept) = action {
             // Metadata cannot prove a complete original. Do not convert, trim
             // or merge. The editor must accept while the exact row is held.
-            if row.attachment_count != 0 || !row.attachments.is_empty()
-                || row.full_text.trim().is_empty() || !accept(&row.full_text)
+            if row.main_original.is_some()
+                || row.attachment_count != 0
+                || !row.attachments.is_empty()
+                || row.full_text.trim().is_empty()
+                || !accept(&row.full_text)
             {
                 return false;
             }

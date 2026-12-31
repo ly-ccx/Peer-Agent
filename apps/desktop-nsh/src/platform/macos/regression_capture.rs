@@ -3243,6 +3243,7 @@ pub(super) fn prepare_queues(
                     preview_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
                     full_text: "等我检查完顶部胶囊合并后再继续执行这句追问。".into(),
                     attachment_count: 1,
+                    main_original: None,
                     attachments: vec![QueuedAttachmentMeta {
                         id: "cap-r46-thumb".into(),
                         kind: "image".into(),
@@ -3323,6 +3324,7 @@ pub(super) fn prepare_queues(
                 preview_text: "本轮结束后请自动出队发送这条排队消息并核对 #92 提交记录。".into(),
                 full_text: "本轮结束后请自动出队发送这条排队消息并核对 #92 提交记录。".into(),
                 attachment_count: 0,
+                main_original: None,
                 attachments: Vec::new(),
                 created_at_ms: 1_798_247_450_000,
                 can_steer_live: false,

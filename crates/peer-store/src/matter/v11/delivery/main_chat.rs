@@ -1482,7 +1482,14 @@ pub(in crate::matter) fn decide_and_apply(
             read_scheduler_slot(db, scope, DeliveryTargetKind::MainChat, &canonical_logical)?;
         let expected_owner = slot.owner_epoch.as_ref().map(|e| format!("main_chat:{e}"));
         let stored = existing_delivery_atts.as_deref().unwrap_or_default();
-        let attachments_match = match message_opt.and_then(|message| message.get("attachments")) {
+        let attachments_match = if payload.verified_original() {
+            crate::matter::v10::actor::send_record::original_desktop_row(
+                db, &bot_id, claim, slot.state_revision,
+            )?
+        } else if stored.iter().any(|part| part.get("mainChatInputV1").is_some())
+            || message_opt.is_some_and(|m| m.get("quoteRefs").is_some_and(|q| !q.as_array().is_some_and(Vec::is_empty))) {
+            false
+        } else { match message_opt.and_then(|message| message.get("attachments")) {
             None => stored.is_empty(),
             Some(Value::Array(items)) => {
                 items.len() == stored.len()
@@ -1504,7 +1511,7 @@ pub(in crate::matter) fn decide_and_apply(
                             )?))
             }
             Some(_) => false,
-        };
+        }};
         let claim_valid = attachments_match
             && claim.delivery_id == sub.input
             && claim.scope == scope

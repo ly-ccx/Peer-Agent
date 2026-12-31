@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod main_chat;
+pub use main_chat::MainChatOriginal;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerDeliveryTargetKind {
@@ -171,6 +174,9 @@ pub struct QueuedMessageItem {
     pub preview_text: String,
     pub full_text: String,
     pub attachment_count: u32,
+    /// Present only on negotiated desktop main-chat rows with richer material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_original: Option<MainChatOriginal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<QueuedAttachmentMeta>,
     pub created_at_ms: i64,

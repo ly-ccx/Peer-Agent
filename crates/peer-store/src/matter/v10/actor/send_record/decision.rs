@@ -35,6 +35,9 @@ pub enum RefusalBasis {
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueueDecision {
     DirectEligible,
+    /// A direct admission already owns this key. A read-only comparison
+    /// against the full outbox is required. Never dispatch this operation.
+    VerifyDirect,
     Committed(QueueAnswer),
     Replay(QueueAnswer),
     Conflict,
@@ -293,14 +296,27 @@ impl Input {
             now: chrono::Utc::now().timestamp_millis(),
         };
         fence.check(db)?;
-        if v11::get_delivery_by_id(db, &self.operation)?.is_some()
-            || db
-                .prepare(
-                    "SELECT 1 FROM input_admissions WHERE input_id=? AND logical_conversation_id=?",
-                )?
-                .exists(params![self.operation, self.logical])?
-        {
+        if v11::get_delivery_by_id(db, &self.operation)?.is_some() {
             return Err(Error::Conflict);
+        }
+        if db
+            .prepare(
+                "SELECT 1 FROM input_admissions WHERE input_id=? AND logical_conversation_id=?",
+            )?
+            .exists(params![self.operation, self.logical])?
+        {
+            return if v11::delivery::desktop_admission_in_tx(
+                db,
+                &self.registration,
+                &self.logical,
+                &self.operation,
+            )?
+            .is_some()
+            {
+                Ok(QueueDecision::VerifyDirect)
+            } else {
+                Err(Error::Conflict)
+            };
         }
         let slot = &original.slot;
         let takeover = original.head.is_some() && slot.owner_epoch.as_deref() != Some(owner_epoch);

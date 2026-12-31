@@ -112,3 +112,84 @@ fn claimed_row_is_counted_but_never_actionable_or_overlapping() {
         assert!(app.shows("现在 1 条") && !app.shows("待核对"));
     }
 }
+
+#[component]
+fn RetainedTray() -> impl IntoElement {
+    let key = QueueTargetKey::main_chat("w", "L");
+    let runtime = RuntimeBridge::new_isolated();
+    provide_context(runtime.clone());
+    provide_context(WorkerQueueTick(signal(0u64)));
+    let target_kind = WorkerDeliveryTargetKind::MainChat;
+    runtime
+        .worker_queues
+        .apply_list_response(QueueListResponse {
+            ok: true,
+            workspace_id: "w".into(),
+            target_id: "L".into(),
+            target_kind,
+            engine_kind: WorkerDeliveryEngineKind::Acp,
+            current_epoch: 1,
+            state_revision: Some(7),
+            slot_phase: Some(Phase::Idle),
+            drain_pause_reason: Some(
+                peer_contract::delivery_receipt::QUEUE_QUOTE_UNAVAILABLE.into(),
+            ),
+            drain_policy: Some(QueueDrainPolicyWire::PausedAfterFailure),
+            background: Some(Default::default()),
+            has_visible_text: Some(false),
+            items: vec![QueuedMessageItem {
+                queue_id: "retained".into(),
+                target_kind,
+                target_id: "L".into(),
+                seq: 1,
+                version: 3,
+                preview_text: "好".into(),
+                full_text: "好".into(),
+                status: "queued".into(),
+                main_original: Some(peer_contract::worker_delivery::MainChatOriginal {
+                    quote_refs: vec!["m".into(), "先前的一条消息".into()],
+                    attachments: vec![],
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    view().w_full().flex_col().child(queue_strip_slot(
+        signal(FrostTheme::Paper),
+        UiStrings::for_locale(Locale::ZhCn),
+        key,
+        QueueStripCallbacks {
+            editor: "L".into(),
+            guard: EditorGuard::new(),
+            accept: Rc::new(|_| panic!("a render cannot return an original")),
+        },
+    ))
+}
+
+#[test]
+fn retained_original_recovery_is_visible_at_narrow_width_even_when_collapsed() {
+    for width in [280., 352., 680.] {
+        let mut config =
+            nsh_engine::EngineConfig::new(nsh_testing::windowed_root::<RetainedTray>());
+        config.viewport = nsh_core::geometry::Size::new(px(width), px(300.));
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let hint = "引用不可用。请编辑消息，重新选择引用。";
+        app.wait_for(hint).unwrap();
+        assert!(app.shows("现在 1 条") && app.shows("引用回复 · 好"));
+        let bounds = |id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+        let line = bounds("id:queue-missing-material");
+        let header = bounds("id:queued-messages-header");
+        let preview = bounds("id:queued-row-0-preview");
+        assert!(line.origin.x.0 >= 8. && line.origin.x.0 + line.size.width.0 <= width - 8.);
+        assert!(line.origin.y.0 >= header.origin.y.0 + header.size.height.0);
+        assert!(
+            line.size.height.0 >= 12. && line.origin.y.0 + line.size.height.0 <= preview.origin.y.0
+        );
+        app.press("id:queued-messages-header").unwrap();
+        assert!(!app.shows("引用回复 · 好"));
+        assert!(app.shows(hint));
+        app.press("id:queued-messages-header").unwrap();
+        app.wait_for("引用回复 · 好").unwrap();
+    }
+}

@@ -407,6 +407,7 @@ pub fn row_to_queued_item(
         preview_text: preview_for_text(&row.body_text, &attachments),
         full_text: row.body_text.clone(),
         attachment_count: attachments.len() as u32,
+        main_original: None,
         attachments,
         created_at_ms: row.created_at,
         can_steer_live,
@@ -939,12 +940,26 @@ impl SessionSupervisor {
                 &self.data_home, req.workspace_id.clone(), map_target_kind(req.target_kind), req.target_id.clone(),
             ).map_err(|e| ProjectError::new("DELIVERY_STORE_ERROR", e.message))?,
         };
-        let (can_steer_live, items) = projected_steer_items(&snap);
+        let (can_steer_live, mut items) = projected_steer_items(&snap);
         if scoped.is_some() && req.target_kind == WorkerDeliveryTargetKind::MainChat {
             // The Store verified the original fingerprint in this snapshot.
             // V1 display projection alone can drop undecodable attachments
             // or clamp a missing version. Neither can become custody evidence.
-            for (row, item) in snap.items.iter().zip(&items) {
+            for (row, item) in snap.items.iter().zip(&mut items) {
+                // Never emit local input handles or quotes in a broadcast.
+                // Only the scoped read above can prove custody of this material.
+                if let Some(original) =
+                    peer_contract::worker_delivery::MainChatOriginal::decode(&row.attachments_json)
+                {
+                    item.attachments = original.previews();
+                    item.attachment_count = item.attachments.len() as u32;
+                    item.preview_text = preview_for_text(&row.body_text, &item.attachments);
+                    if row.version <= 0 || row.seq <= 0 || !original.matches(item) {
+                        return Err(ProjectError::code("QUEUE_UNAVAILABLE"));
+                    }
+                    item.main_original = Some(original);
+                    continue;
+                }
                 if row.version <= 0 || row.seq <= 0
                     || (row.delivery_status == v11::DeliveryStatus::Queued
                         && (!complete_main_images(&item.attachments)

@@ -30,13 +30,37 @@ pub(super) struct Rendered {
 
 impl QueueStripCallbacks {
     fn transfer(&self, row: &QueuedMessageItem, revision: u64, apply: bool) -> bool {
+        self.transfer_from(row, revision, apply, None)
+    }
+
+    fn transfer_from(
+        &self,
+        row: &QueuedMessageItem,
+        revision: u64,
+        apply: bool,
+        source: Option<&crate::state::send_check::ClickSource>,
+    ) -> bool {
         if self.guard.revision.try_get() != Some(revision)
             || self.guard.selected.try_get() != Some(false)
             || row.status != "queued"
             || row.version == 0
             || row.attachment_count as usize != row.attachments.len()
             || (row.full_text.trim().is_empty() && row.attachments.is_empty())
-            || row.attachments.iter().any(|m| {
+        {
+            return false;
+        }
+        if let Some(original) = &row.main_original {
+            return (!apply || source.is_some())
+                && original.matches(row)
+                && !crate::state::drafts::needs_staging(&original.attachments)
+                && (self.accept)(TrayDraft {
+                    text: &row.full_text,
+                    files: Some(original.attachments.clone()),
+                    apply,
+                    original: Some((original, source)),
+                });
+        }
+        if row.attachments.iter().any(|m| {
                 m.kind != "image"
                     || m.path.is_some()
                     || m.size_bytes.is_none_or(|n| n == 0)
@@ -61,6 +85,7 @@ impl QueueStripCallbacks {
         (self.accept)(TrayDraft {
             text: &row.full_text,
             files: Some(files),
+            original: None,
             apply,
         })
     }
@@ -172,7 +197,7 @@ impl Controls {
                                 }
                                 // This callback and the guard live on the same UI
                                 // thread. No yield or signal effect until batch end.
-                                if !c.callbacks.transfer(row, revision, true) {
+                                if !c.callbacks.transfer_from(row, revision, true, Some(press.original_source())) {
                                     return;
                                 }
                             }

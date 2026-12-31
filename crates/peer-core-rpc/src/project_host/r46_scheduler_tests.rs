@@ -39,6 +39,23 @@ async fn start_gated_mock_server(
     turn1_release: Arc<Notify>,
     seen_user_texts: Arc<Mutex<Vec<String>>>,
 ) -> ControlledMockServer {
+    start_gated_at(
+        1,
+        turn_counter,
+        turn1_entered,
+        turn1_release,
+        seen_user_texts,
+    )
+    .await
+}
+
+async fn start_gated_at(
+    gate: usize,
+    turn_counter: Arc<AtomicUsize>,
+    turn1_entered: Arc<Notify>,
+    turn1_release: Arc<Notify>,
+    seen_user_texts: Arc<Mutex<Vec<String>>>,
+) -> ControlledMockServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -95,7 +112,7 @@ async fn start_gated_mock_server(
                     last_user.to_owned()
                 };
                 seen_user_texts.lock().unwrap().push(recorded);
-                if idx == 1 {
+                if idx == gate {
                     // Exactly one waiter. The mock can reach this point before
                     // submitInput returns, so the handshake needs a stored permit.
                     turn1_entered.notify_one();
@@ -129,6 +146,20 @@ fn route_loader(endpoint: String) -> ModelLoader {
             })
         })
     })
+}
+
+// Use the real daily desktop path on macOS. Other platforms must
+// provision an isolated data home to issue scoped desktop receipts.
+fn desktop_queue_home(home: &Path) {
+    if cfg!(all(
+        feature = "local-daily",
+        not(feature = "local-acceptance"),
+        not(target_os = "macos")
+    )) {
+        peer_runtime::manifest::RuntimeInstanceStore::create_isolated_worker_root(home).unwrap();
+    } else {
+        std::fs::create_dir_all(home).unwrap();
+    }
 }
 
 fn start_engine(home: &Path, endpoint: String) -> Arc<CoreEngine> {
@@ -286,7 +317,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
     let ws_dir = dir.path().join("project");
     std::fs::create_dir_all(&ws_dir).unwrap();
     let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
+    desktop_queue_home(&home);
 
     let turns = Arc::new(AtomicUsize::new(0));
     let turn1_entered = Arc::new(Notify::new());
@@ -350,8 +381,12 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
         .await
         .expect("Turn 1 must enter mock server");
 
-    // A quoted follow-up is direct-only. A busy writer must give a
-    // scoped negative receipt, not claim the text has entered the tray.
+    // Only the original-preserving desktop queue can accept this reply.
+    let queues_original = cfg!(all(
+        feature = "local-daily",
+        not(feature = "local-acceptance")
+    ));
+    let queued = 2 + usize::from(queues_original);
     {
         let k = MatterKernelV10::open_live_readonly(&home).unwrap();
         let snap = k
@@ -367,11 +402,19 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
             "workspaceId": ws, "surface":"desktop", "registrationId":bot_id, "conversationId":logical,
             "inputId":"r46-busy-quote","text":"quoted follow-up", "quoteRefs":[parent,"turn one question"]
         })).await;
-        assert_eq!(
-            response["result"],
-            json!({"ok":false,"code":peer_contract::delivery_receipt::DIRECT_BUSY,"inputId":"r46-busy-quote"}),
-            "{response}"
-        );
+        if queues_original {
+            assert_eq!(response["result"]["ok"], true, "{response}");
+            assert_eq!(
+                response["result"]["status"], "queued_for_next_turn",
+                "{response}"
+            );
+        } else {
+            assert_eq!(
+                response["result"],
+                json!({"ok":false,"code":peer_contract::delivery_receipt::DIRECT_BUSY,"inputId":"r46-busy-quote"}),
+                "{response}"
+            );
+        }
         let snap = k
             .read_bot_projection_snapshot(&ws, &bot_id, &logical, None, 32)
             .unwrap();
@@ -408,7 +451,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
     assert_eq!(q2["result"]["ok"], true, "{q2}");
     assert_eq!(q2["result"]["status"], "queued_for_next_turn", "{q2}");
 
-    // Verify projected snapshot shows 2 queued items + orthogonal activeWorkers == 1!
+    // Verify projected snapshot shows all queued items + orthogonal activeWorkers == 1!
     let list_during = rpc_call(
         &engine,
         "worker.queue.list",
@@ -421,7 +464,7 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
     .await;
     assert_eq!(
         list_during["result"]["items"].as_array().unwrap().len(),
-        2,
+        queued,
         "{list_during}"
     );
     assert_eq!(
@@ -430,12 +473,12 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
     );
     assert_ne!(list_during["result"]["slotPhase"], "idle", "{list_during}");
 
-    // 3. Release Turn 1 -> Turn 2 (`r46-q1`) and Turn 3 (`r46-q2`) MUST auto-drain
+    // 3. Release Turn 1. The accepted inputs MUST auto-drain
     //    in strict FIFO order without any manual click or timer!
     turn1_release.notify_one();
     timeout(Duration::from_secs(10), async {
         loop {
-            if turns.load(Ordering::SeqCst) >= 3 {
+            if turns.load(Ordering::SeqCst) > queued {
                 let list_now = rpc_call(
                     &engine,
                     "worker.queue.list",
@@ -466,14 +509,22 @@ async fn r46_main_chat_auto_drains_queued_user_messages_with_active_background_w
     .expect("Queued messages must auto-drain after Turn 1 finishes even with live bg worker");
 
     let recorded = seen.lock().unwrap().clone();
-    assert_eq!(recorded.len(), 3, "expected 3 executed turns: {recorded:?}");
+    assert_eq!(
+        recorded.len(),
+        1 + queued,
+        "expected each input exactly once: {recorded:?}"
+    );
     assert!(recorded[0].contains("turn one question"), "{recorded:?}");
+    if queues_original {
+        assert!(recorded[1].contains("quoted follow-up"), "{recorded:?}");
+        assert!(recorded[1].contains("turn one question"), "{recorded:?}");
+    }
     assert!(
-        recorded[1].contains("queued first via tray"),
+        recorded[queued - 1].contains("queued first via tray"),
         "{recorded:?}"
     );
     assert!(
-        recorded[2].contains("queued second via submitInput"),
+        recorded[queued].contains("queued second via submitInput"),
         "{recorded:?}"
     );
 

@@ -441,9 +441,17 @@ pub(super) async fn publish(
         .attachments
         .iter()
         .any(|a| a.kind == AttachmentKind::Folder);
+    let quote_missing = reply.code.as_deref()
+        == Some(peer_contract::delivery_receipt::QUEUE_QUOTE_UNAVAILABLE)
+        && !input.quote_refs.is_empty();
+    let upload_missing = reply.code.as_deref()
+        == Some(peer_contract::delivery_receipt::QUEUE_ATTACHMENT_UNAVAILABLE)
+        && !input.attachments.is_empty();
     if !reply.ok
         && (reply.code.as_deref() == Some(peer_contract::delivery_receipt::DIRECT_BUSY)
-            || folder_refused)
+            || folder_refused
+            || quote_missing
+            || upload_missing)
         && reply.input_id.as_deref() == Some(id)
         && reply.status.is_none()
         && reply.turn_id.is_none()
@@ -463,6 +471,10 @@ pub(super) async fn publish(
                 remove_local_echo(conv, id);
             }
             let message = match (!input.quote_refs.is_empty(), s.locale.starts_with("zh")) {
+                (_, true) if quote_missing => "原消息或其附件不可用。草稿已保留，请重新选择引用。",
+                (_, false) if quote_missing => "The quoted message or its attachments are unavailable. Your draft is saved. Select the quote again.",
+                (_, true) if upload_missing => "附件原件不可用。草稿已保留，请重新选择附件。",
+                (_, false) if upload_missing => "The original attachment is unavailable. Your draft is saved. Select the attachment again.",
                 (_, true) if folder_refused=>"未发送，草稿已保留。请在本机主聊移除失效的文件夹并重新选择。",
                 (_, false) if folder_refused=>"Not sent. Your draft is saved. Remove and reselect unavailable folders in the local main chat.",
                 (true, true) => "引用回复没有发出，草稿已保留。",

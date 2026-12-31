@@ -36,6 +36,19 @@ fn material(row: &Row) -> Stored<String> {
     if row.body_sha256 != v11::body_sha256_hex(&row.body_text) {
         return Err(E::Invalid);
     }
+    if row.target_kind == Kind::MainChat
+        && row.sender_ref == OWNER
+        && let Some(original) =
+            peer_protocol::delivery_receipt::MainChatOriginal::decode(&row.attachments_json)
+    {
+        if row.body_text.trim().is_empty() && original.attachments.is_empty() {
+            return Err(E::Invalid);
+        }
+        return Ok(peer_protocol::delivery_receipt::original_tray_digest(
+            &row.body_text,
+            &original,
+        ));
+    }
     let parts: Vec<QueuedAttachmentMeta> = serde_json::from_str(&row.attachments_json)?;
     if parts.len() > 100
         || (row.body_text.trim().is_empty() && parts.is_empty())

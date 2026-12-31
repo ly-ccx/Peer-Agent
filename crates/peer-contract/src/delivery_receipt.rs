@@ -108,8 +108,10 @@ pub struct ScopedInputRequest {
 /// Scoped response for a new direct-only input rejected before handoff.
 /// Never infer this from a generic conflict, timeout, or the UI's busy flag.
 pub const DIRECT_BUSY: &str = "CONVERSATION_DIRECT_BUSY";
-/// Directory selection no longer matches its authoritative local record.
 /// A scoped refusal before admission preserves the whole editor.
+pub const QUEUE_ATTACHMENT_UNAVAILABLE: &str = "QUEUE_ATTACHMENT_UNAVAILABLE";
+pub const QUEUE_QUOTE_UNAVAILABLE: &str = "QUEUE_QUOTE_UNAVAILABLE";
+/// Directory selection no longer matches its authoritative local record.
 pub const FOLDER_UNAVAILABLE: &str = "FOLDER_REFERENCE_UNAVAILABLE";
 pub const FOLDER_MAIN_ONLY: &str = "FOLDER_MAIN_CHAT_ONLY";
 

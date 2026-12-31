@@ -43,10 +43,24 @@ pub(super) fn resolve(
         )
         .optional()?
         .ok_or(Error::Fenced)?;
+    read_visible(db, root, logical, id, head.first_seq, Some(before))
+}
+
+/// Before admission there is no current input row. Only a committed public
+/// predecessor in the same logical generation can be quoted. At execution
+/// `resolve` checks the actual input's sequence as a second, stricter bound.
+fn read_visible(
+    db: &Connection,
+    root: &std::path::Path,
+    logical: &str,
+    id: &str,
+    first: i64,
+    before: Option<i64>,
+) -> Result<Option<DirectQuote>> {
     let row = legacy_window::indexed_message(db, root, logical, id)?;
     if row["seq"]
         .as_i64()
-        .is_none_or(|seq| seq < head.first_seq || seq >= before)
+        .is_none_or(|seq| seq < first || before.is_some_and(|end| seq >= end))
     {
         return Err(Error::Fenced);
     }
@@ -111,6 +125,25 @@ pub(super) fn resolve(
 }
 
 impl MatterKernelV10 {
+    /// Verify a reference while the complete message still belongs to the
+    /// editor or to the tray. Never rely on a client-provided excerpt.
+    pub fn pending_desktop_quote(
+        &self,
+        ws: &str,
+        bot: &str,
+        logical: &str,
+        generation: i64,
+        id: &str,
+    ) -> Result<DirectQuote> {
+        let tx = self.db.unchecked_transaction()?;
+        crate::matter::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
+        let h = foreground::head(&tx, ws, bot, logical)?;
+        if h.generation != generation || id.trim().is_empty() || id.len() > 512 {
+            return Err(Error::Fenced);
+        }
+        read_visible(&tx, &self.root, logical, id, h.first_seq, None)?.ok_or(Error::Fenced)
+    }
+
     /// Re-read the reference from the admitted submission, never from a
     /// renderer-supplied path or the last message in the conversation.
     pub fn foreground_quote(&self, c: ForegroundExecution) -> Result<Option<DirectQuote>> {

@@ -575,3 +575,122 @@ fn inline_custody_keeps_local_locator_out_of_submit_and_requires_exact_images() 
 
 #[cfg(feature = "local-acceptance")]
 mod edited;
+
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+#[test]
+fn returned_quote_and_staged_originals_rebind_without_overwriting_the_next_edit() {
+    use crate::state::worker_queue::QueueTargetState;
+    use peer_contract::worker_delivery::{
+        MainChatOriginal, QueuedMessageItem, WorkerDeliveryTargetKind,
+    };
+    for mode in ["quote", "pair", "both", "next-edit", "locator", "folder"] {
+        let b = bridge();
+        let e = mounted(&b);
+        let source = point(&b, &e).source;
+        let mut rx = b.test_worker();
+        let mut original = MainChatOriginal::default();
+        if mode != "pair" {
+            original.quote_refs = vec!["msg-42".into(), "上条消息".into()];
+        }
+        if mode == "locator" {
+            original.attachments = vec![image("a", "AQ=="), image("b", "Ag==")];
+        } else if mode != "quote" {
+            for (name, digest) in [("a", "1"), ("b", "2")] {
+                let folder = mode == "folder";
+                original.attachments.push(ComposerAttachmentPayload {
+                    id: name.into(),
+                    name: "same".into(),
+                    kind: if folder {
+                        AttachmentKind::Folder
+                    } else {
+                        AttachmentKind::Image
+                    },
+                    mime_type: if folder {
+                        "inode/directory"
+                    } else {
+                        "image/png"
+                    }
+                    .into(),
+                    size_bytes: peer_contract::AttachmentByteSize(Some(if folder {
+                        0
+                    } else {
+                        51
+                    })),
+                    blob_digest: Some(digest.repeat(64)),
+                    draft_blob_digest: Some("a".repeat(63) + digest),
+                    ..Default::default()
+                });
+            }
+        }
+        let text = if mode == "pair" { "" } else { "  好 \n" };
+        let mut draft = b.adopt_tray_original(&e, &source, text, &original).unwrap();
+        assert_eq!(draft.text, text);
+        assert_eq!(draft.files, original.attachments);
+        assert!(send_check::original::same_quote(
+            draft.quote.as_ref(),
+            &original.quote_refs
+        ));
+        assert!(
+            b.adopt_tray_original(&e, &source, "replace", &original)
+                .is_none()
+        );
+        if mode == "locator" {
+            draft.files[0].local_path = Some("/not-authority/one".into());
+            draft.files[1].local_path = Some("/not-authority/two".into());
+            edit(&b, &e, draft.clone());
+        }
+        let operation = crate::ui::shell::next_op_id("inp");
+        assert!(
+            b.submit_editor(point(&b, &e), operation, draft.clone()),
+            "{mode}"
+        );
+        let cmd = one(&mut rx);
+        assert!(send_check::claim(&b, &cmd));
+        let (id, src, _) = parts(&cmd);
+        let mut projection = QueueTargetState::default();
+        projection.state_revision = 9;
+        projection.items.push(QueuedMessageItem {
+            seq: 7,
+            version: 1,
+            status: "queued".into(),
+            queue_id: id.into(),
+            target_kind: WorkerDeliveryTargetKind::MainChat,
+            target_id: src.logical.clone(),
+            full_text: text.into(),
+            main_original: Some(original.clone()),
+            attachment_count: original.attachments.len() as _,
+            attachments: original.previews(),
+            ..Default::default()
+        });
+        let mut book = b.drafts.lock().unwrap();
+        assert_eq!(book.receipt(src, id, None), Some(false));
+        assert!(!book.queued_receipt(src, id, &projection, 8));
+        for kind in ["no-quote", "quote-id", "file", "order", "status", "version"] {
+            let mut bad = projection.clone();
+            let row = &mut bad.items[0];
+            let orig = row.main_original.as_mut().unwrap();
+            match kind {
+                "no-quote" if !orig.quote_refs.is_empty() => orig.quote_refs.clear(),
+                "quote-id" if !orig.quote_refs.is_empty() => orig.quote_refs[0].push('2'),
+                "file" if !orig.attachments.is_empty() => {
+                    orig.attachments[0].blob_digest = Some("f".repeat(64))
+                }
+                "order" if !orig.attachments.is_empty() => orig.attachments.reverse(),
+                "status" => row.status = "claimed".into(),
+                "version" => row.version = 3,
+                _ => continue,
+            }
+            row.attachments = orig.previews();
+            assert!(!book.queued_receipt(src, id, &bad, 9), "{mode} {kind}");
+            assert_eq!(book.read(&e.key).as_ref(), Some(&draft));
+        }
+        if mode == "next-edit" {
+            book.save(e.key.clone(), body("new text"));
+            assert!(!book.queued_receipt(src, id, &projection, 9));
+            assert_eq!(book.read(&e.key), Some(body("new text")));
+        } else {
+            assert!(book.queued_receipt(src, id, &projection, 9), "{mode}");
+            assert!(!book.queued_receipt(src, id, &projection, 9));
+        }
+    }
+}

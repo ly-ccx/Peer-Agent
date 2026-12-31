@@ -11,7 +11,7 @@ pub use peer_contract::delivery_receipt::{
     TrayEditor, TrayKey, TrayReceipt,
 };
 pub use peer_contract::worker_delivery::{
-    QueueDrainPolicyWire, QueuedAttachmentMeta, WorkerDeliveryTargetKind,
+    MainChatOriginal, QueueDrainPolicyWire, QueuedAttachmentMeta, WorkerDeliveryTargetKind,
 };
 use serde_json::Value;
 
@@ -45,6 +45,27 @@ pub fn tray_digest(
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &(text, parts)).expect("serialize queue material");
     format!("{:x}", hash.finalize())
+}
+
+/// Keep the legacy content hash for plain text and inline images. A quoted
+/// or staged row binds every original, including its ordered selection IDs.
+pub fn original_tray_digest(text: &str, original: &MainChatOriginal) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &("mainChatInputV1", text, original))
+        .expect("serialize main chat original");
+    format!("{:x}", hash.finalize())
+}
+
+pub fn queued_item_digest(
+    row: &peer_contract::worker_delivery::QueuedMessageItem,
+) -> Option<String> {
+    match &row.main_original {
+        Some(o) => o
+            .matches(row)
+            .then(|| original_tray_digest(&row.full_text, o)),
+        None => Some(tray_digest(&row.full_text, &row.attachments)),
+    }
 }
 
 pub fn tray_query(params: &Value) -> Option<TrayKey> {

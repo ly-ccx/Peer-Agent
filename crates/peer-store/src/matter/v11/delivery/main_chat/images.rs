@@ -8,6 +8,7 @@ pub struct DeliveryPayload<'a> {
     message: Option<&'a Value>,
     claim: Option<&'a WorkerDeliveryRow>,
     verified_spills: bool,
+    verified_original: bool,
 }
 
 impl<'a> DeliveryPayload<'a> {
@@ -16,6 +17,7 @@ impl<'a> DeliveryPayload<'a> {
             message,
             claim,
             verified_spills: false,
+            verified_original: false,
         }
     }
 
@@ -49,6 +51,102 @@ impl<'a> DeliveryPayload<'a> {
         }
         self.verified_spills = true;
         Ok(self)
+    }
+
+    /// Bind the original bytes to this exact claim/message pair outside the
+    /// writer. Re-check the claim, original fingerprint and version inside it.
+    pub fn verify_desktop(
+        mut self,
+        materialize: impl FnOnce(
+            &str,
+            &str,
+            &peer_protocol::delivery_receipt::MainChatOriginal,
+        ) -> Option<Vec<Value>>,
+        read: impl Fn(&str, &Value) -> Option<String>,
+    ) -> Result<Self> {
+        let (Some(row), Some(message)) = (self.claim, self.message) else {
+            return Ok(self);
+        };
+        let Some(original) =
+            peer_protocol::delivery_receipt::MainChatOriginal::decode(&row.attachments_json)
+        else {
+            return self.verify_spills(read);
+        };
+        let items = match message.get("attachments") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None => &[],
+            _ => return Err(Error::Conflict),
+        };
+        let quotes = match message.get("quoteRefs") {
+            Some(Value::Array(refs)) => refs.as_slice(),
+            None => &[],
+            _ => return Err(Error::Conflict),
+        };
+        if message["surface"] != "desktop"
+            || message["content"] != row.body_text
+            || message["inputId"] != row.delivery_id
+            || items.len() != original.attachments.len()
+            || quotes.len() != original.quote_refs.len()
+            || !quotes
+                .iter()
+                .zip(&original.quote_refs)
+                .all(|(v, s)| v.as_str() == Some(s.as_str()))
+            || [
+                "answerTo",
+                "anchorRefs",
+                "taskRefs",
+                "attachmentRefs",
+                "historyRef",
+                "historySnapshotId",
+                "historyConfirmed",
+            ]
+            .iter()
+            .any(|key| message.get(key).is_some())
+        {
+            return Err(Error::Conflict);
+        }
+        let uploads = materialize(&row.scope, &row.target_id, &original).ok_or(Error::Conflict)?;
+        Self::verify_uploads(items, &uploads, |saved| read(&row.scope, saved))?;
+        self.verified_original = true;
+        Ok(self)
+    }
+
+    /// Direct duplicate reads and queue handoff must agree on image spill
+    /// equivalence. A name or a digest without the bytes never proves it.
+    pub fn verify_uploads(
+        items: &[Value],
+        uploads: &[Value],
+        read: impl Fn(&Value) -> Option<String>,
+    ) -> Result<()> {
+        if items.len() != uploads.len() {
+            return Err(Error::Conflict);
+        }
+        for (saved, input) in items.iter().zip(uploads) {
+            if saved == input {
+                continue;
+            }
+            if saved["kind"] != "image"
+                || saved.get("dataUrl").is_some()
+                || saved["blobDigest"].as_str().is_none_or(str::is_empty)
+                || saved["filePath"].as_str().is_none_or(str::is_empty)
+            {
+                return Err(Error::Conflict);
+            }
+            let url = read(saved).ok_or(Error::Conflict)?;
+            let mut image = saved.clone();
+            let fields = image.as_object_mut().ok_or(Error::Conflict)?;
+            fields.remove("filePath");
+            fields.remove("blobDigest");
+            fields.insert("dataUrl".into(), Value::String(url));
+            if &image != input {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn verified_original(&self) -> bool {
+        self.verified_original
     }
 
     pub(super) fn verified_spills(&self) -> bool {
