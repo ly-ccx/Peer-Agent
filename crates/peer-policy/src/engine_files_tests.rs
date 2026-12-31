@@ -240,3 +240,90 @@ fn read_mount_tracks_quoted_checkout_paths_and_complete_variable_names() {
         r#"WT="/some project/task checkout"; touch "$WT_OTHER/file""#
     ));
 }
+
+#[cfg(unix)]
+#[test]
+fn source_search_distinguishes_the_pattern_from_targets() {
+    let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let full = ApprovalContext::new(AccessTier::FullLocal, false, root.clone());
+    for cmd in [
+        "rg -n '.claude' src",
+        r"rg -n '\.claude' src/lib.rs",
+        r#"rg -ni "claude|\.claude|claude_code" src Cargo.toml"#,
+        "grep -nF -- .claude src/lib.rs",
+    ] {
+        assert!(
+            matches!(run(&full, cmd), ApprovalVerdict::Allow { .. }),
+            "{cmd}"
+        );
+    }
+    for cmd in [
+        "rg -n 'provider' .claude",
+        "rg '.claude' .claude",
+        "rg '.claude' src .env",
+        "rg --files .claude src",
+        "rg -f .claude src",
+        "rg -nf .claude src",
+        "rg 'other' .claude src",
+        "rg '' .claude src",
+        "rg '.claude' src | head",
+        "rg '.claude' src\nls",
+        "rg '.claude' ../other",
+        "rg '.claude' src -e other",
+        "rg '.claude' src; ls",
+        "rg '.claude' src > output",
+        "rg '.claude' --hidden src",
+        "rg '.claude' $root",
+        "rg '.claude'",
+        "ls ~/.claude",
+    ] {
+        assert!(
+            matches!(run(&full, cmd), ApprovalVerdict::Deny { .. }),
+            "{cmd}"
+        );
+    }
+    let too_many = format!("rg '.claude' {}", "src ".repeat(65));
+    assert!(matches!(
+        run(&full, &too_many),
+        ApprovalVerdict::Deny { .. }
+    ));
+    let cmd = "rg -n '.claude' src";
+    let mut request = ApprovalRequest::new(ActionKind::RunCommand {
+        command: cmd.into(),
+        cwd: root,
+        argv: vec![],
+    });
+    request.has_secret_payload = true;
+    assert!(matches!(
+        ApprovalKernel.evaluate(&full, &request),
+        ApprovalVerdict::Deny {
+            code: "protected_payload_denied",
+            ..
+        }
+    ));
+    request.has_secret_payload = false;
+    request.requires_explicit_review = true;
+    assert!(matches!(
+        ApprovalKernel.evaluate(&full, &request),
+        ApprovalVerdict::PromptUser { .. }
+    ));
+    for tier in [AccessTier::AskBeforeLocal, AccessTier::SessionLocal] {
+        let ctx = ApprovalContext::new(tier, false, full.workspace_root.clone());
+        assert!(matches!(run(&ctx, cmd), ApprovalVerdict::PromptUser { .. }));
+        assert!(matches!(
+            run(&ctx, "rg -n pattern .claude"),
+            ApprovalVerdict::Deny { .. }
+        ));
+    }
+    let mut restricted = full.clone();
+    restricted.access_level = AccessTier::RestrictedLocal;
+    let mut managed = full.clone();
+    managed.managed_bot_sandbox = true;
+    let mut remote = full.clone();
+    remote.is_remote = true;
+    let mut readonly = full.clone();
+    readonly.is_read_only_worker = true;
+    for ctx in [restricted, managed, remote, readonly] {
+        assert!(matches!(run(&ctx, cmd), ApprovalVerdict::Deny { .. }));
+    }
+}

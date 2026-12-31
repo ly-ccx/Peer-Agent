@@ -460,7 +460,6 @@ fn commit(
     answer
 }
 
-#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 impl crate::ui::queue_fixture::owner::QueueOwner {
     // Admission is driven by the real command and the private Actor. Only the
     // current editor can take custody after the corresponding list and receipt.

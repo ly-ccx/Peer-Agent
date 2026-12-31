@@ -21,8 +21,9 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
                 f["subject"]["attemptId"] = json!("other");
             }
         }
-        "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" | "tool_denied" => {
-            if variant == "tool_denied" {
+        "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" | "tool_denied"
+        | "protected" | "stale_protected" => {
+            if matches!(variant, "tool_denied" | "protected" | "stale_protected") {
                 view["actions"] = json!([]);
                 view["attempts"][0]["actionIds"] = json!([]);
                 view["attempts"][0]["retryable"] = json!(false);
@@ -70,9 +71,47 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
         }
         _ => {}
     }
+    let mut source = json!({"messages":[{"id":"input-u","kind":"user_input","role":"user","inputId":"u",
+        "content":"原件","createdAt":"2026-12-27T19:16:12Z"}]});
+    if matches!(
+        variant,
+        "protected"
+            | "stale_protected"
+            | "history_protected"
+            | "history_replied"
+            | "history_running"
+    ) {
+        let id = match variant {
+            "protected" => "diag-1",
+            "stale_protected" => "diag-old",
+            _ => "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        };
+        source["messages"][0]["failure"] = json!({"causeCode":"protected_command_denied",
+            "failureStage":"acp_turn","diagnosticId":id,"retryable":false});
+        if variant != "protected" {
+            source["messages"][0]["failure"]["toolSteps"] =
+                json!({"succeeded":8,"denied":1,"failed":3});
+        }
+    }
+    if variant.starts_with("history_") {
+        // V1 omits non-retryable failures after a later input. The original
+        // page retains only a typed read-only stop, with no current action.
+        view["attempts"] = json!([{"inputId":"later","attemptId":"b","state":"answered",
+            "version":2,"retryable":false,"actionIds":[]}]);
+        view["actions"] = json!([]);
+        if variant == "history_replied" {
+            source["messages"].as_array_mut().unwrap().push(json!({
+                "id":"final","kind":"agent_reply","role":"assistant","replyTo":["input-u"],
+                "content":"后来回复","createdAt":"2026-12-27T19:17:12Z"
+            }));
+        }
+        if variant == "history_running" {
+            view["attempts"][0]["inputId"] = json!("u");
+            view["attempts"][0]["state"] = json!("running");
+        }
+    }
     mount_source(
-        json!({"messages":[{"id":"input-u","kind":"user_input","role":"user","inputId":"u",
-        "content":"原件","createdAt":"2026-12-27T19:16:12Z"}]}),
+        source,
         870.,
         RuntimeBridge::new_isolated(),
         true,
@@ -213,6 +252,36 @@ fn denied_tool_explains_an_interrupted_reply_without_showing_a_command_retry() {
         app.screen().clipboard(),
         Some("causeCode=acp_tool_denied\ndiagnosticId=diag-1")
     );
+}
+
+#[test]
+fn protected_stop_is_specific_only_for_its_own_diagnostic_and_cannot_replay() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = screen("protected");
+    let mut rx = b.test_worker();
+    app.wait_for("本机拦截了命令，回复中断").unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for("本机保护规则拦截了命令，无法通过弹窗放行。引擎结束时没有给出答复。执行记录已保留，原任务未重发。").unwrap();
+    assert!(!has_node(&app, "retry-recorded-input"));
+    assert!(!has_node(&app, "continue-failed-question"));
+    app.press("id:复制诊断信息").unwrap();
+    app.wait_for("id:已复制").unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("causeCode=protected_command_denied\ndiagnosticId=diag-1")
+    );
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(
+            command,
+            AppCommand::RetryRecorded(_)
+                | AppCommand::RetryInput(..)
+                | AppCommand::SendBotMessage { .. }
+        ));
+    }
+    let (mut stale, _b, _) = screen("stale_protected");
+    stale.wait_for("工具未获授权，回复中断").unwrap();
+    assert!(!stale.shows("本机拦截了命令，回复中断"));
+    assert!(!stale.shows("部分步骤已完成，未收到答复"));
 }
 
 #[test]
@@ -412,5 +481,44 @@ fn r46_interruption_requires_an_owned_stop_and_preserves_the_diagnostic() {
             app.wait_for("回复已中断，请先核对记录。").unwrap();
         }
         assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn protected_history_keeps_its_receipt_after_a_later_input_without_reviving_actions() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = screen("history_protected");
+    let mut rx = b.test_worker();
+    app.wait_for("部分步骤已完成，未收到答复").unwrap();
+    assert!(!app.shows("正在等待回复"));
+    app.press("id:failure-details").unwrap();
+    app.wait_for("收起详情").unwrap();
+    app.wait_for("工具调用中，8 次成功，1 次被拦截，3 次失败。")
+        .unwrap();
+    assert!(!has_node(&app, "retry-recorded-input"));
+    assert!(!has_node(&app, "continue-failed-question"));
+    app.press("id:复制诊断信息").unwrap();
+    app.wait_for("id:已复制").unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("causeCode=protected_command_denied\ndiagnosticId=01ARZ3NDEKTSV4RRFFQ69G5FAV")
+    );
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(
+            command,
+            AppCommand::RetryRecorded(_)
+                | AppCommand::RetryInput(..)
+                | AppCommand::SendBotMessage { .. }
+        ));
+    }
+    for (variant, label) in [
+        ("history_replied", "已回复"),
+        ("history_running", "正在回复"),
+    ] {
+        let (mut next, _bridge, _) = screen(variant);
+        next.wait_for(label).unwrap();
+        assert!(!next.shows("本机拦截了命令，回复中断"));
+        assert!(!next.shows("部分步骤已完成，未收到答复"));
+        assert!(!has_node(&next, "failure-details"));
     }
 }

@@ -468,6 +468,16 @@ impl From<VersionOne> for u8 {
     }
 }
 
+/// Presentation of observed tool outcomes only. Counts carry no authority to
+/// retry, to infer effects, or to treat an unanswered input as answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolStepCounts {
+    pub succeeded: u32,
+    pub denied: u32,
+    pub failed: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FailureFields {

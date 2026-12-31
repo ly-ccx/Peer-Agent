@@ -505,12 +505,13 @@ impl ApprovalKernel {
             return deny("read_only_shell_denied", "命令为空，未执行任何操作。");
         };
         let cmd = effective.as_ref();
+        let protected = command_accesses_protected_with_roots(
+            cmd,
+            ctx.attachment_root.as_deref(),
+            &ctx.verified_read_roots,
+        );
         if crate::restricted_engine_command(cmd, ctx.full_local_owner())
-            || command_accesses_protected_with_roots(
-                cmd,
-                ctx.attachment_root.as_deref(),
-                &ctx.verified_read_roots,
-            )
+            || (protected && (!argv.is_empty() || !workspace_pattern_search(ctx, cwd, cmd)))
         {
             return deny(
                 "protected_command_denied",
@@ -588,6 +589,88 @@ impl ApprovalKernel {
             }
         }
     }
+}
+
+/// Only a simple positional rg/grep pattern is data. Never reconstruct shell
+/// words by joining argv or stripping quotes. Unrecognized syntax retains the
+/// original protection, and all operands must pass the ordinary workspace checks.
+/// This is not a grant: the caller still evaluates the working directory and tier.
+fn workspace_pattern_search(ctx: &ApprovalContext, cwd: &Path, command: &str) -> bool {
+    if !cfg!(unix)
+        || ctx.is_read_only_worker
+        || ctx.is_remote
+        || ctx.managed_bot_sandbox
+        || ctx.access_level == AccessTier::RestrictedLocal
+        || !command.is_ascii()
+        || command.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+    {
+        return false;
+    }
+    let mut words = command.split_ascii_whitespace();
+    if !matches!(words.next(), Some("rg" | "grep")) {
+        return false;
+    }
+    let Some(raw) = words.find(|word| {
+        !word
+            .strip_prefix('-')
+            .is_some_and(|flags| !flags.is_empty() && flags.chars().all(|c| "niFlHw".contains(c)))
+    }) else {
+        return false;
+    };
+    let Some(raw) = (if raw == "--" { words.next() } else { Some(raw) }) else {
+        return false;
+    };
+    let quoted = raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
+    let pattern = quoted.unwrap_or(raw);
+    // Only simple words, escaped dots and quoted alternatives. No shell
+    // expansion, options, pattern files, additional patterns or pipelines.
+    if pattern.starts_with('-')
+        || pattern.is_empty()
+        || !pattern.replace("\\.", ".").bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b"._-".contains(&b) || (quoted.is_some() && b == b'|')
+        })
+        || !command_references_protected_path(pattern)
+    {
+        return false;
+    }
+    // Bound filesystem work for this narrow exception. Larger searches keep
+    // the ordinary conservative decision, without probing each operand.
+    if !(1..=64).contains(&words.clone().take(65).count()) {
+        return false;
+    }
+    let Ok(root) = ctx.workspace_root.canonicalize() else {
+        return false;
+    };
+    let Ok(base) = root.join(cwd).canonicalize() else {
+        return false;
+    };
+    base.starts_with(&root)
+        && words.all(|word| {
+            let name = word.strip_prefix("./").unwrap_or(word);
+            if word.starts_with('-')
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+                || name
+                    .trim_end_matches('/')
+                    .split('/')
+                    .any(|s| s.is_empty() || s.starts_with('.'))
+                || command_references_protected_path(word)
+            {
+                return false;
+            }
+            let path = base.join(word);
+            path.canonicalize().is_ok_and(|canonical| {
+                canonical == path
+                    && matches!(
+                        resolve_scope(ctx, &canonical, true),
+                        Some(ResolvedScope::InsideAuthorized)
+                    )
+            })
+        })
 }
 
 fn allow(reason: &'static str, requires_sandbox_kernel: bool) -> ApprovalVerdict {

@@ -959,6 +959,14 @@ pub(super) fn classify_acp_interruption(
         return error;
     }
     if content.permission_denied {
+        // A denial is a tool outcome, not evidence of why a later request,
+        // process or connection failed. Keep the independent terminal cause.
+        if !matches!(
+            error.code,
+            "acp_permission_interrupted" | "empty_model_response"
+        ) {
+            return error;
+        }
         return ProjectError::new(
             "acp_permission_interrupted",
             "工具未获授权，回复中断。已完成的操作可能已生效。 / A tool was denied. Earlier actions may have taken effect.",
@@ -1019,5 +1027,44 @@ pub(super) fn append_external_summary(segments: &mut Vec<Value>, id: &str, delta
     } else if segments.len() < 100 {
         segments
             .push(json!({"kind":"reasoning_summary","id":id,"text":clip_utf8_bytes(delta, 8000)}));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn earlier_denial_does_not_replace_independent_terminal_causes() {
+    let content = TurnContent {
+        permission_denied: true,
+        engine_progress: true,
+        ..TurnContent::default()
+    };
+    for reason in [
+        "CANCELLED",
+        "runtime_acp_turn_limit",
+        "runtime_turn_timeout",
+        "runtime_protocol_timeout",
+        "runtime_attempt_effect_unknown",
+        "runtime_invalid_frame",
+        "runtime_disconnected",
+        "runtime_process_exited",
+        "runtime_frame_limit",
+        "runtime_approval_cancelled",
+        "runtime_stop_unconfirmed",
+        "runtime_acp_turn_failed",
+        "runtime_acp_auth_required",
+        "runtime_authority_changed",
+    ] {
+        for empty in [true, false] {
+            assert_eq!(
+                classify_acp_interruption(ProjectError::code(reason), &content, empty).code,
+                reason
+            );
+        }
+    }
+    for reason in ["empty_model_response", "acp_permission_interrupted"] {
+        assert_eq!(
+            classify_acp_interruption(ProjectError::code(reason), &content, true).code,
+            "acp_permission_interrupted"
+        );
     }
 }

@@ -2,6 +2,7 @@
 //! the entire test. UI projection uses a separate in-memory test transport.
 use super::*;
 use peer_contract::worker_delivery::{QueueListRequest, QueueListResponse};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 pub(crate) struct QueueOwner {
@@ -17,6 +18,7 @@ pub(crate) struct QueueOwner {
 }
 
 impl QueueOwner {
+    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     pub fn new(workspace: &str, conversation: &str) -> Self {
         Self::start(Some((workspace, conversation)))
     }
@@ -26,6 +28,7 @@ impl QueueOwner {
 
     fn start(bot: Option<(&str, &str)>) -> Self {
         let parent = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = parent.path().join("q");
         let rt = tokio::runtime::Builder::new_multi_thread()

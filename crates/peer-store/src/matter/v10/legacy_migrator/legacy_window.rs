@@ -1,4 +1,5 @@
 //! Immutable legacy display ranges. Raw messages and their individual anchors remain intact.
+mod denials;
 use super::*;
 
 pub fn host_failure_window_key(row: &Value) -> Option<String> {

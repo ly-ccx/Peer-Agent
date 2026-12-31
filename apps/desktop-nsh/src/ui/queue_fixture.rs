@@ -280,7 +280,5 @@ pub(super) fn prepare_list(core: &QueueCore, workspace: &str) {
     assert_eq!(phase(QueueDrainPolicy::Auto, at + 1), 11);
 }
 
-#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 pub(crate) mod owner;
-#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 mod scoped;

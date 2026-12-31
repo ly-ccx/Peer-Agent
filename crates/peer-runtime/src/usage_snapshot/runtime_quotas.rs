@@ -3,6 +3,8 @@
 
 use super::cache::Cache;
 use crate::{CancellationToken, subscription_quota::SubscriptionQuotaSnapshot};
+mod scope;
+use scope::QuotaScope;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -17,32 +19,50 @@ static ACCOUNT_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub fn invalidate_runtime_quotas() {
     ACCOUNT_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
-static CACHE: LazyLock<Cache<u64, Vec<Value>>> = LazyLock::new(Cache::new);
+static CACHE: LazyLock<Cache<QuotaScope, Vec<Value>>> = LazyLock::new(Cache::new);
 
-pub(super) async fn collect(force: bool, cancel: &CancellationToken) -> (Vec<Value>, bool) {
-    let epoch = ACCOUNT_EPOCH.load(Ordering::Acquire);
+pub(super) async fn collect(
+    home: &Path,
+    force: bool,
+    cancel: &CancellationToken,
+) -> Result<(Vec<Value>, bool), &'static str> {
+    let scope = QuotaScope::read(home).await?;
     let cancel = cancel.clone();
-    let Ok((cards, refreshing)) = CACHE
-        .read(epoch, force, true, None, move |previous| async move {
-            let cards = retain_stale(previous.as_deref(), gather(&cancel).await);
-            (cards, Duration::from_secs(45))
-        })
-        .await
-    else {
-        return (Vec::new(), false);
-    };
-    if ACCOUNT_EPOCH.load(Ordering::Acquire) != epoch {
-        return (Vec::new(), false);
+    let probe = scope.clone();
+    let (cards, refreshing) = CACHE
+        .read(
+            scope.clone(),
+            force,
+            true,
+            None,
+            move |previous| async move {
+                let cards = retain_stale(previous.as_deref(), gather(&probe, &cancel).await);
+                (cards, Duration::from_secs(45))
+            },
+        )
+        .await?;
+    // A late result cannot revive a removed engine or cross an account change.
+    if scope != QuotaScope::read(home).await?
+        || ACCOUNT_EPOCH.load(Ordering::Acquire) != scope.epoch
+    {
+        return Err("account_changed");
     }
-    ((*cards).clone(), refreshing)
+    Ok(((*cards).clone(), refreshing))
 }
 
-async fn gather(cancel: &CancellationToken) -> Vec<Value> {
+async fn gather(scope: &QuotaScope, cancel: &CancellationToken) -> Vec<Value> {
+    async fn eligible(
+        enabled: bool,
+        probe: impl std::future::Future<Output = Option<Value>>,
+    ) -> Option<Value> {
+        if enabled { probe.await } else { None }
+    }
+    let engines = &scope.engines;
     let (codex, claude, cursor, antigravity) = tokio::join!(
-        codex_card(cancel),
-        claude_card(cancel),
-        cursor_card(cancel),
-        antigravity_card(cancel),
+        eligible(engines.contains("codex"), codex_card(cancel)),
+        eligible(engines.contains("claude_code"), claude_card(cancel)),
+        eligible(engines.contains("cursor"), cursor_card(cancel)),
+        eligible(engines.contains("antigravity"), antigravity_card(cancel)),
     );
     [codex, claude, cursor, antigravity]
         .into_iter()

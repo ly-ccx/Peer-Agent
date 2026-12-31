@@ -514,6 +514,25 @@ pub(crate) fn interactions(
             selected.push(m);
         }
         selected.reverse();
+        // The terminal attempt still owns delivery and retry. Only annotate a
+        // matching original input, never a quote, queued stub or assistant row.
+        let inputs: Vec<_> = selected
+            .iter()
+            .filter(|m| m["kind"] == "user_input" && m["role"] == "user")
+            .filter_map(|m| Some((m["inputId"].as_str()?, m["id"].as_str()?)))
+            .collect();
+        let stops = snapshot.protected_command_stops(&inputs)?;
+        for m in &mut selected {
+            if let Some(stop) = m["id"].as_str().and_then(|id| stops.get(id)) {
+                m["failure"] = json!({
+                    "failureStage":"acp_turn", "causeCode":"protected_command_denied",
+                    "diagnosticId":stop.diagnostic_id, "retryable":false
+                });
+                if let Some(steps) = stop.tool_steps {
+                    m["failure"]["toolSteps"] = json!(steps);
+                }
+            }
+        }
         let reply_refs = collect_reply_to_refs(&selected);
         if !reply_refs.is_empty() {
             let hidden = snapshot.hidden_internal_input_refs(&reply_refs)?;

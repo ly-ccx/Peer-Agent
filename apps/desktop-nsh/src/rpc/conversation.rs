@@ -208,6 +208,12 @@ impl ReplyDetails {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProtectedCommandDiagnostic {
+    pub id: String,
+    pub steps: Option<peer_contract::projection::ToolStepCounts>,
+}
+
 /// Canonical conversation message row rendered by the virtualized message list.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +238,9 @@ pub struct ConversationMessage {
     /// A lossy display reference is never suitable for retiring a sent draft.
     #[serde(skip)]
     pub(crate) incomplete_quote: bool,
+    /// Presentation only. The attempt projection owns failure and retry authority.
+    #[serde(skip)]
+    pub(crate) protected_command_diagnostic: Option<ProtectedCommandDiagnostic>,
     #[serde(default)]
     pub attachments: Vec<ComposerAttachmentPayload>,
     #[serde(default)]
@@ -862,7 +871,26 @@ pub(crate) fn message(
         .or(item.at.as_deref())
         .map(crate::local_time::display)
         .unwrap_or_default();
+    let protected_command_diagnostic = item
+        .failure
+        .as_ref()
+        .filter(|d| {
+            role == ConversationRole::User
+                && kind == "user_input"
+                && pending.is_none()
+                && input_id.is_some()
+                && d.failure_stage.as_deref() == Some("acp_turn")
+                && d.cause_code.as_deref() == Some("protected_command_denied")
+                && d.retryable == Some(false)
+        })
+        .and_then(|d| {
+            Some(ProtectedCommandDiagnostic {
+                id: d.diagnostic_id.clone().filter(|id| !id.is_empty())?,
+                steps: d.tool_steps.filter(|steps| steps.denied > 0),
+            })
+        });
     Some(ConversationMessage {
+        protected_command_diagnostic,
         details,
         id: item
             .id

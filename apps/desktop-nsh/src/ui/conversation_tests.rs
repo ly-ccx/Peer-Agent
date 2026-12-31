@@ -1835,9 +1835,8 @@ fn paste_image(app: &mut Headless) {
 fn busy_composer_queues_enter_then_click_without_stopping() {
     use crate::state::AppCommand;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
+    // Both builds need a real queue receipt before the editor relinquishes its draft.
     let owner = crate::ui::queue_fixture::owner::QueueOwner::global();
-    #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
     let (mut app, b, ws) = busy_composer_for(owner.view_bridge(), &owner.logical, |s| {
         let ws = default_bot(&s.bots).unwrap().workspace_id.clone();
         let thread = s.conversations.remove(&ws).unwrap();
@@ -1847,8 +1846,6 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
         bot.bot_id = owner.workspace.clone();
         owner.mount(s);
     });
-    #[cfg(not(any(feature = "local-acceptance", feature = "local-daily")))]
-    let (mut app, b, ws) = busy_composer();
     let mut worker = b.test_worker();
     let mut ids = Vec::new();
     let mut submitted = std::collections::HashSet::new();
@@ -1870,7 +1867,6 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
             app.press("id:composer-send").unwrap();
         }
         while let Ok(cmd) = worker.try_recv() {
-            #[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
             if matches!(cmd, AppCommand::SendBotMessage { .. }) {
                 owner.project_command(&b, &cmd, peer_store::matter::v11::DeliveryEngineKind::Peer);
             }
@@ -1900,7 +1896,16 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
         app.wait_for_gone("id:composer-send", Duration::from_secs(1))
             .unwrap();
         app.wait_for("排队消息").unwrap();
-        app.wait_for("智能体完成工作后发送").unwrap();
+        // A client without negotiated queue controls still owns the same
+        // admitted item and uses the view-only tray copy.
+        let (visible, absent) = if cfg!(any(feature = "local-acceptance", feature = "local-daily"))
+        {
+            ("智能体完成工作后发送", "当前版本仅支持查看")
+        } else {
+            ("当前版本仅支持查看", "智能体完成工作后发送")
+        };
+        app.wait_for(visible).unwrap();
+        assert!(!app.screen().matches(absent).unwrap());
         app.wait_for(body).unwrap();
         app.wait_for("id:composer-stop").unwrap();
         while let Ok(cmd) = worker.try_recv() {
@@ -1911,6 +1916,10 @@ fn busy_composer_queues_enter_then_click_without_stopping() {
         let conv_id = b.snapshot().main_runtime_conversation_id(&ws).unwrap();
         let qkey = crate::state::worker_queue::QueueTargetKey::main_chat(ws.clone(), conv_id);
         let qstate = b.worker_queues.get(&qkey);
+        assert_eq!(
+            qstate.drain_policy,
+            peer_contract::worker_delivery::QueueDrainPolicyWire::Auto
+        );
         assert_eq!(qstate.items.len(), i + 1);
         let item = &qstate.items[i];
         assert_eq!(item.full_text, body);

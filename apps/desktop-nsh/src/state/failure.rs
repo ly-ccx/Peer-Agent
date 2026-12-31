@@ -154,6 +154,10 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "消息已送达，执行中断",
             "Message delivered. Execution stopped.",
         ),
+        "protected_command_denied" => (
+            "本机拦截了命令，回复中断",
+            "Local policy blocked a command. Reply interrupted.",
+        ),
         "acp_tool_denied" => (
             "工具未获授权，回复中断",
             "Tool access denied. Reply interrupted.",
@@ -297,6 +301,12 @@ pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Fai
             "引擎已停止，未完成回复。请先核对过程记录，避免重复已执行的操作。"
         } else {
             "The engine stopped before finishing its reply. Check the activity to avoid repeating completed actions."
+        }
+    } else if key == "protected_command_denied" {
+        if zh {
+            "本机保护规则拦截了命令，无法通过弹窗放行。引擎结束时没有给出答复。执行记录已保留，原任务未重发。"
+        } else {
+            "A local rule blocked a command that cannot be approved in a prompt. The engine ended without an answer. The activity was kept and the original task was not resent."
         }
     } else if key == "acp_tool_denied" {
         if zh {

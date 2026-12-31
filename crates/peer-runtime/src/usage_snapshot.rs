@@ -59,8 +59,8 @@ pub struct UnifiedUsageSnapshot {
     refresh_in_progress: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classic: Option<Value>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    quota_channels: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota_channels: Option<Vec<Value>>,
 }
 fn unavailable(reason: &str) -> Value {
     json!({"status":"unavailable","freshness":"unavailable","missingReason":reason})
@@ -293,7 +293,7 @@ pub async fn snapshot(
     let refresh_runtime = query.refresh_runtime;
     let force = query.force_refresh;
     let runtime_cancel = cancel.clone();
-    let (classic, local, official, other, (runtime, runtime_pending)) = tokio::join!(
+    let (classic, local, official, other, runtime) = tokio::join!(
         async {
             match classic {
                 Some(view) => view.read(home, force, classic_scope).await.map(Some),
@@ -347,11 +347,12 @@ pub async fn snapshot(
         },
         async move {
             if !refresh_runtime {
-                return (Vec::new(), false);
+                return Ok((Vec::new(), false));
             }
-            runtime_quotas::collect(force, &runtime_cancel).await
+            runtime_quotas::collect(home, force, &runtime_cancel).await
         }
     );
+    let (runtime, runtime_pending) = runtime?;
     let classic = classic?;
     let (mut l4, interruptions) = other.map_err(|_| "usage_index_unavailable")??;
     let (official, refresh_in_progress) = official?;
@@ -391,7 +392,9 @@ pub async fn snapshot(
         interruptions,
         refresh_in_progress: refresh_in_progress || runtime_pending,
         classic,
-        quota_channels,
+        // A completed empty runtime inventory retires old cards. A ledger-only
+        // query carries no such information.
+        quota_channels: (refresh_runtime || !quota_channels.is_empty()).then_some(quota_channels),
     })
 }
 

@@ -184,6 +184,42 @@ pub(super) fn brand(
     });
     (Some(kind), manifest)
 }
+// V1 intentionally retires non-retryable failures when a later input arrives.
+// The history page can still prove a closed attempt for this exact input.
+// Keep that explanation local to its row, never recreate an action or a turn.
+fn historical_stop(
+    row: &mut ConversationMessage,
+    projection: &ProjectionSnapshot,
+    committed: &std::collections::HashSet<String>,
+    failures: &std::collections::HashSet<String>,
+) {
+    let (Some(diag), Some(id)) = (&row.protected_command_diagnostic, &row.input_id) else {
+        return;
+    };
+    if row.role != ConversationRole::User
+        || row.delivery_state != DeliveryReceiptState::Received
+        || !row.cards.is_empty()
+        || [committed, failures]
+            .iter()
+            .any(|refs| refs.contains(id) || refs.contains(&row.id))
+        || projection
+            .attempts
+            .iter()
+            .any(|a| a.input_id == *id || a.input_id == row.id)
+    {
+        return;
+    }
+    row.delivery_state = DeliveryReceiptState::NeedsRecovery;
+    row.cards
+        .push(ConversationCard::Failure(crate::rpc::FailureCardModel {
+            stage_label: "acp_turn".into(),
+            cause_code: "protected_command_denied".into(),
+            diagnostic_id: diag.id.clone(),
+            retryable: false,
+            ..Default::default()
+        }));
+}
+
 pub(super) fn present(s: &mut RuntimeSnapshot) {
     for (ws, p) in &s.projections {
         let Some(c) = s.conversations.get_mut(ws) else {
@@ -320,6 +356,16 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                         Some(_) if permission_denial(a) && retry_action(p, a).is_some() => {
                             "acp_command_denied"
                         }
+                        Some(d)
+                            if permission_denial(a)
+                                && !a.retryable
+                                && row
+                                    .protected_command_diagnostic
+                                    .as_ref()
+                                    .is_some_and(|record| record.id == d.diagnostic_id) =>
+                        {
+                            "protected_command_denied"
+                        }
                         Some(_) if permission_denial(a) => "acp_tool_denied",
                         Some(d)
                             if d.cause_code
@@ -371,6 +417,7 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
         }
         let mut ended = None;
         c.messages.retain_mut(|m| {
+            historical_stop(m, p, &committed, &failures);
             if m.role == ConversationRole::User
                 && m.delivery_state == DeliveryReceiptState::Responding
                 && (committed.contains(&m.id)

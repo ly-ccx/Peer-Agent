@@ -95,6 +95,7 @@ pub(super) fn anchored_cards(
                 Rc::clone(&callbacks.on_retry_turn),
                 anchor.clone(),
                 None,
+                None,
             )
             .standalone(theme),
         };
@@ -1103,6 +1104,7 @@ pub(super) fn failure_parts(
     on_retry: Rc<dyn Fn(String)>,
     anchor: Option<String>,
     input: Option<String>,
+    tool_steps: Option<peer_contract::projection::ToolStepCounts>,
 ) -> FailureParts {
     let zh = strings.locale.is_zh();
     let explanation =
@@ -1246,6 +1248,7 @@ pub(super) fn failure_parts(
             fail.cause_code.as_str(),
             "acp_command_denied"
                 | "acp_tool_denied"
+                | "protected_command_denied"
                 | "acp_execution_stopped"
                 | "model_effort_rejected"
         )
@@ -1256,7 +1259,15 @@ pub(super) fn failure_parts(
             "A safe retry could not be verified. Review the message and activity to avoid repeating an action."
         };
     }
-    let title = expl.title;
+    let title = if tool_steps.is_some_and(|steps| steps.succeeded > 0) {
+        if zh {
+            "部分步骤已完成，未收到答复"
+        } else {
+            "Some steps completed. No answer received."
+        }
+    } else {
+        expl.title
+    };
     let details = view()
         .w_full()
         .min_w_0()
@@ -1269,7 +1280,34 @@ pub(super) fn failure_parts(
         }))
         .child(peer_collapse(
             move || diag_open.get(),
-            move || failure_details(theme, strings, &expl),
+            move || {
+                let details = failure_details(theme, strings, &expl);
+                let Some(steps) = tool_steps else {
+                    return details;
+                };
+                let counts = if zh {
+                    format!(
+                        "工具调用中，{} 次成功，{} 次被拦截，{} 次失败。",
+                        steps.succeeded, steps.denied, steps.failed
+                    )
+                } else {
+                    format!(
+                        "Of the tool calls, {} succeeded, {} were blocked and {} failed.",
+                        steps.succeeded, steps.denied, steps.failed
+                    )
+                };
+                view()
+                    .w_full()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        text(counts)
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(theme.get().palette().graphite_soft),
+                    )
+                    .child(details)
+            },
         ));
     FailureParts {
         title,

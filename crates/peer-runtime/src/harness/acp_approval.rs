@@ -1754,6 +1754,24 @@ mod tests {
                 &["allow_once", "reject_once"],
             )
         };
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(workspace.join("src")).unwrap();
+            let literal = run(r"rg -n '\.claude' src");
+            assert!(matches!(
+                admit_acp_tool(&workspace, &literal, full),
+                AcpAdmission::Allow
+            ));
+            assert!(matches!(
+                admit_acp_tool(&workspace, &run("rg -n tool .claude"), full),
+                AcpAdmission::Deny(_)
+            ));
+            std::os::unix::fs::symlink(dir.path(), workspace.join("linked")).unwrap();
+            assert!(matches!(
+                admit_acp_tool(&workspace, &run("rg .claude linked"), full),
+                AcpAdmission::Deny(_)
+            ));
+        }
         let search = run(&format!(
             r#"rg -n "alpha|beta" "{}" | head -n 60"#,
             output.display()

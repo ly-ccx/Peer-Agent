@@ -4323,7 +4323,7 @@ mod tests {
         let instance_store = peer_runtime::manifest::RuntimeInstanceStore::new(home.path());
         let instance = instance_store.freeze(Some(&binding)).unwrap();
         // A Matter Lead has no user-request-only matter_create. Verify its
-        // complete 30-tool inventory over the authenticated loopback as well.
+        // complete tool inventory over the authenticated loopback as well.
         let matter_server = PeerControlMcpServer::mount(
             instance.manifest(),
             lead_scope(true),
@@ -4349,10 +4349,63 @@ mod tests {
         )
         .await;
         let matter_tools: Value = serde_json::from_str(&listed).unwrap();
+        // Compare the complete Matter lead surface, including ADR 175 worker_send.
+        // A count alone misses a substitution, and a set alone misses duplicates.
+        let mut names = matter_tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
         assert_eq!(
-            matter_tools["result"]["tools"].as_array().unwrap().len(),
-            31
+            names,
+            [
+                "bus_broadcast",
+                "bus_list_bots",
+                "host_lease_release",
+                "host_lease_request",
+                "host_lease_status",
+                "mail_inbox",
+                "mail_reply",
+                "mail_send",
+                "matter_ask",
+                "matter_cite_reply",
+                "matter_spec_write",
+                "project_search",
+                "wait_cancel",
+                "wait_create",
+                "wait_list",
+                "wait_show",
+                "worker_abandon",
+                "worker_list",
+                "worker_read",
+                "worker_send",
+                "worker_show",
+                "worker_start",
+                "worker_stop",
+                "worktree_cleanup_preview",
+                "worktree_cleanup_run",
+                "worktree_handoff_resolve",
+                "worktree_list",
+                "worktree_ports",
+                "worktree_ps",
+                "worktree_ref_add",
+                "worktree_ref_rm",
+                "worktree_show",
+            ]
         );
+        let mut lead_names = names.into_iter().collect::<BTreeSet<_>>();
+        lead_names.extend([
+            "bot_roster_list",
+            "bot_roster_upsert",
+            "bot_roster_remove",
+            "group_list",
+            "group_create",
+            "group_read",
+            "group_send",
+            "matter_create",
+        ]);
         let allowlist = project_control_capabilities(&scope_spec);
         let broker = std::sync::Arc::new(ControlBroker::new(project_control_output));
         let server =
@@ -4630,7 +4683,9 @@ mod tests {
             assert_eq!(names,peer_runtime::control_mcp::installed().map(|t|t.wire_name()).collect());
             let native=crate::orchestration::services::manifests().collect::<std::collections::BTreeMap<_,_>>();
             let context=peer_protocol::orchestration::agent_context("test");
-            assert_eq!(native.len(),39); // Matter turns also exclude the four owner-turn group tools.
+            assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), lead_names.len());
+            assert_eq!(names, lead_names);
+            assert_eq!(native.keys().map(String::as_str).collect::<BTreeSet<_>>(), lead_names);
             for tool in listed["result"]["tools"].as_array().unwrap().iter().chain(matter_tools["result"]["tools"].as_array().unwrap()){
                 let name=tool["name"].as_str().unwrap();
                 assert_eq!(tool["inputSchema"],native[name]["inputSchema"],"{name}");

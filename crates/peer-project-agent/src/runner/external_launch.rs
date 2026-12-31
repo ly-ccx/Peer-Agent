@@ -54,6 +54,10 @@ pub(crate) const DIRECT_LEAD_CLI_NOTE: &str = "You are this project's lead. Keep
 
 const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the chat responsive. Answer directly and briefly from facts this turn actually observed. Use only tools listed for this turn. Do not invent a tool that is not in that list.";
 
+// This is guidance for the external agent loop. Authority and the final
+// public-text requirement remain in the approval and settlement layers.
+const DIRECT_DENIAL_NOTE: &str = "After a tool denial, stop that operation and do not retry it, seek a workaround or request broader access. Unless the user stopped the turn, give a new public answer in this turn using only verified results already available. Say what remains unverified if evidence is insufficient. Never claim a denied or failed operation succeeded. A progress update before the denial is not a final answer.";
+
 const EXTERNAL_MATTER_CONTEXT_MAX_BYTES: usize = 2048;
 fn direct_context_note(
     role: HarnessRole,
@@ -64,45 +68,28 @@ fn direct_context_note(
     if !matches!(role, HarnessRole::Direct) || matter_thread {
         return None;
     }
-    if global {
-        return Some(format!(
-            "You are the global Peer Bot. Use only the tools listed for this turn. Cross-project actions require their own authorization.\n{}\n{}\n{}",
-            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
-            peer_policy::ANTI_LAZY_ESCALATION_RULE,
-            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
-        ));
-    }
-    if plan.is_some_and(|p| {
-        p.mode() == peer_runtime::harness::ControlSurfaceMode::CliFirst
-            && p.tools().contains(&ControlTool::MatterDispatch)
-    }) {
-        Some(format!(
-            "{DIRECT_LEAD_CLI_NOTE}\n{}\n{}\n{}\n{}",
-            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
-            peer_policy::ANTI_LAZY_ESCALATION_RULE,
-            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
-            peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
-        ))
-    } else if plan.is_some_and(|p| {
-        p.mode() == peer_runtime::harness::ControlSurfaceMode::FullMcp
-            && p.tools().contains(&ControlTool::MatterDispatch)
-    }) {
-        Some(format!(
-            "{DIRECT_LEAD_NOTE}\n{}\n{}\n{}\n{}",
-            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
-            peer_policy::ANTI_LAZY_ESCALATION_RULE,
-            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
-            peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
-        ))
+    use peer_runtime::harness::ControlSurfaceMode;
+    let dispatch = plan.filter(|p| p.tools().contains(&ControlTool::MatterDispatch));
+    let role_note = if global {
+        "You are the global Peer Bot. Use only the tools listed for this turn. Cross-project actions require their own authorization."
     } else {
-        Some(format!(
-            "{DIRECT_LEAD_NO_MCP_NOTE}\n{}\n{}\n{}\n{}",
-            peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
-            peer_policy::ANTI_LAZY_ESCALATION_RULE,
-            peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
-            peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE,
-        ))
+        match dispatch.map(|p| p.mode()) {
+            Some(ControlSurfaceMode::CliFirst) => DIRECT_LEAD_CLI_NOTE,
+            Some(ControlSurfaceMode::FullMcp) => DIRECT_LEAD_NOTE,
+            _ => DIRECT_LEAD_NO_MCP_NOTE,
+        }
+    };
+    let mut notes = vec![
+        role_note,
+        peer_policy::READONLY_GIT_HISTORY_AND_WORKTREE_RULE,
+        peer_policy::ANTI_LAZY_ESCALATION_RULE,
+        peer_policy::LEAD_ANTI_PASSTHROUGH_RULE,
+    ];
+    if !global {
+        notes.push(peer_policy::WORKER_FOLLOWUP_DISPATCH_RULE);
     }
+    notes.push(DIRECT_DENIAL_NOTE);
+    Some(notes.join("\n"))
 }
 
 pub(crate) struct ObservedLaunch {
@@ -675,6 +662,19 @@ impl ControlProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_lead_handles_a_tool_denial_inside_the_same_turn() {
+        for global in [false, true] {
+            let note = direct_context_note(HarnessRole::Direct, false, global, None).unwrap();
+            assert_eq!(note.matches("After a tool denial").count(), 1);
+            assert!(note.contains("do not retry"));
+            assert!(note.contains("new public answer"));
+            assert!(note.contains("verified results"));
+        }
+        assert!(direct_context_note(HarnessRole::Worker, false, false, None).is_none());
+        assert!(direct_context_note(HarnessRole::Direct, true, true, None).is_none());
+    }
 
     #[test]
     fn external_direct_lead_guides_peer_control_matter_tools() {

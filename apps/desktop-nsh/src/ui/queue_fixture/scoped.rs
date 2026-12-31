@@ -62,9 +62,16 @@ impl QueueOwner {
             panic!("test requires an unused private workspace");
         };
         let take = TrayAction::WithdrawToEdit.method();
-        let mut methods = vec![QUEUE_CHANGE_READ, take];
-        if all {
-            methods.extend([TrayAction::Cancel.method(), TrayAction::SendNow.method()]);
+        // The default client can observe queued input without negotiating
+        // tray mutations. Only a build that offers them may get those methods.
+        let mut methods = Vec::new();
+        if cfg!(any(feature = "local-acceptance", feature = "local-daily")) {
+            methods.extend([QUEUE_CHANGE_READ, take]);
+            if all {
+                methods.extend([TrayAction::Cancel.method(), TrayAction::SendNow.method()]);
+            }
+        } else {
+            assert!(!all);
         }
         let (rpc, mut wire) = self.worker.block_on(view_reader(true, &methods));
         let _entered = self.worker.enter();
@@ -138,6 +145,7 @@ impl QueueOwner {
     }
 }
 
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 impl QueueCore {
     pub fn attach_list_view(&self, bridge: &RuntimeBridge) -> PeerRpcClient {
         let (rpc, mut wire) = self.rt.block_on(view_reader(
@@ -177,6 +185,7 @@ impl QueueCore {
 
 // Production treats deltas as refresh hints. Advance the underlying private
 // list independently of any UI action before delivering each notification.
+#[cfg(any(feature = "local-acceptance", feature = "local-daily"))]
 impl QueueCore {
     pub fn stage_failure(&self, ws: &str) {
         use peer_store::matter::v11::*;
