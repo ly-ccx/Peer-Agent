@@ -153,6 +153,7 @@ pub(super) fn capabilities() -> RuntimeCapabilities {
 pub struct AdmittedClaudeLaunch {
     launch: ResolvedLaunch,
     bridge: Option<ClaudeApprovalBridge>,
+    summary: bool,
 }
 
 impl AdmittedClaudeLaunch {
@@ -160,6 +161,7 @@ impl AdmittedClaudeLaunch {
         Self {
             launch,
             bridge: None,
+            summary: false,
         }
     }
 
@@ -242,6 +244,7 @@ pub struct ClaudeToolRequest {
 }
 
 pub struct ClaudeStreamJsonDriver {
+    summary_model: Option<String>,
     cli: ManagedCli,
     hook: hook::Hook,
     _private: tempfile::TempDir,
@@ -308,6 +311,30 @@ impl ClaudeStreamJsonDriver {
     ) -> Result<Self, &'static str> {
         Self::connect_scoped(
             launch, instance, workspace, data_home, permission, resume, model, effort, false,
+        )
+        .await
+    }
+
+    /// Fresh, unmounted episode. A read-only launch still offers native
+    /// tools, so apply the same empty-tool contract as model discovery.
+    pub(super) async fn connect_summary(
+        mut launch: AdmittedClaudeLaunch,
+        instance: &FrozenRuntimeInstance,
+        workspace: &Path,
+        data_home: &Path,
+        model: &str,
+    ) -> Result<Self, &'static str> {
+        launch.summary = true;
+        Self::connect_scoped(
+            launch,
+            instance,
+            workspace,
+            data_home,
+            RuntimePermissionTranslator::ReadOnly,
+            None,
+            Some(model),
+            None,
+            false,
         )
         .await
     }
@@ -504,7 +531,22 @@ impl ClaudeStreamJsonDriver {
         let probe = peer_sandbox::sandbox::OsExecutionSandbox::probe().await;
         // CLI startup has no claimed Shell action. A directory spelling
         // alone cannot attest the Worktree condition.
-        let AdmittedClaudeLaunch { launch, bridge } = admitted;
+        let AdmittedClaudeLaunch {
+            launch,
+            bridge,
+            summary,
+        } = admitted;
+        if summary
+            && (bridge.is_some()
+                || resume.is_some()
+                || worker
+                || permission != RuntimePermissionTranslator::ReadOnly
+                || super::launch_resources::cli_active()
+                || super::launch_resources::control_endpoint().is_some()
+                || requested_model.is_none_or(|m| m.trim().is_empty() || m.trim() != m))
+        {
+            return Err("runtime_authority_changed");
+        }
         let permissions = permission.claude_for(bridge.as_ref());
         let shell_facts =
             RuntimeSandboxFacade::claude_shell_facts(permission, &probe.availability, false);
@@ -514,7 +556,7 @@ impl ClaudeStreamJsonDriver {
             FLAGS,
             &[
                 "--tools",
-                permissions.tools,
+                if summary { "" } else { permissions.tools },
                 "--allowedTools",
                 permissions.allowed_tools,
                 "--disallowedTools",
@@ -544,6 +586,9 @@ impl ClaudeStreamJsonDriver {
                 .filter(|m| !m.is_empty())
                 .map(str::to_owned)
         });
+        if summary && model.as_deref() != requested_model {
+            return Err("runtime_authority_changed");
+        }
         if let Some(model) = model.as_deref() {
             args.extend(["--model", model]);
         }
@@ -601,6 +646,7 @@ impl ClaudeStreamJsonDriver {
         .await
         .map_err(|_| "runtime_spawn_failed")?;
         let mut driver = Self {
+            summary_model: requested_model.filter(|_| summary).map(str::to_owned),
             cli,
             hook,
             _private: private,
@@ -663,6 +709,9 @@ impl ClaudeStreamJsonDriver {
         if self.attempt.is_some()
             || self.closed
             || identity.run_runtime_kind != RuntimeKind::ClaudeCode
+            || self.summary_model.is_some() != transcript.is_handoff_summary()
+            || (self.summary_model.is_some()
+                && (identity.model != self.summary_model || !images.is_empty()))
         {
             return Err("runtime_attempt_effect_unknown");
         }
@@ -787,6 +836,10 @@ impl ClaudeStreamJsonDriver {
         request: hook::Request,
         cancel: &CancellationToken,
     ) -> Result<Option<ClaudeToolRequest>, &'static str> {
+        if self.summary_model.is_some() {
+            let _ = hook::reply(stream, false).await;
+            return Err("task_turn_tools_denied");
+        }
         let valid = request.session_id == self.session
             && Path::new(&request.cwd)
                 .canonicalize()
@@ -1347,6 +1400,14 @@ impl ClaudeStreamJsonDriver {
                         && !crate::manifest::contains_secret(model)
                 })
                 .map(str::to_owned);
+            if self.summary_model.is_some()
+                && (self.summary_model != self.model
+                    || event
+                        .get("tools")
+                        .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())))
+            {
+                return Err("runtime_authority_changed");
+            }
             return Ok(());
         }
         match event["type"].as_str() {

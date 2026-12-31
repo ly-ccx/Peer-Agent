@@ -85,6 +85,7 @@ pub(crate) fn evaluate_file_actions(
     decision.unwrap_or(ApprovalVerdict::Deny {
         code: "protected_tool_target_denied",
         user_message: "缺少操作目标。",
+        command_block: None,
     })
 }
 

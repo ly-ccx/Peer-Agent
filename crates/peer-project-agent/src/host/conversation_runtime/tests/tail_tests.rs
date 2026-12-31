@@ -170,7 +170,7 @@ fn item329_external_image_admission_no_orphan_blobs_empty_thread_and_handoff_pla
             "dataUrl": large_png_url,
         }],
     }));
-    let joined = facts.recent.iter().cloned().collect::<Vec<_>>().join("\n");
+    let joined = facts.recent.join("\n");
     assert!(joined.contains("Why is this grey? [attached image: screenshot.png, image/png]"));
     assert!(joined.contains("[attached image: only-shot.png, image/png]"));
     assert!(!joined.contains("base64"));
@@ -179,7 +179,7 @@ fn item329_external_image_admission_no_orphan_blobs_empty_thread_and_handoff_pla
 }
 
 #[test]
-fn explicit_runtime_rotation_isolates_history_and_resume_requires_a_proven_predecessor() {
+fn explicit_runtime_rotation_transfers_public_history_and_resume_requires_a_proven_predecessor() {
     let (data, directory, host, profile) = bind();
     let codex = install(data.path(), None);
     let store = RuntimeInstanceStore::new(data.path());
@@ -304,8 +304,17 @@ fn explicit_runtime_rotation_isolates_history_and_resume_requires_a_proven_prede
             })
             .unwrap();
         assert_eq!(prep.resume_session_id.as_deref(), want);
-        assert_eq!(prep.prompt, input.text);
-        assert!(!prep.prompt.contains("notes.rs"));
+        if want.is_some() {
+            assert_eq!(prep.prompt, input.text);
+            assert!(!prep.prompt.contains("notes.rs"));
+        } else {
+            assert!(prep.prompt.contains("Ship seamless switch."));
+            assert_eq!(prep.prompt.matches("Decision: Keep one thread.").count(), 1);
+            assert!(prep.prompt.contains("File: notes.rs"));
+            assert!(prep.prompt.ends_with(&input.text));
+            assert!(!prep.prompt.contains("codex-sess-1"));
+            assert!(!prep.prompt.contains("acp-sess-1"));
+        }
         assert!(!prep.prompt.contains("super-secret-token-xyz"));
         let c = db::ForegroundExecution {
             fence,

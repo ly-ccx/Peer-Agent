@@ -182,6 +182,18 @@ impl ApprovalRequest {
     }
 }
 
+/// Classification of a refusal, never a separate authorization check.
+/// No arguments, input fragments or resolved filesystem locations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandBlock {
+    AttachmentMutation,
+    ReadRootChanged,
+    ReadRootMutation,
+    ProtectedOperand,
+    TargetNotAllowed,
+    UnverifiedOperation,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApprovalVerdict {
     Allow {
@@ -195,6 +207,7 @@ pub enum ApprovalVerdict {
     Deny {
         code: &'static str,
         user_message: &'static str,
+        command_block: Option<CommandBlock>,
     },
 }
 
@@ -521,11 +534,12 @@ impl ApprovalKernel {
             &ctx.verified_read_roots,
             Some((ctx, cwd)),
         );
-        if protected {
-            return deny(
-                "protected_command_denied",
-                "已阻止访问受保护凭据、环境密钥（.env）或 .git 配置/钩子的命令。",
-            );
+        if let Some(block) = protected {
+            return ApprovalVerdict::Deny {
+                code: "protected_command_denied",
+                user_message: "本机策略未允许这次命令操作。",
+                command_block: Some(block),
+            };
         }
         let readonly_mode =
             ctx.is_read_only_worker || ctx.access_level == AccessTier::RestrictedLocal;
@@ -612,7 +626,11 @@ fn prompt(reason: &'static str, scope_key: Option<String>) -> ApprovalVerdict {
 }
 
 fn deny(code: &'static str, user_message: &'static str) -> ApprovalVerdict {
-    ApprovalVerdict::Deny { code, user_message }
+    ApprovalVerdict::Deny {
+        code,
+        user_message,
+        command_block: None,
+    }
 }
 
 fn read_denial_message(path: &Path) -> &'static str {
@@ -1065,7 +1083,7 @@ pub fn command_accesses_protected_with_roots(
     attachment_root: Option<&Path>,
     read_roots: &[PathBuf],
 ) -> bool {
-    inspect_command(command, attachment_root, read_roots, None)
+    inspect_command(command, attachment_root, read_roots, None).is_some()
 }
 
 fn inspect_command(
@@ -1073,11 +1091,11 @@ fn inspect_command(
     attachment_root: Option<&Path>,
     read_roots: &[PathBuf],
     context: Option<(&ApprovalContext, &Path)>,
-) -> bool {
+) -> Option<CommandBlock> {
     let mut inspected = Cow::Borrowed(command);
     if let Some(att_root) = attachment_root {
         if command_mutates_root(command, att_root) {
-            return true;
+            return Some(CommandBlock::AttachmentMutation);
         }
         if let Some(masked) = mask_workspace_root(&inspected, att_root) {
             inspected = Cow::Owned(masked);
@@ -1087,12 +1105,15 @@ fn inspect_command(
         if !root.to_str().is_some_and(|path| command.contains(path)) {
             continue;
         }
-        if !crate::current_read_root(root) || command_mutates_root(command, root) {
-            return true;
+        if !crate::current_read_root(root) {
+            return Some(CommandBlock::ReadRootChanged);
+        }
+        if command_mutates_root(command, root) {
+            return Some(CommandBlock::ReadRootMutation);
         }
         if let Some(masked) = mask_workspace_root(&inspected, root) {
             inspected = Cow::Owned(masked);
         }
     }
-    crate::command_resources::blocked(&inspected, context)
+    crate::command_resources::block_reason(&inspected, context)
 }

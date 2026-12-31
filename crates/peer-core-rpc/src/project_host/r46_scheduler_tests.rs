@@ -1,6 +1,7 @@
 use super::*;
 mod cold_idle;
 mod handoff;
+mod model_handoff;
 #[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
 mod selected_folders;
 use crate::{CoreEngine, CoreServerConfig};
@@ -137,6 +138,10 @@ fn start_engine(home: &Path, endpoint: String) -> Arc<CoreEngine> {
 fn start_with_loader(home: &Path, loader: ModelLoader) -> Arc<CoreEngine> {
     let mut config = CoreServerConfig::new("0.2.0-rc.1-test", home.to_owned());
     config.model_loader = Some(loader);
+    start_with_config(config)
+}
+
+fn start_with_config(config: CoreServerConfig) -> Arc<CoreEngine> {
     let engine = CoreEngine::new(
         config,
         CancellationToken::new(),
@@ -160,9 +165,25 @@ async fn shutdown_engine(engine: &CoreEngine) {
 }
 
 async fn rpc_call(engine: &Arc<CoreEngine>, method: &str, params: Value) -> Value {
+    let (mut client, conn) = connect_scheduler_client(engine).await;
+    let response = scheduler_request(&mut client, 2, method, params).await;
+    drop(client);
+    let _ = conn.await;
+    response
+}
+
+async fn connect_scheduler_client(
+    engine: &Arc<CoreEngine>,
+) -> (
+    BufReader<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<()>,
+) {
     let (client, server) = tokio::io::duplex(65_536);
     let (r, w) = tokio::io::split(server);
-    let conn = tokio::spawn(crate::serve_connection(engine.clone(), r, w));
+    let core = engine.clone();
+    let conn = tokio::spawn(async move {
+        let _ = crate::serve_connection(core, r, w).await;
+    });
     let mut client = BufReader::new(client);
     let init = json!({
         "jsonrpc": "2.0",
@@ -191,9 +212,19 @@ async fn rpc_call(engine: &Arc<CoreEngine>, method: &str, params: Value) -> Valu
         }
     }
     engine.hub.scheduler_test_desktop();
+    (client, conn)
+}
+
+async fn scheduler_request(
+    client: &mut BufReader<tokio::io::DuplexStream>,
+    id: u32,
+    method: &str,
+    params: Value,
+) -> Value {
+    let mut line = String::new();
     let req = json!({
         "jsonrpc": "2.0",
-        "id": 2,
+        "id": id,
         "method": method,
         "params": params,
     });
@@ -209,13 +240,11 @@ async fn rpc_call(engine: &Arc<CoreEngine>, method: &str, params: Value) -> Valu
             break;
         }
         let parsed: Value = serde_json::from_str(&line).unwrap();
-        if parsed.get("id") == Some(&json!(2)) {
+        if parsed.get("id") == Some(&json!(id)) {
             response = parsed;
             break;
         }
     }
-    drop(client);
-    let _ = conn.await;
     response
 }
 

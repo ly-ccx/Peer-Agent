@@ -74,6 +74,7 @@ fn persisted_acp_failure_without_a_reply_is_replayed_idempotently() {
                 denied_tool: "file_edit",
                 denied_tool_name: Some("write_file".into()),
                 denied_target_summary: None,
+                command_block: None,
                 denied_target_category: Some(AcpDeniedTargetCategory::ManagedWorktree),
             }),
             ..TurnContent::default()

@@ -925,7 +925,7 @@ fn command_accesses_restricted_git_meta(raw: &str, lower: &str) -> bool {
 /// `git --git-dir/--work-tree/--exec-path`, and unauthorized `.peer-agent`
 /// without falsely rejecting legitimate read-only `git show`/`diff`/`worktree list`.
 pub fn command_references_protected_path(command: &str) -> bool {
-    command_resources::blocked(command, None)
+    command_resources::block_reason(command, None).is_some()
 }
 
 // Conservative floor for dynamic or unsupported commands. A spelling here

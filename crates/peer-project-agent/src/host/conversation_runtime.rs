@@ -7,7 +7,7 @@ use peer_protocol::runtime_harness::{
     RuntimeKind, resolve_image_input_support,
 };
 use peer_runtime::{
-    context_handoff::{admits_handoff_text, build_context_handoff},
+    context_handoff::{CONVERSATION_VERSION, admits_handoff_text, validate_conversation_handoff},
     harness::{
         admit_direct_instance, admit_direct_instance_with_probe, cached_image_input_support,
     },
@@ -168,17 +168,38 @@ impl NativeProjectHost {
             {
                 return Err(ProjectError::code("BOT_TURN_IN_FLIGHT"));
             }
+            let fence = fg.fence(self, workspace)?;
+            fg.kernel
+                .prepare_handoff_history(fence, &fg.bot, &fg.logical, fg.head.generation, None)
+                .map_err(super::foreground::error)?;
+            let (pack, unsettled) = self.conversation_pack(&fg, workspace, false)?;
+            if unsettled {
+                return Err(ProjectError::code("HANDOFF_BLOCKED_UNKNOWN_OUTCOME"));
+            }
             let selection = selection.persist_discovered(&self.data_home)?;
+            let at = now_iso();
+            let mut locked = selection.conversation_lock(&workspace_path, at.clone());
+            if let Some(context) = &pack {
+                locked.handoff_origin = Some(ConversationHandoffOrigin {
+                    source_conversation_id: id.clone(),
+                    source_title: "Bot conversation".to_owned(),
+                    source_instance_id: context.source_runtime_instance_id.clone(),
+                    source_kind: context.source_runtime_kind,
+                    pack_bytes: pack_bytes(context),
+                    created_at: at,
+                });
+            }
             let frozen = db::FrozenRuntime {
-                locked: selection.conversation_lock(&workspace_path, now_iso()),
+                locked,
                 binding: selection.exact_binding(),
-                pack: None,
+                pack,
             };
             let digest = crate::sha256_json(&json!([
                 fg.logical,
                 fg.head.revision,
                 frozen.binding,
-                frozen.locked.account_scope_fingerprint
+                frozen.locked.account_scope_fingerprint,
+                frozen.pack
             ]));
             let key = format!("runtime:{digest}");
             fg.rotate(self, workspace, &key, &digest, Some(&frozen))?;
@@ -676,113 +697,8 @@ pub(crate) fn thread_target(profile: &BotProfile, id: &str) -> ConversationThrea
     }
 }
 
-#[derive(Default)]
-pub(crate) struct HandoffFacts {
-    pub(crate) goal: String,
-    pub(crate) decisions: Vec<String>,
-    pub(crate) recent: std::collections::VecDeque<String>,
-    pub(crate) questions: Vec<String>,
-    pub(crate) files: Vec<String>,
-    omitted: bool,
-    unsettled: HashMap<String, bool>,
-}
-
-// Project public prose before applying the stricter handoff admission rules.
-// Never infer a goal from assistant narration when a user message is withheld.
-fn handoff_prose(raw: &str) -> String {
-    static INTERNAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?is)<(?:think|thinking|analysis|reasoning|permission_?grant|approval)\b[^>]*>.*?(?:</(?:think|thinking|analysis|reasoning|permission_?grant|approval)>|\z)").expect("internal blocks")
-    });
-    let text = peer_store::memory_markdown::redact_credential_text(
-        &INTERNAL.replace_all(raw, "[omitted]"),
-    );
-    if admits_handoff_text(&text) {
-        text
-    } else {
-        "[sensitive context omitted]".into()
-    }
-}
-
-impl HandoffFacts {
-    pub(crate) fn observe(&mut self, row: &Value) {
-        let protocol = &row["runtimeProtocol"];
-        if let Some(turn) = row["runtimeIdentity"]["attemptId"].as_str() {
-            match (protocol["phase"].as_str(), protocol["status"].as_str()) {
-                (Some("dispatch"), _) => {
-                    self.unsettled.insert(turn.to_owned(), false);
-                }
-                (Some("terminal"), Some("effect_unknown" | "unknown_outcome")) => {
-                    self.unsettled.insert(turn.to_owned(), true);
-                }
-                (Some("terminal"), _) => {
-                    self.unsettled.remove(turn);
-                }
-                _ => {}
-            }
-        }
-        let raw_text = row["content"].as_str().unwrap_or("");
-        // Only authored public message bodies and sanitized attachment metadata enter
-        // the handoff. Never copy base64 data URLs, blob digests, filesystem paths,
-        // raw tool results, session IDs or approval metadata.
-        let owned_text: String;
-        let text: &str = if is_user_conversation_input(row) && row["kind"] == "user_input" {
-            let attachment_summary = row["attachments"]
-                .as_array()
-                .and_then(|atts| crate::attachments::summarize_attachments_for_handoff(atts));
-            let combined = match (raw_text.trim().is_empty(), attachment_summary) {
-                (false, Some(summary)) => format!("{raw_text} {summary}"),
-                (true, Some(summary)) => summary,
-                (false, None) => raw_text.to_owned(),
-                (true, None) => return,
-            };
-            owned_text = handoff_prose(&combined);
-            self.goal = owned_text
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or(&owned_text)
-                .to_owned();
-            self.push_recent("User", &owned_text);
-            &owned_text
-        } else if row["role"] == "assistant" && row["kind"] == "agent_reply" {
-            owned_text = handoff_prose(raw_text);
-            self.push_recent("Assistant", &owned_text);
-            &owned_text
-        } else {
-            return;
-        };
-        for line in text.lines().map(str::trim) {
-            if let Some(decision) = ["Decision: ", "决定：", "约定："]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix))
-                && self.decisions.len() < 8
-                && admits_handoff_text(decision)
-            {
-                self.decisions.push(decision.to_owned());
-            }
-            if let Some(path) = ["File: ", "文件："]
-                .iter()
-                .find_map(|prefix| line.strip_prefix(prefix))
-                && self.files.len() < 12
-                && !self.files.iter().any(|file| file == path)
-            {
-                self.files.push(path.trim_matches('`').to_owned());
-            }
-            if (line.ends_with('?') || line.ends_with('？')) && self.questions.len() < 5 {
-                self.questions.push(line.to_owned());
-            }
-        }
-    }
-
-    fn push_recent(&mut self, speaker: &str, text: &str) {
-        if self.recent.len() == 4 {
-            self.recent.pop_front();
-            self.omitted = true;
-        }
-        let excerpt: String = text.chars().take(600).collect();
-        self.omitted |= excerpt.len() < text.len();
-        self.recent.push_back(format!("{speaker}: {excerpt}"));
-    }
-}
+mod handoff;
+pub(crate) use handoff::{HandoffFacts, admit_model_summary};
 
 struct HandoffSource {
     foreground: Foreground,
@@ -845,6 +761,61 @@ pub(crate) fn handoff_file_revisions(
 }
 
 impl NativeProjectHost {
+    fn conversation_pack(
+        &self,
+        foreground: &Foreground,
+        w: &str,
+        preview: bool,
+    ) -> Result<(Option<ContextHandoffPack>, bool), ProjectError> {
+        let facts = HandoffFacts::read(
+            &foreground.kernel,
+            &self.data_home,
+            w,
+            &foreground.bot,
+            &foreground.logical,
+            foreground.head.generation,
+            None,
+        )?;
+        let (source_instance_id, source_kind) = foreground
+            .head
+            .runtime
+            .as_ref()
+            .map(|r| (r.locked.instance_id.clone(), Some(r.locked.kind)))
+            .unwrap_or_else(|| ("empty".into(), None));
+        // An ordinary picker switch must not acquire files mentioned by
+        // model prose. File witnesses belong only to the explicit preview.
+        let file_revisions = if preview {
+            handoff_file_revisions(&self.direct_workspace_path(w)?, &facts.files)
+        } else {
+            Default::default()
+        };
+        let drafts = ContextHandoffPack {
+            pack_version: CONVERSATION_VERSION,
+            source_runtime_instance_id: source_instance_id.clone(),
+            source_runtime_kind: source_kind,
+            source_attempt_id: None,
+            matter_id: None,
+            current_goal: if facts.goal.trim().is_empty() {
+                "[prior goal unavailable]".to_owned()
+            } else {
+                facts.goal
+            },
+            decisions: facts.decisions,
+            touched_files: file_revisions.keys().cloned().collect(),
+            file_revisions,
+            recent_turns_summary: facts.recent.join("\n"),
+            open_questions: facts.questions,
+            source_links: Vec::new(),
+        };
+        let pack = if drafts.recent_turns_summary.is_empty() {
+            None
+        } else {
+            validate_conversation_handoff(&drafts).map_err(ProjectError::code)?;
+            Some(drafts)
+        };
+        Ok((pack, !facts.unsettled.is_empty()))
+    }
+
     fn inspect_handoff(
         &self,
         profile: &BotProfile,
@@ -864,26 +835,16 @@ impl NativeProjectHost {
         {
             return Err(ProjectError::code("HANDOFF_SOURCE_CHANGED"));
         }
-        let mut facts = HandoffFacts::default();
-        let page = foreground
-            .kernel
-            .read_conversation_window(w, &foreground.bot, &foreground.logical, None, 100)
-            .map_err(super::foreground::error)?;
-        for item in page.messages {
-            if item["seq"]
-                .as_i64()
-                .is_none_or(|seq| seq < foreground.head.first_seq)
-                || item["payload"].get("matterId").is_some()
-                || (item["entityKind"] == "input" && item["executed"] != true)
-            {
-                continue;
-            }
-            if let Some(row) = crate::vnext::conversation::message(w, item) {
-                facts.observe(&row)
-            }
-        }
+        // An active or uncertain attempt already prevents a transfer. Its
+        // not-yet-published input cannot be treated as confirmed history.
+        // Report the authoritative blocker; never preview a partial pack.
+        let (pack, unsettled) = if active || !queue.blockers.is_empty() {
+            (None, false)
+        } else {
+            self.conversation_pack(&foreground, w, true)?
+        };
         let mut blockers = queue.blockers.clone();
-        if !facts.unsettled.is_empty() {
+        if unsettled {
             blockers.push("unknown_outcome")
         }
         if active {
@@ -904,24 +865,7 @@ impl NativeProjectHost {
             .as_ref()
             .map(|r| (r.locked.instance_id.clone(), Some(r.locked.kind)))
             .unwrap_or_else(|| ("empty".into(), None));
-        let path = self.direct_workspace_path(&profile.workspace_id)?;
-        let file_revisions = handoff_file_revisions(&path, &facts.files);
-        let drafts = ContextHandoffPack {
-            pack_version: peer_runtime::context_handoff::PACK_VERSION,
-            source_runtime_instance_id: source_instance_id.clone(),
-            source_runtime_kind: source_kind,
-            source_attempt_id: None,
-            matter_id: None,
-            current_goal: facts.goal,
-            decisions: facts.decisions,
-            touched_files: file_revisions.keys().cloned().collect(),
-            file_revisions,
-            recent_turns_summary: facts.recent.into_iter().collect::<Vec<_>>().join("\n"),
-            open_questions: facts.questions,
-            source_links: Vec::new(),
-        };
-        let pack = build_context_handoff(drafts.clone()).ok();
-        let truncated = facts.omitted || pack.as_ref().is_some_and(|pack| pack != &drafts);
+        let truncated = false;
         let revision = crate::sha256_json(&json!([
             queue,
             foreground.logical,
@@ -2710,6 +2654,7 @@ mod tests {
                 discard_queued_inputs: true,
             })
             .unwrap();
+        assert!(preview["pack"].is_null());
         assert_eq!(
             preview["blockers"],
             json!(["active_run", "queued_input"]),

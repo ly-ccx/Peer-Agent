@@ -15,12 +15,21 @@ pub(super) fn remember_turn_action(
     }
 }
 
-pub(super) fn load_bot_history(
+struct ActiveHistory<'a> {
+    rows: Vec<&'a Value>,
+    continuity_summary: Option<String>,
+    continuity_memory_free: bool,
+    continuity_refs: Vec<peer_protocol::memory::MemoryRef>,
+    compaction_epoch: u64,
+}
+
+/// Select the applicable history and revalidate the memory epoch before
+/// projecting native model messages or a cross-runtime handoff.
+fn active_history<'a>(
     data_home: &Path,
     workspace_id: &str,
-    conversation_id: &str,
-    history_messages: &[Value],
-) -> LoadedBotHistory {
+    history_messages: &'a [Value],
+) -> ActiveHistory<'a> {
     let mut continuity_summary = None;
     let mut continuity_memory_free = false;
     let mut continuity_refs = Vec::new();
@@ -90,6 +99,84 @@ pub(super) fn load_bot_history(
         history_messages.iter().collect()
     };
 
+    ActiveHistory {
+        rows: selected,
+        continuity_summary,
+        continuity_memory_free,
+        continuity_refs,
+        compaction_epoch,
+    }
+}
+
+pub(crate) fn handoff_facts(
+    home: &Path,
+    workspace: &str,
+    rows: &[Value],
+    prior: Option<&peer_protocol::runtime_harness::ContextHandoffPack>,
+) -> Result<crate::host::conversation_runtime::HandoffFacts, ProjectError> {
+    let start = rows
+        .iter()
+        .rposition(|row| row["kind"] == peer_protocol::CONTEXT_BOUNDARY_KIND);
+    let active = &rows[start.map_or(0, |i| i + 1)..];
+    let history = active_history(home, workspace, active);
+    project_public_history(active, history, if start.is_none() { prior } else { None })
+}
+
+fn project_public_history(
+    active: &[Value],
+    history: ActiveHistory<'_>,
+    prior: Option<&peer_protocol::runtime_harness::ContextHandoffPack>,
+) -> Result<crate::host::conversation_runtime::HandoffFacts, ProjectError> {
+    use crate::host::conversation_runtime::HandoffFacts;
+    let mut facts = HandoffFacts::default();
+    if history.continuity_summary.is_none()
+        && active.iter().any(|msg| compaction_marker(msg).is_some())
+    {
+        // Do not expand a revoked or unverifiable summary back to its sources.
+        return Err(ProjectError::code("HANDOFF_CONTEXT_UNAVAILABLE"));
+    }
+    if let Some(summary) = history
+        .continuity_summary
+        .filter(|_| history.continuity_refs.is_empty())
+    {
+        facts.previous_summary(&summary);
+        for row in history.rows {
+            facts.observe(row);
+        }
+    } else {
+        // A v2 pack may survive later revocation. If an otherwise valid
+        // summary depends on mutable memory, use only verified public turns
+        // after the last explicit boundary, never the memory-derived text.
+        if let Some(pack) = prior
+            && pack.pack_version == peer_runtime::context_handoff::CONVERSATION_VERSION
+        {
+            peer_runtime::context_handoff::validate_conversation_handoff(pack)
+                .map_err(ProjectError::code)?;
+            facts.recent.push(pack.recent_turns_summary.clone());
+            facts.goal.clone_from(&pack.current_goal);
+        }
+        for row in active {
+            if compaction_marker(row).is_none() {
+                facts.observe(row);
+            }
+        }
+    }
+    Ok(facts)
+}
+
+pub(super) fn load_bot_history(
+    data_home: &Path,
+    workspace_id: &str,
+    conversation_id: &str,
+    history_messages: &[Value],
+) -> LoadedBotHistory {
+    let ActiveHistory {
+        rows: selected,
+        continuity_summary,
+        continuity_memory_free,
+        continuity_refs,
+        compaction_epoch,
+    } = active_history(data_home, workspace_id, history_messages);
     let own_global_conversation = BotProfileStore::new(data_home)
         .read(workspace_id)
         .is_some_and(|p| {
@@ -247,4 +334,85 @@ pub(super) fn prepare_summary_messages(messages: &[Value]) -> Vec<Value> {
                     .is_some_and(|id| !present_tools.contains(id)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    fn public(id: &str, text: &str) -> Value {
+        json!({"id":id, "kind":"agent_reply","role":"assistant","content":text})
+    }
+
+    #[test]
+    fn handoff_never_turns_revocable_memory_into_a_permanent_pack() {
+        use peer_protocol::memory::{MemoryRef, MemoryRevision, MemoryScopeKey};
+        let history = [
+            public("m1", "verified public"),
+            json!({"_compaction":{"summary":"private statement"}}),
+            json!({"kind":"tool_result","role":"tool","content":"tool body"}),
+            public("m2", "recent reply"),
+        ];
+        let current = ActiveHistory {
+            rows: vec![&history[3]],
+            continuity_summary: Some("private statement".to_owned()),
+            continuity_memory_free: false,
+            continuity_refs: vec![MemoryRef {
+                scope_key: MemoryScopeKey::global(),
+                id: "m".into(),
+                revision: MemoryRevision::from_bytes(b"memory"),
+            }],
+            compaction_epoch: 1,
+        };
+        let bridge = project_public_history(&history, current, None)
+            .unwrap()
+            .silent_context()
+            .unwrap();
+        assert!(bridge.contains("verified public") && bridge.contains("recent reply"));
+        assert!(!bridge.contains("private statement") && !bridge.contains("tool body"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(handoff_facts(dir.path(), "w", &history, None).is_err());
+    }
+
+    #[test]
+    fn handoff_keeps_effective_summary_and_complete_verified_tail_without_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = "汉字🙂".repeat(12_000);
+        let history = [
+            public("m1", "compacted before"),
+            json!({"_compaction":{"summary":"prior summary","historySelection":{"compactionEpoch":2,"retainedMessageIds":[]}},
+                "meta":{"compactionSource":{"memoryFree":true}}}),
+            public(
+                "m2",
+                &format!(
+                    "SECRET_TOKEN=sk-test-1234567890abcdef\n{long}\n<thinking>scratch</thinking>\n路线 B"
+                ),
+            ),
+        ];
+        let bridge = handoff_facts(dir.path(), "w", &history, None)
+            .unwrap()
+            .silent_context()
+            .unwrap();
+        for text in ["prior summary", long.as_str(), "路线 B"] {
+            assert!(bridge.contains(text), "missing safe body");
+        }
+        for text in [
+            "compacted before",
+            "SECRET_TOKEN",
+            "1234567890abcdef",
+            "scratch",
+        ] {
+            assert!(!bridge.contains(text));
+        }
+        let reset = [
+            history[1].clone(),
+            json!({"kind":peer_protocol::CONTEXT_BOUNDARY_KIND}),
+            public("m3", "only after boundary"),
+        ];
+        let after = handoff_facts(dir.path(), "w", &reset, None)
+            .unwrap()
+            .silent_context()
+            .unwrap();
+        assert!(!after.contains("prior summary") && after.contains("only after boundary"));
+    }
 }

@@ -29,6 +29,7 @@ pub(crate) mod external_launch;
 pub(crate) mod external_model_trace;
 mod global_tools;
 mod history;
+mod handoff;
 mod provider_checkpoint;
 mod reply_trace;
 use peer_protocol::reply_trace::{ReplyTraceModelSpan, ReplyTraceTool, WorkReplyTrace};
@@ -621,6 +622,7 @@ fn compaction_marker(msg: &Value) -> Option<&Value> {
         .or_else(|| msg.get("compaction").filter(|v| v.is_object()))
 }
 
+#[derive(Default)]
 struct LoadedBotHistory {
     continuity_summary: Option<String>,
     continuity_memory_free: bool,
@@ -650,6 +652,7 @@ const MEMORY_ADMISSION_CHANGED: &str = "memory_policy_changed_before_send";
 enum ModelRequestShape {
     Standard,
     CompactAtContextPressure,
+    Handoff,
     Synthesis,
     ProseSynthesisRetry,
 }
@@ -657,7 +660,7 @@ enum ModelRequestShape {
 impl ModelRequestShape {
     fn instruction(self) -> &'static str {
         match self {
-            Self::Standard | Self::CompactAtContextPressure => "",
+            Self::Standard | Self::CompactAtContextPressure | Self::Handoff => "",
             Self::Synthesis | Self::ProseSynthesisRetry => {
                 "FINAL SYNTHESIS OVERRIDE:\nTool calls are disabled for this final response. Do NOT call `post_reply` or any other tool, and do NOT emit DSML, XML, or pseudo tool-call tags (`<｜DSML｜...>`, `<|DSML|...>`, `<tool_call>`, `<invoke>`, `<parameter>`). Do NOT mention internal tool names (such as `post_reply` or `spawn_session`) or internal runtime mechanics (such as exhausted tool rounds or disabled tools) in your reply to the user; answer naturally in the user's language summarizing only verified findings observed so far and clearly stating any remaining next step."
             }
@@ -970,6 +973,7 @@ pub use activity::process_previews;
 mod context_build;
 mod failure;
 mod history_load;
+pub(crate) use history_load::handoff_facts;
 mod model_request;
 mod native_loop;
 mod reply_commit;

@@ -1,3 +1,4 @@
+mod handoff;
 use super::{
     CodexAppServerHarness, CodexObservation as Event, CodexOperation as Op, CodexTurnFailure,
     CodexWorkKind, HarnessRuntime,

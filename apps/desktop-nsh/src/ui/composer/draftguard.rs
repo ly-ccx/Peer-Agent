@@ -162,9 +162,42 @@ fn guard744_main_unstaged_send() {
         id: "selected".into(), name: "a.bin".into(), local_path: Some("selection".into()),
         kind: crate::rpc::AttachmentKind::File, ..Default::default()
     };
-    let value = Draft { text: "keep".into(), files: vec![file], ..Default::default() };
-    check_editor(value, false, false, vec![],
-        Some("An attachment isn’t ready. Wait or select the file again."));
+    let value = Draft {
+        text: "keep".into(),
+        files: vec![file],
+        ..Default::default()
+    };
+    check_editor(
+        value,
+        false,
+        false,
+        vec![],
+        Some("An attachment isn’t ready. Wait or remove it and select it again."),
+    );
+}
+
+#[test]
+fn guard744_main_legacy_folder_keeps_the_original_and_queue() {
+    let folder = ComposerAttachmentPayload {
+        id: "selected-directory".into(),
+        name: "folder".into(),
+        kind: crate::rpc::AttachmentKind::Folder,
+        ..Default::default()
+    };
+    let value = Draft {
+        text: "keep".into(),
+        files: vec![folder],
+        ..Default::default()
+    };
+    check_editor(
+        value,
+        false,
+        false,
+        vec![],
+        Some(
+            "Not sent. Remove the old folder references and select the folders again. Your draft is unchanged.",
+        ),
+    );
 }
 
 #[test]

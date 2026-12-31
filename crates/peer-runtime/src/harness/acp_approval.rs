@@ -107,8 +107,11 @@ impl AcpApprovalBridge {
             permissions,
             driver.control_schema_dir(),
         ) {
-            AcpAdmission::Deny(denial) => {
-                driver.resolve_permission(false, false).await?;
+            AcpAdmission::Deny(mut denial) => {
+                let response = driver.reject_permission(&request).await?;
+                if let Some(detail) = &mut denial.command_block {
+                    detail.response = response;
+                }
                 let id = super::safe_id(&request.tool["toolCallId"]);
                 observe(AcpEvent::PermissionDenied { id, denial });
                 return Ok(());
@@ -492,7 +495,31 @@ impl AcpApprovalBridge {
         };
         let id = super::safe_id(&tool["toolCallId"]).unwrap_or_else(|| "acp-tool".into());
         let verdict = evaluate_acp_verdict(&ctx, &class, mcp_read, in_workspace, tool);
-        if let ApprovalVerdict::Deny { code, .. } = verdict {
+        if let ApprovalVerdict::Deny {
+            code,
+            command_block,
+            ..
+        } = verdict
+        {
+            if code == "protected_command_denied"
+                && let Some(reason) = command_block
+            {
+                use peer_policy::CommandBlock as B;
+                use peer_protocol::projection::{CommandBlockDetail, CommandBlockReason as R};
+                let mut refusal = permission_denial(workspace, tool, &class, code);
+                refusal.command_block = Some(CommandBlockDetail {
+                    reason: match reason {
+                        B::AttachmentMutation => R::AttachmentMutation,
+                        B::ReadRootChanged => R::ReadRootChanged,
+                        B::ReadRootMutation => R::ReadRootMutation,
+                        B::ProtectedOperand => R::ProtectedOperand,
+                        B::TargetNotAllowed => R::TargetNotAllowed,
+                        B::UnverifiedOperation => R::UnverifiedOperation,
+                    },
+                    response: request.rejection().0,
+                });
+                return AcpAdmission::Deny(refusal);
+            }
             return if matches!(code, "protected_command_denied" | "invalid_cwd") {
                 deny(code)
             } else {
@@ -612,6 +639,7 @@ fn permission_denial(
         denied_tool_name,
         denied_target_category: Some(denied_target_category),
         denied_target_summary,
+        command_block: None,
     }
 }
 
@@ -724,6 +752,7 @@ fn evaluate_acp_verdict(
                 return ApprovalVerdict::Deny {
                     code: "invalid_cwd",
                     user_message: "命令工作目录无效。",
+                    command_block: None,
                 };
             };
             ActionKind::RunCommand {
@@ -1859,6 +1888,48 @@ mod tests {
             ),
             AcpAdmission::Deny(_)
         ));
+    }
+
+    #[test]
+    fn acp_command_refusal_reports_only_the_actual_branch_and_available_response() {
+        use peer_protocol::projection::{CommandBlockReason as R, CommandRejection as D};
+        let (_dir, workspace) = workspace();
+        let full = RuntimePermissionTranslator::FullAccess.generic_acp();
+        for (command, reason) in [
+            ("cat .env", R::ProtectedOperand),
+            (
+                r#"ls -la ~/.claude; test -d "$unknown""#,
+                R::UnverifiedOperation,
+            ),
+        ] {
+            for (options, response) in [
+                (
+                    &["allow_once", "reject_always", "reject_once"][..],
+                    D::RejectOnce,
+                ),
+                (&["allow_once", "reject_always"][..], D::RejectAlways),
+                (&["allow_once"][..], D::Cancelled),
+            ] {
+                let req = permission(
+                    json!({"toolCallId":"cmd","kind":"execute",
+                    "rawInput":{"command":command,"toolName":"run_command"}}),
+                    options,
+                );
+                let AcpAdmission::Deny(d) = admit_acp_tool(&workspace, &req, full) else {
+                    panic!("command not denied");
+                };
+                assert_eq!(d.denial_reason_code, "protected_command_denied");
+                let block = d.command_block.unwrap();
+                assert_eq!((block.reason, block.response), (reason, response));
+                let s = serde_json::to_string(&d).unwrap();
+                assert!(
+                    !s.contains(".env")
+                        && !s.contains("unknown")
+                        && !s.contains(".claude")
+                        && !s.contains("id-reject")
+                );
+            }
+        }
     }
 
     #[test]

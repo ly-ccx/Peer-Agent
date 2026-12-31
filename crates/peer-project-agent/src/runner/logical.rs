@@ -26,8 +26,8 @@ impl LogicalTurn {
 #[derive(Debug, Clone)]
 pub(crate) struct LogicalTurn {
     commits: CommitListener,
-    home: PathBuf,
-    workspace: String,
+    pub(super) home: PathBuf,
+    pub(super) workspace: String,
     owner: String,
     writer: i64,
     bot: String,
@@ -366,13 +366,86 @@ impl LogicalTurn {
         }
         self.with_kernel(false, |k| k.previous_foreground_session(self.token()))
     }
+    pub(crate) fn handoff_route(&self) -> Result<Option<db::HandoffRoute>, ProjectError> {
+        if self.task.is_some() || self.input_ref.is_empty() || self.desktop_retry {
+            return Ok(None);
+        }
+        self.with_kernel(false, |k| k.handoff_route(self.token()))
+    }
+
+    pub(super) fn next_compaction_epoch(&self) -> Result<u64, ProjectError> {
+        let previous = self.with_kernel(false, |k| k.prior_compaction(self.token()))?;
+        let epoch = previous
+            .as_ref()
+            .and_then(|(_, record)| {
+                record["_compaction"]["historySelection"]["compactionEpoch"].as_u64()
+            })
+            .unwrap_or(0);
+        epoch
+            .checked_add(1)
+            .ok_or_else(|| ProjectError::code("HANDOFF_CONTEXT_UNAVAILABLE"))
+    }
+
+    /// Read prior public turns lazily, only when a native session cannot
+    /// continue. Keep disk IO and transcript projection off the writer actor.
+    pub(crate) fn handoff_context(&self) -> Result<Option<String>, ProjectError> {
+        if self.task.is_some() || self.input_ref.is_empty() || self.desktop_retry {
+            return Ok(None);
+        }
+        self.check()?;
+        self.with_kernel(true, |k| {
+            k.check_foreground_tool(self.token())?;
+            k.prepare_handoff_history(
+                self.token().fence,
+                &self.bot,
+                &self.logical,
+                self.generation,
+                Some(&self.input_ref),
+            )
+        })?;
+        let kernel = db::MatterKernelV10::open_live_readonly(&self.home).map_err(map_kernel_err)?;
+        let facts = crate::host::conversation_runtime::HandoffFacts::read(
+            &kernel,
+            &self.home,
+            &self.workspace,
+            &self.bot,
+            &self.logical,
+            self.generation,
+            Some(&self.input_ref),
+        )?;
+        self.check()?;
+        Ok(facts.silent_context())
+    }
+
+    /// Stateless native requests need the inherited prefix on later turns
+    /// until the first accepted compaction absorbs it.
+    pub(super) fn inherited_history(&self) -> Result<Option<String>, ProjectError> {
+        if self.task.is_some() || self.input_ref.is_empty() || self.desktop_retry {
+            return Ok(None);
+        }
+        self.with_kernel(false, |k| {
+            k.check_foreground_tool(self.token())?;
+            let head = k.foreground_head(&self.workspace, &self.bot, &self.logical)?;
+            if head.generation != self.generation {
+                return Err(db::Error::Fenced);
+            }
+            Ok(head.runtime.and_then(|r| r.pack))
+        })?
+        .filter(|pack| pack.pack_version == peer_runtime::context_handoff::CONVERSATION_VERSION)
+        .map(|pack| {
+            peer_runtime::context_handoff::conversation_handoff_prompt(&pack)
+                .map_err(ProjectError::code)
+        })
+        .transpose()
+    }
+
     pub(crate) fn handoff_prompt(&self) -> Result<Option<String>, ProjectError> {
-        if self.task.is_some() || self.input_ref.is_empty() {
+        if self.task.is_some() || self.input_ref.is_empty() || self.desktop_retry {
             return Ok(None);
         }
         self.with_kernel(false, |k| k.first_handoff_pack(self.token()))?
             .map(|pack| {
-                peer_runtime::context_handoff::context_handoff_prompt(&pack)
+                peer_runtime::context_handoff::conversation_handoff_prompt(&pack)
                     .map_err(ProjectError::code)
             })
             .transpose()
@@ -452,6 +525,19 @@ impl LogicalTurn {
             Ok((h, page, marker))
         })?;
         let mut history = Vec::new();
+        // The ordinary page may start after a compaction. Keep its verified
+        // summary; never substitute a pre-compaction inherited pack for it.
+        if let Some((at, older)) = &marker
+            && *at > 0
+            && *at >= h.first_seq
+            && page
+                .messages
+                .first()
+                .and_then(|m| m["seq"].as_i64())
+                .is_some_and(|first| *at < first)
+        {
+            history.push(older.clone());
+        }
         for item in page.messages {
             if item["seq"].as_i64().is_none_or(|seq| seq < h.first_seq) {
                 continue;
@@ -874,6 +960,18 @@ impl crate::NativeProjectHost {
         );
         // Both scheduler adapters retain AttemptLease from claim through settlement.
         let result = runner.await;
+        if !running.is_cancelled() {
+            let code = match &result {
+                Err(error) => Some(error.code),
+                Ok(outcome) => match &outcome.end {
+                    TurnEndKind::Failed { code } => Some(code.as_str()),
+                    _ => None,
+                },
+            };
+            if let Some(code) = code {
+                super::handoff::record_issue(&ctx, code, false);
+            }
+        }
         drop(active);
         // No in-memory ownership check can race a post-commit successor.
         // Sealing alone still never establishes an answered attempt.

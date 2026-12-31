@@ -84,31 +84,20 @@ impl ProjectAgentRunner {
                 {
                     return Err(ModelError::new(COMPACTION_DUE));
                 }
-                request.check_project_context_estimate()?;
+                if !matches!(shape, ModelRequestShape::Handoff) {
+                    request.check_project_context_estimate()?;
+                }
                 prepared = Some(request);
             }
-            let reply_offered = active_tools.as_array().is_some_and(|tools| {
-                tools
-                    .iter()
-                    .any(|tool| tool["function"]["name"] == "post_reply")
-            });
-            attempts += 1;
-            use peer_protocol::driver_ir::{ContentChannel, DriverEvent};
-            use peer_runtime::harness::turn::separate_usage;
-            let (kernel, session) = driver_kernel::DriverTurnKernel::native(
-                model,
-                prepared.as_ref().expect("prepared request"),
-                workspace_id,
-                memory,
-                active_tools,
-                cancel,
-            )?;
-            let stream_state = Mutex::new((Some(String::new()), String::new(), kernel));
-            let trace_index = model_trace.spans.len();
-            let result = session
-                .drive(
-                    deadline,
-                    || {
+            let admit = || {
+                        if matches!(shape, ModelRequestShape::Handoff) {
+                            if cancel.is_cancelled() {
+                                return Err(ModelError::new("CANCELLED"));
+                            }
+                            if let Some(turn) = logical::current(conversation_id) {
+                                turn.check().map_err(|_| ModelError::new("HANDOFF_CONTEXT_UNAVAILABLE"))?;
+                            }
+                        }
                         if memory.lease_epoch.as_deref().is_some_and(|epoch| {
                             !self.coordination.holds_generation(workspace_id, epoch)
                         }) {
@@ -160,7 +149,38 @@ impl ProjectAgentRunner {
                             return Err(ModelError::new(MEMORY_ADMISSION_CHANGED));
                         }
                         Ok(Some(gate))
-                    },
+                    };
+            if matches!(shape, ModelRequestShape::Handoff)
+                && prepared
+                    .as_ref()
+                    .expect("prepared request")
+                    .handoff_overflow(cancel, &admit)
+                    .await?
+            {
+                return Err(ModelError::new(handoff::COUNT_EXCEEDED));
+            }
+            let reply_offered = active_tools.as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "post_reply")
+            });
+            attempts += 1;
+            use peer_protocol::driver_ir::{ContentChannel, DriverEvent};
+            use peer_runtime::harness::turn::separate_usage;
+            let (kernel, session) = driver_kernel::DriverTurnKernel::native(
+                model,
+                prepared.as_ref().expect("prepared request"),
+                workspace_id,
+                memory,
+                active_tools,
+                cancel,
+            )?;
+            let stream_state = Mutex::new((Some(String::new()), String::new(), kernel));
+            let trace_index = model_trace.spans.len();
+            let result = session
+                .drive(
+                    deadline,
+                    admit,
                     // Preview state belongs to this physical attempt.
                     async |delta| {
                         if let Ok(mut state) = stream_state.lock() {
@@ -341,7 +361,7 @@ impl ProjectAgentRunner {
                 }
                 Err(mut err) => {
                     err.attempts_used = attempts;
-                    if err.is_usage_limit() {
+                    if matches!(shape, ModelRequestShape::Handoff) || err.is_usage_limit() {
                         return Err(err);
                     }
                     let Some(retry) = policy.next_retry(&err) else {

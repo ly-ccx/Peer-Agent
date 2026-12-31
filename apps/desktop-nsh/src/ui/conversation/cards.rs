@@ -1104,8 +1104,17 @@ pub(super) fn failure_parts(
     on_retry: Rc<dyn Fn(String)>,
     anchor: Option<String>,
     input: Option<String>,
-    tool_steps: Option<peer_contract::projection::ToolStepCounts>,
+    row: Option<&crate::rpc::conversation::ConversationMessage>,
 ) -> FailureParts {
+    let diagnostic = row
+        .and_then(|m| m.protected_command_diagnostic.as_ref())
+        .filter(|d| fail.cause_code == "protected_command_denied" && d.id == fail.diagnostic_id);
+    let handoff = row
+        .and_then(|m| m.handoff_issue.as_ref())
+        .filter(|(id, _)| !id.is_empty() && id == &fail.diagnostic_id)
+        .map(|(_, issue)| *issue);
+    let tool_steps = diagnostic.and_then(|d| d.steps);
+    let command_block = diagnostic.and_then(|d| d.block);
     let zh = strings.locale.is_zh();
     let explanation =
         crate::state::failure::present(&fail.cause_code, &fail.diagnostic_id, false, zh);
@@ -1267,7 +1276,26 @@ pub(super) fn failure_parts(
             "A safe retry could not be verified. Review the message and activity to avoid repeating an action."
         };
     }
-    let title = if tool_steps.is_some_and(|steps| steps.succeeded > 0) {
+    if let Some(detail) = command_block {
+        expl.copy.push_str(&format!(
+            "\ncommandBlock={:?}\npermissionResponse={:?}",
+            detail.reason, detail.response
+        ));
+    }
+    // Keep the authoritative failure for the retry decision and clipboard.
+    // Only the description is refined using the current diagnostic receipt.
+    let mut handoff_note = None;
+    let title = if let Some(issue) = handoff {
+        let (title, note) = crate::state::failure::handoff_message(issue, zh);
+        expl.copy
+            .push_str(&format!("\nhandoffIssue={}", issue.code()));
+        if can_retry || blocked.is_some() {
+            handoff_note = Some(note);
+        } else {
+            expl.detail = note;
+        }
+        title
+    } else if tool_steps.is_some_and(|steps| steps.succeeded > 0) {
         if zh {
             "部分步骤已完成，未收到答复"
         } else {
@@ -1293,10 +1321,9 @@ pub(super) fn failure_parts(
             move || diag_open.get(),
             move || {
                 let details = failure_details(theme, strings, &expl);
-                let Some(steps) = tool_steps else {
-                    return details;
-                };
-                let counts = if zh {
+                let mut observations = Vec::new();
+                if let Some(steps) = tool_steps {
+                    observations.push(if zh {
                     format!(
                         "工具调用中，{} 次成功，{} 次被拦截，{} 次失败。",
                         steps.succeeded, steps.denied, steps.failed
@@ -1306,7 +1333,18 @@ pub(super) fn failure_parts(
                         "Of the tool calls, {} succeeded, {} were blocked and {} failed.",
                         steps.succeeded, steps.denied, steps.failed
                     )
-                };
+                });
+                }
+                if let Some(block) = command_block {
+                    observations.push(crate::state::failure::command_block_message(block, zh));
+                }
+                if let Some(note) = handoff_note {
+                    observations.push(note.to_owned());
+                }
+                if observations.is_empty() {
+                    return details;
+                }
+                let counts = observations.join("\n");
                 view()
                     .w_full()
                     .min_w_0()

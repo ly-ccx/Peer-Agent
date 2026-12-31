@@ -47,11 +47,13 @@ async fn submit(
             .await;
         assert_eq!(receipt["ok"], true, "{receipt}");
     }
+    // serve_io has no signed desktop peer. Exercise the public Core path
+    // used by the TUI; r46_scheduler_tests covers the scoped desktop route.
     let result = client
         .call(
             "project.bot.submitInput",
             json!({"workspaceId":workspace,"inputId":id,
-        "text":text,"surface":"desktop","runtimeOverride":runtime}),
+        "text":text,"surface":"tui","runtimeOverride":runtime}),
         )
         .await;
     assert_eq!(result["ok"], true, "{result}");
@@ -242,7 +244,7 @@ async fn full_local_protects_files_and_redacts_every_model_post() {
 }
 
 #[tokio::test]
-async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
+async fn peer_codex_peer_http_history_preserves_the_public_tail_and_withholds_private_data() {
     let home = TempDir::new().unwrap();
     let ws = TempDir::new().unwrap();
     let binary = home.path().join("fixture-codex");
@@ -283,7 +285,7 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
         scope,
         "second",
         &format!(
-            "ALPHA42 continue {secret} {sk} <think>private-reason</think> {}",
+            "ALPHA42 continue {secret} {sk} <think>private-reason</think> {}路线 B 末尾",
             "字".repeat(3200)
         ),
         json!({"kind":"codex","instanceId":"fixture-codex","model":"gpt-5.5","effort":"high"}),
@@ -299,8 +301,7 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
         .unwrap()
         .0;
     assert!(
-        bridge.len() <= 8192
-            && bridge.contains("ALPHA42 public project")
+        bridge.matches("ALPHA42 public project").count() == 1
             && !bridge.contains("ASIA0123456789ABCDEF"),
         "{bridge}"
     );
@@ -333,10 +334,21 @@ async fn peer_codex_peer_http_history_uses_only_a_bounded_public_bridge() {
         .split_once("</peer_handoff_context>")
         .unwrap()
         .0;
-    assert!(
-        bridge.len() <= 8192 && bridge.contains("ALPHA42 continue"),
-        "{bridge}"
-    );
+    // The fixture responds by echoing the complete prompt. Check the
+    // question and actual assistant echo separately, without deduplicating
+    // identical user/assistant prose or counting the echo as a third request.
+    let body = bridge.lines().last().unwrap();
+    let turns: Value = serde_json::from_str(body).unwrap();
+    let turns = turns["turns"].as_str().unwrap();
+    let (first, second) = turns
+        .split_once("\nAssistant: <peer_handoff_context")
+        .unwrap();
+    let tail = format!("{}路线 B 末尾", "字".repeat(3200));
+    assert!(first.len() > 8192 && first.ends_with(&tail));
+    assert_eq!(first.matches("ALPHA42 continue").count(), 1);
+    assert_eq!(first.matches("ALPHA42 public project").count(), 1);
+    assert_eq!(second.matches("ALPHA42 continue").count(), 1);
+    assert!(second.ends_with(&tail));
     drop(requests);
     client.shutdown(handle).await;
     stop.cancel();

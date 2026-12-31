@@ -343,3 +343,87 @@ async fn observed_only_channels_never_probe_an_inapplicable_counter() {
         );
     }
 }
+
+#[tokio::test]
+async fn handoff_counts_the_exact_frozen_body_and_reserves_only_its_own_output_limit() {
+    for (wire, key) in [
+        (Wire::Anthropic, "input_tokens"),
+        (Wire::Gemini, "totalTokens"),
+    ] {
+        for (tokens, exceeds) in [(8975, false), (8976, false), (8977, true), (0, false)] {
+            let count = json!({(key):tokens}).to_string();
+            let (base, thread) = exchanges(vec![Some(response("application/json", &count))]);
+            let m = model(&base, wire, Duration::from_secs(2)).with_context_window(Some(10_000));
+            let input = json!({"messages":[{"role":"user","content":format!("{}尾部选项B","长".repeat(5000))}]});
+            let prepared = m
+                .prepare_request(
+                    "handoff contract",
+                    &input,
+                    &json!([]),
+                    &LiveHistory::default(),
+                )
+                .unwrap();
+            let fp = prepared.fingerprint().to_owned();
+            let checked = std::sync::atomic::AtomicUsize::new(0);
+            let actual = prepared
+                .handoff_overflow(&CancellationToken::new(), &|| {
+                    checked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(actual, exceeds, "{wire:?} {tokens}");
+            assert_eq!(checked.into_inner(), 1);
+            assert_eq!(prepared.fingerprint(), fp);
+            let capture = thread.join().unwrap();
+            assert_eq!(capture.len(), 1);
+            let body = std::str::from_utf8(&capture[0].1).unwrap();
+            assert!(body.contains("尾部选项B") && body.contains("handoff contract"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn handoff_count_is_advisory_but_a_revoked_send_never_is() {
+    let (base, thread) = exchanges(vec![Some(response(
+        "application/json",
+        r#"{"input_tokens":1.5}"#,
+    ))]);
+    for window in [None, Some(50_000)] {
+        let m = model(&base, Wire::Anthropic, Duration::from_secs(2)).with_context_window(window);
+        let req = m
+            .prepare_request(
+                "descriptor",
+                &json!({"messages":[{"role":"user","content":"question"}]}),
+                &json!([]),
+                &LiveHistory::default(),
+            )
+            .unwrap();
+        let cancel = CancellationToken::new();
+        if window.is_some() {
+            let denied = req
+                .handoff_overflow(&cancel, &|| {
+                    Err::<(), _>(peer_runtime::model::ModelError::new("admission_revoked"))
+                })
+                .await;
+            assert_eq!(denied.unwrap_err().code, "admission_revoked");
+        }
+        assert!(
+            !req.handoff_overflow(&cancel, &|| {
+                assert!(window.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap()
+        );
+        cancel.cancel();
+        assert_eq!(
+            req.handoff_overflow(&cancel, &|| Ok(()))
+                .await
+                .unwrap_err()
+                .code,
+            "CANCELLED"
+        );
+    }
+    assert_eq!(thread.join().unwrap().len(), 1);
+}

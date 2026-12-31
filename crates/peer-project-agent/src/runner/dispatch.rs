@@ -303,7 +303,7 @@ impl ProjectAgentRunner {
             content.gateway = gateway_model.is_some();
             let mut observed = TurnWatch::subscribe(&self.data_home, opts.workspace_id, cancel, &check).await;
             let dispatch = async {
-                let watch = observed.as_mut().map_err(|code|ProjectError::code(*code))?;
+                let watch = observed.as_mut().map_err(|code| ProjectError::code(code))?;
                 if let Some(previous) = previous.as_ref()
                     && transcript().receipt(previous).map_err(ProjectError::code)?.is_some()
                 {
@@ -555,7 +555,7 @@ impl ProjectAgentRunner {
                                 revalidate(watch).await?;
                                 content.acp_restore_timeout = None;
                                 opened.resume_diagnostic =
-                                    Some(if fallback_prompt.is_some() || has_initial_context {
+                                    Some(if did_resume || fallback_prompt.is_some() || has_initial_context {
                                         "runtime_protocol_timeout"
                                     } else {
                                         "runtime_acp_continuity_unavailable"
@@ -593,10 +593,18 @@ impl ProjectAgentRunner {
                         )
                     }
                 };
-                if content.resume_diagnostic.is_some()
-                    && let Some(bridged) = fallback_prompt
-                {
-                    prompt = bridged;
+                if content.resume_diagnostic.is_some() && did_resume {
+                    if let Some(turn) = &logical {
+                        if let Some(history) = turn.handoff_context()? {
+                            let bridged = format!("{history}\n\n{}", model_input.text);
+                            prompt = crate::attachments::append_external_text_attachments(
+                                external_launch::with_context_note(context_note.as_deref(), bridged),
+                                &prepared_attachments.text_blocks,
+                            );
+                        }
+                    } else if let Some(bridged) = fallback_prompt {
+                        prompt = bridged;
+                    }
                 }
                 let mut providers = vec![provider];
                 external_launch::ControlProjection::include(control.as_ref(), &mut allowlist, &mut providers);

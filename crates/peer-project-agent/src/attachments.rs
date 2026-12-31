@@ -829,16 +829,15 @@ pub(crate) fn append_external_text_attachments(prompt: String, text_blocks: &[St
     }
 }
 
-/// Produce compact, base64-free attachment placeholders for the 8 KiB cross-engine
-/// silent context bridge (`HandoffFacts::observe`). Never includes `dataUrl`,
+/// Produce base64-free attachment placeholders for the cross-engine
+/// conversation handoff (`HandoffFacts::observe`). Never includes `dataUrl`,
 /// `blobDigest`, or filesystem paths.
 pub(crate) fn summarize_attachments_for_handoff(attachments: &[Value]) -> Option<String> {
-    const MAX_LISTED: usize = 4;
     if attachments.is_empty() {
         return None;
     }
-    let mut parts = Vec::with_capacity(attachments.len().min(MAX_LISTED) + 1);
-    for att in attachments.iter().take(MAX_LISTED) {
+    let mut parts = Vec::with_capacity(attachments.len());
+    for att in attachments {
         if !att.is_object() {
             continue;
         }
@@ -860,14 +859,17 @@ pub(crate) fn summarize_attachments_for_handoff(attachments: &[Value]) -> Option
             parts.push(format!("[attached file: {name}, {mime}]"));
         } else {
             let name = sanitize_attachment_label(att["name"].as_str(), "attachment");
-            parts.push(format!("[attached file: {name}]"));
+            if att["kind"] == "folder" {
+                parts.push(format!(
+                    "[previous folder reference: {name}, no access granted]"
+                ));
+            } else {
+                parts.push(format!("[attached file: {name}]"));
+            }
         }
     }
     if parts.is_empty() {
         return None;
-    }
-    if attachments.len() > MAX_LISTED {
-        parts.push(format!("(+{} more)", attachments.len() - MAX_LISTED));
     }
     Some(parts.join(" "))
 }

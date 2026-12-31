@@ -297,6 +297,40 @@ fn protected_stop_after_progress_is_explained_only_on_the_matching_input() {
     drop(k);
     let k = Kernel::open_isolated(dir.path()).unwrap();
     assert_eq!(read(&k, None)["messages"][0]["failure"], expected);
+    for (detail, shown) in [
+        (
+            json!({"reason":"unverified_operation","response":"reject_once"}),
+            true,
+        ),
+        (
+            json!({"reason":"protected_operand","response":"cancelled"}),
+            true,
+        ),
+        (
+            json!({"reason":"private-path-here","response":"reject_once"}),
+            false,
+        ),
+        (
+            json!({"reason":"read_root_changed","response":"reject_once","path":"private-path-here"}),
+            false,
+        ),
+    ] {
+        let mut enriched = terminal.clone();
+        for ptr in ["/rounds/1/toolCalls/0/result/denial", "/meta/diagnostic"] {
+            enriched.pointer_mut(ptr).unwrap()["commandBlock"] = detail.clone();
+        }
+        let raw = enriched.to_string();
+        db.execute(
+            "UPDATE foreground_execution_records SET record_json=?,digest=? WHERE record_id='mt'",
+            rusqlite::params![raw, digest(&raw)],
+        )
+        .unwrap();
+        let mut safe = expected.clone();
+        if shown {
+            safe["commandBlock"] = detail;
+        }
+        assert_eq!(read(&k, None)["messages"][0]["failure"], safe);
+    }
     let mut without_counts = expected.clone();
     without_counts.as_object_mut().unwrap().remove("toolSteps");
     for (path, value) in [

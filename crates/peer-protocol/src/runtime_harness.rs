@@ -110,6 +110,8 @@ pub struct ConversationHandoffOrigin {
     pub created_at: String,
 }
 
+/// Only the legacy v1 pointer pack (including Worker and Matter handoffs).
+/// Main-chat v2 is admitted against the destination request, not a byte cap.
 pub const MAX_HANDOFF_PACK_BYTES: usize = 8_192;
 
 /// A Core-authored continuation. History and engine state remain at the source.

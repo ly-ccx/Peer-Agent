@@ -1,4 +1,6 @@
 mod diagnostics;
+mod handoff;
+pub use handoff::HandoffHistory;
 pub use diagnostics::ConfirmedRejection;
 pub(super) use diagnostics::stopped_command;
 mod worker;

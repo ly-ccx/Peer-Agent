@@ -532,6 +532,7 @@ impl WorkerTransport<'_> {
         bridge: &ClaudeApprovalBridge,
         mut episode: WorkerEpisode<'_, '_>,
     ) -> Result<WorkerCompletion, &'static str> {
+        let summary = episode.transcript.is_handoff_summary();
         let mut driver = tokio::select! {
             _ = episode.cancel.cancelled() => return Ok(WorkerCompletion::Cancelled),
             result = async {
@@ -543,6 +544,13 @@ impl WorkerTransport<'_> {
                     .resume
                     .as_deref()
                     .and_then(|value| uuid::Uuid::parse_str(value).ok());
+                if summary {
+                    if self.attachment_root.is_some() || !self.verified_read_roots.is_empty() {
+                        return Err("runtime_authority_changed");
+                    }
+                    return ClaudeStreamJsonDriver::connect_summary(launch, self.instance, self.cwd, self.home,
+                        self.binding.model.as_deref().ok_or("runtime_authority_changed")?).await;
+                }
                 ClaudeStreamJsonDriver::connect_worker(
                     launch.with_approval_bridge(bridge),
                     self.instance,
@@ -575,10 +583,33 @@ impl WorkerTransport<'_> {
                     .await?
                 {
                     ClaudeObservation::Completed { success, result } => {
+                        if summary
+                            && (driver.observed_model() != self.binding.model.as_deref()
+                                || (success
+                                    && result.as_deref().is_none_or(|v| v.trim().is_empty())))
+                        {
+                            return Err("runtime_authority_changed");
+                        }
                         return Ok(collector.finish(success, result, episode.observe));
                     }
                     ClaudeObservation::Text(text) if task => {
-                        collector.push_task_text(&text)?;
+                        if summary {
+                            // A successful summary needs a complete terminal result. Its
+                            // physical frame limit applies, not the task JSON limit.
+                            if collector.streamed.len().saturating_add(text.len())
+                                > super::process::REQUEST_LIMIT
+                            {
+                                return Err("runtime_frame_limit");
+                            }
+                            collector.streamed.push_str(&text);
+                        } else {
+                            collector.push_task_text(&text)?;
+                        }
+                    }
+                    ClaudeObservation::ToolProposed { .. } | ClaudeObservation::Approval(_)
+                        if summary =>
+                    {
+                        return Err("task_turn_tools_denied");
                     }
                     ClaudeObservation::ToolProposed { id, name } => {
                         let input = driver.take_tool_input(&id);
@@ -1922,6 +1953,7 @@ fn acp_worker_needs_public_text_after_the_last_denial() {
             denied_tool_name: Some("call_mcp_tool".into()),
             denied_target_category: None,
             denied_target_summary: None,
+            command_block: None,
         },
     };
     let mut collector = AcpFactCollector::default();

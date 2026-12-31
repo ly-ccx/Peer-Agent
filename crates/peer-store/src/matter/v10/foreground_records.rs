@@ -220,6 +220,18 @@ impl MatterKernelV10 {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         c.check(&tx, terminal)?;
+        // A new slice may have another turn id. The single source-summary
+        // reservation belongs to the attempt even if its body was erased.
+        if id == format!("handoff:{}:started", c.attempt)
+            && tx
+                .prepare(
+                    "SELECT 1 FROM foreground_execution_records
+                WHERE logical_conversation_id=? AND generation=? AND attempt_id=? AND record_id=?",
+                )?
+                .exists(params![c.logical, c.generation, c.attempt, id])?
+        {
+            return Ok(false);
+        }
         let tokens = memory_tokens(&tx, record, refs)?;
         let digest = hash(raw.as_bytes());
         let n=tx.execute("INSERT INTO foreground_execution_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
@@ -369,7 +381,92 @@ pub(super) fn memory_tokens(tx: &Connection, record: &Value, refs: &[MemoryRef])
     Ok(tokens)
 }
 
+/// A source binding proves where an optional summary may be requested. It
+/// conveys no right to reuse private provider state or replay the old attempt.
+pub struct HandoffRoute {
+    pub source: InputAdmission,
+    pub target: InputAdmission,
+    attempt: String,
+    turn: String,
+}
+
+impl HandoffRoute {
+    pub fn continuous(&self) -> bool {
+        let (old, active) = (&self.source, &self.target);
+        old.generation == active.generation
+            && old.binding == active.binding
+            && old.provider_digest == active.provider_digest
+            && old.policy_revision == active.policy_revision
+            && old.locked.kind == active.locked.kind
+            && old.locked.instance_id == active.locked.instance_id
+            && old.locked.manifest_id == active.locked.manifest_id
+            && old.locked.account_scope_fingerprint == active.locked.account_scope_fingerprint
+    }
+}
+
 impl MatterKernelV10 {
+    fn handoff_route_in(
+        tx: &Connection,
+        c: ForegroundExecution,
+        source_generation: i64,
+    ) -> Result<Option<HandoffRoute>> {
+        let previous=tx.query_row("WITH current AS (
+           SELECT i.binding_json,t.seq FROM input_admissions i JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref
+           WHERE i.logical_conversation_id=?1 AND i.original_attempt_id=?2 AND i.generation=?3
+           AND t.target_logical_conversation_id=?1 AND json_type(t.payload_json,'$.matterId') IS NULL
+        ), previous AS (
+           SELECT p.original_attempt_id,p.binding_json,t.payload_json,current.binding_json AS active
+           FROM current JOIN timeline_outbox t ON t.target_logical_conversation_id=?1 AND t.seq<current.seq
+           JOIN input_admissions p ON p.input_ref=t.deterministic_message_id AND p.logical_conversation_id=?1
+           WHERE p.generation=?4 ORDER BY t.seq DESC LIMIT 1
+        )
+        SELECT a.attempt_id,a.model_turn_id,p.binding_json,p.active FROM previous p JOIN turn_attempts a ON a.attempt_id=p.original_attempt_id
+           WHERE a.logical_conversation_id=?1 AND a.attempt_kind='foreground' AND a.state='answered'
+           AND a.parent_attempt_id IS NULL AND a.superseded_by_attempt_id IS NULL AND a.timeline_message_id IS NOT NULL
+           AND json_type(p.payload_json,'$.matterId') IS NULL",
+           params![c.logical,c.attempt,c.generation,source_generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?;
+        let Some((a, turn, old, active)) = previous else {
+            return Ok(None);
+        };
+        let old: InputAdmission = serde_json::from_str(&old)?;
+        let active: InputAdmission = serde_json::from_str(&active)?;
+        if old.bot != c.bot
+            || active.bot != c.bot
+            || old.generation != source_generation
+            || active.generation != c.generation
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some(HandoffRoute {
+            source: old,
+            target: active,
+            attempt: a,
+            turn,
+        }))
+    }
+
+    pub fn handoff_route(&self, c: ForegroundExecution) -> Result<Option<HandoffRoute>> {
+        let tx = self.db.unchecked_transaction()?;
+        c.check(&tx, false)?;
+        if c.generation > 0
+            && let Some(runtime) = foreground::head(&tx, c.fence.workspace, c.bot, c.logical)?.runtime
+            && let (Some(pack), Some(origin)) = (&runtime.pack, &runtime.locked.handoff_origin)
+            && tx.prepare("SELECT original_attempt_id=?2 FROM input_admissions i JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref AND t.target_logical_conversation_id=i.logical_conversation_id
+                        WHERE i.logical_conversation_id=?1 AND i.generation=?3 AND json_type(t.payload_json,'$.matterId') IS NULL ORDER BY t.seq LIMIT 1")?
+                .query_row(params![c.logical,c.attempt,c.generation], |r| r.get::<_,bool>(0)).optional()? == Some(true)
+        {
+            let row = Self::handoff_route_in(&tx, c, c.generation - 1)?;
+            return Ok(row.filter(|r| {
+                origin.source_instance_id == r.source.locked.instance_id
+                    && origin.source_kind == Some(r.source.locked.kind)
+                    && pack.source_runtime_instance_id == origin.source_instance_id
+                    && pack.source_runtime_kind == origin.source_kind
+                    && pack.matter_id.is_none()
+            }));
+        }
+        Self::handoff_route_in(&tx, c, c.generation)
+    }
+
     /// Return only the single previous ordinary execution's verified private
     /// session identity. A failed/missing predecessor is never skipped.
     pub fn previous_foreground_session(
@@ -383,45 +480,13 @@ impl MatterKernelV10 {
     > {
         let tx = self.db.unchecked_transaction()?;
         c.check(&tx, false)?;
-        let previous=tx.query_row("WITH current AS (
-           SELECT i.binding_json,t.seq FROM input_admissions i JOIN timeline_outbox t ON t.deterministic_message_id=i.input_ref
-           WHERE i.logical_conversation_id=?1 AND i.original_attempt_id=?2 AND i.generation=?3
-           AND t.target_logical_conversation_id=?1 AND json_type(t.payload_json,'$.matterId') IS NULL
-        ), previous AS (
-           SELECT p.original_attempt_id,p.binding_json,t.payload_json,current.binding_json AS active
-           FROM current JOIN timeline_outbox t ON t.target_logical_conversation_id=?1 AND t.seq<current.seq
-           JOIN input_admissions p ON p.input_ref=t.deterministic_message_id AND p.logical_conversation_id=?1
-           WHERE p.generation=?3 ORDER BY t.seq DESC LIMIT 1
-        )
-        SELECT a.attempt_id,a.model_turn_id,p.binding_json,p.active FROM previous p JOIN turn_attempts a ON a.attempt_id=p.original_attempt_id
-           WHERE a.logical_conversation_id=?1 AND a.attempt_kind='foreground' AND a.state='answered'
-           AND a.parent_attempt_id IS NULL AND a.superseded_by_attempt_id IS NULL AND a.timeline_message_id IS NOT NULL
-           AND json_type(p.payload_json,'$.matterId') IS NULL",
-           params![c.logical,c.attempt,c.generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?;
-        let Some((a, turn, old, active)) = previous else {
+        let Some(route) = Self::handoff_route_in(&tx, c, c.generation)? else {
             return Ok(None);
         };
-        let (Ok(old), Ok(active)) = (
-            serde_json::from_str::<InputAdmission>(&old),
-            serde_json::from_str::<InputAdmission>(&active),
-        ) else {
-            return Ok(None);
-        };
-        if old.bot != c.bot
-            || active.bot != c.bot
-            || old.generation != c.generation
-            || active.generation != c.generation
-            || old.binding != active.binding
-            || old.provider_digest != active.provider_digest
-            || old.policy_revision != active.policy_revision
-            || old.locked.kind != active.locked.kind
-            || old.locked.instance_id != active.locked.instance_id
-            || old.locked.manifest_id != active.locked.manifest_id
-            || old.locked.account_scope_fingerprint != active.locked.account_scope_fingerprint
-        {
+        if !route.continuous() {
             return Ok(None);
         }
-        Self::external_session_proof(&tx, c, &a, &turn, &old)
+        Self::external_session_proof(&tx, c, &route.attempt, &route.turn, &route.source)
     }
 
     pub(super) fn external_session_proof(

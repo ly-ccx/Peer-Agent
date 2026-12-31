@@ -479,12 +479,7 @@ fn user_footer(
             Rc::new(move |_| retry(id.clone())),
             Some(msg.id.clone()),
             msg.input_id.clone(),
-            msg.protected_command_diagnostic
-                .as_ref()
-                .filter(|d| {
-                    fail.cause_code == "protected_command_denied" && d.id == fail.diagnostic_id
-                })
-                .and_then(|d| d.steps),
+            Some(msg),
         )
     });
     let (controls, details) = failure

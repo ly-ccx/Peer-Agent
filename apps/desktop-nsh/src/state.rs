@@ -3496,6 +3496,7 @@ pub(crate) fn optimistic_input(
     conv.messages.push(ConversationMessage {
         incomplete_quote: false,
         protected_command_diagnostic: None,
+        handoff_issue: None,
         id: input_id.to_owned(),
         turn_id: None,
         input_id: Some(input_id.to_owned()),
@@ -3902,6 +3903,7 @@ pub fn merge_bot_activity(snapshot: &mut RuntimeSnapshot, mut act: BotActivityNo
         conv.messages.push(ConversationMessage {
             incomplete_quote: false,
             protected_command_diagnostic: None,
+            handoff_issue: None,
             id: live_msg_id,
             turn_id: Some(act.turn_id),
             input_id: None,
@@ -5306,6 +5308,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             ConversationMessage {
                 incomplete_quote: false,
                 protected_command_diagnostic: None,
+                handoff_issue: None,
                 id: "msg-user-1".to_owned(),
                 turn_id: Some("turn-01".to_owned()),
                 input_id: Some("inp-01".to_owned()),
@@ -5328,6 +5331,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             ConversationMessage {
                 incomplete_quote: false,
                 protected_command_diagnostic: None,
+                handoff_issue: None,
                 id: "msg-bot-short".to_owned(),
                 turn_id: Some("turn-01".to_owned()),
                 input_id: None,
@@ -5350,6 +5354,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             ConversationMessage {
                 incomplete_quote: false,
                 protected_command_diagnostic: None,
+                handoff_issue: None,
                 id: "msg-user-2".to_owned(),
                 turn_id: Some("turn-02".to_owned()),
                 input_id: Some("inp-02".to_owned()),
@@ -5378,6 +5383,7 @@ pub fn apply_wave2_verification_fixture(snapshot: &mut RuntimeSnapshot) {
             ConversationMessage {
                 incomplete_quote: false,
                 protected_command_diagnostic: None,
+                handoff_issue: None,
                 id: "msg-bot-rich".to_owned(),
                 turn_id: Some("turn-02".to_owned()),
                 input_id: None,

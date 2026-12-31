@@ -468,6 +468,64 @@ impl From<VersionOne> for u8 {
     }
 }
 
+/// Additional presentation evidence for a failed foreground attempt.
+/// This cannot change its outcome, execution certainty or retry eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffIssue {
+    HistoryUnavailable,
+    SourceUnavailable,
+    SourceIsolation,
+    SummaryFailed,
+    SummaryUnconfirmed,
+    SummaryTooLarge,
+    TransportLimit,
+    TargetUnconfirmed,
+}
+
+impl HandoffIssue {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::HistoryUnavailable => "handoff_history_unavailable",
+            Self::SourceIsolation => "handoff_source_isolation",
+            Self::SourceUnavailable => "handoff_source_unavailable",
+            Self::SummaryFailed => "handoff_summary_failed",
+            Self::SummaryUnconfirmed => "handoff_summary_unconfirmed",
+            Self::SummaryTooLarge => "handoff_summary_too_large",
+            Self::TransportLimit => "handoff_transport_limit",
+            Self::TargetUnconfirmed => "handoff_target_unconfirmed",
+        }
+    }
+}
+
+/// Closed, non-sensitive values from one executed ACP permission exchange.
+/// These are observations only. They never authorize a tool or a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandBlockReason {
+    AttachmentMutation,
+    ReadRootChanged,
+    ReadRootMutation,
+    ProtectedOperand,
+    TargetNotAllowed,
+    UnverifiedOperation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRejection {
+    RejectOnce,
+    RejectAlways,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandBlockDetail {
+    pub reason: CommandBlockReason,
+    pub response: CommandRejection,
+}
+
 /// Presentation of observed tool outcomes only. Counts carry no authority to
 /// retry, to infer effects, or to treat an unanswered input as answered.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

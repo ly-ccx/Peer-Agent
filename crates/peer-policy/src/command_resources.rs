@@ -8,23 +8,29 @@ use std::path::{Component, Path, PathBuf};
 
 type Context<'a> = Option<(&'a ApprovalContext, &'a Path)>;
 
-pub(super) fn blocked(command: &str, context: Context<'_>) -> bool {
+pub(super) fn block_reason(command: &str, context: Context<'_>) -> Option<crate::CommandBlock> {
+    use crate::CommandBlock;
     let profiled = engine_files::profile_reference(&command.to_ascii_lowercase());
     let marked = crate::needs_resource_check(command)
         || (profiled && context.is_some_and(|(ctx, _)| !ctx.full_local_owner()));
     // Follow ordinary literal targets as well. Unknown syntax keeps the
     // existing decision. Never run the command as part of inspection.
     if !marked && (context.is_none() || !shell::may_have_operands(command)) {
-        return false;
+        return None;
     }
-    let result = inspect(command, context, false);
-    matches!(result, Err(Refusal::Protected)) || (marked && result.is_err())
+    match inspect(command, context, false) {
+        Err(Refusal::Protected) => Some(CommandBlock::ProtectedOperand),
+        Err(Refusal::Target) => Some(CommandBlock::TargetNotAllowed),
+        Err(Refusal::Unknown) if marked => Some(CommandBlock::UnverifiedOperation),
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
 enum Refusal {
     Unknown,
     Protected,
+    Target,
 }
 type Check<T = ()> = Result<T, Refusal>;
 
@@ -109,9 +115,9 @@ impl Resources<'_> {
         }
         match self.context {
             Some((ctx, _)) if !crate::approval::command_target(ctx, &canonical, intent) => {
-                return Err(Protected);
+                return Err(Refusal::Target);
             }
-            None if !intent.classify(&canonical).is_allowed() => return Err(Protected),
+            None if !intent.classify(&canonical).is_allowed() => return Err(Refusal::Target),
             _ => {}
         }
         if action == Action::Search {

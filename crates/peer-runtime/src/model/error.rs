@@ -88,6 +88,7 @@ pub struct ModelError {
     pub code: &'static str,
     pub observation: Option<Box<ModelRequestObservation>>,
     pub context_overflow_status: Option<u16>,
+    input_rejected: bool,
     pub http_status: Option<u16>,
     pub sse_event_kind: Option<&'static str>,
     pub provider_code: Option<&'static str>,
@@ -194,6 +195,7 @@ impl ModelError {
             code,
             observation: None,
             context_overflow_status: None,
+            input_rejected: false,
             http_status: None,
             sse_event_kind: None,
             provider_code: None,
@@ -320,6 +322,32 @@ impl ModelError {
             "model_http_rejected"
         });
         result.context_overflow_status = overflow.then_some(status);
+        // Generic overflow detection above is intentionally broader. Only a
+        // single, structured validation error without an execution envelope
+        // can be used to authorize another model request during handoff.
+        result.input_rejected = matches!(status, 400 | 422)
+            && parsed
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|root| {
+                    root.keys()
+                        .all(|k| matches!(k.as_str(), "error" | "request_id" | "type"))
+                        && root.get("type").is_none_or(|v| v == "error")
+                        && root
+                            .get("error")
+                            .and_then(Value::as_object)
+                            .is_some_and(|e| {
+                                e.keys().all(|k| {
+                                    matches!(k.as_str(), "code" | "message" | "type" | "param")
+                                }) && e.values().all(|v| v.is_string() || v.is_null())
+                                    && matches!(
+                                        e.get("code")
+                                            .and_then(Value::as_str)
+                                            .or_else(|| e.get("type").and_then(Value::as_str)),
+                                        Some("context_length_exceeded" | "prompt_too_long")
+                                    )
+                            })
+                });
         result.provider_code = provider_code;
         if status == 400 && provider_code == Some("invalid_argument") {
             let assertion = error.and_then(|e| e["message"].as_str());
@@ -349,6 +377,24 @@ impl ModelError {
         result
             .response(status, None)
             .at(ModelFailurePhase::Terminal)
+    }
+
+    /// Only a structured, pre-stream input validation rejection is proof
+    /// that generation did not start. Proxy 413, matching message text and
+    /// SSE errors can all carry ambiguous execution or billing.
+    pub fn rejected_handoff_before_execution(&self) -> bool {
+        self.input_rejected
+            && self.code == "model_context_overflow"
+            && matches!(self.http_status, Some(400 | 422))
+            && self.context_overflow_status == self.http_status
+            && matches!(
+                self.provider_code,
+                Some("context_length_exceeded" | "prompt_too_long")
+            )
+            && self.transport_kind.is_none()
+            && self.sse_event_kind.is_none()
+            && self.observed_usage().is_none()
+            && self.attempts_used <= 1
     }
 
     /// Deterministic client rejection. Retrying the same body cannot succeed.
@@ -812,4 +858,26 @@ mod tests {
         assert!(label.contains("additionalProperties"));
         assert!(!label.contains("secret tail"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn handoff_rejection_needs_pre_execution_proof() {
+    let body = br#"{"error":{"code":"context_length_exceeded"}}"#;
+    assert!(ModelError::http(400, body).rejected_handoff_before_execution());
+    assert!(!ModelError::http(413, body).rejected_handoff_before_execution());
+    assert!(!ModelError::http(400, b"maximum context length").rejected_handoff_before_execution());
+    assert!(!ModelError::http(500, body).rejected_handoff_before_execution());
+    for response in [
+        r#"{"error":{"code":"context_length_exceeded"},"usage":{"output_tokens":1}}"#,
+        r#"{"response":{"error":{"code":"prompt_too_long"}}}"#,
+        r#"{"error":{"code":"context_length_exceeded","output":"partial"}}"#,
+        r#"{"code":"context_length_exceeded"}"#,
+        r#"{"error":{"code":"context_length_exceeded"},"started":true}"#,
+    ] {
+        assert!(!ModelError::http(400, response.as_bytes()).rejected_handoff_before_execution());
+    }
+    let mut stream = ModelError::http(400, body);
+    stream.sse_event_kind = Some("error");
+    assert!(!stream.rejected_handoff_before_execution());
 }

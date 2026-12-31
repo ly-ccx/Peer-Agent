@@ -638,6 +638,7 @@ mod tests {
                 peer_runtime::harness::AcpDeniedTargetCategory::CredentialPayload,
             ),
             denied_target_summary: Some("docs/architecture.md".into()),
+            command_block: None,
         };
         fold_acp_tool(
             &mut content,

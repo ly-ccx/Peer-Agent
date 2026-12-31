@@ -79,6 +79,14 @@ impl PreparedRequest<'_> {
         &self,
         cancel: &CancellationToken,
     ) -> Result<Option<ProviderTokenCount>, ModelError> {
+        self.count_admitted(cancel, &|| Ok(())).await
+    }
+
+    async fn count_admitted<G>(
+        &self,
+        cancel: &CancellationToken,
+        admit: &(impl Fn() -> Result<G, ModelError> + Sync),
+    ) -> Result<Option<ProviderTokenCount>, ModelError> {
         let Some((endpoint, body, field)) = self.count_request() else {
             return Ok(None);
         };
@@ -90,13 +98,16 @@ impl PreparedRequest<'_> {
             .await?
             .body(bytes);
         let read = async {
-            let mut response = request.send().await.map_err(|error| {
-                ModelError::new(if error.is_timeout() {
-                    "context_count_timeout"
-                } else {
-                    "context_count_transport_failed"
-                })
-            })?;
+            let mut response =
+                send_admitted(request, admit)
+                    .await
+                    .map_err(|error| match error.code {
+                        "model_timeout" => ModelError::new("context_count_timeout"),
+                        "model_transport_failed" => {
+                            ModelError::new("context_count_transport_failed")
+                        }
+                        _ => error,
+                    })?;
             if !response.status().is_success() {
                 return Err(ModelError::new("context_count_rejected"));
             }
@@ -142,9 +153,65 @@ impl PreparedRequest<'_> {
     }
 }
 
+/// Only a provider count of these frozen bytes can block the *initial*
+/// handoff. A missing capacity, unsupported counter, or unavailable count
+/// leaves the complete request intact for the provider to adjudicate.
+impl PreparedRequest<'_> {
+    // Only use the limit carried by this exact request. The normal 85%
+    // pressure heuristic and its estimated reserve cannot prove overflow.
+    fn handoff_output_reserve(&self) -> u64 {
+        match self.owner.wire {
+            wire::Wire::Anthropic => self.body["max_tokens"].as_u64(),
+            wire::Wire::Gemini => self.body["generationConfig"]["maxOutputTokens"].as_u64(),
+            _ => None,
+        }
+        .unwrap_or(0)
+    }
+
+    pub async fn handoff_overflow<G>(
+        &self,
+        cancel: &CancellationToken,
+        admit: &(impl Fn() -> Result<G, ModelError> + Sync),
+    ) -> Result<bool, ModelError> {
+        if cancel.is_cancelled() {
+            return Err(ModelError::new("CANCELLED"));
+        }
+        let Some(window) = self.owner.context_window.filter(|n| *n > 0) else {
+            return Ok(false);
+        };
+        let count = self.count_admitted(cancel, admit).await;
+        if cancel.is_cancelled() {
+            return Err(ModelError::new("CANCELLED"));
+        }
+        match count {
+            Ok(Some(count))
+                if count.request_fingerprint == self.fingerprint && count.input_tokens > 0 =>
+            {
+                Ok(exceeds_capacity(
+                    count.input_tokens,
+                    window,
+                    self.handoff_output_reserve(),
+                ))
+            }
+            Err(err) if !err.code.starts_with("context_count_") => Err(err),
+            _ => Ok(false),
+        }
+    }
+}
+
+fn exceeds_capacity(input: u64, window: u64, reserve: u64) -> bool {
+    input > window.saturating_sub(reserve)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handoff_capacity_does_not_use_the_proactive_pressure_threshold() {
+        assert!(!exceeds_capacity(8_950, 10_000, 1_000));
+        assert!(!exceeds_capacity(9_000, 10_000, 1_000));
+        assert!(exceeds_capacity(9_001, 10_000, 1_000));
+    }
     #[test]
     fn count_payloads_match_the_actual_current_ts_adapters() {
         let fixtures: Value = serde_json::from_str(include_str!(

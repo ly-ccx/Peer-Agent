@@ -8,6 +8,116 @@ pub(crate) struct Failure {
     pub unknown: bool,
 }
 
+pub(crate) fn command_block_message(
+    detail: peer_contract::projection::CommandBlockDetail,
+    zh: bool,
+) -> String {
+    use peer_contract::projection::{CommandBlockReason as Reason, CommandRejection as Response};
+    let (cn, en) = match detail.reason {
+        Reason::AttachmentMutation => (
+            "命令可能修改只读附件。",
+            "The command could change a read-only attachment.",
+        ),
+        Reason::ReadRootChanged => (
+            "无法确认引用的文件夹仍是原目录。",
+            "The referenced folder could no longer be verified.",
+        ),
+        Reason::ReadRootMutation => (
+            "命令可能修改只读引用目录。",
+            "The command could modify a read-only folder reference.",
+        ),
+        Reason::ProtectedOperand => (
+            "命令指定的目标受保护。",
+            "The command specified a protected target.",
+        ),
+        Reason::TargetNotAllowed => (
+            "本机策略未允许访问解析后的目标。",
+            "Local policy did not permit access to the resolved target.",
+        ),
+        Reason::UnverifiedOperation => (
+            "命令可能涉及敏感资源，Peer 无法确认具体操作范围。",
+            "Peer could not verify the scope of a potentially sensitive command.",
+        ),
+    };
+    let (sent, sent_en) = match detail.response {
+        Response::RejectOnce => (
+            "已向引擎返回「仅拒绝本次」。",
+            "The engine was sent a one-time rejection.",
+        ),
+        Response::RejectAlways => (
+            "引擎未提供单次拒绝选项，已返回「始终拒绝」。",
+            "The engine offered no one-time rejection. Peer sent its reject-always option.",
+        ),
+        Response::Cancelled => (
+            "引擎未提供拒绝选项，已取消该授权请求。",
+            "The engine offered no rejection option. Peer cancelled this permission request.",
+        ),
+    };
+    if zh {
+        format!("{cn}{sent}")
+    } else {
+        format!("{en} {sent_en}")
+    }
+}
+
+pub(crate) fn handoff_message(
+    issue: peer_contract::projection::HandoffIssue,
+    zh: bool,
+) -> (&'static str, &'static str) {
+    use peer_contract::projection::HandoffIssue::*;
+    let (cn, detail, en, info) = match issue {
+        HistoryUnavailable => (
+            "交接暂停，上文未能核实",
+            "会话记录已保留。未用截断的上文继续，请检查记录是否完整或访问权限是否有变化。",
+            "Handoff paused. History could not be verified.",
+            "The conversation is saved. Check for missing records or changed access. No excerpt was substituted.",
+        ),
+        SourceIsolation => (
+            "原引擎无法关闭工具，交接已暂停",
+            "目标模型容纳不下这次请求。原文已保留，没有重复执行任务。可选择上下文更长的模型。",
+            "Handoff paused. Tools cannot be disabled on the original engine.",
+            "The request exceeds the target window. The text is saved and the task was not repeated. You can select a larger window.",
+        ),
+        SourceUnavailable => (
+            "原模型不可用，交接已暂停",
+            "目标模型容纳不下这次请求。未能确认原模型或原账号仍可用，已保留原文。可恢复原模型或选择上下文更长的模型。",
+            "Handoff paused. The original model is unavailable.",
+            "The request exceeds the target window. Restore access to the original model or select a larger window. The original text is saved.",
+        ),
+        SummaryFailed => (
+            "原模型未能生成可用摘要",
+            "原文已保留。没有用其他模型代压，也没有再次发送任务。",
+            "The original model could not produce a usable summary.",
+            "The original text is saved. No other model summarized it and the task was not resent.",
+        ),
+        SummaryUnconfirmed => (
+            "无法确认压缩结果，交接已暂停",
+            "会话记录已保留。为避免重复请求，未再次压缩。请先查看执行记录。",
+            "Handoff paused. Summary status is unconfirmed.",
+            "The conversation is saved. Review the execution record. No second summary request was made.",
+        ),
+        SummaryTooLarge => (
+            "压缩一次后仍超出上下文窗口",
+            "已保留原文，没有再次压缩。请选择上下文更长的模型，或缩小本次请求的范围。",
+            "The request still exceeds the context window.",
+            "The original text is saved. No second compression was attempted. Select a larger window or narrow the request.",
+        ),
+        TransportLimit => (
+            "请求超过引擎的传输上限",
+            "原文已保留。传输受限无法证明模型超窗，Peer 没有因此压缩或重发。",
+            "The engine's transport limit was reached.",
+            "The original text is saved. This does not establish a context overflow. No automatic compression or resend followed.",
+        ),
+        TargetUnconfirmed => (
+            "交接后未收到完整答复",
+            "无法确认目标模型在执行前因超窗拒收。原消息已保留，未自动重发。请先查看执行记录。",
+            "No complete answer after handoff.",
+            "A context rejection before execution could not be verified. The message is saved. Review the execution record before sending again.",
+        ),
+    };
+    if zh { (cn, detail) } else { (en, info) }
+}
+
 pub(crate) fn present(code: &str, diagnostic: &str, task: bool, zh: bool) -> Failure {
     let key = code.trim().to_ascii_lowercase();
     let unknown = matches!(
@@ -512,4 +622,38 @@ fn r41_cancelled_unknown_and_missing_delivery_copy() {
     let i_zh = present("interrupted", "", true, true);
     assert!(!i_zh.unknown);
     assert_eq!(i_zh.title, "本轮已中断。");
+}
+
+#[cfg(test)]
+#[test]
+fn protected_command_details_distinguish_target_from_unverified_operation() {
+    use peer_contract::projection::{
+        CommandBlockDetail as Detail, CommandBlockReason as R, CommandRejection as D,
+    };
+    for zh in [true, false] {
+        let message = |reason, response| command_block_message(Detail { reason, response }, zh);
+        let unknown = message(R::UnverifiedOperation, D::RejectOnce);
+        assert!(unknown.contains(if zh {
+            "无法确认"
+        } else {
+            "could not verify"
+        }));
+        assert!(!unknown.contains(if zh {
+            "目标受保护"
+        } else {
+            "protected target"
+        }));
+        assert!(
+            message(R::ProtectedOperand, D::RejectAlways).contains(if zh {
+                "始终拒绝"
+            } else {
+                "reject-always"
+            })
+        );
+        assert!(message(R::ReadRootChanged, D::Cancelled).contains(if zh {
+            "已取消该授权请求"
+        } else {
+            "cancelled this permission request"
+        }));
+    }
 }

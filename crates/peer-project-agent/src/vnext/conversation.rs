@@ -522,15 +522,24 @@ pub(crate) fn interactions(
             .filter_map(|m| Some((m["inputId"].as_str()?, m["id"].as_str()?)))
             .collect();
         let stops = snapshot.protected_command_stops(&inputs)?;
+        let issues = snapshot.handoff_issues(&inputs)?;
         for m in &mut selected {
             if let Some(stop) = m["id"].as_str().and_then(|id| stops.get(id)) {
                 m["failure"] = json!({
                     "failureStage":"acp_turn", "causeCode":"protected_command_denied",
                     "diagnosticId":stop.diagnostic_id, "retryable":false
                 });
+                if let Some(block) = stop.command_block {
+                    m["failure"]["commandBlock"] = json!(block);
+                }
                 if let Some(steps) = stop.tool_steps {
                     m["failure"]["toolSteps"] = json!(steps);
                 }
+            } else if let Some((id, issue)) = m["id"].as_str().and_then(|id| issues.get(id)) {
+                m["failure"] = json!({
+                    "failureStage":"model_handoff","causeCode":"model_handoff_interrupted",
+                    "diagnosticId":id,"handoffIssue":issue
+                });
             }
         }
         let reply_refs = collect_reply_to_refs(&selected);

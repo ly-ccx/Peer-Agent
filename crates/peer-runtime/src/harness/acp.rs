@@ -168,6 +168,8 @@ pub struct AcpPermissionDenial {
     pub denied_target_category: Option<AcpDeniedTargetCategory>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub denied_target_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_block: Option<peer_protocol::projection::CommandBlockDetail>,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
@@ -257,6 +259,17 @@ impl AcpPermission {
         request
     }
 
+    fn rejection(&self) -> (peer_protocol::projection::CommandRejection, Option<&str>) {
+        use peer_protocol::projection::CommandRejection::*;
+        if let Some(id) = self.denied.as_deref() {
+            (RejectOnce, Some(id))
+        } else if let Some(id) = self.reject_always.as_deref() {
+            (RejectAlways, Some(id))
+        } else {
+            (Cancelled, None)
+        }
+    }
+
     /// A single approval requires `allow_once`.
     /// Peer retains durable decisions locally. Rejection prefers `reject_once`,
     /// then `reject_always`, and otherwise cancels instead of inventing a deny.
@@ -266,7 +279,7 @@ impl AcpPermission {
         } else if allow {
             self.allowed_once.as_deref()
         } else {
-            self.denied.as_deref().or(self.reject_always.as_deref())
+            self.rejection().1
         };
         option.map_or_else(
             || json!({"outcome":"cancelled"}),
@@ -1280,6 +1293,22 @@ impl GenericAcpClientDriver {
         let outcome = permission.outcome_body(allow, cancelled, false);
         self.send(json!({"jsonrpc":"2.0","id":permission.rpc_id,"result":{"outcome":outcome}}))
             .await
+    }
+
+    /// Describe the option actually sent for this pending permission.
+    /// No vendor identifiers are copied to the durable diagnostic.
+    pub(super) async fn reject_permission(
+        &mut self,
+        request: &AcpPermission,
+    ) -> Result<peer_protocol::projection::CommandRejection, &'static str> {
+        let pending = self
+            .pending
+            .as_ref()
+            .filter(|p| p.rpc_id == request.rpc_id)
+            .ok_or("runtime_approval_missing")?;
+        let response = pending.rejection().0;
+        self.resolve_permission(false, false).await?;
+        Ok(response)
     }
 
     pub async fn resolve_permission(

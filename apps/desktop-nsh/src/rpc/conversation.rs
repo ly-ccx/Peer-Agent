@@ -212,6 +212,7 @@ impl ReplyDetails {
 pub(crate) struct ProtectedCommandDiagnostic {
     pub id: String,
     pub steps: Option<peer_contract::projection::ToolStepCounts>,
+    pub block: Option<peer_contract::projection::CommandBlockDetail>,
 }
 
 /// Canonical conversation message row rendered by the virtualized message list.
@@ -241,6 +242,8 @@ pub struct ConversationMessage {
     /// Presentation only. The attempt projection owns failure and retry authority.
     #[serde(skip)]
     pub(crate) protected_command_diagnostic: Option<ProtectedCommandDiagnostic>,
+    #[serde(skip)]
+    pub(crate) handoff_issue: Option<(String, peer_contract::projection::HandoffIssue)>,
     #[serde(default)]
     pub attachments: Vec<ComposerAttachmentPayload>,
     #[serde(default)]
@@ -887,9 +890,28 @@ pub(crate) fn message(
             Some(ProtectedCommandDiagnostic {
                 id: d.diagnostic_id.clone().filter(|id| !id.is_empty())?,
                 steps: d.tool_steps.filter(|steps| steps.denied > 0),
+                block: d.command_block,
             })
         });
+    let handoff_issue = item
+        .failure
+        .as_ref()
+        .filter(|d| {
+            role == ConversationRole::User
+                && kind == "user_input"
+                && pending.is_none()
+                && input_id.is_some()
+                && d.failure_stage.as_deref() == Some("model_handoff")
+                && d.cause_code.as_deref() == Some("model_handoff_interrupted")
+        })
+        .and_then(|d| {
+            Some((
+                d.diagnostic_id.clone().filter(|id| !id.is_empty())?,
+                d.handoff_issue?,
+            ))
+        });
     Some(ConversationMessage {
+        handoff_issue,
         protected_command_diagnostic,
         details,
         id: item

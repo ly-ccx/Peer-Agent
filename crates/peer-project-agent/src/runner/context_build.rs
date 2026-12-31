@@ -1036,6 +1036,12 @@ impl ProjectAgentRunner {
             (Vec::new(), None)
         };
 
+        let mut handoff_index = None;
+        let explicit_handoff = crate::runtime_binding::first_handoff_context(
+            &conv_store,
+            opts.conversation_id,
+            opts.user_inputs.first(),
+        )?;
         let LoadedBotHistory {
             continuity_summary,
             continuity_memory_free,
@@ -1048,46 +1054,55 @@ impl ProjectAgentRunner {
             let ws = opts.workspace_id.to_owned();
             let msgs = selected.model_rows;
             let conversation = opts.conversation_id.to_owned();
-            let workspace = opts.workspace_path.to_owned();
-            let anchors = current_input_anchors.clone();
-            let scoped = thread.is_some() || logical.as_ref().is_some_and(|t| t.desktop_retry);
-            tokio::task::spawn_blocking(move || {
-                if scoped {
-                    return LoadedBotHistory {
-                        continuity_summary: None,
-                        continuity_memory_free: false,
-                        continuity_refs: Vec::new(),
-                        compaction_epoch: 0,
-                        committed_message_ids: Vec::new(),
-                        live_messages: Vec::new(),
+            let turn = logical.clone();
+            let scoped = thread.is_some()
+                || explicit_handoff.is_some()
+                || turn.as_ref().is_some_and(|t| t.desktop_retry);
+            let direct = opts.kind == "user" && !opts.user_inputs.is_empty() && isolated.is_none();
+            let (loaded, bridged) =
+                tokio::task::spawn_blocking(move || -> Result<_, ProjectError> {
+                    if scoped {
+                        return Ok((LoadedBotHistory::default(), false));
+                    }
+                    let switched = if direct && let Some(t) = &turn {
+                        t.handoff_route()?.is_some_and(|route| !route.continuous())
+                    } else {
+                        false
                     };
-                }
-                if !selected.foreign_runtime {
-                    return load_bot_history(&home, &ws, &conversation, &msgs);
-                }
-                let bridge = history::bridge_peer_history(&workspace, &msgs, &anchors);
-                let live_messages: Vec<_> = bridge
-                    .into_iter()
-                    .map(|content| json!({"role":"user","content":content}))
-                    .collect();
-                LoadedBotHistory {
-                    continuity_summary: None,
-                    continuity_memory_free: false,
-                    continuity_refs: Vec::new(),
-                    compaction_epoch: 0,
-                    committed_message_ids: vec![None; live_messages.len()],
-                    live_messages,
-                }
-            })
-            .await
-            .unwrap_or(LoadedBotHistory {
-                continuity_summary: None,
-                continuity_memory_free: false,
-                continuity_refs: Vec::new(),
-                compaction_epoch: 0,
-                live_messages: Vec::new(),
-                committed_message_ids: Vec::new(),
-            })
+                    if !selected.foreign_runtime && !switched {
+                        let mut loaded = load_bot_history(&home, &ws, &conversation, &msgs);
+                        if direct
+                            && !msgs.iter().any(|row| compaction_marker(row).is_some())
+                            && let Some(turn) = turn
+                            && let Some(prefix) = turn.inherited_history()?
+                        {
+                            loaded
+                                .live_messages
+                                .insert(0, json!({"role":"user","content":prefix}));
+                            loaded.committed_message_ids.insert(0, None);
+                        }
+                        return Ok((loaded, false));
+                    }
+                    let context = match turn {
+                        Some(turn) if direct => turn.handoff_context()?,
+                        None if direct => handoff_facts(&home, &ws, &msgs, None)?.silent_context(),
+                        _ => None,
+                    };
+                    let mut loaded = LoadedBotHistory::default();
+                    if let Some(body) = context {
+                        loaded
+                            .live_messages
+                            .push(json!({"role":"user","content":body}));
+                        loaded.committed_message_ids.push(None);
+                    }
+                    Ok((loaded, direct))
+                })
+                .await
+                .map_err(|_| ProjectError::code("HANDOFF_CONTEXT_UNAVAILABLE"))??;
+            if bridged && !loaded.live_messages.is_empty() {
+                handoff_index = Some(0);
+            }
+            loaded
         };
 
         if let Some(history) = isolated.and_then(|context| context.public_history.as_ref()) {
@@ -1096,17 +1111,17 @@ impl ProjectAgentRunner {
             )}));
             committed_message_ids.push(None);
         }
-        if let Some(context) = crate::runtime_binding::first_handoff_context(
-            &conv_store,
-            opts.conversation_id,
-            opts.user_inputs.first(),
-        )? {
+        if let Some(context) = explicit_handoff {
+            handoff_index = Some(live_messages.len());
             live_messages.push(json!({"role":"user","content":context}));
             committed_message_ids.push(None);
         }
         if opts.kind == "user" && !opts.user_inputs.is_empty() {
-            for inp in opts.user_inputs {
-                let anchor_id = format!("input-{}", inp.input_id);
+            // Logical turns own a durable input_ref. Reusing the legacy
+            // input-{id} here duplicates the current text (or image) if its
+            // committed row already arrived through the timeline.
+            for (inp, anchor) in opts.user_inputs.iter().zip(&current_input_anchors) {
+                let anchor_id = anchor.clone();
                 let model_input = direct_quote::for_model(
                     logical.as_ref(),
                     &self.data_home,
@@ -1124,7 +1139,7 @@ impl ProjectAgentRunner {
                         .iter()
                         .flatten()
                         .any(|a| a["kind"] == "folder");
-                    if !quoted && !has_selection {
+                    if !quoted && !has_selection && inp.task_refs.is_empty() {
                         continue;
                     }
                     // Only the current input can carry a live folder reference
@@ -1609,6 +1624,7 @@ impl ProjectAgentRunner {
                 build_system_prompt: &build_system_prompt,
             },
             HistoryState {
+                handoff_index,
                 committed_message_ids,
                 live_messages,
                 wake_event_ids,

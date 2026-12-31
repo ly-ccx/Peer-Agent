@@ -5,13 +5,29 @@ pub(super) fn record_attempt_usage(
     result: &Result<ModelTurn, ModelError>,
     capacity_bearing: bool,
 ) {
+    observe_usage(accounting, result, capacity_bearing, UsagePurpose::Agent);
+}
+
+pub(super) fn record_summary_usage(
+    accounting: &mut RuntimeUsageAccounting,
+    result: &Result<ModelTurn, ModelError>,
+) {
+    observe_usage(accounting, result, false, UsagePurpose::CompactionSummary);
+}
+
+fn observe_usage(
+    accounting: &mut RuntimeUsageAccounting,
+    result: &Result<ModelTurn, ModelError>,
+    capacity_bearing: bool,
+    purpose: UsagePurpose,
+) {
     match result {
         Ok(turn) => {
             let _ = accounting.observe_request(
                 turn.usage_amounts(),
                 RequestMetadata {
                     fingerprint: Some(&turn.request_fingerprint),
-                    purpose: UsagePurpose::Agent,
+                    purpose,
                     capacity_bearing,
                 },
                 turn.request_spend.clone(),
@@ -23,7 +39,7 @@ pub(super) fn record_attempt_usage(
                     obs.usage.clone(),
                     RequestMetadata {
                         fingerprint: Some(&obs.request_fingerprint),
-                        purpose: UsagePurpose::Agent,
+                        purpose,
                         capacity_bearing,
                     },
                     obs.request_spend.clone(),

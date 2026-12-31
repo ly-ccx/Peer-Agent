@@ -41,7 +41,7 @@ impl UsageReceipt {
 type Terminal = std::sync::Arc<std::sync::OnceLock<(RuntimeFrozenIdentity, String)>>;
 pub struct HarnessTranscript {
     terminal: Option<Terminal>,
-    group_speaker: bool,
+    isolated_text: bool,
     usage: Option<tokio::sync::mpsc::Sender<UsageReceipt>>,
     foreground: Option<Box<ForegroundReceipt>>,
     store: ConversationStore,
@@ -69,7 +69,7 @@ impl HarnessTranscript {
             store: ConversationStore::new(home),
             terminal: None,
             task: None,
-            group_speaker: false,
+            isolated_text: false,
             usage: None,
             foreground: None,
             conversation: conversation.into(),
@@ -125,11 +125,27 @@ impl HarnessTranscript {
         {
             return Err("runtime_scope_unverified");
         }
-        out.group_speaker = true;
+        out.isolated_text = true;
         Ok(out)
     }
+    pub(super) fn handoff_summary(
+        home: &Path,
+        logical: &str,
+        workspace: &str,
+        receipt: impl Fn(&Value) -> Result<bool, &'static str> + Send + Sync + 'static,
+    ) -> Self {
+        let mut out = Self::new(home, logical, workspace, None, super::HarnessRole::Direct)
+            .with_foreground(receipt);
+        out.isolated_text = true;
+        out
+    }
+
+    pub(super) fn is_handoff_summary(&self) -> bool {
+        self.isolated_text && self.foreground.is_some()
+    }
+
     pub(super) fn tool_free(&self) -> bool {
-        self.group_speaker || self.is_task()
+        self.isolated_text || self.is_task()
     }
     pub(super) fn is_task(&self) -> bool {
         self.task.is_some()
@@ -460,6 +476,15 @@ impl HarnessTranscript {
                 usage.provider_request_count,
             );
             return Ok(());
+        }
+        if self.is_handoff_summary()
+            && let Some(handler) = &self.foreground
+        {
+            // The original turn owns the phase receipt. The auxiliary turn
+            // owns the billable ledger entry and never changes target capacity.
+            handler(&json!({"runtimeProtocol":{"phase":"usage_diagnostic",
+                "amounts":usage.amounts,"providerRequestCount":usage.provider_request_count,
+                "billingSource":"runtime"}}))?;
         }
         let role = match self.role {
             super::HarnessRole::Direct => "project_agent",

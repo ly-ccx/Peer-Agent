@@ -91,6 +91,15 @@ pub struct IsolatedRequest<'a> {
     pub authority: &'a (dyn Fn() -> bool + Send + Sync),
 }
 impl IsolatedRequest<'_> {
+    /// Read-only tools can still read the project. Only an adapter that
+    /// can remove native tools as well may handle a history-only request.
+    pub fn supports_handoff_summary(kind: peer_protocol::runtime_harness::RuntimeKind) -> bool {
+        matches!(
+            kind,
+            peer_protocol::runtime_harness::RuntimeKind::ClaudeCode
+        )
+    }
+
     pub async fn group_speaker(
         self,
         instance: &crate::manifest::FrozenRuntimeInstance,
@@ -108,6 +117,39 @@ impl IsolatedRequest<'_> {
         };
         checked_reply(self.drive(instance, scope, cancel).await?)
     }
+    /// A separate, tool-free episode, never a resume. Authority and
+    /// dispatch/terminal receipts belong to the original foreground attempt.
+    pub async fn handoff_summary(
+        self,
+        instance: &crate::manifest::FrozenRuntimeInstance,
+        turn: &str,
+        receipt: impl Fn(&serde_json::Value) -> Result<bool, &'static str> + Send + Sync + 'static,
+        cancel: &CancellationToken,
+    ) -> Result<String, TaskFailure> {
+        if !Self::supports_handoff_summary(instance.kind())
+            || self.binding.kind != instance.kind()
+            || self
+                .binding
+                .model
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty() || m.trim() != m)
+        {
+            return Err(TaskFailure::Unavailable);
+        }
+        let transcript =
+            HarnessTranscript::handoff_summary(self.home, self.logical, self.workspace, receipt);
+        let id = format!("handoff-{turn}");
+        let scope = EpisodeScope {
+            run: id.clone(),
+            attempt: id.clone(),
+            turn: id,
+            matter: None,
+            transcript,
+        };
+        // An invalid observation only stops the auxiliary request.
+        self.drive(instance, scope, &cancel.child_token()).await
+    }
+
     async fn drive(
         self,
         instance: &crate::manifest::FrozenRuntimeInstance,
@@ -163,6 +205,9 @@ impl IsolatedRequest<'_> {
         .await
         .map_err(|_| Unavailable)?;
         if let Some(model) = resources.model() {
+            if scope.transcript.is_handoff_summary() && binding.model.as_deref() != Some(model) {
+                return Err(Unavailable);
+            }
             binding.model = Some(model.into());
             identity.model = binding.model.clone()
         }
@@ -180,10 +225,17 @@ impl IsolatedRequest<'_> {
             attachment_root: None,
             verified_read_roots: Vec::new(),
         };
+        let response_limit = if scope.transcript.is_handoff_summary() {
+            super::process::REQUEST_LIMIT
+        } else {
+            65536
+        };
         let mut response = String::new();
         let mut invalid = false;
         let mut observe = |event| match event {
-            WorkerObservation::Text(text) if response.len().saturating_add(text.len()) <= 65536 => {
+            WorkerObservation::Text(text)
+                if response.len().saturating_add(text.len()) <= response_limit =>
+            {
                 response.push_str(&text)
             }
             WorkerObservation::Timing(_)

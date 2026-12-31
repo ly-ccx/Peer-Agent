@@ -71,20 +71,6 @@ fn foreign_identity(kind: &Value, instance: &Value) -> bool {
             .is_some_and(|id| !matches!(id, "local:peer" | "peer-builtin"))
 }
 
-pub(super) fn bridge_peer_history(
-    workspace: &std::path::Path,
-    rows: &[Value],
-    anchors: &[String],
-) -> Option<String> {
-    let mut facts = crate::host::conversation_runtime::HandoffFacts::default();
-    for row in rows {
-        if !anchors.iter().any(|id| row["id"] == *id) {
-            facts.observe(row);
-        }
-    }
-    crate::runtime_binding::build_silent_bridge_prompt(workspace, facts, None, "")
-}
-
 impl TurnHistory {
     pub(super) fn new(inputs: &[ProjectInput]) -> Self {
         Self {
@@ -339,7 +325,23 @@ pub(super) fn logical_history(
             m["meta"]["crossProjectObservation"] != true && !anchors.contains(id)
         });
     }
+    // Logical compactions are private records anchored immediately *after*
+    // their input. A marker may deliberately retain that question. Recover
+    // only verified selected rows from this segment before observe clears it.
     for m in rows {
+        if let Some(marker) = compaction_marker(&m) {
+            let retained = marker["historySelection"]["retainedMessageIds"].as_array();
+            history.model_rows = history
+                .live
+                .drain(..)
+                .filter(|(row, _)| {
+                    row["id"].is_string() && retained.is_some_and(|ids| ids.contains(&row["id"]))
+                })
+                .map(|(row, _)| row)
+                .collect();
+        } else if m["kind"] == CONTEXT_BOUNDARY_KIND {
+            history.model_rows.clear();
+        }
         let bytes = m.to_string().len();
         history.observe(m, bytes, anchors, &deferred);
     }
@@ -379,6 +381,32 @@ pub(super) fn read_turn_history(
             Ok(())
         },
     )?;
+    // The model window above serves ordinary continuation. A handoff needs
+    // every admitted row in the same committed segment, even on the legacy
+    // conversation adapter. Require the same source revision across folds.
+    if history.foreign_runtime && !inputs.is_empty() {
+        let (rows, verified) = store.fold_committed(id, Vec::new, |rows, row, _| {
+            if row["kind"] == CONTEXT_BOUNDARY_KIND {
+                rows.clear();
+            } else if !anchors.iter().any(|a| row["id"] == *a)
+                && !row["inputId"]
+                    .as_str()
+                    .is_some_and(|i| deferred.contains(i))
+                && !row["id"]
+                    .as_str()
+                    .and_then(|i| i.strip_prefix("input-"))
+                    .is_some_and(|i| deferred.contains(i))
+                && (model_row(&row) || compaction_marker(&row).is_some())
+            {
+                rows.push(row);
+            }
+            Ok(())
+        })?;
+        if verified.source_revision != source.source_revision {
+            return Err(StoreError::VersionChanged);
+        }
+        history.model_rows = rows;
+    }
     let retained: HashSet<_> = history
         .boundary
         .as_ref()
@@ -416,7 +444,8 @@ pub(super) fn read_turn_history(
                     && row["card"] == "agent_stopped"
                 {
                     *stopped_card = Some(row);
-                } else if let Some(id) = row["id"].as_str()
+                } else if !history.foreign_runtime
+                    && let Some(id) = row["id"].as_str()
                     && before
                     && retained.contains(id)
                     && model_row(&row)
@@ -450,12 +479,14 @@ pub(super) fn read_turn_history(
             .extend(retained_rows.into_iter().map(|(row, _)| row));
         history.retry_rows.extend(stopped_card);
     }
+    if !history.foreign_runtime || inputs.is_empty() {
     history
         .model_rows
         .extend(history.boundary.take().map(|(_, marker)| marker));
     history
         .model_rows
         .extend(history.live.drain(..).map(|(row, _)| row));
+    }
     if history.foreign_runtime {
         for user in &mut history.users {
             if !anchors.contains(&user.message_id) {

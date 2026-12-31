@@ -658,7 +658,7 @@ pub(crate) fn first_handoff_context(
         .ok_or_else(|| ProjectError::code("HANDOFF_PACK_INVALID"))?;
     let pack = serde_json::from_value(metadata["contextHandoffPack"].clone())
         .map_err(|_| ProjectError::code("HANDOFF_PACK_INVALID"))?;
-    peer_runtime::context_handoff::context_handoff_prompt(&pack)
+    peer_runtime::context_handoff::conversation_handoff_prompt(&pack)
         .map(Some)
         .map_err(ProjectError::code)
 }
@@ -717,68 +717,12 @@ pub(crate) fn sanitize_bridge_field(text: &str) -> String {
         .replace("[/Previous conversation context]", "[/Previous context]")
 }
 
-pub(crate) fn format_silent_context_bridge(
-    pack: &peer_protocol::runtime_harness::ContextHandoffPack,
-) -> String {
-    const HEADER: &str = "[Previous conversation context in this thread — read-only summary, no credentials or prior approvals carried]";
-    const FOOTER: &str = "[/Previous conversation context]";
-    let mut sections = Vec::new();
-    let goal = sanitize_bridge_field(pack.current_goal.trim());
-    if !goal.is_empty() {
-        sections.push(format!("Current goal: {goal}"));
-    }
-    if !pack.decisions.is_empty() {
-        let items = pack
-            .decisions
-            .iter()
-            .map(|item| format!("- {}", sanitize_bridge_field(item.trim())))
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(format!("Decisions:\n{items}"));
-    }
-    if !pack.touched_files.is_empty() {
-        let items = pack
-            .touched_files
-            .iter()
-            .map(|file| format!("- {}", sanitize_bridge_field(file.trim())))
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(format!("Files:\n{items}"));
-    }
-    if !pack.open_questions.is_empty() {
-        let items = pack
-            .open_questions
-            .iter()
-            .map(|item| format!("- {}", sanitize_bridge_field(item.trim())))
-            .collect::<Vec<_>>()
-            .join("\n");
-        sections.push(format!("Open questions:\n{items}"));
-    }
-    let recent = sanitize_bridge_field(pack.recent_turns_summary.trim());
-    if !recent.is_empty() {
-        sections.push(format!("Recent turns:\n{recent}"));
-    }
-    let body = sections.join("\n");
-    let max_body = peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES
-        .saturating_sub(HEADER.len() + FOOTER.len() + 2);
-    let clipped_body = if body.len() <= max_body {
-        body
-    } else {
-        let mut end = max_body;
-        while end > 0 && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body[..end].trim_end().to_owned()
-    };
-    format!("{HEADER}\n{clipped_body}\n{FOOTER}")
-}
-
 /// Resolve strict native session continuity and build a silent sanitized context
 /// bridge whenever an external engine opens a fresh native session in a thread
 /// that already has readable prior history.
 pub(crate) fn prepare_external_direct_turn(
     store: &peer_store::ConversationStore,
-    workspace_path: &Path,
+    _workspace_path: &Path,
     conversation: &str,
     input: &crate::ProjectInput,
     target_manifest_id: &str,
@@ -804,13 +748,6 @@ pub(crate) fn prepare_external_direct_turn(
                 fallback_bridge_prompt: None,
             });
         }
-        let mut rows = t.history(Some(input))?;
-        rows.pop();
-        let mut facts = crate::host::conversation_runtime::HandoffFacts::default();
-        for row in rows {
-            facts.observe(&row);
-        }
-        let bridge = build_silent_bridge_prompt(workspace_path, facts, None, &input.text);
         let resume = t
             .previous_session()?
             .filter(|(id, session)| {
@@ -820,18 +757,18 @@ pub(crate) fn prepare_external_direct_turn(
                         || uuid::Uuid::parse_str(session).is_ok())
             })
             .map(|(_, session)| session);
-        return Ok(if resume.is_some() {
-            ExternalDirectTurnContext {
-                resume_session_id: resume,
-                prompt: input.text.clone(),
-                fallback_bridge_prompt: bridge,
-            }
+        let prompt = if resume.is_some() {
+            input.text.clone()
         } else {
-            ExternalDirectTurnContext {
-                resume_session_id: None,
-                prompt: bridge.unwrap_or_else(|| input.text.clone()),
-                fallback_bridge_prompt: None,
+            match t.handoff_context()? {
+                Some(context) => format!("{context}\n\n{}", input.text),
+                None => input.text.clone(),
             }
+        };
+        return Ok(ExternalDirectTurnContext {
+            resume_session_id: resume,
+            prompt,
+            fallback_bridge_prompt: None,
         });
     }
     let current_anchor = format!("input-{}", input.input_id);
@@ -846,7 +783,6 @@ pub(crate) fn prepare_external_direct_turn(
     struct FoldState {
         resume_session_id: Option<String>,
         facts: crate::host::conversation_runtime::HandoffFacts,
-        last_source: Option<(String, Option<RuntimeKind>)>,
         turn_lock_matches: bool,
     }
 
@@ -860,7 +796,6 @@ pub(crate) fn prepare_external_direct_turn(
             if row["kind"] == peer_protocol::CONTEXT_BOUNDARY_KIND {
                 state.resume_session_id = None;
                 state.facts = Default::default();
-                state.last_source = None;
                 state.turn_lock_matches = true;
                 return Ok(());
             }
@@ -877,18 +812,15 @@ pub(crate) fn prepare_external_direct_turn(
 
             state.facts.observe(&row);
 
-            if let Some(locked) = row
-                .get("lockedRuntime")
-                .and_then(|v| serde_json::from_value::<LockedConversationRuntime>(v.clone()).ok())
+            if row["kind"] == "user_input"
+                && let Some(target_fp) = target_lock_fp
+                && let Some(locked) = row.get("lockedRuntime").and_then(|v| {
+                    serde_json::from_value::<LockedConversationRuntime>(v.clone()).ok()
+                })
             {
-                state.last_source = Some((locked.instance_id.clone(), Some(locked.kind)));
-                if row["kind"] == "user_input"
-                    && let Some(target_fp) = target_lock_fp
-                {
-                    state.turn_lock_matches = locked.account_scope_fingerprint == target_fp;
-                    if !state.turn_lock_matches {
-                        state.resume_session_id = None;
-                    }
+                state.turn_lock_matches = locked.account_scope_fingerprint == target_fp;
+                if !state.turn_lock_matches {
+                    state.resume_session_id = None;
                 }
             }
 
@@ -896,16 +828,6 @@ pub(crate) fn prepare_external_direct_turn(
                 .get("runtimeIdentity")
                 .or_else(|| row["meta"].get("runtimeIdentity"))
                 .and_then(|v| serde_json::from_value::<RuntimeFrozenIdentity>(v.clone()).ok());
-            if let Some(ref id) = identity {
-                let source_id = match id.runtime_instance_id.as_str() {
-                    "local:peer" => "peer-builtin",
-                    "local:codex" => "codex-default",
-                    "local:claude" => "claude-code-default",
-                    other => other,
-                };
-                state.last_source = Some((source_id.to_owned(), Some(id.run_runtime_kind)));
-            }
-
             let matches_target = |id: &RuntimeFrozenIdentity| {
                 same_instance(id)
                     && id
@@ -966,8 +888,10 @@ pub(crate) fn prepare_external_direct_turn(
         });
     }
 
-    let bridged_prompt =
-        build_silent_bridge_prompt(workspace_path, state.facts, state.last_source, &input.text);
+    let bridged_prompt = state
+        .facts
+        .silent_context()
+        .map(|context| format!("{context}\n\n{}", input.text));
 
     if state.resume_session_id.is_some() {
         return Ok(ExternalDirectTurnContext {
@@ -982,58 +906,6 @@ pub(crate) fn prepare_external_direct_turn(
         prompt: bridged_prompt.unwrap_or_else(|| input.text.clone()),
         fallback_bridge_prompt: None,
     })
-}
-
-pub(crate) fn build_silent_bridge_prompt(
-    workspace_path: &Path,
-    facts: crate::host::conversation_runtime::HandoffFacts,
-    last_source: Option<(String, Option<RuntimeKind>)>,
-    user_text: &str,
-) -> Option<String> {
-    let goal = if !facts.goal.trim().is_empty() {
-        facts.goal
-    } else if !facts.recent.is_empty() {
-        "[prior goal unavailable]".to_owned()
-    } else {
-        String::new()
-    };
-    if goal.is_empty() {
-        return None;
-    }
-
-    let (source_instance_id, source_kind) =
-        last_source.unwrap_or_else(|| ("peer-builtin".into(), Some(RuntimeKind::Peer)));
-    let file_revisions =
-        crate::host::conversation_runtime::handoff_file_revisions(workspace_path, &facts.files);
-    let draft_pack = peer_protocol::runtime_harness::ContextHandoffPack {
-        pack_version: peer_runtime::context_handoff::PACK_VERSION,
-        source_runtime_instance_id: source_instance_id,
-        source_runtime_kind: source_kind,
-        source_attempt_id: None,
-        matter_id: None,
-        current_goal: goal,
-        decisions: facts.decisions,
-        touched_files: file_revisions.keys().cloned().collect(),
-        file_revisions,
-        recent_turns_summary: facts.recent.into_iter().collect::<Vec<_>>().join("\n"),
-        open_questions: facts.questions,
-        source_links: Vec::new(),
-    };
-    peer_runtime::context_handoff::build_context_handoff(draft_pack)
-        .ok()
-        .map(|pack| {
-            #[cfg(test)]
-            assert!(
-                serde_json::to_vec(&pack).unwrap().len()
-                    <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES
-            );
-            let mut bridge = format_silent_context_bridge(&pack);
-            if !user_text.is_empty() {
-                bridge.push_str("\n\n");
-                bridge.push_str(user_text);
-            }
-            bridge
-        })
 }
 
 #[cfg(test)]
@@ -1180,7 +1052,7 @@ mod tests {
         assert!(fallback.contains("[Previous conversation context"));
         assert!(fallback.contains("[/Previous conversation context]"));
         assert_eq!(fallback.matches(&input.text).count(), 1);
-        assert!(fallback.len() - input.text.len() <= 8192);
+        assert!(fallback.contains("User:"));
         let other = prepare_external_direct_turn(
             &store,
             ws.path(),
@@ -1196,9 +1068,6 @@ mod tests {
             !fallback.contains("sk-proj-secret1234567890abcdef1234567890"),
             "fallback bridge must not leak API secrets: {fallback}"
         );
-        assert!(
-            fallback.len()
-                <= peer_protocol::runtime_harness::MAX_HANDOFF_PACK_BYTES + input.text.len() + 64
-        );
+        assert_eq!(other.prompt, fallback);
     }
 }

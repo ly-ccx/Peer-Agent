@@ -39,6 +39,7 @@ pub(super) struct PromptState<'a> {
     pub(super) build_system_prompt: &'a PromptBuilder<'a>,
 }
 pub(super) struct HistoryState {
+    pub(super) handoff_index: Option<usize>,
     pub(super) committed_message_ids: Vec<Option<String>>,
     pub(super) live_messages: Vec<Value>,
     pub(super) wake_event_ids: Vec<String>,
@@ -115,6 +116,7 @@ impl ProjectAgentRunner {
             build_system_prompt,
         } = prompt;
         let HistoryState {
+            mut handoff_index,
             mut committed_message_ids,
             mut live_messages,
             wake_event_ids,
@@ -421,6 +423,9 @@ impl ProjectAgentRunner {
                 (checkpoint, messages)
             })
             .or(resumed);
+        if resumed.is_some() || recovered_tool.is_some() || has_yielded_slice {
+            handoff_index = None;
+        }
         let (mut provider_checkpoint, replay_reads) = match resumed {
             Some((checkpoint, messages)) => {
                 for id in checkpoint.memory_free_ids(&messages) {
@@ -528,7 +533,10 @@ impl ProjectAgentRunner {
             }
             memory_send.progress_reminder =
                 std::mem::take(&mut pending_progress_reminder).then(|| progress.reminder());
-            let round_shape = if !observed_projects && live_messages.len() > 2 {
+            let handoff_slot = handoff_index.take();
+            let round_shape = if handoff_slot.is_some() {
+                ModelRequestShape::Handoff
+            } else if !observed_projects && live_messages.len() > 2 {
                 ModelRequestShape::CompactAtContextPressure
             } else {
                 ModelRequestShape::Standard
@@ -561,6 +569,78 @@ impl ProjectAgentRunner {
                     Ok((t, k)) => {
                         driver_round = k;
                         Some(t)
+                    }
+                    Err(err) if handoff_slot.is_some() => {
+                        let mut failure = err;
+                        if handoff::may_compress(&failure) && !cancel.is_cancelled() {
+                            let slot = handoff_slot.expect("handoff index was set");
+                            let retry = async {
+                                let turn = logical::current(opts.conversation_id)
+                                    .ok_or_else(|| ModelError::new("HANDOFF_SOURCE_UNAVAILABLE"))?;
+                                let history = live_messages
+                                    .get(slot)
+                                    .and_then(|v| v["content"].as_str())
+                                    .ok_or_else(|| {
+                                        ModelError::new("HANDOFF_CONTEXT_UNAVAILABLE")
+                                    })?;
+                                let (summary, epoch) = handoff::compress_once(
+                                    &turn,
+                                    opts.workspace_path,
+                                    history,
+                                    &failure,
+                                    &mut accounting,
+                                    &mut model_trace,
+                                    cancel,
+                                )
+                                .await?;
+                                compaction_epoch = epoch;
+                                live_messages[slot]["content"] = json!(summary);
+                                self.call_model_with_retry(
+                                    model,
+                                    opts.workspace_id,
+                                    opts.conversation_id,
+                                    &system_prompt,
+                                    ModelRequestShape::Handoff,
+                                    &live_messages,
+                                    &tools_json,
+                                    &live,
+                                    &mut accounting,
+                                    &mut model_trace,
+                                    cancel,
+                                    (context_id, compaction_epoch, &fingerprints),
+                                    &memory_send,
+                                )
+                                .await
+                            }
+                            .await;
+                            match retry {
+                                Ok((t, k)) => {
+                                    driver_round = k;
+                                    Some(t)
+                                }
+                                Err(retry) => {
+                                    failure = handoff::after_compression(retry);
+                                    trial_guard.active = false;
+                                    handoff::observe_failure(
+                                        opts.conversation_id,
+                                        &failure,
+                                        cancel,
+                                    );
+                                    final_end = self.record_model_turn_failure(
+                                        &failure_ctx,
+                                        &failure,
+                                        cancel,
+                                    );
+                                    break;
+                                }
+                            }
+                        } else {
+                            trial_guard.active = false;
+                            handoff::observe_failure(opts.conversation_id, &failure, cancel);
+                            final_end =
+                                self.record_model_turn_failure(&failure_ctx, &failure, cancel);
+                            break;
+                        }
                     }
                     Err(err)
                         if (err.code == COMPACTION_DUE

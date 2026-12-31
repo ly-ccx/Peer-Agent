@@ -9,6 +9,7 @@ use std::collections::HashMap;
 pub struct ProtectedCommandStop {
     pub diagnostic_id: String,
     pub tool_steps: Option<ToolStepCounts>,
+    pub command_block: Option<peer_protocol::projection::CommandBlockDetail>,
 }
 
 impl InteractionSnapshot<'_> {
@@ -130,5 +131,6 @@ pub(in crate::matter::v10) fn protected_stop(
     matched.then(|| ProtectedCommandStop {
         diagnostic_id: f.diagnostic_id.clone(),
         tool_steps: counts,
+        command_block: serde_json::from_value(reason["commandBlock"].clone()).ok(),
     })
 }

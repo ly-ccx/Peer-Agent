@@ -6967,6 +6967,85 @@ fn unstarted_reader_cannot_leave_an_unknown_write_effect() -> Result<()> {
 }
 
 #[test]
+fn handoff_does_not_omit_pending_answers_or_cross_an_input_fence() -> Result<()> {
+    let (_dir, mut k, l) = fixture()?;
+    let h = k.foreground_head("w", "bot", &l)?;
+    let append = |k: &MatterKernelV10, key: &str| {
+        v10_timeline::enqueue(&k.db, F, &l, "attempt", key, "answer", &json!({"text":key}))
+    };
+    append(&k, "issued")?;
+    k.commit_next_timeline_item(F, &l)?;
+    append(&k, "completed")?;
+    let current = v10_timeline::enqueue(
+        &k.db,
+        F,
+        &l,
+        "input",
+        "current",
+        "input",
+        &json!({"text":"current"}),
+    )?;
+    let read = |k: &MatterKernelV10| {
+        k.read_handoff_history("w", "bot", &l, h.generation, Some(&current), |item| {
+            Ok(Some(item["payload"]["text"].clone()))
+        })
+        .map(|h| h.rows)
+    };
+    assert!(read(&k).is_err());
+    k.prepare_handoff_history(F, "bot", &l, h.generation, Some(&current))?;
+    assert_eq!(read(&k)?, vec!["issued", "completed"]);
+    assert_eq!(k.commit_next_timeline_item(F, &l)?, Some(current));
+    Ok(())
+}
+
+#[test]
+fn handoff_history_pages_to_the_boundary_and_checks_the_oldest_record() -> Result<()> {
+    let (dir, mut k, l) = fixture()?;
+    let add = |k: &mut MatterKernelV10, i: i64| -> Result<String> {
+        let payload = json!({"message":{"kind":"agent_reply","role":"assistant","content":format!("case-{i:03}")}});
+        let id = v10_timeline::enqueue(
+            &k.db,
+            F,
+            &l,
+            "attempt",
+            &format!("case{i}"),
+            "answer",
+            &payload,
+        )?;
+        assert_eq!(k.commit_next_timeline_item(F, &l)?, Some(id.clone()));
+        Ok(id)
+    };
+    add(&mut k, 0)?;
+    let before = k.foreground_head("w", "bot", &l)?;
+    let head = k.rotate_foreground(op("reset"), "bot", &l, before.revision, "a", None)?;
+    while k.commit_next_timeline_item(F, &l)?.is_some() {}
+    for i in 1..=107 {
+        add(&mut k, i)?;
+    }
+    let current = add(&mut k, 108)?;
+    let read = |generation, cursor| {
+        k.read_handoff_history("w", "bot", &l, generation, cursor, |item| {
+            Ok(Some(item["payload"]["message"]["content"].clone()))
+        })
+        .map(|h| h.rows)
+    };
+    let history = read(head.generation, Some(&current))?;
+    assert_eq!(history.len(), 107);
+    assert_eq!(history[0], "case-001");
+    assert_eq!(history[106], "case-107");
+    assert!(matches!(read(0, None), Err(Error::Fenced)));
+    assert_eq!(read(head.generation, None)?.len(), 108);
+    let path = dir.path().join(hash(l.as_bytes())).join("0.jsonl");
+    let raw = fs::read_to_string(&path)?;
+    fs::write(path, raw.replace("case-001", "case-999"))?;
+    assert!(matches!(
+        read(head.generation, Some(&current)),
+        Err(Error::DigestConflict)
+    ));
+    Ok(())
+}
+
+#[test]
 fn v10_timeline_raw_payload_matches_outbox_index_window_and_snapshot() -> Result<()> {
     let (dir, mut k, l) = fixture()?;
     for (i, rate) in [0.9286332301022401, 0.25].into_iter().enumerate() {

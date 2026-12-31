@@ -3,6 +3,8 @@ use super::*;
 use crate::state::AppCommand;
 
 fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
+    let detailed = variant == "block_detail";
+    let variant = if detailed { "progress_read" } else { variant };
     let mut view = json!({"schemaVersion":1,"generation":1,"snapshotSeq":1,"logicalConversationId":"L",
         "segmentNo":1,"sourceWatermarks":{},"items":[],"attempts":[
         {"inputId":"u","attemptId":"a","state":"failed","version":2,"actionIds":["retry_attempt-a"],"retryable":true,
@@ -70,7 +72,7 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
         "unsupported" => view["actions"] = json!([]),
         "stale" => view["actions"][0]["version"] = json!(1),
         "different" => view["actions"][0]["subject"]["attemptId"] = json!("other"),
-        "unknown" => {
+        "unknown" | "handoff" | "stale_handoff" => {
             view["attempts"][0]["failure"]["causeCode"] = json!("UNKNOWN");
             view["attempts"][0]["failure"]["userSafeMessage"] = json!("操作未完成");
         }
@@ -99,6 +101,20 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
             source["messages"][0]["failure"]["toolSteps"] =
                 json!({"succeeded":8,"denied":1,"failed":3});
         }
+    }
+    if detailed {
+        source["messages"][0]["failure"]["commandBlock"] =
+            json!({"reason":"read_root_mutation","response":"reject_once"});
+    }
+    if matches!(variant, "handoff" | "stale_handoff") {
+        view["attempts"][0]["failure"]["failureStage"] = json!("model_load");
+        let id = if variant == "handoff" {
+            "diag-1"
+        } else {
+            "diag-2"
+        };
+        source["messages"][0]["failure"] = json!({"causeCode":"model_handoff_interrupted",
+            "failureStage":"model_handoff","diagnosticId":id,"handoffIssue":"summary_too_large"});
     }
     if variant.starts_with("history_") {
         // V1 omits non-retryable failures after a later input. The original
@@ -259,6 +275,46 @@ fn denied_tool_explains_an_interrupted_reply_without_showing_a_command_retry() {
         app.screen().clipboard(),
         Some("causeCode=acp_tool_denied\ndiagnosticId=diag-1")
     );
+}
+
+#[test]
+fn command_denial_shows_only_confirmed_category_and_permission_reply() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, _b, _) = screen("block_detail");
+    app.wait_for("部分步骤已完成，未收到答复").unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for("工具调用中，8 次成功，1 次被拦截，3 次失败。\n命令可能修改只读引用目录。已向引擎返回「仅拒绝本次」。").unwrap();
+    app.press("id:复制诊断信息").unwrap();
+    app.wait_for("id:已复制").unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some(
+            "causeCode=protected_command_denied\ndiagnosticId=diag-1\ncommandBlock=ReadRootMutation\npermissionResponse=RejectOnce"
+        )
+    );
+}
+
+#[test]
+fn handoff_issue_shows_the_failed_stage_without_promoting_retry() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, _b, _) = screen("handoff");
+    app.wait_for("压缩一次后仍超出上下文窗口").unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for("已保留原文，没有再次压缩。请选择上下文更长的模型，或缩小本次请求的范围。")
+        .unwrap();
+    assert!(!has_node(&app, "retry-recorded-input"));
+    app.press("id:复制诊断信息").unwrap();
+    app.wait_for("id:已复制").unwrap();
+    assert!(
+        app.screen()
+            .clipboard()
+            .unwrap()
+            .contains("handoffIssue=handoff_summary_too_large")
+    );
+    drop(app);
+    let (mut stale, _b, _) = screen("stale_handoff");
+    stale.wait_for("id:failure-details").unwrap();
+    assert!(!stale.shows("压缩一次后仍超出上下文窗口"));
 }
 
 #[test]

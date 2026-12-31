@@ -78,20 +78,11 @@ fn non_provider_errors_never_open_provider_circuit_breaker() {
     );
 
     // Contrast: genuine provider transport/5xx errors via record_model_turn_failure DO trip it
-    let provider_err = ModelError {
-        transport_kind: None,
-        code: "model_http_error",
-        observation: None,
-        context_overflow_status: None,
-        http_status: Some(503),
-        sse_event_kind: None,
-        provider_code: Some("service_unavailable"),
-        failure_phase: Some(peer_runtime::model::ModelFailurePhase::Headers),
-        retry_after_ms: None,
-        attempts_used: 1,
-        http_detail: None,
-        provider_param: None,
-    };
+    let mut provider_err = ModelError::new("model_http_error");
+    provider_err.http_status = Some(503);
+    provider_err.provider_code = Some("service_unavailable");
+    provider_err.failure_phase = Some(peer_runtime::model::ModelFailurePhase::Headers);
+    provider_err.attempts_used = 1;
     assert!(provider_err.counts_toward_provider_circuit());
     let mut tripped = false;
     for idx in 0..8 {
