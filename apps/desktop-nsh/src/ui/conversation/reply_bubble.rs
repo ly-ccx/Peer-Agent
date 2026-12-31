@@ -351,8 +351,10 @@ pub(super) fn user_message_bubble(
                     .text_color(p.graphite_base)
             })
         }));
+    let retry_offer = super::recovery::Retry::watch(user);
     outer.child(content_box).child(dynamic(move || {
         let msg = user.get()?;
+        let _ = retry_offer.get();
         Some(user_footer(theme, strings, &msg, &cbs))
     }))
 }

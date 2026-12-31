@@ -1,6 +1,7 @@
 //! Immutable legacy display ranges. Raw messages and their individual anchors remain intact.
 mod denials;
 use super::*;
+pub(in crate::matter::v10) use denials::protected_stop;
 
 pub fn host_failure_window_key(row: &Value) -> Option<String> {
     if row["kind"] != "system_card"

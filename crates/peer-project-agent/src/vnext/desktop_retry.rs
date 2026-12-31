@@ -3,7 +3,7 @@
 use super::{db, projection::Main};
 use crate::{NativeProjectHost, attachments::original::intact, input_queue::ProjectInput};
 use peer_protocol::projection::{
-    ActionSubject, AttemptState, ReadProjectionV1Response, TurnAttemptProjection,
+    ActionSubject, AttemptState, ReadProjectionV1Response, RecordedRetryKind, TurnAttemptProjection,
 };
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
@@ -44,7 +44,7 @@ fn check(
     if a.bot != main.bot || host.revalidate_input(main.workspace, a).is_err() {
         Offer::Absent
     } else if complete(host.data_home(), main.workspace, msg, quote) {
-        Offer::Enabled
+        Offer::Enabled(RecordedRetryKind::Direct)
     } else {
         Offer::Blocked("retry_original_unavailable")
     }
@@ -57,13 +57,13 @@ pub(super) fn allowed(
     msg: &Value,
     quote: Option<&db::DirectQuote>,
 ) -> bool {
-    matches!(check(host, main, a, msg, quote), Offer::Enabled)
+    matches!(check(host, main, a, msg, quote), Offer::Enabled(_))
 }
 
 // An unavailable original deserves a concrete explanation. Keep the
 // historical failure intact and use the existing disabled-action field.
 enum Offer {
-    Enabled,
+    Enabled(RecordedRetryKind),
     Blocked(&'static str),
     Absent,
 }
@@ -92,7 +92,8 @@ fn offer(
         },
     );
     match result {
-        Ok(Some(verdict)) => verdict,
+        Ok(Some((Offer::Enabled(_), kind))) => Offer::Enabled(kind),
+        Ok(Some((verdict, _))) => verdict,
         Ok(None) | Err(db::Error::Conflict | db::Error::Fenced) => Offer::Absent,
         Err(db::Error::Corrupt | db::Error::DigestConflict | db::Error::Invalid) => {
             Offer::Blocked("retry_original_unavailable")
@@ -136,26 +137,35 @@ pub fn limit_offers(
         } else {
             Offer::Absent
         };
-        a.retryable = matches!(state, Offer::Enabled);
+        a.retryable = matches!(state, Offer::Enabled(_));
         if matches!(state, Offer::Absent) {
             a.action_ids.retain(|key| key != &id);
             continue;
         }
-        if denied {
+        let id = if denied || matches!(state, Offer::Enabled(RecordedRetryKind::ConfirmEffects)) {
+            let kind = match state {
+                Offer::Enabled(kind) => kind,
+                _ => RecordedRetryKind::Direct,
+            };
+            a.action_ids.retain(|key| key != &id);
             let action = super::projection::action(
                 ActionSubject::Attempt {
                     attempt_id: a.attempt_id.clone(),
                 },
                 &a.attempt_id,
                 a.version as i64,
-                "retry_attempt",
+                kind.action(),
                 2,
                 "重试",
                 "Retry",
             );
-            a.action_ids.push(action.action_id.clone());
+            let new_id = action.action_id.clone();
+            a.action_ids.push(new_id.clone());
             view.actions.push(action);
-        }
+            new_id
+        } else {
+            id
+        };
         if let Offer::Blocked(reason) = state
             && let Some(act) = view.actions.iter_mut().find(|x| x.action_id == id)
         {
@@ -164,8 +174,9 @@ pub fn limit_offers(
         }
         allowed_ids.insert(id);
     }
-    view.actions
-        .retain(|act| act.kind != "retry_attempt" || allowed_ids.contains(&act.action_id));
+    view.actions.retain(|act| {
+        RecordedRetryKind::from_action(&act.kind).is_none() || allowed_ids.contains(&act.action_id)
+    });
     view.actions
         .sort_by(|a, b| (a.priority, &a.action_id).cmp(&(b.priority, &b.action_id)));
 }

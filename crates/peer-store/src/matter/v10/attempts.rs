@@ -229,15 +229,16 @@ impl MatterKernelV10 {
         point: retry_lineage::Point,
         authorize: impl FnOnce(&Connection, &Value, Option<&str>) -> Result<bool>,
     ) -> Result<String> {
-        self.write_tx(op, retry_lineage::METHOD, None, (parent, version), |db| {
+        let desktop = matches!(point, retry_lineage::Point::Desktop(_));
+        self.write_tx(op, point.method(), None, (parent, version), |db| {
             let attempt = id();
             let candidate:(String,Option<String>)=db.query_row("SELECT a.logical_conversation_id,i.binding_json FROM turn_attempts a
                 JOIN logical_conversations l USING(logical_conversation_id)
                 JOIN input_admissions i USING(logical_conversation_id,input_id)
-                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND a.retryable=1 AND a.attempt_kind='foreground'
-                AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
+                WHERE a.attempt_id=? AND a.version=? AND l.workspace_id=? AND (a.state='failed' OR (a.state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=a.attempt_id AND s.turn_id=a.model_turn_id))) AND (a.retryable=1 OR (? AND a.model_turn_id IS NOT NULL)) AND a.attempt_kind='foreground'
+                AND a.superseded_by_attempt_id IS NULL",params![parent,version,op.fence.workspace,desktop],|r|Ok((r.get(0)?,r.get(1)?,))).optional()?.ok_or(Error::Conflict)?;
             let (l,binding)=candidate;
-            let original = retry_lineage::check(db, parent, point)?.ok_or(Error::Fenced)?;
+            let (original, _) = retry_lineage::check(db, parent, point)?.ok_or(Error::Fenced)?;
             if !authorize(db, &original, binding.as_deref())? {
                 use peer_protocol::projection::{CauseCode,FailureFacts,FailureStage,FailureSubjectV1};
                 let diagnostic=json!(FailureFacts::new(FailureStage::Selection,CauseCode::BindingInvalid)
@@ -262,7 +263,7 @@ impl MatterKernelV10 {
                   turn_attempts(attempt_id,logical_conversation_id,input_id,input_ref,idempotency_key,fingerprint,state,created_at,updated_at,parent_attempt_id)
                   SELECT ?,logical_conversation_id,input_id,input_ref,?,fingerprint,'queued',?,?,attempt_id FROM
                   turn_attempts JOIN logical_conversations USING(logical_conversation_id) WHERE attempt_id=? AND
-                  turn_attempts.version=? AND workspace_id=? AND attempt_kind='foreground' AND (state='failed' OR (state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=turn_attempts.attempt_id AND s.turn_id=turn_attempts.model_turn_id))) AND retryable=1 AND
+                  turn_attempts.version=? AND workspace_id=? AND attempt_kind='foreground' AND (state='failed' OR (state='cancelled' AND EXISTS(SELECT 1 FROM foreground_user_stops s WHERE s.attempt_id=turn_attempts.attempt_id AND s.turn_id=turn_attempts.model_turn_id))) AND (retryable=1 OR (? AND model_turn_id IS NOT NULL)) AND
                   superseded_by_attempt_id IS NULL",
                 params![
                     attempt,
@@ -271,7 +272,8 @@ impl MatterKernelV10 {
                     op.fence.now,
                     parent,
                     version,
-                    op.fence.workspace
+                    op.fence.workspace,
+                    desktop
                 ],
             )?)?;
             Ok(attempt)

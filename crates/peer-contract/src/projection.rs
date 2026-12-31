@@ -925,6 +925,33 @@ pub struct QuietRailProjection {
     pub deep_link: String,
     pub pinned: bool,
 }
+/// Versioned desktop actions on the original input. Older clients only
+/// recognize the direct action and cannot submit a confirmation implicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedRetryKind {
+    Direct,
+    ConfirmEffects,
+}
+
+impl RecordedRetryKind {
+    pub const fn action(self) -> &'static str {
+        match self {
+            Self::Direct => "retry_attempt",
+            Self::ConfirmEffects => "confirm_retry_attempt",
+        }
+    }
+
+    pub fn from_action(kind: &str) -> Option<Self> {
+        [Self::Direct, Self::ConfirmEffects]
+            .into_iter()
+            .find(|choice| choice.action() == kind)
+    }
+
+    pub fn confirmation(self) -> Option<bool> {
+        (self == Self::ConfirmEffects).then_some(true)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NeedsYouActionProjection {

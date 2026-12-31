@@ -3,7 +3,7 @@ use super::{
     Result, VNextError as Error, db,
     projection::{self, Main},
 };
-use peer_protocol::projection::{ActionSubject, ReadProjectionV1Request};
+use peer_protocol::projection::{ActionSubject, ReadProjectionV1Request, RecordedRetryKind};
 use serde_json::{Value, json};
 
 #[derive(serde::Deserialize)]
@@ -43,17 +43,23 @@ pub fn retry_from_desktop(
     q: &Command,
     current: impl Fn() -> bool,
 ) -> Result<Value> {
-    let parent = q
-        .action_id
-        .strip_prefix("retry_attempt-")
-        .ok_or(Error::Incompatible)?;
+    let (name, parent) = q.action_id.split_once('-').ok_or(Error::Incompatible)?;
+    let kind = RecordedRetryKind::from_action(name).ok_or(Error::Incompatible)?;
+    if q.confirmed != kind.confirmation()
+        || q.attempt_id.is_some()
+        || q.retry_input.is_some()
+        || q.answers.is_some()
+        || q.expected_version <= 0
+    {
+        return Err(Error::Incompatible);
+    }
     if parent.is_empty()
         || q.operation_id != format!("retry-{parent}-{}", q.expected_version)
         || !current()
     {
         return Err(Error::PermissionDenied);
     }
-    let result = execute_inner(host, k, main, "retry_attempt", q, Some(&current));
+    let result = execute_inner(host, k, main, name, q, Some(&current));
     // Another click can commit between the scoped read and the action
     // check. Once the offer disappears, return only that exact receipt.
     if matches!(
@@ -64,8 +70,11 @@ pub fn retry_from_desktop(
             main.workspace,
             main.bot,
             main.logical,
-            parent,
-            q.expected_version,
+            db::DesktopRetryRequest {
+                parent,
+                expected: q.expected_version,
+                kind,
+            },
         )?
     {
         return Ok(json!({"status":"committed","receipt":child}));
@@ -142,10 +151,15 @@ fn execute_inner(
         {
             return Ok(json!({"status":"committed","receipt":id}));
         }
-    } else if q.retry_input.is_some() || q.confirmed.is_some() || q.attempt_id.is_some() {
+    } else if _desktop.is_none()
+        && (q.retry_input.is_some()
+            || q.confirmed.is_some()
+            || q.attempt_id.is_some()
+            || kind == RecordedRetryKind::ConfirmEffects.action())
+    {
         return Err(Error::Incompatible);
     }
-    let target = _desktop.and_then(|_| q.action_id.strip_prefix("retry_attempt-"));
+    let target = _desktop.and_then(|_| q.action_id.split_once('-').map(|(_, id)| id));
     let view = projection::read_scoped(
         k,
         main,
@@ -278,7 +292,9 @@ fn execute_inner(
         fence,
     };
     let receipt = match (&action.subject, kind) {
-        (ActionSubject::Attempt { attempt_id }, "retry_attempt") => {
+        (ActionSubject::Attempt { attempt_id }, name)
+            if RecordedRetryKind::from_action(name).is_some() =>
+        {
             #[cfg(feature = "local-daily")]
             if let Some(current) = _desktop {
                 if !current() {
@@ -291,8 +307,12 @@ fn execute_inner(
                             op,
                             main.bot,
                             main.logical,
-                            attempt_id,
-                            version,
+                            db::DesktopRetryRequest {
+                                parent: attempt_id,
+                                expected: version,
+                                kind: RecordedRetryKind::from_action(name)
+                                    .ok_or(db::Error::Invalid)?,
+                            },
                             |a, msg, quote| {
                                 super::desktop_retry::allowed(host, main, a, msg, quote)
                                     && current()

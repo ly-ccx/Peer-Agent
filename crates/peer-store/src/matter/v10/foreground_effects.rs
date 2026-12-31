@@ -3,7 +3,7 @@
 use super::*;
 use peer_protocol::{ConversationDispatchPhase, ConversationExecution};
 
-fn read_only(cap: &str) -> bool {
+pub(super) fn read_only(cap: &str) -> bool {
     matches!(
         cap,
         "local.file.read"

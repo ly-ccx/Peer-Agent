@@ -3,7 +3,7 @@
 use super::*;
 
 use peer_contract::projection::{
-    ActionSubject, AttemptState, NeedsYouActionProjection, TurnAttemptProjection,
+    ActionSubject, AttemptState, NeedsYouActionProjection, RecordedRetryKind, TurnAttemptProjection,
 };
 
 // A retry is linked when queued. The old failure is only marked
@@ -55,13 +55,15 @@ fn retry_action<'a>(
     p: &'a ProjectionSnapshot,
     attempt: &TurnAttemptProjection,
 ) -> Option<&'a NeedsYouActionProjection> {
-    p.actions.iter().find(|a| {
-        a.kind == "retry_attempt"
+    let mut actions = p.actions.iter().filter(|a| {
+        RecordedRetryKind::from_action(&a.kind).is_some()
             && !a.action_id.is_empty()
             && matches!(&a.subject, ActionSubject::Attempt { attempt_id } if attempt_id == &attempt.attempt_id)
             && a.version == attempt.version
             && attempt.action_ids.contains(&a.action_id)
-    })
+    });
+    let action = actions.next()?;
+    actions.next().is_none().then_some(action)
 }
 
 pub(super) fn end_steps(steps: &mut [crate::rpc::QuietStepItem]) {
@@ -353,18 +355,17 @@ pub(super) fn present(s: &mut RuntimeSnapshot) {
                     let diag = a.failure.as_ref().map(|f| f.fields());
                     let zh = s.locale.starts_with("zh");
                     let code = match diag {
-                        Some(_) if permission_denial(a) && retry_action(p, a).is_some() => {
-                            "acp_command_denied"
-                        }
                         Some(d)
                             if permission_denial(a)
-                                && !a.retryable
                                 && row
                                     .protected_command_diagnostic
                                     .as_ref()
                                     .is_some_and(|record| record.id == d.diagnostic_id) =>
                         {
                             "protected_command_denied"
+                        }
+                        Some(_) if permission_denial(a) && retry_action(p, a).is_some() => {
+                            "acp_command_denied"
                         }
                         Some(_) if permission_denial(a) => "acp_tool_denied",
                         Some(d)

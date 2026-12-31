@@ -302,10 +302,36 @@ pub(super) fn batch_entry(
 pub(super) struct Retry {
     bridge: Arc<RuntimeBridge>,
     click: crate::state::RecordedRetry,
-    submitted: Signal<Option<bool>>,
+    submitted: Signal<bool>,
+    reviewing: Signal<bool>,
 }
 
 impl Retry {
+    /// A different version or risk can keep the same failure text and
+    /// retryable bit. Invalidate only that footer, preserving the keyed body.
+    pub(super) fn watch(
+        row: Memo<Option<ConversationMessage>>,
+    ) -> Memo<Option<crate::state::RecordedRetry>> {
+        let scope = use_context::<InlineCheck>();
+        let fields = use_context::<crate::ui::runtime_fields::RuntimeFields>();
+        computed(move || {
+            row.with(|msg| {
+                let msg = msg.as_ref()?;
+                let diagnostic = msg.cards.iter().find_map(|card| match card {
+                    crate::rpc::ConversationCard::Failure(f) if f.retryable => {
+                        Some(&f.diagnostic_id)
+                    }
+                    _ => None,
+                })?;
+                let ws = &scope.as_ref()?.ws;
+                let input = msg.input_id.as_deref()?;
+                fields?.live.with(|s| {
+                    crate::state::RecordedRetry::offered(s, ws, input, &msg.id, diagnostic)
+                })
+            })
+        })
+    }
+
     pub(super) fn capture(
         input: Option<&str>,
         anchor: Option<&str>,
@@ -317,7 +343,74 @@ impl Retry {
         Some(Self {
             bridge,
             click,
-            submitted: signal(None),
+            submitted: signal(false),
+            reviewing: signal(false),
+        })
+    }
+
+    pub(super) fn confirmation(
+        self,
+        theme: Signal<crate::ui::theme::FrostTheme>,
+        zh: bool,
+    ) -> impl IntoElement {
+        use crate::ui::{controls::PeerButton, theme::FONT_SIZE_META};
+        dynamic(move || {
+            let reviewing = self.reviewing;
+            let submitted = self.submitted;
+            if !reviewing.get() || submitted.get() {
+                return None;
+            }
+            let bridge = self.bridge.clone();
+            let click = self.click.clone();
+            let warning = if zh {
+                "之前的操作可能已生效。重试会重新发送原消息及附件，可能重复操作并产生费用。"
+            } else {
+                "Earlier actions may have taken effect. Resending the message and attachments may repeat actions and incur charges."
+            };
+            Some(
+                view()
+                    .w_full()
+                    .min_w_0()
+                    .flex_col()
+                    .gap(px(6.))
+                    .py(px(6.))
+                    .child(
+                        text(warning)
+                            .text_size(px(FONT_SIZE_META))
+                            .text_color(theme.get().palette().graphite_soft),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .justify_end()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                PeerButton::secondary(theme, if zh { "取消" } else { "Cancel" })
+                                    .on_press(move || reviewing.set(false))
+                                    .build()
+                                    .test_id("cancel-recorded-retry"),
+                            )
+                            .child(
+                                PeerButton::primary(
+                                    theme,
+                                    if zh { "确认重试" } else { "Confirm retry" },
+                                )
+                                .on_press(move || {
+                                    if reviewing.get_untracked() && !submitted.get_untracked() {
+                                        reviewing.set(false);
+                                        submitted
+                                            .set(bridge.submit_recorded_retry(click.clone(), true));
+                                    }
+                                })
+                                .build()
+                                .test_id("confirm-recorded-retry"),
+                            ),
+                    )
+                    .test_id("recorded-retry-warning"),
+            )
         })
     }
 
@@ -329,12 +422,11 @@ impl Retry {
         use crate::ui::{controls::PeerButton, icons::PeerIconName, theme::FONT_SIZE_META};
         dynamic(move || {
             let submitted = self.submitted;
-            if let Some(sent) = submitted.get() {
-                let status = match (sent, zh) {
-                    (true, true) => "已请求重试",
-                    (false, true) => "状态已变化，未提交重试。请重新查看这条消息。",
-                    (true, false) => "Retry requested",
-                    (false, false) => "The state changed. Review this message again.",
+            if submitted.get() {
+                let status = if zh {
+                    "已请求重试"
+                } else {
+                    "Retry requested"
                 };
                 return view().child(
                     text(status)
@@ -344,14 +436,19 @@ impl Retry {
             }
             let bridge = self.bridge.clone();
             let click = self.click.clone();
+            let reviewing = self.reviewing;
             view().child(
                 PeerButton::secondary(theme, if zh { "重试" } else { "Retry" })
                     .height(24.)
                     .padding_x(8.)
                     .icon_leading(PeerIconName::Refresh, 12.)
                     .on_press(move || {
-                        if submitted.get_untracked().is_none() {
-                            submitted.set(Some(bridge.submit_recorded_retry(click.clone())));
+                        if !submitted.get_untracked() {
+                            if click.needs_confirmation() {
+                                reviewing.set(true);
+                            } else {
+                                submitted.set(bridge.submit_recorded_retry(click.clone(), false));
+                            }
                         }
                     })
                     .build()

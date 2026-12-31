@@ -22,7 +22,12 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
             }
         }
         "blocked" | "stop_unconfirmed" | "wrong_subject" | "plain_engine_error" | "tool_denied"
-        | "protected" | "stale_protected" => {
+        | "protected" | "stale_protected" | "progress" | "progress_read" => {
+            if variant == "progress" {
+                view["actions"][0]["kind"] = json!("confirm_retry_attempt");
+                view["actions"][0]["actionId"] = json!("confirm_retry_attempt-a");
+                view["attempts"][0]["actionIds"] = json!(["confirm_retry_attempt-a"]);
+            }
             if matches!(variant, "tool_denied" | "protected" | "stale_protected") {
                 view["actions"] = json!([]);
                 view["attempts"][0]["actionIds"] = json!([]);
@@ -76,13 +81,15 @@ fn screen(variant: &str) -> (Headless, Arc<RuntimeBridge>, String) {
     if matches!(
         variant,
         "protected"
+            | "progress"
+            | "progress_read"
             | "stale_protected"
             | "history_protected"
             | "history_replied"
             | "history_running"
     ) {
         let id = match variant {
-            "protected" => "diag-1",
+            "protected" | "progress" | "progress_read" => "diag-1",
             "stale_protected" => "diag-old",
             _ => "01ARZ3NDEKTSV4RRFFQ69G5FAV",
         };
@@ -175,7 +182,7 @@ fn retry_is_a_single_scoped_action_without_composer_submit() {
     b.update_snapshot(|s| {
         s.access_revisions.insert(ws.clone(), 2);
     });
-    assert!(!b.submit_recorded_retry(offer));
+    assert!(!b.submit_recorded_retry(offer, false));
     assert!(rx.try_recv().is_err());
 }
 #[test]
@@ -521,4 +528,156 @@ fn protected_history_keeps_its_receipt_after_a_later_input_without_reviving_acti
         assert!(!next.shows("部分步骤已完成，未收到答复"));
         assert!(!has_node(&next, "failure-details"));
     }
+}
+
+#[test]
+fn progress_keeps_the_diagnosis_and_sends_only_after_explicit_confirmation() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, ws) = screen("progress");
+    let mut rx = b.test_worker();
+    app.wait_for("部分步骤已完成，未收到答复").unwrap();
+    let offered = b.recorded_retry(&ws, "u", "input-u", "diag-1").unwrap();
+    assert!(offered.needs_confirmation());
+    assert!(!b.submit_recorded_retry(offered, false));
+    app.type_text("id:message-editor", "保留草稿").unwrap();
+    app.press("id:failure-details").unwrap();
+    app.wait_for("工具调用中，8 次成功，1 次被拦截，3 次失败。")
+        .unwrap();
+    app.press("id:复制诊断信息").unwrap();
+    app.wait_for("id:已复制").unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("causeCode=protected_command_denied\ndiagnosticId=diag-1")
+    );
+    app.press("id:failure-details").unwrap();
+    app.press("id:retry-recorded-input").unwrap();
+    app.wait_for("id:recorded-retry-warning").unwrap();
+    app.press("id:retry-recorded-input").unwrap();
+    app.wait_for("id:cancel-recorded-retry").unwrap();
+    for width in [940., 1280.] {
+        app.set_viewport(Size::new(px(width), px(780.))).unwrap();
+        app.wait(Duration::from_millis(100)).unwrap();
+        let bounds = |id: &str| app.screen().layout(id).unwrap().unwrap().bounds;
+        let warning = bounds("id:recorded-retry-warning");
+        let confirm = bounds("id:confirm-recorded-retry");
+        let opener = bounds("id:retry-recorded-input");
+        assert!(
+            warning.origin.x.0 >= 0. && warning.origin.x.0 + warning.size.width.0 <= width,
+            "{warning:?}"
+        );
+        assert!(
+            confirm.origin.y.0 >= opener.origin.y.0 + opener.size.height.0,
+            "{opener:?} {confirm:?}"
+        );
+        assert!(
+            confirm.origin.y.0 + confirm.size.height.0 < bounds("id:message-editor").origin.y.0,
+            "{confirm:?}"
+        );
+    }
+    app.press("id:cancel-recorded-retry").unwrap();
+    app.wait_for_gone("id:confirm-recorded-retry", Duration::from_secs(1))
+        .unwrap();
+    while let Ok(cmd) = rx.try_recv() {
+        assert!(!matches!(
+            cmd,
+            AppCommand::RetryRecorded(_)
+                | AppCommand::RetryInput(..)
+                | AppCommand::SendBotMessage { .. }
+        ));
+    }
+    app.press("id:retry-recorded-input").unwrap();
+    app.wait_for("id:confirm-recorded-retry").unwrap();
+    app.press("id:confirm-recorded-retry").unwrap();
+    app.wait_for("已请求重试").unwrap();
+    assert!(!has_node(&app, "confirm-recorded-retry"));
+    assert_eq!(
+        app.screen()
+            .input_text("id:message-editor")
+            .unwrap()
+            .unwrap_or_default(),
+        "保留草稿"
+    );
+    let mut count = 0;
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            AppCommand::RetryRecorded(click) => {
+                assert!(click.needs_confirmation());
+                count += 1;
+            }
+            AppCommand::RetryInput(..) | AppCommand::SendBotMessage { .. } => {
+                panic!("unexpected replacement input")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn progress_confirmation_cannot_follow_a_changed_offer() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    for change in ["version", "kind", "revoked"] {
+        let (mut app, b, ws) = screen("progress");
+        let mut rx = b.test_worker();
+        app.wait_for("id:retry-recorded-input").unwrap();
+        app.press("id:retry-recorded-input").unwrap();
+        app.wait_for("id:confirm-recorded-retry").unwrap();
+        // Keep the action captured by the open row. A live repaint may already
+        // remove its button before a queued activation reaches the bridge.
+        let frozen = b.recorded_retry(&ws, "u", "input-u", "diag-1").unwrap();
+        assert!(frozen.needs_confirmation());
+        b.update_snapshot(|s| {
+            let v = &mut s.projections.get_mut(&ws).unwrap().wire;
+            match change {
+                "version" => v.attempts[0].version += 1,
+                "kind" => {
+                    v.actions[0].kind = "retry_attempt".into();
+                    v.actions[0].action_id = "retry_attempt-a".into();
+                    v.attempts[0].action_ids = vec!["retry_attempt-a".into()];
+                }
+                _ => v.actions[0].enabled = false,
+            }
+        });
+        assert!(!b.submit_recorded_retry(frozen, true), "{change}");
+        app.wait_for_gone("id:confirm-recorded-retry", Duration::from_secs(1))
+            .unwrap_or_else(|e| panic!("{change}: {e}"));
+        assert_eq!(
+            has_node(&app, "retry-recorded-input"),
+            change == "kind",
+            "{change}"
+        );
+        app.wait_for("未提交重试。请查看这条消息的最新状态。")
+            .unwrap_or_else(|e| panic!("{change}: {e}"));
+        assert!(!app.shows("已请求重试"));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(
+                    cmd,
+                    AppCommand::RetryRecorded(_)
+                        | AppCommand::RetryInput(..)
+                        | AppCommand::SendBotMessage { .. }
+                ),
+                "{change}"
+            );
+        }
+    }
+}
+
+#[test]
+fn confirmed_read_only_progress_still_takes_one_click() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut app, b, _) = screen("progress_read");
+    let mut rx = b.test_worker();
+    app.wait_for("部分步骤已完成，未收到答复").unwrap();
+    app.press("id:retry-recorded-input").unwrap();
+    app.wait_for("已请求重试").unwrap();
+    assert!(!has_node(&app, "confirm-recorded-retry"));
+    let mut count = 0;
+    while let Ok(cmd) = rx.try_recv() {
+        if let AppCommand::RetryRecorded(click) = cmd {
+            assert!(!click.needs_confirmation());
+            count += 1;
+        }
+    }
+    assert_eq!(count, 1);
 }

@@ -930,6 +930,7 @@ enum AcpFixture {
     Retry {
         quoted: bool,
         repeat: bool,
+        progress: Option<&'static str>,
     },
 }
 
@@ -1046,6 +1047,12 @@ for raw in sys.stdin:
             command = 'rg -n "alpha|beta" "' + str(output) + '" | head -n 60' if output.is_file() else 'cat .env'
             call = {"toolCallId": "step-20", "kind": "execute", "title": "Run command",
                     "name": "run_command", "rawInput": {"CommandLine": command}, "status": "pending"}
+        progress = home / "retry-progress"
+        if progress.exists():
+            kind = progress.read_text()
+            update("tool_call",toolCallId="previous",kind=kind,title="fixture",status="pending")
+            update("tool_call_update",toolCallId="previous",status="completed",rawOutput={"result":"ok"})
+            update("tool_call",toolCallId="parallel",kind="read",title="fixture read",status="pending")
         wrapped = (home / "wrapped-mcp").read_text() if (home / "wrapped-mcp").exists() else None
         if wrapped:
             update("agent_message_chunk",content={"type":"text","text":"Checking the page."})
@@ -1090,6 +1097,8 @@ for raw in sys.stdin:
         assert frame["result"]["outcome"]["optionId"] == "deny", frame
         update("tool_call_update", toolCallId=call["toolCallId"], status="failed",
                rawOutput={"error": "permission denied for " + protected})
+        if progress.exists():
+            update("tool_call_update", toolCallId="parallel", status="failed", rawOutput={"error":"batch ended"})
         reply(prompt, stopReason="end_turn")
     elif id_ is not None:
         reply(id_)

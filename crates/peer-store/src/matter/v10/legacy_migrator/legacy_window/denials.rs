@@ -51,7 +51,8 @@ impl InteractionSnapshot<'_> {
             let digest: String = row.get(4)?;
             let raw: String = row.get(5)?;
             if hash(raw.as_bytes()) == digest
-                && let Some(stop) = protected_stop(&attempt, &turn, &diagnostic, &raw)
+                && let Ok(end) = serde_json::from_str(&raw)
+                && let Some(stop) = protected_stop(&attempt, &turn, &diagnostic, &end)
             {
                 stops.insert(row.get(0)?, stop);
             }
@@ -60,11 +61,11 @@ impl InteractionSnapshot<'_> {
     }
 }
 
-fn protected_stop(
+pub(in crate::matter::v10) fn protected_stop(
     attempt: &str,
     turn: &str,
     diagnostic: &str,
-    raw: &str,
+    end: &Value,
 ) -> Option<ProtectedCommandStop> {
     let failure: FailureV1 = serde_json::from_str(diagnostic).ok()?;
     let f = failure.fields();
@@ -76,7 +77,6 @@ fn protected_stop(
     {
         return None;
     }
-    let end: Value = serde_json::from_str(raw).ok()?;
     let meta = &end["meta"];
     let stop = &meta["externalInterruption"];
     let reason = &meta["diagnostic"];

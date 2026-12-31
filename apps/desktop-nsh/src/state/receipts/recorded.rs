@@ -14,7 +14,7 @@ struct RecordedTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedRetry(RecordedTarget);
+pub struct RecordedRetry(RecordedTarget, RecordedRetryKind);
 
 struct RecordedMessage<'a> {
     target: RecordedTarget,
@@ -90,7 +90,7 @@ impl RecordedRetry {
         &self.0.source.origin.workspace
     }
 
-    fn offered(
+    pub(crate) fn offered(
         s: &RuntimeSnapshot,
         ws: &str,
         input: &str,
@@ -102,10 +102,16 @@ impl RecordedRetry {
             projection: p,
             attempt: a,
         } = RecordedTarget::capture(s, ws, input, row, diagnostic)?;
+        let action = retry(p, a)?;
+        let kind = RecordedRetryKind::from_action(&action.kind)?;
         (a.retryable
             && (a.failure.as_ref()?.fields().retryable || permission_denial(a))
-            && retry(p, a)?.action_id == format!("retry_attempt-{}", a.attempt_id))
-        .then_some(Self(target))
+            && action.action_id == format!("{}-{}", kind.action(), a.attempt_id))
+        .then_some(Self(target, kind))
+    }
+
+    pub(crate) fn needs_confirmation(&self) -> bool {
+        self.1 == RecordedRetryKind::ConfirmEffects
     }
     fn current(&self, s: &RuntimeSnapshot) -> bool {
         Self::offered(
@@ -124,11 +130,11 @@ impl RecordedRetry {
             workspace_id: self.workspace().into(),
             bot_id: self.0.bot.clone(),
             logical_conversation_id: self.0.source.logical.clone(),
-            action_id: format!("retry_attempt-{}", self.0.attempt),
+            action_id: format!("{}-{}", self.1.action(), self.0.attempt),
             operation_id: format!("retry-{}-{}", self.0.attempt, self.0.version),
             expected_version: self.0.version,
             attempt_id: None,
-            confirmed: None,
+            confirmed: self.1.confirmation(),
             retry_input: None,
             answers: None,
         }
@@ -179,7 +185,7 @@ impl RuntimeBridge {
         let s = self.snapshot.lock().ok()?;
         let source = RecordedTarget::capture(&s, ws, input, row, diagnostic)?;
         let a = retry_action(source.projection, source.attempt)?;
-        if a.enabled || a.action_id != format!("retry_attempt-{}", source.attempt.attempt_id) {
+        if a.enabled || a.action_id != format!("{}-{}", a.kind, source.attempt.attempt_id) {
             return None;
         }
         match (a.blocked_reason.as_deref()?, zh) {
@@ -209,12 +215,24 @@ impl RuntimeBridge {
         RecordedRetry::offered(&*self.snapshot.lock().ok()?, ws, input, row, diagnostic)
     }
 
-    pub(crate) fn submit_recorded_retry(&self, click: RecordedRetry) -> bool {
+    pub(crate) fn submit_recorded_retry(&self, click: RecordedRetry, confirmed: bool) -> bool {
+        if click.needs_confirmation() != confirmed {
+            return false;
+        }
         let tx = self.worker_tx.lock().ok().and_then(|tx| tx.clone());
-        tx.is_some_and(|tx| {
+        let sent = tx.is_some_and(|tx| {
             self.snapshot.lock().is_ok_and(|s| {
                 click.current(&s) && tx.send(AppCommand::RetryRecorded(Box::new(click))).is_ok()
             })
-        })
+        });
+        if !sent {
+            // The row may have unmounted with the obsolete offer already.
+            self.push_notice_localized(
+                crate::ui::controls::feedback::NoticeTone::Warning,
+                "未提交重试。请查看这条消息的最新状态。",
+                "Retry was not submitted. Check the latest status of this message.",
+            );
+        }
+        sent
     }
 }

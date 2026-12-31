@@ -97,7 +97,7 @@ pub(super) fn stopped(db: &Connection, c: ForegroundExecution) -> Result<bool> {
     }
     Ok(state(db, c)?.is_some_and(|(_, run)| closed(&run)))
 }
-fn closed(run: &Run) -> bool {
+pub(super) fn closed(run: &Run) -> bool {
     run.valid()
         && run.phase == Phase::Stopped
         && run.permits_new_run()

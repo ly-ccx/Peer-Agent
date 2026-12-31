@@ -327,3 +327,40 @@ fn source_search_distinguishes_the_pattern_from_targets() {
         assert!(matches!(run(&ctx, cmd), ApprovalVerdict::Deny { .. }));
     }
 }
+
+#[test]
+fn executable_lookup_and_private_directory_probes_have_distinct_policy() {
+    let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+    for tier in [AccessTier::AskBeforeLocal, AccessTier::FullLocal] {
+        let ctx = ApprovalContext::new(tier, false, root.clone());
+        for query in ["command -v claude", "which -a claude"] {
+            let result = run(&ctx, query);
+            assert!(matches!(
+                (tier, result),
+                (AccessTier::FullLocal, ApprovalVerdict::Allow { .. })
+                    | (
+                        AccessTier::AskBeforeLocal,
+                        ApprovalVerdict::PromptUser { .. }
+                    )
+            ));
+        }
+        // A shell request is atomic. An ordinary executable lookup cannot
+        // grant access to engine-private state later in the same request.
+        for query in [
+            r#"[ -d "$HOME/.claude" ]"#,
+            r#"which -a claude; [ -d "$HOME/.claude/local" ]"#,
+            r#"command -v claude; ls -la "$HOME/.claude""#,
+        ] {
+            assert!(
+                matches!(
+                    run(&ctx, query),
+                    ApprovalVerdict::Deny {
+                        code: "protected_command_denied",
+                        ..
+                    }
+                ),
+                "{query}"
+            );
+        }
+    }
+}

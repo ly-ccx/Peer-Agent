@@ -78,6 +78,7 @@ mod direct_quote;
 pub use direct_quote::DirectQuote;
 mod results;
 mod retry_lineage;
+pub use retry_lineage::DesktopRetryRequest;
 mod reverify;
 pub use reverify::*;
 mod termination;

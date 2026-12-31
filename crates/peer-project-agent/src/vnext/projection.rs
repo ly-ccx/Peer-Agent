@@ -2444,6 +2444,7 @@ pub(super) fn read_scoped(
         .map(|a| a.created_at)
         .max();
     let mut attempts = vec![];
+    let mut stopped_candidates = std::collections::HashSet::new();
     for a in &s.attempts {
         let id = &a.attempt_id;
         if target.is_some_and(|selected| selected != id) {
@@ -2454,15 +2455,26 @@ pub(super) fn read_scoped(
             "waiting_children" | "suspended" | "parked" => AttemptState::Running,
             other => state(other)?,
         };
-        // Non-retryable historical failures (migrated archive records, superseded attempts, or
-        // failures overtaken by newer user messages) stay in SQLite for audit, never as live cards.
+        // A later input must not displace an older stopped ACP failure. This
+        // only selects records for verification, never grants a retry.
+        let candidate = cfg!(feature = "local-daily")
+            && st == AttemptState::Failed
+            && a.retryable == 0
+            && a.model_turn_id.is_some()
+            && a.timeline_message_id.is_none()
+            && a.failure_stage.as_deref() == Some("acp_turn")
+            && a.failure_cause_code.as_deref() == Some("ADMISSION_DENIED");
         if st == AttemptState::Failed
             && a.retryable == 0
             && (a.input_ref.starts_with("archive:")
                 || a.superseded_by_attempt_id.is_some()
-                || latest_live_attempt_at.is_some_and(|latest| a.created_at < latest))
+                || (!candidate
+                    && latest_live_attempt_at.is_some_and(|latest| a.created_at < latest)))
         {
             continue;
+        }
+        if candidate {
+            stopped_candidates.insert(id.as_str());
         }
         let rejection = s.confirmed_rejections.get(id).copied();
         let retryable = a.retryable != 0 && rejection.is_none();
@@ -2604,6 +2616,7 @@ pub(super) fn read_scoped(
                         && a.superseded_by_attempt_id.is_none()
                         && a.message_id.is_none()
                         && (a.retryable
+                            || stopped_candidates.contains(a.attempt_id.as_str())
                             || s.confirmed_rejections.get(&a.attempt_id)
                                 == Some(&db::ConfirmedRejection::AcpCommand));
                     ((offset..end).contains(&i) || unresolved).then_some(a)

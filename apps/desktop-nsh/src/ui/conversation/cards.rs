@@ -1154,7 +1154,9 @@ pub(super) fn failure_parts(
         .items_center()
         .flex_wrap()
         .gap(px(4.))
-        .when_some(offer, |row, action| row.child(action.control(theme, zh)))
+        .when_some(offer.clone(), |row, action| {
+            row.child(action.control(theme, zh))
+        })
         .child(dynamic(move || {
             let open = diag_open.get();
             let label = match (open, zh) {
@@ -1228,7 +1230,13 @@ pub(super) fn failure_parts(
             )
         }));
     let mut expl = explanation;
-    if can_retry {
+    if can_retry && fail.cause_code == "protected_command_denied" {
+        expl.detail = if zh {
+            "本机保护规则拦截了命令，无法通过弹窗放行。引擎结束时没有给出答复。重试会带上原文、附件和直接引用的消息，可能产生费用。"
+        } else {
+            "A local rule blocked a command. The engine stopped without an answer. Retry sends the original message, attachments and directly quoted message. Charges may apply."
+        };
+    } else if can_retry {
         expl.detail = if fail.cause_code == "acp_execution_stopped" {
             if zh {
                 "引擎已停止，请先核对已执行的操作。重试会带上原文、附件和直接引用的消息，可能产生费用。"
@@ -1273,6 +1281,9 @@ pub(super) fn failure_parts(
         .min_w_0()
         .flex_col()
         .items_end()
+        .when_some(offer, |row, action| {
+            row.child(action.confirmation(theme, zh))
+        })
         .child(dynamic(move || {
             feedback
                 .and_then(|f| f.get())

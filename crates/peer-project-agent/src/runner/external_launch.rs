@@ -56,7 +56,7 @@ const DIRECT_LEAD_NO_MCP_NOTE: &str = "You are this project's lead. Keep the cha
 
 // This is guidance for the external agent loop. Authority and the final
 // public-text requirement remain in the approval and settlement layers.
-const DIRECT_DENIAL_NOTE: &str = "After a tool denial, stop that operation and do not retry it, seek a workaround or request broader access. Unless the user stopped the turn, give a new public answer in this turn using only verified results already available. Say what remains unverified if evidence is insufficient. Never claim a denied or failed operation succeeded. A progress update before the denial is not a final answer.";
+const DIRECT_DENIAL_NOTE: &str = "For installation or quota questions, use the runtime catalog and project source first. If needed, check executable availability separately. Do not probe private engine directories or credentials, even for existence, or include them in diagnostic commands. A data directory alone cannot establish installation. After a tool denial, stop that operation and do not retry it, seek a workaround or request broader access. Unless the user stopped the turn, give a new public answer in this turn using only verified results already available. Say what remains unverified if evidence is insufficient. Never claim a denied or failed operation succeeded. A progress update before the denial is not a final answer.";
 
 const EXTERNAL_MATTER_CONTEXT_MAX_BYTES: usize = 2048;
 fn direct_context_note(
@@ -671,6 +671,8 @@ mod tests {
             assert!(note.contains("do not retry"));
             assert!(note.contains("new public answer"));
             assert!(note.contains("verified results"));
+            assert!(note.contains("check executable availability separately"));
+            assert!(note.contains("Do not probe private engine directories or credentials"));
         }
         assert!(direct_context_note(HarnessRole::Worker, false, false, None).is_none());
         assert!(direct_context_note(HarnessRole::Direct, true, true, None).is_none());

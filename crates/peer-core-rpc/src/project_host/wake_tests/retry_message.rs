@@ -7,6 +7,7 @@ use std::fs;
 #[tokio::test]
 async fn retry_message_reopens_exact_original_after_a_later_answer() {
     exercise_acp_approval(AcpFixture::Retry {
+        progress: None,
         quoted: false,
         repeat: false,
     })
@@ -16,6 +17,7 @@ async fn retry_message_reopens_exact_original_after_a_later_answer() {
 #[tokio::test]
 async fn retry_message_includes_direct_quote_and_both_images() {
     exercise_acp_approval(AcpFixture::Retry {
+        progress: None,
         quoted: true,
         repeat: false,
     })
@@ -25,10 +27,23 @@ async fn retry_message_includes_direct_quote_and_both_images() {
 #[tokio::test]
 async fn another_denial_only_allows_one_new_click_on_the_current_failure() {
     exercise_acp_approval(AcpFixture::Retry {
+        progress: None,
         quoted: true,
         repeat: true,
     })
     .await;
+}
+
+#[tokio::test]
+async fn progressed_retries_are_scoped_to_the_risk_and_exact_earlier_image() {
+    for kind in ["read", "execute"] {
+        exercise_acp_approval(AcpFixture::Retry {
+            progress: Some(kind),
+            quoted: true,
+            repeat: false,
+        })
+        .await;
+    }
 }
 
 fn png_bytes(tag: u8) -> Vec<u8> {
@@ -135,9 +150,17 @@ pub(super) async fn exercise(
             .submit_desktop_input_observed(&request, logical, None, |_, _, _| {})
             .unwrap_or_else(|e| panic!("{id}: {e:?}"))
     };
-    let AcpFixture::Retry { quoted, repeat } = case else {
+    let AcpFixture::Retry {
+        quoted,
+        repeat,
+        progress,
+    } = case
+    else {
         unreachable!()
     };
+    if let Some(kind) = progress {
+        fs::write(home.join("retry-progress"), kind).unwrap();
+    }
     let mut refs = vec![];
     if quoted {
         fs::write(home.join("parent-only"), "").unwrap();
@@ -194,7 +217,12 @@ pub(super) async fn exercise(
         .unwrap();
     let diagnostic: Value = serde_json::from_str(&diagnostic).unwrap();
     assert_eq!(diagnostic["failureStage"], "acp_turn", "{diagnostic}");
-    assert_eq!(diagnostic["causeCode"], "ENGINE_ERROR", "{diagnostic}");
+    if progress.is_some() {
+        assert_eq!(diagnostic["causeCode"], "ADMISSION_DENIED", "{diagnostic}");
+        assert_eq!(diagnostic["retryable"], false);
+    } else {
+        assert_eq!(diagnostic["causeCode"], "ENGINE_ERROR", "{diagnostic}");
+    }
     assert!(
         home.join("prompts.log").is_file(),
         "no ACP prompt. {diagnostic}"
@@ -279,7 +307,13 @@ pub(super) async fn exercise(
     assert_eq!(a["retryable"], true, "{a}");
     let parent = a["attemptId"].as_str().unwrap();
     let version = &a["version"];
-    q["actionId"] = json!(format!("retry_attempt-{parent}"));
+    let confirm = progress == Some("execute");
+    if confirm {
+        q["confirmed"] = json!(true);
+        q["actionId"] = json!(format!("confirm_retry_attempt-{parent}"));
+    } else {
+        q["actionId"] = json!(format!("retry_attempt-{parent}"));
+    }
     q["operationId"] = json!(format!("retry-{parent}-{version}"));
     q["expectedVersion"] = version.clone();
     assert_eq!(a["actionIds"], json!([q["actionId"]]));
@@ -300,6 +334,26 @@ pub(super) async fn exercise(
         "selected failure missing from ordered window {attempts:?}"
     );
     let method = "project.bot.retryAttempt";
+    if progress.is_some() {
+        let mut wrong = q.clone();
+        if confirm {
+            wrong.as_object_mut().unwrap().remove("confirmed");
+            assert!(rpc(&mut client, 40, method, wrong.clone()).await["error"].is_object());
+            wrong["actionId"] = json!(format!("retry_attempt-{parent}"));
+        } else {
+            wrong["actionId"] = json!(format!("confirm_retry_attempt-{parent}"));
+            wrong["confirmed"] = json!(true);
+        }
+        assert!(rpc(&mut client, 41, method, wrong).await["error"].is_object());
+        let mut stale = q.clone();
+        stale["expectedVersion"] = json!(version.as_i64().unwrap() + 1);
+        stale["operationId"] = json!(format!("retry-{parent}-{}", stale["expectedVersion"]));
+        assert!(rpc(&mut client, 42, method, stale).await["error"].is_object());
+        assert_eq!(
+            fs::read_to_string(home.join("prompts.log")).unwrap(),
+            "user\nuser\n"
+        );
+    }
     if repeat {
         fs::write(home.join("deny-next"), "").unwrap();
     }
@@ -621,11 +675,24 @@ async fn peer_quote_and_retry_both_deliver_pixels_and_only_the_retry_omits_later
     assert_eq!(receipt["result"]["status"], "committed", "{receipt}");
     answer(false).await;
     settled(&engine, home, w, &logical, "original").await;
-    let row = rt
-        .host
-        .find_reply_for_input(w, "original")
-        .unwrap()
-        .unwrap();
+    assert_eq!(
+        attempt(home, "original").0,
+        "answered",
+        "{:?}",
+        diagnostics(home)
+    );
+    // FinalizeAndAdvance may release the slot just before the timeline
+    // outbox is indexed. Require the retry's exact visible reply, like ACP.
+    let row = timeout(DEADLINE, async {
+        loop {
+            if let Some(reply) = rt.host.find_reply_for_input(w, "original").unwrap() {
+                break reply;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("retry reply not indexed: {:?}", diagnostics(home)));
     assert_eq!(row["content"], "selected reply");
     assert_eq!(row["replyTo"], json!([reference]));
     assert_eq!(

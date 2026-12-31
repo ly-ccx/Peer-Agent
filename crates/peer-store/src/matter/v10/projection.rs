@@ -1454,12 +1454,17 @@ fn load_bounded_attempts(
         by_id.insert(row.attempt_id.clone(), row);
     }
 
-    // 2. All un-superseded retryable failures so retry cards are never dropped.
+    // 2. Keep original failures across later messages. A private ACP failure
+    // is only a candidate here. The desktop read and write both verify it.
     for row in rows::<AttemptRecord>(
         tx,
         "SELECT * FROM turn_attempts
           WHERE state='failed' AND logical_conversation_id=?1 AND attempt_kind='foreground'
-            AND retryable=1 AND superseded_by_attempt_id IS NULL",
+            AND superseded_by_attempt_id IS NULL AND (retryable=1 OR
+              (failure_stage='acp_turn' AND failure_cause_code='ADMISSION_DENIED'
+               AND model_turn_id IS NOT NULL AND timeline_message_id IS NULL
+               AND input_ref NOT LIKE 'archive:%'
+               AND NOT EXISTS(SELECT 1 FROM turn_attempts c WHERE c.parent_attempt_id=turn_attempts.attempt_id)))",
         [l],
     )? {
         by_id.insert(row.attempt_id.clone(), row);

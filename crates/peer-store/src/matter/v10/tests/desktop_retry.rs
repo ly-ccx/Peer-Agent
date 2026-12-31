@@ -1,4 +1,14 @@
 use super::*;
+mod progress;
+use peer_protocol::projection::RecordedRetryKind::Direct;
+
+fn direct(parent: &str, expected: i64) -> DesktopRetryRequest<'_> {
+    DesktopRetryRequest {
+        parent,
+        expected,
+        kind: Direct,
+    }
+}
 
 #[test]
 fn only_an_intact_unstarted_input_or_proven_stopped_denial_can_gain_one_successor() -> Result<()> {
@@ -84,31 +94,39 @@ fn only_an_intact_unstarted_input_or_proven_stopped_denial_can_gain_one_successo
         };
         let available = || {
             k.inspect_desktop_retry("w", bot, &l, &root, version, allow)
-                .is_ok_and(|allowed| allowed == Some(true))
+                .is_ok_and(|allowed| allowed == Some((true, Direct)))
         };
         assert_eq!(
             available(),
             matches!(case, "accepted" | "revoked"),
             "{case}"
         );
-        let attempt = k.retry_desktop(op("click"), bot, &l, &root, version, |a, m, quote| {
-            case != "revoked" && allow(a, m, quote)
-        });
+        let attempt = k.retry_desktop(
+            op("click"),
+            bot,
+            &l,
+            direct(&root, version),
+            |a, m, quote| case != "revoked" && allow(a, m, quote),
+        );
         if case == "accepted" {
             let child = attempt?;
             assert_ne!(child, root);
             assert_eq!(
-                k.retry_desktop(op("click"), bot, &l, &root, version, |_, _, _| panic!(
-                    "duplicate must not rerun"
-                ))?,
+                k.retry_desktop(
+                    op("click"),
+                    bot,
+                    &l,
+                    direct(&root, version),
+                    |_, _, _| panic!("duplicate must not rerun")
+                )?,
                 child
             );
             assert!(
                 !k.inspect_desktop_retry("w", bot, &l, &root, version, allow)
-                    .is_ok_and(|allowed| allowed == Some(true))
+                    .is_ok_and(|allowed| allowed == Some((true, Direct)))
             );
             assert!(
-                k.retry_desktop(op("second-click"), bot, &l, &root, version, allow)
+                k.retry_desktop(op("second-click"), bot, &l, direct(&root, version), allow)
                     .is_err()
             );
             assert_eq!(
@@ -206,7 +224,7 @@ fn direct_quote_reads_one_indexed_answer_and_refuses_later_or_unverified_rows() 
     };
     assert_eq!(
         k.inspect_desktop_retry("w", "bot", &l, &root, 2, accepts)?,
-        Some(true)
+        Some((true, Direct))
     );
     let later: String = k.db.query_row(
         "SELECT input_ref FROM turn_attempts WHERE input_id='j'",
@@ -233,7 +251,7 @@ fn direct_quote_reads_one_indexed_answer_and_refuses_later_or_unverified_rows() 
     // Loss between offer and click must not turn the excerpt into a partial answer.
     k.db.execute("DELETE FROM message_index WHERE message_id=?", [&answer])?;
     assert!(
-        k.retry_desktop(op("click"), "bot", &l, &root, 2, |_, _, _| true)
+        k.retry_desktop(op("click"), "bot", &l, direct(&root, 2), |_, _, _| true)
             .is_err()
     );
     assert_eq!(

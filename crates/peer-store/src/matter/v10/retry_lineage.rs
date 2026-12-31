@@ -2,14 +2,35 @@
 //! a proven, stopped command denial. Generic retry still requires no dispatch.
 //! Claims must prove their parentage again, including after a restart.
 use super::*;
+use peer_protocol::projection::RecordedRetryKind;
+mod progress;
+
+/// The risk decision is scoped to this parent and this version, never an
+/// authorization for the next attempt's tools.
+#[derive(Clone, Copy)]
+pub struct DesktopRetryRequest<'a> {
+    pub parent: &'a str,
+    pub expected: i64,
+    pub kind: RecordedRetryKind,
+}
 
 pub(super) const METHOD: &str = "retry_input";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Point {
     General,
-    Desktop,
+    Offer,
+    Desktop(RecordedRetryKind),
     Claim,
+}
+
+impl Point {
+    pub(super) fn method(self) -> &'static str {
+        match self {
+            Self::Desktop(RecordedRetryKind::ConfirmEffects) => "retry_input_confirmed",
+            _ => METHOD,
+        }
+    }
 }
 
 /// Read a committed click without rerunning admission or creating another
@@ -19,12 +40,20 @@ fn click_receipt(
     workspace: &str,
     bot: &str,
     logical: &str,
-    parent: &str,
-    expected: i64,
+    request: DesktopRetryRequest<'_>,
 ) -> Result<Option<String>> {
+    let DesktopRetryRequest {
+        parent,
+        expected,
+        kind,
+    } = request;
     let key = format!("retry-{parent}-{expected}");
-    let digest =
-        MatterKernelV10::operation_fingerprint(workspace, METHOD, None, (parent, expected))?;
+    let digest = MatterKernelV10::operation_fingerprint(
+        workspace,
+        Point::Desktop(kind).method(),
+        None,
+        (parent, expected),
+    )?;
     Ok(db
         .query_row(
             "SELECT c.attempt_id FROM matter_idempotency m
@@ -40,7 +69,11 @@ fn click_receipt(
         .optional()?)
 }
 
-pub(super) fn check(db: &Connection, attempt: &str, point: Point) -> Result<Option<Value>> {
+pub(super) fn check(
+    db: &Connection,
+    attempt: &str,
+    point: Point,
+) -> Result<Option<(Value, RecordedRetryKind)>> {
     let include_self = point != Point::Claim;
     let (logical, input, reference, fingerprint, parent): (
         String,
@@ -85,13 +118,14 @@ pub(super) fn check(db: &Connection, attempt: &str, point: Point) -> Result<Opti
     };
     let mut child = (!include_self).then(|| attempt.to_owned());
     let mut visited = std::collections::HashSet::new();
+    let mut chain = Vec::new();
     while let Some(id) = next {
         if !visited.insert(id.clone()) || foreground_effects::may_have_pending_write(db, &id)? {
             return Err(Error::Fenced);
         }
-        let (ancestor, started, version, replaced, workspace, bot) = db.query_row(
+        let (ancestor, started, version, replaced, workspace, bot, retryable) = db.query_row(
             "SELECT a.parent_attempt_id, a.model_turn_id IS NOT NULL, a.version,
-                    a.superseded_by_attempt_id IS NOT NULL, l.workspace_id, l.bot_id
+                    a.superseded_by_attempt_id IS NOT NULL, l.workspace_id, l.bot_id,a.retryable
              FROM turn_attempts a JOIN logical_conversations l USING(logical_conversation_id)
              WHERE attempt_id=? AND logical_conversation_id=? AND input_id=? AND input_ref=?
                AND fingerprint=? AND state='failed' AND timeline_message_id IS NULL
@@ -102,32 +136,67 @@ pub(super) fn check(db: &Connection, attempt: &str, point: Point) -> Result<Opti
                 AND NOT EXISTS(SELECT 1 FROM foreground_execution_state WHERE attempt_id=a.attempt_id)))",
             params![id,logical,input,reference,fingerprint,child],
             |r| Ok((r.get::<_,Option<String>>(0)?, r.get::<_,bool>(1)?, r.get::<_,i64>(2)?,
-                r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?))
+                r.get::<_,bool>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,bool>(6)?))
         ).optional()?.ok_or(Error::Fenced)?;
-        if started {
-            if point == Point::General || !projection::stopped_command(db, &id, child.as_deref())? {
-                return Err(Error::Fenced);
+        let risk = match (started, retryable) {
+            (false, true) => RecordedRetryKind::Direct,
+            (false, false) => return Err(Error::Fenced),
+            (true, _) if point == Point::General => return Err(Error::Fenced),
+            (true, true) if projection::stopped_command(db, &id, child.as_deref())? => {
+                RecordedRetryKind::Direct
             }
-            if let Some(child) = child.as_deref() {
-                // Running the child supersedes the failed parent and advances
-                // its version exactly once. Require the original click receipt.
-                let at_click = version
-                    .checked_sub(i64::from(replaced))
-                    .ok_or(Error::Fenced)?;
-                if click_receipt(db, &workspace, &bot, &logical, &id, at_click)?.as_deref()
-                    != Some(child)
-                {
-                    return Err(Error::Fenced);
-                }
-            }
-        }
+            (true, true) => return Err(Error::Fenced),
+            (true, false) => progress::classify(db, &id, &logical, &bot, &workspace)?,
+        };
+        // Running a child advances its parent's version exactly once.
+        let at_click = version
+            .checked_sub(i64::from(replaced))
+            .ok_or(Error::Fenced)?;
+        chain.push((
+            id.clone(),
+            at_click,
+            child.take(),
+            workspace,
+            bot,
+            started,
+            risk,
+        ));
         next = ancestor;
         if next.is_none() && id != root {
             return Err(Error::Fenced);
         }
         child = Some(id);
     }
-    Ok(Some(value))
+    // A preflight failure after an earlier write must not lose the warning.
+    // Each receipt covers exactly the accumulated risk at that click.
+    let mut kind = RecordedRetryKind::Direct;
+    for (id, expected, child, workspace, bot, started, risk) in chain.into_iter().rev() {
+        if risk == RecordedRetryKind::ConfirmEffects {
+            kind = risk;
+        }
+        if let Some(child) = child
+            && (started || kind == RecordedRetryKind::ConfirmEffects)
+            && click_receipt(
+                db,
+                &workspace,
+                &bot,
+                &logical,
+                DesktopRetryRequest {
+                    parent: &id,
+                    expected,
+                    kind,
+                },
+            )? != Some(child)
+        {
+            return Err(Error::Fenced);
+        }
+    }
+    if let Point::Desktop(requested) = point
+        && requested != kind
+    {
+        return Err(Error::Fenced);
+    }
+    Ok(Some((value, kind)))
 }
 
 // The read offer and the conditional write must use the same original.
@@ -149,7 +218,7 @@ pub(super) fn desktop(
          JOIN input_admissions i USING(logical_conversation_id,input_id)
          WHERE l.workspace_id=? AND l.bot_id=? AND a.logical_conversation_id=?
            AND a.attempt_id=? AND a.version=? AND a.input_id=? AND a.input_ref=i.input_ref
-           AND a.attempt_kind='foreground' AND a.state='failed' AND a.retryable=1
+           AND a.attempt_kind='foreground' AND a.state='failed' AND (a.retryable=1 OR a.model_turn_id IS NOT NULL)
            AND lower(trim(a.failure_cause_code)) NOT IN ('','unknown','effect_unknown',
               'execution_outcome_unknown','outcome_unknown','awaiting_outcome','submit_timeout',
               'submit_protocol_error','submit_disconnected','model_timeout','runtime_protocol_timeout','upstream_timeout')
@@ -184,13 +253,12 @@ impl MatterKernelV10 {
         workspace: &str,
         bot: &str,
         logical: &str,
-        parent: &str,
-        expected: i64,
+        request: DesktopRetryRequest<'_>,
     ) -> Result<Option<String>> {
         let tx = self.db.unchecked_transaction()?;
         version(&tx)?;
         super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
-        click_receipt(&tx, workspace, bot, logical, parent, expected)
+        click_receipt(&tx, workspace, bot, logical, request)
     }
 
     /// Publication is a read-only hint. retry_desktop rechecks under the write fence.
@@ -202,7 +270,7 @@ impl MatterKernelV10 {
         attempt: &str,
         expected: i64,
         inspect: impl FnOnce(&InputAdmission, &Value, Option<&DirectQuote>) -> T,
-    ) -> Result<Option<T>> {
+    ) -> Result<Option<(T, RecordedRetryKind)>> {
         let tx = self.db.unchecked_transaction()?;
         version(&tx)?;
         super::super::erasure::check_pending(&tx).map_err(|_| Error::Fenced)?;
@@ -210,14 +278,16 @@ impl MatterKernelV10 {
         if !tx
             .prepare_cached(
                 "SELECT 1 FROM turn_attempts WHERE attempt_id=?
-              AND (model_turn_id IS NULL OR (failure_stage='acp_turn' AND failure_cause_code='ENGINE_ERROR'))
-              AND timeline_message_id IS NULL AND state='failed' AND retryable=1",
+              AND ((retryable=1 AND model_turn_id IS NULL)
+                OR (failure_stage='acp_turn' AND model_turn_id IS NOT NULL
+                    AND failure_cause_code IN ('ENGINE_ERROR','ADMISSION_DENIED')))
+              AND timeline_message_id IS NULL AND state='failed' ",
             )?
             .exists([attempt])?
         {
             return Ok(None);
         }
-        let body = check(&tx, attempt, Point::Desktop)?.ok_or(Error::Fenced)?;
+        let (body, kind) = check(&tx, attempt, Point::Offer)?.ok_or(Error::Fenced)?;
         let (admission, message) = desktop(&tx, workspace, bot, logical, attempt, expected, &body)?;
         let quote = direct_quote::resolve(&tx, &self.root, workspace, bot, logical, &message)
             .map_err(|e| match e {
@@ -226,7 +296,7 @@ impl MatterKernelV10 {
                 Error::Fenced => Error::Invalid,
                 other => other,
             })?;
-        Ok(Some(inspect(&admission, &message, quote.as_ref())))
+        Ok(Some((inspect(&admission, &message, quote.as_ref()), kind)))
     }
 
     /// Rejection cannot synthesize a failed child or displace the original.
@@ -235,15 +305,19 @@ impl MatterKernelV10 {
         op: Operation,
         bot: &str,
         logical: &str,
-        parent: &str,
-        expected: i64,
+        request: DesktopRetryRequest<'_>,
         authorize: impl FnOnce(&InputAdmission, &Value, Option<&DirectQuote>) -> bool,
     ) -> Result<String> {
         let root = self.root.clone();
-        self.retry_with(op, parent, expected, Point::Desktop, |db, body, _| {
-            if op.key != format!("retry-{parent}-{expected}") && db.prepare_cached(
+        let DesktopRetryRequest {
+            parent,
+            expected,
+            kind,
+        } = request;
+        self.retry_with(op, parent, expected, Point::Desktop(kind), |db, body, _| {
+            if op.key != format!("retry-{parent}-{expected}") && (kind == RecordedRetryKind::ConfirmEffects || db.prepare_cached(
                 "SELECT 1 FROM turn_attempts WHERE attempt_id=? AND model_turn_id IS NOT NULL"
-            )?.exists([parent])? {
+            )?.exists([parent])?) {
                 return Err(Error::Fenced);
             }
             let (admission, message) =
