@@ -307,7 +307,15 @@ impl R44Fixture {
                 true,
             )
             .unwrap();
-        let access = ConversationAccess::for_bot(&self.data_home, &self.workspace_id).unwrap();
+        let plan = self.host.supervisor().read_plan(&summary.plan_id).unwrap();
+        let access = super::task_access::open(
+            &self.data_home,
+            &plan,
+            &self.workspace_id,
+            &summary.session_id,
+            true,
+        )
+        .unwrap();
         (summary.plan_id, summary.session_id, access)
     }
 
@@ -1471,4 +1479,69 @@ async fn r45f_managed_git_commit_failure_preserves_full_error_chain_and_fail_ope
                 .iter()
                 .any(|p| p.as_slice() == ["matter", "diagnostics"])
     }));
+}
+
+#[test]
+fn dispatch_authority_survives_a_bot_change_but_not_stop_or_invalid_identity() {
+    use peer_runtime::harness::AuthorityCheck;
+    let f = R44Fixture::new();
+    let (id, session, access) = f.spawn_ro_worker_plan("dispatch", LocalAccessLevel::FullLocal);
+    let supervisor = f.host.supervisor();
+    let plan = supervisor.read_plan(&id).unwrap();
+    let snapshot = access.snapshot().unwrap();
+    assert_eq!(snapshot.0, LocalAccessLevel::FullLocal);
+    let live = f.set_bot_access(LocalAccessLevel::RestrictedLocal);
+    assert_eq!(access.snapshot().unwrap(), snapshot);
+    assert_eq!(
+        live.snapshot().unwrap().0,
+        LocalAccessLevel::RestrictedLocal
+    );
+    let restored = supervisor.read_plan(&id).unwrap();
+    let exec = supervisor
+        .prepare_worker_execution_plan(
+            &restored,
+            &f.workspace_id,
+            &session,
+            None,
+            None,
+            Some(&f.main_repo),
+        )
+        .unwrap();
+    assert_eq!(exec.policy, snapshot);
+    assert!(matches!(
+        exec.check_authority(supervisor, None, &|| true),
+        AuthorityCheck::Valid
+    ));
+    assert!(matches!(
+        exec.check_authority(supervisor, None, &|| false),
+        AuthorityCheck::DowngradedOrReplaced(_)
+    ));
+    let open =
+        |p: &Value, ro| super::task_access::open(&f.data_home, p, &f.workspace_id, &session, ro);
+    assert!(open(&restored, false).is_err());
+    let mut changed = plan.clone();
+    changed["delegationOrigin"]["followUpEpoch"] = json!(1);
+    assert!(open(&changed, true).is_err());
+    let next = supervisor.next_task_access(&plan, 1).unwrap();
+    assert_eq!(
+        next.source.policy.access_level,
+        LocalAccessLevel::RestrictedLocal
+    );
+    changed["delegationOrigin"]["taskAccess"] = json!(next);
+    let after = open(&changed, true).unwrap();
+    f.set_bot_access(LocalAccessLevel::FullLocal);
+    assert_eq!(
+        after.snapshot().unwrap().0,
+        LocalAccessLevel::RestrictedLocal
+    );
+    changed["delegationOrigin"]["taskAccess"]["planId"] = json!("another");
+    assert!(open(&changed, true).is_err());
+    changed["delegationOrigin"]
+        .as_object_mut()
+        .unwrap()
+        .remove("taskAccess");
+    assert_eq!(
+        open(&changed, true).unwrap_err().code,
+        "task_access_redispatch_required"
+    );
 }

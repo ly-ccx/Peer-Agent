@@ -74,6 +74,35 @@ pub(in crate::state) async fn verified<F: std::future::Future<Output = Option<St
         return false;
     }
     for (sent, saved) in input.attachments.iter().zip(parts) {
+        // An opaque directory receipt represents a selected root, not a
+        // retrievable image blob. Bind every field to the stored occurrence.
+        if sent.draft_blob_digest.is_some() && sent.kind != AttachmentKind::Image {
+            if drafts::needs_staging(std::slice::from_ref(sent))
+                || sent.local_path.is_some()
+                || sent.text.is_some()
+                || sent.data_url.is_some()
+                || saved.draft_blob_digest.is_some()
+            {
+                return false;
+            }
+            let mut expected = sent.clone();
+            expected.draft_blob_digest = None;
+            if sent.kind == AttachmentKind::Text {
+                let Some(body) = saved.text.as_deref() else {
+                    return false;
+                };
+                if expected.size_bytes.0 != Some(body.len() as u64)
+                    || expected.blob_digest.take() != Some(digest_of(body.as_bytes()))
+                {
+                    return false;
+                }
+                expected.text = Some(body.into());
+            }
+            if &expected != saved {
+                return false;
+            }
+            continue;
+        }
         if sent.kind == AttachmentKind::Text
             && sent == saved
             && sent.local_path.is_none()
@@ -190,4 +219,60 @@ pub(super) async fn readback(
         }
     }
     false
+}
+
+#[tokio::test]
+async fn selected_folders_confirm_only_the_ordered_original_without_fetching_a_file() {
+    let pick = |id: &str, d: &str| ComposerAttachmentPayload {
+        id: id.into(),
+        kind: AttachmentKind::Folder,
+        mime_type: "inode/directory".into(),
+        name: "actorcore".into(),
+        size_bytes: peer_contract::AttachmentByteSize(Some(0)),
+        blob_digest: Some(d.repeat(64)),
+        draft_blob_digest: Some("e".repeat(64)),
+        ..Default::default()
+    };
+    let sent = SubmitInputRequest {
+        workspace_id: "w".into(),
+        surface: "desktop".into(),
+        input_id: "i".into(),
+        text: "你看看呢？".into(),
+        attachments: vec![pick("one", "a"), pick("two", "b")],
+        runtime_override: None,
+        answer_to: None,
+        quote_refs: vec![],
+    };
+    let mut saved = sent.attachments.clone();
+    for f in &mut saved {
+        f.draft_blob_digest = None;
+    }
+    let page = ReadConversationResponse {
+        ok: true,
+        logical_conversation_id: Some("L".into()),
+        messages: vec![ConversationMessage {
+            id: "m".into(),
+            input_id: Some("i".into()),
+            role: ConversationRole::User,
+            content: sent.text.clone(),
+            attachments: saved,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let never = |_, _| async { panic!("folder reference must not fetch a blob") };
+    assert!(verified(&page, "L", &sent, never).await);
+    for case in 0..6 {
+        let mut wrong = page.clone();
+        let files = &mut wrong.messages[0].attachments;
+        match case {
+            0 => files.swap(0, 1),
+            1 => files[0].blob_digest = Some("d".repeat(64)),
+            2 => files[0].local_path = Some("/another".into()),
+            3 => files[0].name = "other".into(),
+            4 => files[1].text = Some("unchecked".into()),
+            _ => files.truncate(1),
+        }
+        assert!(!verified(&wrong, "L", &sent, never).await);
+    }
 }

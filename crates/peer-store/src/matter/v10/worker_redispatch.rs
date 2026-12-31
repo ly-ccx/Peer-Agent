@@ -44,6 +44,7 @@ impl From<super::Error> for Issue {
 }
 
 pub struct MatterRedispatch<'a> {
+    pub task: peer_protocol::TaskAccess,
     pub delivery: &'a v11::EnqueueDeliveryCmd,
     pub plan: &'a str,
     pub run: &'a str,
@@ -120,7 +121,13 @@ impl MatterRedispatch<'_> {
         let resume: Value = serde_json::from_str(&resume)?;
         let resources: Value = serde_json::from_str(&resources)?;
         let contract: Value = serde_json::from_str(&contract)?;
-        if resources["executionContract"] != contract
+        if !self.task.matches(
+            tx.scope,
+            self.plan,
+            &d.target_id,
+            self.epoch.checked_add(1).ok_or(Issue::Invalid)?,
+            resources["executionMode"] != "write",
+        ) || resources["executionContract"] != contract
             || resources["planId"] != self.plan
             || resources["sessionId"] != d.target_id
             || resources["briefRevision"] != revision
@@ -230,6 +237,7 @@ impl Prior {
         ] {
             object.remove(key);
         }
+        resume["taskAccess"] = json!(cmd.task);
         resume["initialAttemptId"] = json!(id());
         resume["executionGeneration"] = json!(id());
         resume["continueWorkerConversation"] = json!(true);

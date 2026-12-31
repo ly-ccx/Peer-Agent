@@ -351,6 +351,9 @@ impl ProjectAgentRunner {
                 });
                 let resume = prepared.resume_session_id;
                 let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+                    .with_selected_folders(crate::attachments::folders::for_turn(
+                        &self.data_home, opts.workspace_id, std::slice::from_ref(input),
+                    )?)
                     .with_direct_read_roots(read_roots.clone())
                     .with_foreground_session(logical.as_ref().map(|t| t.session.clone()));
                 let approval_cancel = cancel.child_token();

@@ -25,6 +25,7 @@ const SELECTION: &[&str] = &[
     "kind",
     "workerTitle",
     "workerRuntimeSelection",
+    "taskAccess",
     "profileId",
     "rosterRevision",
     "modelSelection",

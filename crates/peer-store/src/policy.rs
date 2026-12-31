@@ -30,6 +30,7 @@ struct ProfileSource {
     path: PathBuf,
     identity: files::FileIdentity,
     conversation: String,
+    registration_id: Option<String>,
     is_global: bool,
     bytes: Vec<u8>,
 }
@@ -243,6 +244,7 @@ impl PolicyStore {
                 identity,
                 bytes,
                 conversation: old.conversation.clone(),
+                registration_id: old.registration_id.clone(),
                 is_global: old.is_global,
             });
         }
@@ -280,6 +282,7 @@ impl PolicyStore {
             path,
             identity,
             conversation,
+            registration_id: profile["registrationId"].as_str().map(str::to_owned),
             is_global,
             bytes,
         })
@@ -343,6 +346,26 @@ impl PolicyStore {
     /// A current, non-creating observation, never an execution grant.
     pub fn read_existing(&self, workspace_id: &str) -> Result<BotAccessPolicy, StoreError> {
         self.observe(workspace_id)
+    }
+
+    /// Use the regular pinned profile and policy reader. Capture only at
+    /// dispatch. Validation checks the pinned row AND the current owner.
+    pub fn capture_task_policy(
+        &self,
+        workspace: &str,
+    ) -> Result<peer_protocol::TaskPolicyRevision, StoreError> {
+        self.observe_task(workspace, None)
+    }
+
+    pub fn validate_task_policy(
+        &self,
+        expected: &peer_protocol::TaskPolicyRevision,
+    ) -> Result<(), StoreError> {
+        let checked = self.observe_task(&expected.policy.workspace_id, Some(expected.clone()))?;
+        if &checked != expected {
+            return Err(StoreError::OutOfScope);
+        }
+        Ok(())
     }
 
     /// Local policy administration port; not a Tool Call or PermissionGrant.

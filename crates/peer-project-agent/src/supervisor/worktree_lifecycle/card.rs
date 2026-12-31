@@ -432,6 +432,8 @@ impl SessionSupervisor {
         plan["delegationOrigin"]["handoffAuthorizedAt"] = Value::Null;
         plan["delegationOrigin"]["handoffAuthorizedTargetTip"] = Value::Null;
         plan["delegationOrigin"]["independentVerifier"] = Value::Null;
+        let task = self.next_task_access(plan, epoch)?;
+        plan["delegationOrigin"]["taskAccess"] = json!(task);
         plan["delegationOrigin"]["followUpEpoch"] = json!(epoch);
         plan["delegationOrigin"]["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
         plan["delegationOrigin"]["executionGeneration"] = json!(uuid::Uuid::new_v4().to_string());

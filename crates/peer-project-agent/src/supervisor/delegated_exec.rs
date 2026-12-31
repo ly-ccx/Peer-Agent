@@ -353,22 +353,6 @@ impl SessionSupervisor {
             let continued = self.continued_peer_model(&plan, worker_model)?;
             let worker_model = continued.as_ref().unwrap_or(worker_model);
             self.record_launched_worker_model(&mut plan, worker_model)?;
-            // The session follows the Bot's current policy on every call. A
-            // policy that cannot be read fails the session rather than falling
-            // back to another level (ADR101 §2.3, §6.1, §6.3).
-            let access = match delegated_access(&self.data_home, workspace_id) {
-                Ok(access) => access,
-                Err(error) => {
-                    let _ = self.fail_session(
-                        workspace_id,
-                        session_id,
-                        error.code,
-                        &error.detail,
-                        holds_lease,
-                    );
-                    return Err(error);
-                }
-            };
             let interactive_available = self.is_interactive_publishing_available();
             let interactive_bridge = interactive_available
                 .then(|| self.interactive_bridge())
@@ -411,14 +395,26 @@ impl SessionSupervisor {
                 bot_cap_policy.as_ref(),
                 &mut session_profile,
             );
-            let exec = self.prepare_worker_execution_plan(
+            let exec = match self.prepare_worker_execution_plan(
                 &plan,
                 workspace_id,
                 session_id,
                 Some(session_profile.read_only),
                 Some(session_profile.allowlist),
                 Some(&target_ws),
-            )?;
+            ) {
+                Ok(exec) => exec,
+                Err(error) => {
+                    let _ = self.fail_session(
+                        workspace_id,
+                        session_id,
+                        error.code,
+                        &error.detail,
+                        holds_lease,
+                    );
+                    return Err(error);
+                }
+            };
             session_profile.allowlist = exec.allowlist.clone();
             let worker_cap_overrides = bot_cap_policy
                 .as_ref()
@@ -787,7 +783,7 @@ impl SessionSupervisor {
                     self.transitions.clone(),
                 )
             });
-            let mut runtime = NativeConversationRuntime::new(&self.data_home, access)
+            let mut runtime = NativeConversationRuntime::new(&self.data_home, exec.access.clone())
                 .with_peer_worker_start(start.clone())
                 .with_capability_overrides(worker_cap_overrides)
                 .with_delegated_contract(contract)

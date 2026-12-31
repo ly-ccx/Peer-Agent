@@ -31,6 +31,47 @@ pub struct BotAccessPolicy {
     pub source: String,
 }
 
+/// A reference to the policy row present at dispatch. It does not contain
+/// a tool grant, a session approval, credentials or remembered decisions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskPolicyRevision {
+    pub policy: BotAccessPolicy,
+    pub registration_id: Option<String>,
+    pub authority_epoch: Option<String>,
+}
+
+/// Host-owned part of a Worker checkpoint. No dispatch request accepts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskAccess {
+    pub source: TaskPolicyRevision,
+    pub plan_id: String,
+    pub session_id: String,
+    pub follow_up_epoch: u64,
+    pub read_only: bool,
+}
+impl TaskAccess {
+    pub fn matches(
+        &self,
+        workspace: &str,
+        plan: &str,
+        session: &str,
+        epoch: u64,
+        read_only: bool,
+    ) -> bool {
+        self.plan_id == plan
+            && !plan.is_empty()
+            && self.session_id == session
+            && !session.is_empty()
+            && self.source.policy.workspace_id == workspace
+            && !workspace.is_empty()
+            && self.follow_up_epoch == epoch
+            && self.read_only == read_only
+            && self.source.policy.revision > 0
+    }
+}
+
 /// Persisted facts only. `requires_runtime_check` can never attest execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -65,6 +65,48 @@ async fn review_case(mode: &str) {
         let supervisor = host.supervisor();
         let (matter_id, session) =
             crate::matter::tests::frozen_review(&host, scope, ws.path(), &before);
+        if mode == "redispatch" {
+            use peer_protocol::LocalAccessLevel;
+            let original = supervisor.find_plan_by_session(scope, &session).unwrap();
+            let plan_id = original["planId"].as_str().unwrap();
+            let task: peer_protocol::TaskAccess =
+                serde_json::from_value(original["delegationOrigin"]["taskAccess"].clone()).unwrap();
+            assert!(task.matches(scope, plan_id, &session, 0, true));
+            let policy = peer_store::PolicyStore::new(home.path());
+            let old = task.source.policy;
+            let next = if old.access_level == LocalAccessLevel::FullLocal {
+                LocalAccessLevel::RestrictedLocal
+            } else {
+                LocalAccessLevel::FullLocal
+            };
+            policy
+                .update_existing(scope, old.revision, next, &crate::now_iso())
+                .unwrap();
+            let store = super::checkpoint::worker_store(home.path());
+            let mutate = store.write(scope, |tx| {
+                let mut c = tx.worker_checkpoint(plan_id)?.unwrap();
+                c.resume["taskAccess"]["source"]["policy"]["accessLevel"] = json!(next);
+                tx.checkpoint_worker(&session, &c)
+            });
+            assert!(mutate.is_err());
+            // Re-open from the persisted plan even though the main chat
+            // has moved on, and prove ordinary checkpoints remain writable.
+            store
+                .write(scope, |tx| {
+                    let c = tx.worker_checkpoint(plan_id)?.unwrap();
+                    assert_eq!(
+                        c.resume["taskAccess"],
+                        original["delegationOrigin"]["taskAccess"]
+                    );
+                    tx.checkpoint_worker(&session, &c)
+                })
+                .unwrap();
+            let fresh = super::SessionSupervisor::new(home.path(), Some(1));
+            let restored = fresh.find_plan_by_session(scope, &session).unwrap();
+            let access =
+                super::task_access::open(home.path(), &restored, scope, &session, true).unwrap();
+            assert_eq!(access.snapshot().unwrap(), (old.access_level, old.revision));
+        }
         supervisor.promote_queued(scope, true).unwrap();
         let worker = start_mock_server(vec![Box::new(|_| sse_text("Original review."))]);
         host.run_promoted_session(
@@ -179,6 +221,26 @@ async fn review_case(mode: &str) {
             assert_eq!(reply["reason"], "worker_followup_reserved");
             assert_eq!(reply["targetEpoch"], 1);
             assert_eq!(send(&params).unwrap()["replayed"], true);
+            let renewed = supervisor.find_plan_by_session(scope, &session).unwrap();
+            let task: peer_protocol::TaskAccess =
+                serde_json::from_value(renewed["delegationOrigin"]["taskAccess"].clone()).unwrap();
+            assert!(task.matches(
+                scope,
+                renewed["planId"].as_str().unwrap(),
+                &session,
+                1,
+                true
+            ));
+            assert_eq!(
+                task.source.policy,
+                peer_store::PolicyStore::new(home.path())
+                    .read_existing(scope)
+                    .unwrap()
+            );
+            assert_ne!(
+                plan["delegationOrigin"]["taskAccess"]["source"],
+                json!(task.source)
+            );
             let second = start_mock_server(vec![Box::new(|_| sse_text("Review concluded."))]);
             supervisor.promote_queued(scope, true).unwrap();
             host.run_promoted_session(

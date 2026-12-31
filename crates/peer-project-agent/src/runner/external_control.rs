@@ -152,6 +152,34 @@ pub(crate) struct ExternalControlProvider {
 }
 
 impl CapabilityProvider for ExternalControlProvider {
+    fn prepare_folder_read(
+        &self,
+        capability: &str,
+        mut args: Value,
+        workspace: &Path,
+        home: &Path,
+        folder: &peer_runtime::providers::SelectedFolder,
+    ) -> Result<Box<dyn PreparedEffect>, CapabilityError> {
+        if self.root != workspace || !matches!(self.role, HarnessRole::Direct) {
+            return Err(CapabilityError("runtime_scope_mismatch"));
+        }
+        let native = match capability {
+            WORKSPACE => "local.file.read",
+            WORKSPACE_LIST => "local.file.list",
+            WORKSPACE_SEARCH => "local.file.search",
+            _ => return Err(CapabilityError("folder_reference_read_only")),
+        };
+        for (key, alias) in [("start_line", "startLine"), ("end_line", "endLine")] {
+            if let Some(line) = args.as_object_mut().and_then(|o| o.remove(alias)) {
+                if args.get(key).is_some() {
+                    return Err(CapabilityError("tool_arguments_invalid"));
+                }
+                args[key] = line;
+            }
+        }
+        folder.prepare(native, args, home)
+    }
+
     fn manifests(&self) -> Vec<(String, Value)> {
         let base = [
             ("peer_control_workspace_read", WORKSPACE),
@@ -264,9 +292,14 @@ impl CapabilityProvider for ExternalControlProvider {
                 .canonicalize()
                 .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
             let canon_roots = &self.verified_read_roots;
-            let normalized =
-                peer_runtime::providers::literal_in_roots(&canon_workspace, requested, canon_roots)
-                    .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
+            let action = peer_runtime::providers::target_action(capability);
+            let normalized = peer_runtime::providers::literal_target(
+                &canon_workspace,
+                requested,
+                canon_roots,
+                action,
+            )
+            .map_err(|_| CapabilityError("runtime_scope_mismatch"))?;
             let canonical = normalized
                 .canonicalize()
                 .map_err(|_| CapabilityError("file_unavailable"))?;
@@ -285,7 +318,7 @@ impl CapabilityProvider for ExternalControlProvider {
             let in_data_home = canonical.starts_with(&canon_home);
             let worktree_root = root.starts_with(canon_home.join("goal-plans/worktrees"));
             if (in_data_home && !worktree_root)
-                || (!rel.as_os_str().is_empty() && !peer_policy::classify_path(rel).is_allowed())
+                || (!rel.as_os_str().is_empty() && !action.classify(rel).is_allowed())
             {
                 return Err(CapabilityError("runtime_scope_mismatch"));
             }
@@ -1525,6 +1558,7 @@ mod tests {
     };
     use std::{future::Future, pin::Pin, process::Command, sync::Mutex};
 
+    mod selected_folders;
     const SCOPE: &str = "ws-adr159";
 
     fn git_change() -> (tempfile::TempDir, String) {

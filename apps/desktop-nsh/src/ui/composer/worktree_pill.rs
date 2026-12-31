@@ -41,6 +41,14 @@ fn access_icon(level: WorkspaceAccessLevel) -> PeerIconName {
     }
 }
 
+pub(crate) fn access_scope_notice(zh: bool) -> &'static str {
+    if zh {
+        "更改适用于机器人和新任务。已派发的任务保留原授权，可随时停止。"
+    } else {
+        "Changes apply to the Bot and new tasks. Dispatched tasks keep their access until stopped or finished."
+    }
+}
+
 /// Borderless permission scope trigger button (compacts to icon-only in narrow 3-pane layouts).
 pub fn access_scope_trigger(
     theme: Signal<FrostTheme>,
@@ -57,6 +65,8 @@ pub fn access_scope_trigger(
     let label_str = access_label(level, strings);
 
     crate::ui::controls::peer_pressable(theme, label_str, move || {
+        let mut notice = Item::new(access_scope_notice(strings.locale.is_zh()), || {});
+        notice.disabled = true;
         let items = [
             WorkspaceAccessLevel::ReadOnly,
             WorkspaceAccessLevel::AskBeforeLocal,
@@ -77,7 +87,7 @@ pub fn access_scope_trigger(
                     "可直接修改工作目录和已记住的目录，其他位置先询问。"
                 }
                 (true, WorkspaceAccessLevel::FullAccess) => {
-                    "可按你的指令跨目录操作，隐私目录和高危操作仍受保护。"
+                    "可跨目录读写普通文件。凭据和高风险操作仍受保护。"
                 }
                 (false, WorkspaceAccessLevel::ReadOnly) => {
                     "View ordinary files and disk usage without making changes."
@@ -89,7 +99,7 @@ pub fn access_scope_trigger(
                     "Edit working and remembered folders. Ask elsewhere."
                 }
                 (false, WorkspaceAccessLevel::FullAccess) => {
-                    "Follow your instructions across folders. Privacy and safety limits apply."
+                    "Work across folders. Credentials and high-risk actions remain protected."
                 }
             };
             let mut item = Item::new(
@@ -99,6 +109,7 @@ pub fn access_scope_trigger(
             item.checked = level == opt;
             Some(item)
         })
+        .chain([None, Some(notice)])
         .collect();
         native_menu::show(
             airspace,

@@ -77,6 +77,7 @@ impl WorkerCheckpoint {
                             | "runtimeSpec"
                             | "runtimeOverride"
                             | "workerRuntimeSelection"
+                            | "taskAccess"
                             | "workerTitle"
                             | "profileId"
                             | "rosterRevision"
@@ -234,6 +235,19 @@ impl MatterWrite<'_> {
         f.check(self.db).map_err(|_| E::Unavailable)?;
         let p = token.request;
         checkpoint.validate()?;
+        if let Some(raw) = checkpoint.resume.get("taskAccess") {
+            let task: peer_protocol::TaskAccess =
+                serde_json::from_value(raw.clone()).map_err(|_| E::Invalid)?;
+            if !task.matches(
+                self.scope,
+                &checkpoint.plan_id,
+                p.session,
+                p.epoch,
+                run["executionMode"] != "write",
+            ) {
+                return Err(E::Invalid);
+            }
+        }
         let contract = &run["executionContract"];
         let worktree = run["git"]["worktreePath"]
             .as_str()
@@ -356,7 +370,8 @@ impl MatterWrite<'_> {
         let prior=self.db.query_row("SELECT r.matter_id,coalesce(c.progress_json->>'phase','queued') FROM worker_checkpoints c
             JOIN matter_runs r USING(run_id) WHERE c.run_id=? AND r.scope=? AND r.state='running'",params![run,self.scope],
             |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?))).optional()?;
-        if self.db.execute("UPDATE worker_checkpoints SET version=version+1,resume_json=?,progress_json=json_set(?,'$.workerEvents',json(coalesce(progress_json->'workerEvents','[]'))),updated_at=? WHERE run_id=? AND plan_id=? AND version=? AND EXISTS(
+        if self.db.execute("UPDATE worker_checkpoints SET version=version+1,resume_json=?,progress_json=json_set(?,'$.workerEvents',json(coalesce(progress_json->'workerEvents','[]'))),updated_at=? WHERE run_id=? AND plan_id=? AND version=?
+           AND (resume_json->'taskAccess') IS (?1->'taskAccess') AND EXISTS(
            SELECT 1 FROM authorized_run_slots r JOIN worker_plan_heads h USING(run_id) JOIN matter_documents m USING(scope,matter_id) WHERE r.scope=? AND r.run_id=? AND r.state NOT IN ('settled','effect_unknown') AND r.brief_revision=m.brief_revision)",
            params![c.resume.to_string(),c.progress.to_string(),f.now,run,c.plan_id,c.version,self.scope,run])?!=1 {return Err(E::OperationConflict)}
         if let Some((matter, previous)) = prior
@@ -437,6 +452,7 @@ impl MatterWrite<'_> {
                             | "surface"
                             | "kind"
                             | "workerRuntimeSelection"
+                            | "taskAccess"
                             | "workerTitle"
                             | "profileId"
                             | "rosterRevision"

@@ -113,8 +113,9 @@ impl Book {
             || (draft.quote.is_some()
                 && !matches!(self.quotes.get(&editor.key), Some(QuoteSelection::Bound(s)) if s == &source))
             || draft.files.iter().any(|file| {
-                (file.kind == AttachmentKind::File
-                    || (file.kind == AttachmentKind::Image && file.data_url.is_none()))
+                (matches!(file.kind, AttachmentKind::File | AttachmentKind::Folder)
+                    || (file.kind == AttachmentKind::Image && file.data_url.is_none())
+                    || (file.kind == AttachmentKind::Text && file.text.is_none()))
                     && self
                         .managed
                         .get(&editor.key)
@@ -414,7 +415,6 @@ pub(crate) struct EditPoint {
 pub(crate) struct Stage {
     point: EditPoint,
     occurrence: u64,
-    slot: usize,
     original: ComposerAttachmentPayload,
 }
 
@@ -448,7 +448,6 @@ impl Book {
         Some(Stage {
             point,
             occurrence,
-            slot,
             original: original.clone(),
         })
     }
@@ -458,7 +457,7 @@ impl Book {
         self.owns(editor)
             && self.staging.get(&stage.original.id) == Some(&stage.occurrence)
             && self.rows.get(&editor.key).is_some_and(|d| {
-                d.files.get(stage.slot) == Some(&stage.original)
+                d.files.contains(&stage.original)
                     && d.files.iter().filter(|f| f.id == stage.original.id).count() == 1
             })
     }
@@ -473,14 +472,23 @@ impl Book {
         if !self.pending(stage)
             || self.rows.get(key).is_none_or(|d| d.files != files)
             || value.id != stage.original.id
-            || value.kind != stage.original.kind
+            || (value.kind != stage.original.kind
+                && !(stage.original.kind == AttachmentKind::File
+                    && value.kind == AttachmentKind::Text
+                    && value.text.is_none()))
             || value.name != stage.original.name
             || value.mime_type != stage.original.mime_type
             || value.size_bytes != stage.original.size_bytes
             || value.text != stage.original.text
             || value.data_url != stage.original.data_url
             || stage.original.blob_digest.is_some()
-            || !matches!(value.kind, AttachmentKind::Image | AttachmentKind::File)
+            || !matches!(
+                value.kind,
+                AttachmentKind::Image
+                    | AttachmentKind::File
+                    | AttachmentKind::Folder
+                    | AttachmentKind::Text
+            )
             || value.local_path.is_some()
             || !digest(value.draft_blob_digest.as_deref())
             || !available(value)
@@ -493,7 +501,12 @@ impl Book {
             .entry(key.clone())
             .or_default()
             .insert(value.id.clone(), stage.point.source.clone());
-        self.rows.get_mut(key).expect("checked row").files[stage.slot] = value.clone();
+        // Removing an earlier chip can move the selection while Core works.
+        let files = &mut self.rows.get_mut(key).expect("checked row").files;
+        *files
+            .iter_mut()
+            .find(|f| **f == stage.original)
+            .expect("unique pending selection") = value.clone();
         self.edited(key);
         true
     }
@@ -513,7 +526,22 @@ pub(super) fn available(file: &ComposerAttachmentPayload) -> bool {
                 || (digest(file.blob_digest.as_deref())
                     && digest(file.draft_blob_digest.as_deref()))
         }
-        AttachmentKind::Text => file.text.is_some(),
+        AttachmentKind::Folder => {
+            file.mime_type == "inode/directory"
+                && file.size_bytes.0 == Some(0)
+                && file.local_path.is_none()
+                && file.text.is_none()
+                && file.data_url.is_none()
+                && digest(file.blob_digest.as_deref())
+                && digest(file.draft_blob_digest.as_deref())
+        }
+        AttachmentKind::Text => {
+            file.text.is_some()
+                || (file.local_path.is_none()
+                    && file.data_url.is_none()
+                    && digest(file.blob_digest.as_deref())
+                    && digest(file.draft_blob_digest.as_deref()))
+        }
         AttachmentKind::File => digest(file.blob_digest.as_deref()),
         _ => false,
     }
@@ -591,10 +619,7 @@ impl RuntimeBridge {
                 .iter()
                 .enumerate()
                 .map(|(offset, file)| {
-                    if file.kind == AttachmentKind::Folder
-                        || file.local_path.is_none()
-                        || file.blob_digest.is_some()
-                    {
+                    if file.local_path.is_none() || file.blob_digest.is_some() {
                         return None;
                     }
                     book.stage(point.clone(), before.len() + offset, file)

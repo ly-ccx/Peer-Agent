@@ -2,6 +2,15 @@
 //! component-by-component without following links by the consuming provider.
 use super::*;
 
+pub fn target_action(capability: &str) -> peer_policy::PathAction {
+    match capability {
+        "local.file.list" | "local.peer_control.workspace_list" => {
+            peer_policy::PathAction::Metadata
+        }
+        _ => peer_policy::PathAction::Contents,
+    }
+}
+
 pub(crate) fn ordinary_read(capability: &str) -> bool {
     matches!(
         capability,
@@ -29,11 +38,15 @@ pub(crate) fn local(path: &Path) -> PathBuf {
 }
 
 pub(crate) fn private(path: &Path, home: &Path) -> bool {
+    private_for(path, home, peer_policy::PathAction::Contents)
+}
+
+pub(super) fn private_for(path: &Path, home: &Path, action: peer_policy::PathAction) -> bool {
     let path = local(path);
     let home = local(home);
     let lower = path.to_string_lossy().to_lowercase();
     Path::new(&lower).starts_with(home.to_string_lossy().to_lowercase())
-        || crate::harness::permissions::protected_runtime_path(&path)
+        || !action.classify(&path).is_allowed()
 }
 
 pub(crate) fn literal(base: &Path, raw: &str) -> Result<PathBuf, HostError> {
@@ -48,6 +61,15 @@ pub fn literal_in_roots(
     base: &Path,
     raw: &str,
     read_roots: &[PathBuf],
+) -> Result<PathBuf, HostError> {
+    literal_target(base, raw, read_roots, peer_policy::PathAction::Contents)
+}
+
+pub fn literal_target(
+    base: &Path,
+    raw: &str,
+    read_roots: &[PathBuf],
+    action: peer_policy::PathAction,
 ) -> Result<PathBuf, HostError> {
     let denied = HostError("protected_tool_target_denied");
     if raw.chars().any(char::is_control) || raw.starts_with("//") || raw.contains('\\') {
@@ -114,7 +136,7 @@ pub fn literal_in_roots(
     }
     if let Some(root) = matched_root {
         let rel = path.strip_prefix(root).unwrap_or(&path);
-        if !rel.as_os_str().is_empty() && !peer_policy::classify_path(rel).is_allowed() {
+        if !rel.as_os_str().is_empty() && !action.classify(rel).is_allowed() {
             return Err(denied);
         }
         // Only walk ancestors INSIDE the matched root (never fail on OS

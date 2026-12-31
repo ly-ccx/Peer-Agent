@@ -1,6 +1,8 @@
 use super::*;
 mod cold_idle;
 mod handoff;
+#[cfg(all(feature = "local-daily", not(feature = "local-acceptance")))]
+mod selected_folders;
 use crate::{CoreEngine, CoreServerConfig};
 use peer_protocol::LocalAccessLevel;
 use peer_store::matter::v10::{self as db, MatterKernelV10, actor_for};

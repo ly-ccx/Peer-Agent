@@ -111,6 +111,7 @@ impl SessionSupervisor {
             return Err(ProjectError::code("worker_checkpoint_unavailable"));
         }
         let cmd = MatterRedispatch {
+            task: self.next_task_access(plan, epoch.checked_add(1).ok_or_else(changed)?)?,
             delivery: d,
             plan: id,
             epoch,

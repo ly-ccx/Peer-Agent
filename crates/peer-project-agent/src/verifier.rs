@@ -98,15 +98,54 @@ fn access_error(error: peer_store::StoreError) -> ProjectError {
     })
 }
 
-/// The access of a session delegated by a Bot. It is the policy the Bot's own
-/// access control shows: the first appearance of a Bot starts at Ask, and every
-/// later call re-reads the saved level. A policy that cannot be read, or that
-/// belongs to another Bot conversation, is a structured rejection; no other
-/// level is substituted for it (ADR101 §2.3, §4.3, §6.3).
+/// Live policy for direct Bot sessions and pre-dispatch eligibility probes.
 pub(crate) fn delegated_access(
     data_home: &Path,
     workspace_id: &str,
 ) -> Result<ConversationAccess, ProjectError> {
+    ensure_policy(data_home, workspace_id)?;
+    ConversationAccess::for_bot(data_home, workspace_id)
+        .map_err(|error| ProjectError::code(error.0))
+}
+
+/// Dispatch alone can register an existing Bot's initial Ask policy.
+/// Restoring a task may only validate its recorded owner.
+pub(crate) fn capture_task_policy(
+    data_home: &Path,
+    workspace_id: &str,
+) -> Result<peer_protocol::TaskPolicyRevision, ProjectError> {
+    ensure_policy(data_home, workspace_id)?
+        .capture_task_policy(workspace_id)
+        .map_err(access_error)
+}
+
+/// An independent review is a new, read-only dispatch. Never reuse a
+/// worker's write ceiling or any prior approval.
+pub(crate) fn review_access(
+    data_home: &Path,
+    workspace: &str,
+    plan: &Value,
+) -> Result<ConversationAccess, ProjectError> {
+    let source = capture_task_policy(data_home, workspace)?;
+    let origin = &plan["delegationOrigin"];
+    if origin["workspaceId"] != workspace {
+        return Err(ProjectError::code("access_identity_invalid"));
+    }
+    let review = peer_protocol::TaskAccess {
+        source,
+        plan_id: plan["planId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?
+            .to_owned(),
+        session_id: format!("review-{}", uuid::Uuid::new_v4()),
+        follow_up_epoch: origin["followUpEpoch"].as_u64().unwrap_or_default(),
+        read_only: true,
+    };
+    ConversationAccess::for_task(data_home, review).map_err(|error| ProjectError::code(error.0))
+}
+
+fn ensure_policy(data_home: &Path, workspace_id: &str) -> Result<PolicyStore, ProjectError> {
     let store = PolicyStore::new(data_home);
     let at = now_iso();
     if !data_home
@@ -121,8 +160,7 @@ pub(crate) fn delegated_access(
     store
         .read_or_register(workspace_id, &at)
         .map_err(access_error)?;
-    ConversationAccess::for_bot(data_home, workspace_id)
-        .map_err(|error| ProjectError::code(error.0))
+    Ok(store)
 }
 
 pub(crate) fn is_excluded_capability(cap: &str) -> bool {
@@ -195,8 +233,8 @@ pub(crate) fn expand_requested_capabilities(raw: &str) -> Vec<&'static str> {
 /// interactive tools still require explicit admission.
 ///
 /// The profile decides which capabilities a role may use. Whether an admitted
-/// call needs user approval is the Bot's current policy, read by the Host at
-/// execution time; no access level is copied here (ADR101 §2.3, §2.5, §2.6).
+/// call needs user approval is decided by the Host using the task's verified
+/// dispatch authority (ADR 187). This profile grants no permissions.
 pub fn resolve_work_session_profile(plan: &Value, agent_kind: &str) -> Option<WorkSessionProfile> {
     resolve_work_session_profile_with_interactive(plan, agent_kind, false)
 }
@@ -926,13 +964,11 @@ pub(crate) async fn run_independent_verifier_with_interactive(
     let profile =
         resolve_work_session_profile_with_interactive(plan, "verifier", mount_interactive)
             .ok_or_else(|| ProjectError::code("INVALID_PLAN"))?;
-    // The verifier never prompts, but it reads the same current Bot policy as
-    // the session it verifies instead of a level fixed by its role name.
     let workspace_id = plan["delegationOrigin"]["workspaceId"]
         .as_str()
         .filter(|id| !id.is_empty())
         .ok_or_else(|| ProjectError::code("OUT_OF_SCOPE"))?;
-    let access = delegated_access(data_home, workspace_id)?;
+    let access = review_access(data_home, workspace_id, plan)?;
 
     let worker_model_id = plan["delegationOrigin"]["modelSelection"]["worker"]["modelId"]
         .as_str()

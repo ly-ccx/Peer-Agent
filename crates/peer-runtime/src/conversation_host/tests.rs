@@ -2171,3 +2171,5 @@ fn bot_owned_access_observes_external_downgrade_on_first_thread_read() {
         (LocalAccessLevel::AskBeforeLocal, 2)
     );
 }
+
+mod selected_folders;

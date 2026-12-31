@@ -1026,7 +1026,7 @@ fn valid_text(s: &str, limit: usize) -> bool {
 /// authoritative host `verified_read_roots` check decides scope; still rejects
 /// control chars, backslashes, colons, empty middle segments, and sensitive
 /// names (`.env`, `.ssh`, `.git/config`, etc.).
-fn valid_control_read_path(path: &str) -> bool {
+fn valid_control_read_path(path: &str, action: peer_policy::PathAction) -> bool {
     if !valid_text(path, 2048)
         || path.contains(['\\', ':'])
         || path.chars().any(char::is_control)
@@ -1045,9 +1045,7 @@ fn valid_control_read_path(path: &str) -> bool {
     // Defer managed worktree paths (`<data_home>/goal-plans/worktrees/...`) to
     // the authoritative host `verified_read_roots` check in `external_control`.
     let is_managed_wt_candidate = path.contains("goal-plans/worktrees/");
-    if !is_managed_wt_candidate
-        && !peer_policy::classify_path(std::path::Path::new(path)).is_allowed()
-    {
+    if !is_managed_wt_candidate && !action.classify(std::path::Path::new(path)).is_allowed() {
         return false;
     }
     true
@@ -1434,7 +1432,7 @@ pub(super) fn call(
             {
                 return Err(ControlError::InvalidArguments);
             }
-            if !valid_control_read_path(path) {
+            if !valid_control_read_path(path, peer_policy::PathAction::Contents) {
                 return Err(ControlError::ResourceDenied);
             }
             ControlCall::WorkspaceRead {
@@ -1449,7 +1447,7 @@ pub(super) fn call(
                 None => ".",
                 Some(v) => v.as_str().ok_or(ControlError::InvalidArguments)?,
             };
-            if !valid_control_read_path(path) {
+            if !valid_control_read_path(path, peer_policy::PathAction::Metadata) {
                 return Err(ControlError::ResourceDenied);
             }
             ControlCall::WorkspaceList {
@@ -1462,7 +1460,7 @@ pub(super) fn call(
                 None => ".",
                 Some(v) => v.as_str().ok_or(ControlError::InvalidArguments)?,
             };
-            if !valid_control_read_path(path) {
+            if !valid_control_read_path(path, peer_policy::PathAction::Contents) {
                 return Err(ControlError::ResourceDenied);
             }
             let query = input["query"]
@@ -1535,7 +1533,7 @@ pub(super) fn call(
                 None => None,
                 Some(v) => {
                     let s = v.as_str().ok_or(ControlError::InvalidArguments)?;
-                    if !valid_control_read_path(s) {
+                    if !valid_control_read_path(s, peer_policy::PathAction::Contents) {
                         return Err(ControlError::ResourceDenied);
                     }
                     Some(s.to_owned())
@@ -2407,6 +2405,33 @@ mod host_binding {
             permission_tier: RuntimePermissionLevel::Ask,
             allow_global_memory: false,
             mail: None,
+        }
+    }
+
+    #[test]
+    fn profile_directory_is_a_list_target_only() {
+        let scope = scope();
+        let profile = json!({"path":".claude"});
+        assert!(matches!(
+            call(ControlTool::WorkspaceList, &scope, profile.clone()),
+            Ok(ControlCall::WorkspaceList { .. })
+        ));
+        for (tool, params) in [
+            (ControlTool::WorkspaceRead, profile),
+            (
+                ControlTool::WorkspaceSearch,
+                json!({"path":".claude","query":"test"}),
+            ),
+            (
+                ControlTool::WorkspaceList,
+                json!({"path":".claude/projects"}),
+            ),
+            (ControlTool::WorkspaceList, json!({"path":".ssh"})),
+        ] {
+            assert!(matches!(
+                call(tool, &scope, params),
+                Err(ControlError::ResourceDenied)
+            ));
         }
     }
 

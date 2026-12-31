@@ -46,6 +46,7 @@ impl Operation {
     }
 }
 struct FileEffect {
+    folder: Option<SelectedFolder>,
     images: Option<ImageSlot>,
     args: Value,
     path: PathBuf,
@@ -355,6 +356,17 @@ impl FileProvider {
     }
 }
 impl CapabilityProvider for FileProvider {
+    fn prepare_folder_read(
+        &self,
+        capability: &str,
+        args: Value,
+        _workspace: &Path,
+        home: &Path,
+        folder: &SelectedFolder,
+    ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        folder.prepare(capability, args, home)
+    }
+
     fn mount_matter_reads(&mut self, root: &Path) {
         self.matter_root = Some(root.to_path_buf());
     }
@@ -433,12 +445,14 @@ impl CapabilityProvider for FileProvider {
         } else {
             string(&args, "path")?
         };
+        let action = super::local_access::target_action(capability);
         let literal;
         let raw_path = if !operation.write() && !matter_alias(raw_path) {
-            literal = super::local_access::literal_in_roots(
+            literal = super::local_access::literal_target(
                 &canonical_workspace,
                 raw_path.trim(),
                 read_roots,
+                action,
             )?;
             literal.to_str().ok_or(HostError("invalid_path"))?
         } else {
@@ -493,9 +507,9 @@ impl CapabilityProvider for FileProvider {
                     .attachment_root
                     .as_ref()
                     .is_some_and(|root| path.starts_with(root))
-                || crate::harness::permissions::protected_runtime_path(
-                    path.strip_prefix(&canonical_workspace).unwrap_or(&path),
-                ))
+                || !action
+                    .classify(path.strip_prefix(&canonical_workspace).unwrap_or(&path))
+                    .is_allowed())
         {
             return Err(HostError("protected_tool_target_denied").into());
         }
@@ -564,6 +578,7 @@ impl CapabilityProvider for FileProvider {
             .then(|| target::Target::inspect(&path))
             .transpose()?;
         Ok(Box::new(FileEffect {
+            folder: None,
             images: self.images.clone(),
             args,
             path,
@@ -607,6 +622,9 @@ impl FileEffect {
         call: &str,
     ) -> Result<Value, HostError> {
         run.check()?;
+        if let Some(folder) = &self.folder {
+            folder.validate()?;
+        }
         #[cfg(feature = "test-fixtures")]
         if self.operation == Operation::Edit
             && self.test_root.join(".native-cli-fixture").is_file()
@@ -663,6 +681,14 @@ impl FileEffect {
     }
 }
 impl PreparedEffect for FileEffect {
+    fn bind_folder(&mut self, folder: SelectedFolder, path: String) -> Result<(), HostError> {
+        if self.operation.write() || self.folder.is_some() {
+            return Err(HostError("folder_reference_read_only"));
+        }
+        self.args["path"] = path.into();
+        self.folder = Some(folder);
+        Ok(())
+    }
     fn read_path_unavailable(&self) -> &'static str {
         if self.operation == Operation::List {
             "directory_unavailable"
@@ -698,7 +724,10 @@ impl PreparedEffect for FileEffect {
         }
     }
 
-    fn admission(&mut self, port: EffectAdmission) {
+    fn admission(&mut self, mut port: EffectAdmission) {
+        // Even an unrestricted Bot must walk the selection with descriptor-
+        // relative, no-follow reads and the confined directory scanner.
+        port.confined_reads |= self.folder.is_some();
         self.port = Some(port);
     }
     fn args(&self) -> &Value {
@@ -743,6 +772,9 @@ impl PreparedEffect for FileEffect {
                 let result = self
                     .perform(&run, &mut materialization, call.tool_call_id())
                     .and_then(|mut v| {
+                        if let Some(folder) = &self.folder {
+                            folder.validate()?;
+                        }
                         run.port.scan.annotate(&mut v);
                         if !is_read {
                             scan::bounded(&v)?;
@@ -1046,6 +1078,7 @@ mod tests {
             .unwrap()
             .join("created.txt");
         let effect = FileEffect {
+            folder: None,
             file_review: None,
             args: json!({"path":"created.txt","content":"never written"}),
             path: target.clone(),
@@ -1098,6 +1131,7 @@ mod tests {
         let snapshots: Snapshots = Default::default();
         let observed = snapshots.clone();
         let effect = FileEffect {
+            folder: None,
             file_review: None,
             args: json!({"path":"oversized.txt"}),
             path,

@@ -473,6 +473,7 @@ mod tests {
                 ]
             );
             let effect = FileEffect {
+                folder: None,
                 file_review: None,
                 images: None,
                 args: json!({"path":"new/deep/out.txt","content":"actual content"}),

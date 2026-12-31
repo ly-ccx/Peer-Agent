@@ -1094,3 +1094,102 @@ fn direct_quote_only_retires_unchanged_revision_and_same_reference() {
         );
     }
 }
+
+#[test]
+fn selected_folders_stage_in_reverse_after_removing_an_earlier_chip_and_send_once() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (rpc, _wire) = rt.block_on(crate::state::worker_queue::stop_regression::view_reader(
+        true,
+        &[],
+    ));
+    let _context = rt.enter();
+    let b = bridge();
+    b.attach_reader(&rpc);
+    b.update_snapshot(|s| s.edits.source = crate::state_wave4::edits::Source::of(&rpc, s));
+    let e = mounted(&b);
+    let mut rx = b.test_worker();
+    let pick = |id: &str| ComposerAttachmentPayload {
+        id: id.into(),
+        kind: AttachmentKind::Folder,
+        mime_type: "inode/directory".into(),
+        name: "actorcore".into(),
+        size_bytes: peer_contract::AttachmentByteSize(Some(0)),
+        local_path: Some(format!("/{id}/actorcore")),
+        ..Default::default()
+    };
+    let selected = vec![pick("old"), pick("one"), pick("two")];
+    let stages = b.append_files(point(&b, &e), &[], &selected).unwrap();
+    assert!(stages.iter().all(Option::is_some));
+    let mut d = body("你看看呢？");
+    d.files = selected[1..].to_vec();
+    edit(&b, &e, d.clone());
+    assert!(!b.submit_editor(point(&b, &e), "pending".into(), d.clone()));
+    assert!(drain(&mut rx).is_empty());
+    {
+        let mut book = b.drafts.lock().unwrap();
+        assert!(!book.pending(stages[0].as_ref().unwrap()));
+        for i in [1, 0] {
+            let mut staged = d.files[i].clone();
+            staged.local_path = None;
+            staged.blob_digest = Some(["a", "b"][i].repeat(64));
+            let stage = stages[i + 1].as_ref().unwrap();
+            assert!(!book.staged(stage, &d.files, &staged));
+            staged.draft_blob_digest = Some(["c", "d"][i].repeat(64));
+            assert!(book.staged(stage, &d.files, &staged));
+            assert!(!book.pending(stage));
+            d.files[i] = staged;
+        }
+    }
+    assert!(!needs_staging(&d.files));
+    assert!(b.submit_editor(point(&b, &e), "chosen".into(), d.clone()));
+    let command = one(&mut rx);
+    let AppCommand::SendBotMessage { attachments, .. } = &command else {
+        unreachable!()
+    };
+    assert_eq!(attachments, &d.files);
+    assert!(send_check::claim(&b, &command));
+    let mut input = text_only(&command);
+    input.attachments = attachments.clone();
+    let mut book = b.drafts.lock().unwrap();
+    assert_eq!(
+        book.receipt(parts(&command).1, "chosen", Some(&input)),
+        Some(true)
+    );
+    drop(book);
+    assert!(b.clear_editor(&e, &d));
+    assert!(b.drafts.lock().unwrap().read(&e.key).is_none());
+    assert!(!b.clear_editor(&e, &d));
+}
+
+mod selected_folders;
+
+#[test]
+fn bot_access_menu_explains_existing_tasks_without_granting_or_editing() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let b = bridge();
+    let mut app = shell(&b);
+    let mut inbox = b.test_worker();
+    app.type_text(EDIT, "未发送的草稿").unwrap();
+    app.press("label:每次询问").unwrap();
+    app.wait(std::time::Duration::from_millis(50)).unwrap();
+    let items = app.menu().unwrap();
+    assert_eq!(items.iter().filter(|r| !r.disabled).count(), 4);
+    assert!(
+        items
+            .iter()
+            .any(|r| r.label.contains("已派发的任务保留原授权") && r.disabled)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|r| r.label.starts_with("完全访问") && r.label.contains("凭据"))
+    );
+    app.close_menu().unwrap();
+    assert!(drain(&mut inbox).is_empty());
+    app.press(SEND).unwrap();
+    assert_eq!(parts(&one(&mut inbox)).2, "未发送的草稿");
+}

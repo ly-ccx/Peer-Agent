@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
 mod approval;
+mod command_resources;
 mod engine_files;
 pub use engine_files::{restricted_engine_command, restricted_engine_path};
 #[cfg(test)]
@@ -209,6 +210,24 @@ fn path_parts(path: &Path) -> Vec<String> {
 /// Single authoritative path classifier returning structured denial codes and
 /// accurate guidance (`.git` metadata denials NEVER lie "已自动跳过系统隐私目录").
 pub fn classify_path(path: &Path) -> PathVerdict {
+    PathAction::Contents.classify(path)
+}
+
+/// Shallow metadata operations may describe a profile directory. A recursive
+/// search, arbitrary file access or an ambiguous action uses Contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathAction {
+    Metadata,
+    Contents,
+}
+
+impl PathAction {
+    pub fn classify(self, path: &Path) -> PathVerdict {
+        classify_target(path, self == Self::Metadata)
+    }
+}
+
+fn classify_target(path: &Path, metadata: bool) -> PathVerdict {
     let raw_lower = path.to_string_lossy().to_lowercase();
     let norm_lower = raw_lower.replace('\\', "/");
 
@@ -235,7 +254,8 @@ pub fn classify_path(path: &Path) -> PathVerdict {
         });
     }
 
-    if norm_lower.ends_with(".config/gh/hosts.yml") || engine_files::protected_engine_state(&parts)
+    if norm_lower.ends_with(".config/gh/hosts.yml")
+        || engine_files::protected_for_action(&parts, metadata)
     {
         return PathVerdict::Denied(PathDenial {
             code: PathDenialCode::SensitiveCredentialRoot,
@@ -265,7 +285,6 @@ pub fn classify_path(path: &Path) -> PathVerdict {
                 | ".password-store"
                 | ".secrets"
                 | "secrets"
-                | ".claude"
                 | "keychains"
                 | "keyrings"
                 | "google chrome"
@@ -287,6 +306,8 @@ pub fn classify_path(path: &Path) -> PathVerdict {
         if matches!(
             name.as_str(),
             "credentials.json"
+                | ".credentials.json"
+                | ".claude.json"
                 | "credentials.vault.json"
                 | ".git-credentials"
                 | ".netrc"
@@ -904,15 +925,22 @@ fn command_accesses_restricted_git_meta(raw: &str, lower: &str) -> bool {
 /// `git --git-dir/--work-tree/--exec-path`, and unauthorized `.peer-agent`
 /// without falsely rejecting legitimate read-only `git show`/`diff`/`worktree list`.
 pub fn command_references_protected_path(command: &str) -> bool {
+    command_resources::blocked(command, None)
+}
+
+// Conservative floor for dynamic or unsupported commands. A spelling here
+// can require an operand check, never grant access to a protected file.
+fn needs_resource_check(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
     let joined_raw = command.replace(['\'', '"', '\\'], "");
-    if joined_raw != command && command_references_protected_path(&joined_raw) {
+    if joined_raw != command && needs_resource_check(&joined_raw) {
         return true;
     }
     if [
         ".ssh",
         "credentials.json",
         "credentials.vault.json",
+        ".claude.json",
         ".git-credentials",
         ".aws",
         ".gnupg",

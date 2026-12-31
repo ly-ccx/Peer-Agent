@@ -15,11 +15,13 @@ use std::{
 };
 pub mod browser;
 mod file;
+mod selected_folder;
 #[cfg(test)]
 pub(crate) use file::SCANNED_DIRECTORIES;
 pub(crate) use file::matches_reviewed_file;
 pub(crate) use file::matter_read_alias;
 pub(crate) use file::mounted_attachment_read;
+pub use selected_folder::SelectedFolder;
 mod git;
 pub(crate) mod goal;
 mod mcp;
@@ -44,7 +46,7 @@ pub(crate) use shell::{
 };
 pub(crate) mod interaction;
 pub(crate) mod local_access;
-pub use local_access::literal_in_roots;
+pub use local_access::{literal_in_roots, literal_target, target_action};
 pub(crate) mod shell_risk;
 #[cfg(test)]
 mod tests;
@@ -157,6 +159,9 @@ pub trait PreparedEffect {
         ToolOutputKind::Structured
     }
 
+    fn bind_folder(&mut self, _folder: SelectedFolder, _path: String) -> Result<(), HostError> {
+        Err(HostError("folder_reference_unavailable"))
+    }
     fn admission(&mut self, _port: crate::effect_admission::EffectAdmission) {}
     fn progress(&self) -> Option<ProviderProgress> {
         None
@@ -272,6 +277,17 @@ pub trait CapabilityProvider {
             .map_err(Into::into)
     }
 
+    fn prepare_folder_read(
+        &self,
+        _capability: &str,
+        _args: Value,
+        _workspace: &Path,
+        _home: &Path,
+        _folder: &SelectedFolder,
+    ) -> Result<Box<dyn PreparedEffect>, HostError> {
+        Err(HostError("folder_reference_read_only"))
+    }
+
     fn mount_matter_reads(&mut self, _root: &Path) {}
 
     fn mount_attachment_reads(&mut self, _root: &Path) {}
@@ -292,6 +308,7 @@ pub struct ProviderRegistry {
     providers: Vec<Box<dyn CapabilityProvider>>,
     write_scope: Option<write_scope::WriteScope>,
     direct_reads: Vec<PathBuf>,
+    folders: Vec<SelectedFolder>,
     matter_reads: Option<PathBuf>,
     attachment_reads: Option<PathBuf>,
     pub(crate) image: file::ImageSlot,
@@ -344,6 +361,7 @@ impl ProviderRegistry {
             data_home: None,
             write_scope: None,
             direct_reads: Vec::new(),
+            folders: Vec::new(),
             matter_reads: None,
             attachment_reads: None,
             image: Default::default(),
@@ -580,6 +598,16 @@ impl ProviderRegistry {
         let tool = projection
             .lookup(alias)
             .ok_or(HostError("tool_not_projected"))?;
+        if let Some(folder) = self.selected_folder(&args)? {
+            let provider = self
+                .providers
+                .get(tool.provider)
+                .ok_or(HostError("tool_not_projected"))?;
+            let mut effect =
+                provider.prepare_folder_read(&tool.capability, args, workspace, home, folder)?;
+            effect.projection(&projection.id);
+            return Ok(effect);
+        }
         let read_roots = self
             .write_scope
             .as_ref()

@@ -274,7 +274,7 @@ impl SessionSupervisor {
         } else {
             None
         };
-        let selection = self.resolve_worker_selection_for_isolation(
+        let (selection, task_policy) = self.resolve_worker_selection_for_isolation(
             &req.workspace_id,
             req.runtime_spec.as_ref(),
             req.read_only,
@@ -636,6 +636,13 @@ impl SessionSupervisor {
             origin["runtimeOverride"] = json!(selection.binding);
         }
         origin["workerRuntimeSelection"] = json!(selection);
+        origin["taskAccess"] = json!(peer_protocol::TaskAccess {
+            source: task_policy,
+            plan_id: plan_id.clone(),
+            session_id: session_id.clone(),
+            follow_up_epoch: 0,
+            read_only: req.read_only,
+        });
         if let Some(handoff) = handoff {
             origin["directHandoff"] = json!(handoff);
         }

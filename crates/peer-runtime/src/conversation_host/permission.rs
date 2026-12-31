@@ -644,6 +644,10 @@ impl Host<'_> {
         if inside == Some(false)
             && permission == ProviderPermission::Read
             && (in_attachment_root
+                || scope.as_ref().is_some_and(|s| {
+                    self.providers
+                        .folder_contains(args, Path::new(&s.facts.path))
+                })
                 || self.bound_matter_root().is_some_and(|root| {
                     scope
                         .as_ref()

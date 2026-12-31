@@ -119,7 +119,9 @@ pub use permission_digest::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{env, path::PathBuf};
-pub use store::{BotAccessPolicy, LocalAccessLevel, PersistedHistory};
+pub use store::{
+    BotAccessPolicy, LocalAccessLevel, PersistedHistory, TaskAccess, TaskPolicyRevision,
+};
 
 pub const CONTRACT_JSON: &str =
     include_str!("../../../packages/protocol/contracts/native-cli/v1.json");

@@ -16,7 +16,7 @@ use crate::{
     now_iso,
     scheduler::{ExecutionScheduler, SelectionOutcome},
     sha256_json,
-    verifier::{delegated_access, resolve_work_session_profile_with_interactive},
+    verifier::resolve_work_session_profile_with_interactive,
     worktree::{self, Baseline, GoalWorktreeAdapter, HandoffOutcome, WorktreeHandle},
 };
 use peer_protocol::{
@@ -645,5 +645,6 @@ mod review_projection;
 mod session_control;
 mod session_status;
 mod worker_kernel;
+mod task_access;
 mod worker_selection;
 mod worker_transcript;

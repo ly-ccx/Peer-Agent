@@ -106,11 +106,10 @@ impl Book {
         if self.active.as_ref().is_some_and(|e| e.key == key) {
             let before = self.rows.get(&key);
             self.staging.retain(|id, _| {
-                let Some(old) = before.and_then(|d| d.files.iter().position(|f| f.id == *id))
-                else {
-                    return false;
-                };
-                value.files.get(old) == before.and_then(|d| d.files.get(old))
+                before
+                    .and_then(|d| d.files.iter().find(|f| f.id == *id))
+                    .is_some_and(|old| value.files.contains(old))
+                    && value.files.iter().filter(|f| f.id == *id).count() == 1
             });
         }
         // A new material edit ends the guard. A mount, selection or IME

@@ -974,6 +974,7 @@ pub(crate) fn ingest_attachment_path(
                 "sizeBytes": hydrated["size"],
                 "sourceKind": "user_upload",
                 "kind": "text",
+                "blobDigest": content_digest,
                 "draftBlobDigest": draft_digest,
             });
             return Ok(IngestedAttachment { summary, hydrated });
@@ -1040,6 +1041,34 @@ pub fn handle_attachments_ingest_path(
     let explicit_id = params.get("id").and_then(Value::as_str);
     let explicit_name = params.get("name").and_then(Value::as_str);
     let explicit_mime = params.get("mimeType").and_then(Value::as_str);
+    if explicit_mime == Some("inode/directory") {
+        // This operation is only reachable from an explicit local selection,
+        // never from a path in submit, a model call, a draft or a retry.
+        let Some(id) = explicit_id.filter(|_| ctx.input_negotiated()) else {
+            return Ok(ok_fail("FOLDER_MAIN_CHAT_ONLY"));
+        };
+        let home = &ctx.config.data_home;
+        let att = match peer_project_agent::attachments::folders::select(
+            home,
+            workspace_id,
+            Path::new(raw_path),
+            id,
+        ) {
+            Ok(a) if explicit_name == a["name"].as_str() => a,
+            Ok(_) => return Ok(ok_fail("INVALID_ATTACHMENT")),
+            Err(code) => return Ok(ok_fail(code)),
+        };
+        let dir = home.join("project-runtime").join(workspace_id);
+        let draft = match write_canonical_draft_blob(&dir, &att) {
+            Ok(value) => value,
+            Err(code) => return Ok(ok_fail(code)),
+        };
+        return Ok(
+            json!({"ok":true,"attachment":{"id":att["id"],"name":att["name"],
+            "kind":"folder","mimeType":att["mimeType"],"sizeBytes":0,
+            "blobDigest":att["blobDigest"],"draftBlobDigest":draft}}),
+        );
+    }
     match ingest_attachment_path(
         &ctx.config.data_home,
         workspace_id,
@@ -1074,6 +1103,32 @@ pub(crate) fn resolve_incoming_attachment(
     surface: Option<&str>,
     item: Value,
 ) -> Result<Value, &'static str> {
+    if item["kind"] == "folder" {
+        if surface != Some("desktop") || !ctx.input_negotiated() {
+            return Err("FOLDER_MAIN_CHAT_ONLY");
+        }
+        let canonical = normalize_user_upload(&item).map_err(|_| "INVALID_ATTACHMENT")?;
+        let digest = item["draftBlobDigest"]
+            .as_str()
+            .filter(|s| valid_sha256_hex(s))
+            .ok_or("INVALID_ATTACHMENT")?;
+        let saved = ctx
+            .project_host
+            .host()
+            .drafts()
+            .read_blob_by_digest(workspace_id, digest)
+            .map_err(|_| "FOLDER_REFERENCE_UNAVAILABLE")?;
+        if saved != canonical {
+            return Err("FOLDER_REFERENCE_UNAVAILABLE");
+        }
+        peer_project_agent::attachments::folders::resolve(
+            &ctx.config.data_home,
+            workspace_id,
+            &canonical,
+        )
+        .map_err(|_| "FOLDER_REFERENCE_UNAVAILABLE")?;
+        return Ok(canonical);
+    }
     if item.get("kind").and_then(Value::as_str) == Some("file")
         && item
             .get("blobDigest")
@@ -1097,6 +1152,22 @@ pub(crate) fn resolve_incoming_attachment(
             .drafts()
             .read_blob_by_digest(workspace_id, digest)
             .map_err(|err| err.code)?;
+        if hydrated["kind"] == "folder" {
+            return Err("INVALID_ATTACHMENT");
+        }
+        if hydrated["kind"] == "text"
+            && let Some(key) = item["blobDigest"].as_str()
+        {
+            let text = hydrated["text"].as_str().ok_or("INVALID_ATTACHMENT")?;
+            if item["kind"] != "text"
+                || item["mimeType"] != hydrated["mimeType"]
+                || item["name"] != hydrated["name"]
+                || item["sizeBytes"] != hydrated["size"]
+                || format!("{:x}", Sha256::digest(text.as_bytes())) != key
+            {
+                return Err("INVALID_ATTACHMENT");
+            }
+        }
         if let Some(expected_id) = item.get("id").and_then(Value::as_str)
             && hydrated.get("id").and_then(Value::as_str) != Some(expected_id)
         {
@@ -1145,6 +1216,9 @@ pub(crate) fn resolve_incoming_attachment(
                 .drafts()
                 .read_blob_by_digest(workspace_id, digest)
         {
+            if hydrated["kind"] == "folder" {
+                return Err("INVALID_ATTACHMENT");
+            }
             return Ok(strip_client_path_fields(hydrated));
         }
     }

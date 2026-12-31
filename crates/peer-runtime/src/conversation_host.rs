@@ -75,8 +75,7 @@ struct AccessState {
     level: LocalAccessLevel,
     revision: u64,
     session_approvals: HashSet<String>,
-    /// A delegated session follows its Bot's device-local policy instead of a
-    /// level frozen at spawn. The principal is fixed when the session starts.
+    /// The principal is immutable. Only direct Bot access follows tier changes.
     bot: Option<BotPolicySource>,
 }
 
@@ -85,10 +84,19 @@ struct BotPolicySource {
     home: PathBuf,
     workspace_id: String,
     conversation_id: String,
+    task: Option<Arc<peer_protocol::TaskAccess>>,
 }
 impl BotPolicySource {
     fn read(&self) -> Result<(LocalAccessLevel, u64), HostError> {
-        let policy = peer_store::PolicyStore::new(&self.home)
+        let store = peer_store::PolicyStore::new(&self.home);
+        if let Some(task) = &self.task {
+            store
+                .validate_task_policy(&task.source)
+                .map_err(|error| HostError(policy_error(error)))?;
+            let policy = &task.source.policy;
+            return Ok((policy.access_level, policy.revision));
+        }
+        let policy = store
             .read_existing(&self.workspace_id)
             .map_err(|error| HostError(policy_error(error)))?;
         if policy.workspace_id != self.workspace_id
@@ -111,17 +119,6 @@ fn policy_error(error: peer_store::StoreError) -> &'static str {
     }
 }
 
-/// Rank of a Bot's local access level (higher = broader permissions).
-/// Only strict downgrades or identity replacement invalidate a running Worker.
-pub fn access_level_rank(level: LocalAccessLevel) -> u8 {
-    match level {
-        LocalAccessLevel::RestrictedLocal => 0,
-        LocalAccessLevel::AskBeforeLocal => 1,
-        LocalAccessLevel::SessionLocal => 2,
-        LocalAccessLevel::FullLocal => 3,
-    }
-}
-
 /// Host-owned live access revision. UI/ACP commands change this actual authority;
 /// persisted approval history alone never constructs it or a ToolGrant.
 #[derive(Clone, Debug)]
@@ -135,7 +132,7 @@ impl ConversationAccess {
             bot: None,
         })))
     }
-    /// The access of a session delegated by a project Bot. Every later call
+    /// The access of a project Bot itself. Every later call
     /// re-reads that Bot's current policy; a changed level or revision ends the
     /// session approvals recorded under the earlier policy. A missing, damaged
     /// or replaced policy never falls back to another level.
@@ -152,7 +149,28 @@ impl ConversationAccess {
                 home,
                 workspace_id: policy.workspace_id,
                 conversation_id: policy.conversation_id,
+                task: None,
             }),
+        }))))
+    }
+    /// Open a host-issued task snapshot with an empty session approval set.
+    /// The owner, registration and exact historical policy row are still live checks.
+    pub fn for_task(
+        home: impl AsRef<Path>,
+        task: peer_protocol::TaskAccess,
+    ) -> Result<Self, HostError> {
+        let source = BotPolicySource {
+            home: home.as_ref().to_owned(),
+            workspace_id: task.source.policy.workspace_id.clone(),
+            conversation_id: task.source.policy.conversation_id.clone(),
+            task: Some(Arc::new(task)),
+        };
+        let (level, revision) = source.read()?;
+        Ok(Self(Arc::new(Mutex::new(AccessState {
+            level,
+            revision,
+            session_approvals: HashSet::new(),
+            bot: Some(source),
         }))))
     }
     pub fn set(&self, level: LocalAccessLevel) -> Result<(), HostError> {
@@ -161,7 +179,7 @@ impl ConversationAccess {
             .lock()
             .map_err(|_| HostError("permission_unavailable"))?;
         if state.bot.is_some() {
-            // Only the Bot's own local authority changes a delegated session.
+            // Neither Bot nor task policy is editable by a runtime session.
             return Err(HostError("access_policy_bot_owned"));
         }
         if state.level != level {
@@ -246,10 +264,16 @@ impl ConversationAccess {
             .lock()
             .map_err(|_| HostError("permission_unavailable"))?;
         Ok(match &state.bot {
-            Some(bot) => format!(
-                "bot:{}:{}:{revision}",
-                bot.workspace_id, bot.conversation_id
-            ),
+            Some(bot) => match &bot.task {
+                Some(task) => format!(
+                    "task:{}:{}:{}:{revision}",
+                    task.plan_id, task.session_id, task.follow_up_epoch
+                ),
+                None => format!(
+                    "bot:{}:{}:{revision}",
+                    bot.workspace_id, bot.conversation_id
+                ),
+            },
             None => format!("ordinary:{stream_id}:{revision}"),
         })
     }
@@ -261,7 +285,7 @@ impl ConversationAccess {
             .bot
             .clone())
     }
-    /// Whether the conversation follows a project Bot’s live policy.
+    /// Whether policy ownership is tied to a registered project Bot.
     pub(super) fn follows_bot(&self) -> bool {
         self.0.lock().is_ok_and(|state| state.bot.is_some())
     }
@@ -557,6 +581,7 @@ pub struct NativeConversationRuntime {
     )>,
     delegated_write_scope: Option<crate::providers::WriteScope>,
     direct_read_roots: Vec<PathBuf>,
+    selected_folders: Vec<crate::providers::SelectedFolder>,
     parent_notice: Option<crate::providers::interaction::ParentNoticeHandler>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,6 +637,7 @@ impl NativeConversationRuntime {
             worker_runtime: None,
             delegated_write_scope: None,
             direct_read_roots: Vec::new(),
+            selected_folders: Vec::new(),
             parent_notice: None,
         }
     }
@@ -681,6 +707,10 @@ impl NativeConversationRuntime {
 
     /// Per-turn, host-verified task checkouts of the same project Bot.
     /// Never create a delegated write scope for a lead.
+    pub fn with_selected_folders(mut self, folders: Vec<crate::providers::SelectedFolder>) -> Self {
+        self.selected_folders = folders;
+        self
+    }
     pub fn with_direct_read_roots(mut self, roots: Vec<PathBuf>) -> Self {
         self.direct_read_roots = roots;
         self
@@ -1576,6 +1606,8 @@ impl NativeConversationRuntime {
         }
         if delegated {
             providers.add_image_reader();
+        } else {
+            providers.mount_folders(&self.selected_folders);
         }
         if delegated
             && let Some(root) = self

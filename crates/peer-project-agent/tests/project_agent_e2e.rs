@@ -10830,7 +10830,7 @@ impl PermissionInput for CountingPermission {
 /// workspace.
 #[cfg(unix)]
 #[tokio::test]
-async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git() {
+async fn readonly_research_session_keeps_dispatch_policy_for_git_across_bot_changes() {
     use peer_protocol::LocalAccessLevel;
     use peer_store::PolicyStore;
     for (level, questions) in [
@@ -10901,6 +10901,17 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
                 true,
             )
             .unwrap();
+        let next_level = match level {
+            LocalAccessLevel::FullLocal => LocalAccessLevel::RestrictedLocal,
+            _ => LocalAccessLevel::FullLocal,
+        };
+        store
+            .update_existing(&ws_id, 1, next_level, &peer_project_agent::now_iso())
+            .unwrap();
+        assert_eq!(
+            store.read_existing(&ws_id).unwrap().access_level,
+            next_level
+        );
         host.supervisor().promote_queued(&ws_id, true).unwrap();
 
         let worker = start_mock_server(vec![
@@ -10958,7 +10969,7 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
             let include = include.canonicalize().unwrap();
             assert!(sources.contains(&include.to_str().unwrap()), "{sources:?}");
         }
-        // Every grant of the session is a real grant under the Bot's own policy.
+        // Every grant of the session is a real grant under this task's dispatch revision.
         let grants: Vec<Value> = history
             .iter()
             .flat_map(|m| {
@@ -10972,7 +10983,7 @@ async fn readonly_research_session_follows_the_bots_saved_access_policy_for_git(
         assert!(grants.iter().all(|g| g["granted"] == true), "{grants:?}");
         assert_eq!(
             grants[0]["metadata"]["policyRevision"],
-            format!("bot:{ws_id}:{parent}:1")
+            format!("task:{}:{}:0:1", child.plan_id, child.session_id)
         );
         assert_eq!(plan["criterionResults"][0]["status"], "passed");
     }

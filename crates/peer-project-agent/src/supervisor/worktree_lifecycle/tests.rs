@@ -798,7 +798,8 @@ async fn adr144_full_worktree_shell_does_not_bypass_hook_isolation() {
 }
 
 #[tokio::test]
-async fn adr156_policy_change_invalidates_pending_worktree_echo() {
+async fn adr187_bot_upgrade_does_not_approve_or_invalidate_a_pending_worktree_decision() {
+    use peer_runtime::session_host::LocalPermissionDecision;
     struct ChangeAccess<'a> {
         store: PolicyStore,
         scope: &'a str,
@@ -809,13 +810,8 @@ async fn adr156_policy_change_invalidates_pending_worktree_echo() {
             &'a mut self,
             prompt: Value,
             _cancel: &'a CancellationToken,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = peer_runtime::session_host::LocalPermissionDecision,
-                    > + 'a,
-            >,
-        > {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = LocalPermissionDecision> + 'a>>
+        {
             let revision = self.store.read_existing(self.scope).unwrap().revision;
             self.store
                 .update_existing(
@@ -826,7 +822,11 @@ async fn adr156_policy_change_invalidates_pending_worktree_echo() {
                 )
                 .unwrap();
             self.pending = Some(prompt["approval"].clone());
-            Box::pin(std::future::pending())
+            Box::pin(async {
+                // Give the live policy watcher time to observe the change.
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                LocalPermissionDecision::Deny
+            })
         }
     }
 
@@ -865,8 +865,11 @@ async fn adr156_policy_change_invalidates_pending_worktree_echo() {
         .iter()
         .find(|row| row["approvalId"] == original["approvalId"])
         .unwrap();
-    assert_eq!(settled["state"], "stale");
-    assert_eq!(settled["decisionReason"], "permission_policy_changed");
+    assert_eq!(settled["state"], "denied");
+    assert_eq!(settled["decisionReason"], "local_user_denied");
+    let policy = &settled["policyRevision"];
+    assert_eq!(*policy, original["policyRevision"]);
+    assert!(policy.as_str().unwrap().starts_with("task:"));
 }
 
 #[tokio::test]

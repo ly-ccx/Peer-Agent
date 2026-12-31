@@ -48,7 +48,7 @@ fn access_rows(theme: Signal<FrostTheme>, zh: bool) -> View {
         } else {
             "Bot permissions"
         },
-        None,
+        Some(crate::ui::composer::worktree_pill::access_scope_notice(zh).into()),
     );
     for bot in &s.bots {
         let id = bot.workspace_id.clone();

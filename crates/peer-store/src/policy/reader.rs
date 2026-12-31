@@ -1041,6 +1041,7 @@ impl Reader {
     fn current(
         &mut self,
         workspace: &str,
+        expected: Option<&BotAccessPolicy>,
         deadline_hit: &AtomicBool,
     ) -> Result<(Option<BotAccessPolicy>, Option<String>), StoreError> {
         let sql_err = |err| policy_read_sql_error(err, deadline_hit.load(Ordering::Acquire));
@@ -1095,7 +1096,27 @@ impl Reader {
             }
             epoch
         };
-        let policy = current_optional_with_deadline(&tx, workspace, Some(deadline_hit))?;
+        let mut policy = current_optional_with_deadline(&tx, workspace, Some(deadline_hit))?;
+        if let Some(expected) = expected {
+            let current = policy.as_ref().ok_or(StoreError::OutOfScope)?;
+            if current.workspace_id != expected.workspace_id
+                || current.conversation_id != expected.conversation_id
+                || current.revision < expected.revision
+                || expected.revision == 0
+            {
+                return Err(StoreError::OutOfScope);
+            }
+            if current != expected {
+                // The capture must exactly match a real row of this owner in
+                // the same transaction as the current revision and epoch.
+                if current.revision==expected.revision ||
+                    !tx.prepare_cached("SELECT 1 FROM main.access_policy WHERE workspaceId=?1 AND conversationId=?2 AND revision=?3 AND accessLevel=?4 AND updatedAt=?5 AND source=?6")
+                        .map_err(sql_err)?.exists(rusqlite::params![workspace,expected.conversation_id,expected.revision,expected.access_level.as_str(),expected.updated_at,expected.source]).map_err(sql_err)? {
+                    return Err(StoreError::OutOfScope);
+                }
+                policy = Some(expected.clone());
+            }
+        }
         tx.commit().map_err(sql_err)?;
         Ok((policy, db_epoch))
     }
@@ -1163,7 +1184,7 @@ static AFTER_PROMOTE_POOL_CHECK_HOOK: Mutex<Option<PromoteKeyDeadlineHook>> = Mu
 static ON_BIND_WAIT_RETIRING_HOOK: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 
 struct ObservedPolicy {
-    policy: BotAccessPolicy,
+    policy: peer_protocol::TaskPolicyRevision,
     phys: Key,
     #[cfg(test)]
     needs_promote: bool,
@@ -1171,6 +1192,14 @@ struct ObservedPolicy {
 
 impl PolicyStore {
     pub(super) fn observe(&self, workspace: &str) -> Result<BotAccessPolicy, StoreError> {
+        self.observe_task(workspace, None).map(|s| s.policy)
+    }
+
+    pub(super) fn observe_task(
+        &self,
+        workspace: &str,
+        expected: Option<peer_protocol::TaskPolicyRevision>,
+    ) -> Result<peer_protocol::TaskPolicyRevision, StoreError> {
         let deadline = crate::ReadDeadline::after(Duration::from_millis(50));
         if remaining(deadline, Instant::now()).is_none() {
             return Err(StoreError::LockBusy);
@@ -1193,10 +1222,18 @@ impl PolicyStore {
             };
             let owned = Self::new(&self.home);
             let workspace_owned = workspace.to_owned();
+            let pinned = expected.clone();
             let path_clone = path.clone();
             let exec = pool.execute(deadline, deadline, move |slot| {
                 let _worker_guard = worker_guard;
-                let out = owned.observe_slot(pool_id, slot, &workspace_owned, path_clone, deadline);
+                let out = owned.observe_slot(
+                    pool_id,
+                    slot,
+                    &workspace_owned,
+                    path_clone,
+                    deadline,
+                    pinned.as_ref(),
+                );
                 if matches!(
                     out,
                     Err(ObserveError::AliasConflict | ObserveError::ReplacedSamePath)
@@ -1281,6 +1318,7 @@ impl PolicyStore {
         workspace: &str,
         path: PathBuf,
         deadline: Instant,
+        expected: Option<&peer_protocol::TaskPolicyRevision>,
     ) -> Result<ObservedPolicy, ObserveError> {
         let pinned = progress::PinnedPolicyHome::resolve_existing(&self.home)?;
         // Reject cross-call retargeting/replacement when a symlinked `data_home`
@@ -1426,7 +1464,9 @@ impl PolicyStore {
                     hook();
                 }
             }
-            armed.0.current(workspace, &deadline_hit)
+            armed
+                .0
+                .current(workspace, expected.map(|s| &s.policy), &deadline_hit)
         };
         let (policy_opt, db_epoch) = match result {
             Ok(pair) => pair,
@@ -1458,6 +1498,11 @@ impl PolicyStore {
         if Instant::now() >= deadline {
             return Err(StoreError::LockBusy.into());
         }
+        let policy = peer_protocol::TaskPolicyRevision {
+            policy,
+            registration_id: profile.registration_id.clone(),
+            authority_epoch: db_epoch,
+        };
         if profile.bytes.len() <= 4096 {
             if reader.profiles.len() >= 32 && !reader.profiles.contains_key(workspace) {
                 reader.profiles.clear();
@@ -1545,6 +1590,62 @@ mod tests {
         PolicyStore::new(home)
             .initialize(level, "2026-12-25T00:00:00Z", None)
             .unwrap();
+    }
+
+    #[test]
+    fn task_policy_tracks_owner_and_proves_dispatch_row_across_tier_changes() {
+        let _guard = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = tempfile::tempdir().unwrap();
+        seed(home.path(), LocalAccessLevel::FullLocal);
+        let store = PolicyStore::new(home.path());
+        let first = store.capture_task_policy("ws").unwrap();
+        store
+            .update_existing(
+                "ws",
+                first.policy.revision,
+                LocalAccessLevel::RestrictedLocal,
+                "2026-12-31T00:01:00Z",
+            )
+            .unwrap();
+        let second = store.capture_task_policy("ws").unwrap();
+        assert_eq!(
+            second.policy.access_level,
+            LocalAccessLevel::RestrictedLocal
+        );
+        assert_eq!(first.policy.access_level, LocalAccessLevel::FullLocal);
+        store
+            .update_existing(
+                "ws",
+                second.policy.revision,
+                LocalAccessLevel::FullLocal,
+                "2026-12-31T00:02:00Z",
+            )
+            .unwrap();
+        for source in [&first, &second] {
+            store.validate_task_policy(source).unwrap();
+            let mut forged = source.clone();
+            forged.policy.updated_at.push('0');
+            assert_eq!(
+                store.validate_task_policy(&forged),
+                Err(StoreError::OutOfScope)
+            );
+            let mut wrong_epoch = source.clone();
+            wrong_epoch.authority_epoch = Some("different".into());
+            assert_eq!(
+                store.validate_task_policy(&wrong_epoch),
+                Err(StoreError::OutOfScope)
+            );
+        }
+        let file = home.path().join("projects/ws/profile.json");
+        fs::write(file,br#"{"workspaceId":"ws","registrationId":"another","displayName":"Test","agentConversationId":"conv","avatar":{}}"#).unwrap();
+        assert_eq!(
+            store.validate_task_policy(&first),
+            Err(StoreError::OutOfScope)
+        );
+        assert_eq!(
+            store.read_existing("ws").unwrap().access_level,
+            LocalAccessLevel::FullLocal
+        );
     }
 
     #[test]
@@ -2118,8 +2219,9 @@ mod tests {
         let phys1 = database_identity(&p_real1).unwrap();
 
         assert_eq!(
+            // A linked project-runtime is rejected before any profile lookup.
             PolicyStore::new(&bad1).read_existing("ws"),
-            Err(StoreError::NotFound)
+            Err(StoreError::PolicyUnavailable)
         );
         READERS.await_no_retiring();
         assert_eq!(READERS.stats().0, 0);
@@ -3696,15 +3798,13 @@ mod tests {
             let real_b = root.path().join("p04b_real");
             let sym_b = root.path().join("p04b_sym");
             seed(&real_b, LocalAccessLevel::RestrictedLocal);
-            fs::create_dir_all(sym_b.join("projects/ws")).unwrap();
-            std::os::unix::fs::symlink(
-                real_b.join("project-runtime"),
-                sym_b.join("project-runtime"),
-            )
-            .unwrap();
+            // Use a permitted home alias. A runtime subdir link would fail
+            // earlier and never exercise the leaf profile check.
+            std::os::unix::fs::symlink(&real_b, &sym_b).unwrap();
+            fs::create_dir_all(real_b.join("projects/linked")).unwrap();
             std::os::unix::fs::symlink(
                 real_b.join("projects/ws/profile.json"),
-                sym_b.join("projects/ws/profile.json"),
+                sym_b.join("projects/linked/profile.json"),
             )
             .unwrap();
             let p_real_b = real_b.join("project-runtime/bot-access.sqlite");
@@ -3713,7 +3813,7 @@ mod tests {
 
             let workers_before_b = total_workers_in_registry();
             assert_eq!(
-                PolicyStore::new(&sym_b).read_existing("ws"),
+                PolicyStore::new(&sym_b).read_existing("linked"),
                 Err(StoreError::ReadFailed)
             );
             READERS.await_no_retiring();
@@ -4874,13 +4974,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
 
         // Part 1 (Deterministic p05b): sym5 wins bind & opens real SQLite Reader with DROP_HOOK,
-        // fails NotFound -> enters Retiring(Some(phys5)) while worker pauses inside Reader::drop ->
+        // missing policy -> enters Retiring(Some(phys5)) while worker pauses inside Reader::drop ->
         // real5 Retry 1 (NO await_no_retiring()) deterministically hits ON_BIND_WAIT_RETIRING_HOOK
         // before DROP_HOOK releases -> succeeds on Retry 1!
         {
             let real5 = root.path().join("supp_p05b_real");
             let sym5 = root.path().join("supp_p05b_sym");
             seed(&real5, LocalAccessLevel::FullLocal);
+            // Profiles are checked before opening SQLite. A valid profile
+            // without a corresponding policy actually reaches Reader::drop.
+            let missing = real5.join("projects/ws-missing");
+            fs::create_dir_all(&missing).unwrap();
+            fs::write(missing.join("profile.json"),
+                br#"{"workspaceId":"ws-missing","displayName":"Test","agentConversationId":"other","avatar":{}}"#).unwrap();
             std::os::unix::fs::symlink(&real5, &sym5).unwrap();
             let p_sym5 = sym5.join("project-runtime/bot-access.sqlite");
 
@@ -4927,7 +5033,7 @@ mod tests {
             eprintln!(
                 "SUPP_P05B_OBS sym5={sym5_res:?} real5={real5_retry1:?} waited_on_retiring={waited_p05b}"
             );
-            assert_eq!(sym5_res, Err(StoreError::NotFound));
+            assert_eq!(sym5_res, Err(StoreError::PolicyUnavailable));
             assert!(
                 waited_p05b,
                 "p05b real5 Retry 1 did not deterministically hit Retiring wait"

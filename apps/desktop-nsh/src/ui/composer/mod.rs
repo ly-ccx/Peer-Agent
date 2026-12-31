@@ -34,9 +34,8 @@ use crate::{
         composer::{
             attachments::{
                 MAX_ATTACHMENT_BYTES, attachment_error_message, attachments_from_drop_uris_checked,
-                attachments_from_local_paths, attachments_from_paste,
-                attachments_from_picked_files, composer_attachments_strip, composer_quote_bar,
-                stage_local_attachments,
+                attachments_from_paste, attachments_from_picked_files, composer_attachments_strip,
+                composer_quote_bar, stage_local_attachments,
             },
             ime::{GhostPredictionState, ImeCompositionGuard},
             runtime_capsule::{unified_runtime_capsule_trigger, unified_runtime_popover_overlay},
@@ -49,6 +48,7 @@ use crate::{
     },
 };
 
+mod attachment_picker;
 pub mod attachments;
 pub(crate) mod continuity;
 pub mod ime;
@@ -325,11 +325,9 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             }
             let q = quote.get_untracked();
             if draft_key.is_some() && crate::state::drafts::needs_staging(&atts) {
-                attachment_notice.set(Some(if strings.locale.is_zh() {
-                    "附件尚未就绪。请稍候或重新选择文件。"
-                } else {
-                    "An attachment isn’t ready. Wait or select the file again."
-                }));
+                if attachment_notice.get_untracked().is_none() {
+                    attachment_notice.set(Some(attachments::staging_notice(&atts, strings)));
+                }
                 return;
             }
             if !crate::state::drafts::unique_files(&atts) {
@@ -543,11 +541,15 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
             (!list.is_empty()).then(|| {
                 composer_attachments_strip(
                     theme,
+                    strings.locale.is_zh(),
                     &list,
                     Rc::new(move |index, expected| {
                         attachments.update(|items| {
                             if items.get(index) == Some(expected) {
                                 items.remove(index);
+                                if !crate::state::drafts::needs_staging(items) {
+                                    attachment_notice.set(None);
+                                }
                             }
                         });
                     }),
@@ -838,52 +840,13 @@ pub fn bot_composer_view(props: ComposerViewProps) -> View {
                         .gap(px(6.0))
                         .flex_shrink_0()
                         .child(
-                            icon_button(
+                            attachment_picker::button(
                                 theme,
-                                PeerIconName::Plus,
-                                15.0,
-                                30.0,
-                                strings.composer_add_attachment,
-                                || false,
-                                move || {
-                                    let Some(owner) = pick_owner.clone() else {
-                                        return;
-                                    };
-                                    let Some(point) = owner.point() else {
-                                        attachment_notice.set(Some(
-                                            crate::state::send_check::unsupported(
-                                                strings.locale.is_zh(),
-                                            ),
-                                        ));
-                                        return;
-                                    };
-                                    let _pick = spawn(async move {
-                                        if let Ok(paths) = file_dialog().open_files().await
-                                            && !paths.is_empty()
-                                            && attachments.try_get().is_some()
-                                            && owner.bridge.unchanged(&point, false)
-                                        {
-                                            let (picked, pick_err) =
-                                                attachments_from_local_paths(&paths, "pick");
-                                            if let Some(code) = pick_err {
-                                                let _ = attachment_notice.try_set(Some(
-                                                    attachment_error_message(code, strings),
-                                                ));
-                                            } else if !picked.is_empty() {
-                                                let _ = attachment_notice.try_set(None);
-                                            }
-                                            if !picked.is_empty() {
-                                                stage_local_attachments(
-                                                    Some(&owner),
-                                                    &picked,
-                                                    attachments,
-                                                    attachment_notice,
-                                                    strings,
-                                                );
-                                            }
-                                        }
-                                    });
-                                },
+                                strings,
+                                airspace,
+                                pick_owner,
+                                attachments,
+                                attachment_notice,
                             )
                             .ml(px(-9.0)),
                         )

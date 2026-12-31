@@ -1877,6 +1877,8 @@ mod tests {
             "cargo test credentials",
             "grep credentials src/",
             "ls crates/peer-cli/src/credentials",
+            r#"command -v claude; [ -d "$HOME/.claude" ] && ls -la "$HOME/.claude""#,
+            r#"which -a claude || true; echo "checked .claude""#,
         ] {
             assert!(
                 matches!(
@@ -1894,6 +1896,14 @@ mod tests {
             ("cat ~/.aws/credentials", "protected_command_denied"),
             ("cat credentials.json", "protected_command_denied"),
             ("cat .claude/settings.json", "protected_command_denied"),
+            (
+                r#"command -v claude; cat "$HOME/.claude/settings.json""#,
+                "protected_command_denied",
+            ),
+            (
+                r#"ls -la "$HOME/.claude" && cat .env"#,
+                "protected_command_denied",
+            ),
             (
                 "cat ~/.peer-agent/goal-plans/worktrees/plan/README.md",
                 "protected_command_denied",

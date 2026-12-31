@@ -56,7 +56,7 @@ impl SessionSupervisor {
         {
             return Err(stale());
         }
-        let policy = crate::verifier::delegated_access(&self.data_home, w)?;
+        let policy = crate::verifier::review_access(&self.data_home, w, &plan)?;
         let access = policy.snapshot()?;
         let mut candidate = plan.clone();
         self.evaluate_deterministic_criteria(&mut candidate);

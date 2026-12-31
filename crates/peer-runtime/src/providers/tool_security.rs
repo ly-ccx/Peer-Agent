@@ -121,7 +121,11 @@ pub(super) fn check_target(
             && let Some(path) = &real
             && !path.starts_with(&work)
             && !in_verified_read_root(path)
-            && super::local_access::private(path, &home)
+            && super::local_access::private_for(
+                path,
+                &home,
+                super::local_access::target_action(capability),
+            )
         {
             return Err(denied);
         }
@@ -271,7 +275,11 @@ fn denial_with_attachments_and_roots(
                 .filter(|relative| !relative.components().any(|c| c == Component::ParentDir))
                 .unwrap_or(path)
         };
-        if !target.as_os_str().is_empty() && protected_runtime_path(target) {
+        if !target.as_os_str().is_empty()
+            && !super::local_access::target_action(capability)
+                .classify(target)
+                .is_allowed()
+        {
             return Some("protected_tool_target_denied");
         }
         if crate::manifest::contains_high_confidence_secret(&target.to_string_lossy()) {

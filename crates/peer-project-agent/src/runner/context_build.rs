@@ -169,7 +169,13 @@ impl ProjectAgentRunner {
                                     == task_owner.as_deref())
                     })
         };
+        let selected_folders = crate::attachments::folders::for_turn(
+            &self.data_home,
+            opts.workspace_id,
+            opts.user_inputs,
+        )?;
         let runtime = NativeConversationRuntime::new(&self.data_home, access.clone())
+            .with_selected_folders(selected_folders.clone())
             .with_direct_read_roots(read_roots)
             .with_foreground_session(logical.as_ref().map(|t| t.session.clone()))
             .with_capability_overrides(overrides);
@@ -1113,11 +1119,16 @@ impl ProjectAgentRunner {
                     &mut committed_message_ids,
                     &anchor_id,
                 ) {
-                    if !quoted {
+                    let has_selection = inp
+                        .attachments
+                        .iter()
+                        .flatten()
+                        .any(|a| a["kind"] == "folder");
+                    if !quoted && !has_selection {
                         continue;
                     }
-                    // Replace only the current row's display projection. The
-                    // quoted original is supplied as part of this user input.
+                    // Only the current input can carry a live folder reference
+                    // or a freshly verified quote. Historical rows cannot.
                     live_messages.pop();
                     committed_message_ids.pop();
                 }
@@ -1150,13 +1161,11 @@ impl ProjectAgentRunner {
                     "content": content,
                     "attachments": model_input.attachments,
                 });
-                if let Some(projected) =
-                    crate::attachments::project_user_message_for_model_in_workspace(
-                        &self.data_home,
-                        opts.workspace_id,
-                        &synthetic,
-                    )
-                {
+                if let Some(projected) = crate::attachments::project_user_message_for_turn(
+                    Some((&self.data_home, opts.workspace_id)),
+                    &synthetic,
+                    &selected_folders,
+                ) {
                     live_messages.push(projected);
                     committed_message_ids.push(Some(anchor_id));
                 } else if !content.trim().is_empty() {

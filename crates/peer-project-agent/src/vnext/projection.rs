@@ -227,10 +227,16 @@ fn sanitized_failure_detail(input: &MatterPresentationInput) -> Option<Localized
                 "Runtime authorization changed; stopped safely",
             ));
         }
+        if lower == "task_access_redispatch_required" {
+            return Some(loc(
+                "旧任务缺少派发时的授权记录，已保留原记录。请重新派发。",
+                "This older task has no dispatch authorization. Its history was kept. Dispatch a new task.",
+            ));
+        }
         if lower == "policy_revoked" {
             return Some(loc(
-                "权限策略已收紧或变更，本轮已安全停止",
-                "Access policy tightened or changed; stopped safely",
+                "授权已撤销或主体已变更，本轮已停止",
+                "Authorization revoked or owner changed. The run stopped.",
             ));
         }
         if lower == "authority_check_unavailable" {

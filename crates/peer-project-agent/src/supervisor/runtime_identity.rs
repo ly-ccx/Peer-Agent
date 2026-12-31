@@ -30,7 +30,7 @@ pub(super) struct SessionRuntimeHandoff {
 impl WorkerSelection {
     pub(crate) fn resolve(
         home: &std::path::Path,
-        workspace: &str,
+        level: peer_protocol::LocalAccessLevel,
         requested: Option<&WorkerRuntimeSpec>,
         profile: Option<&BotProfile>,
         read_only: bool,
@@ -39,7 +39,6 @@ impl WorkerSelection {
         let permissions = if read_only {
             peer_runtime::harness::RuntimePermissionTranslator::ReadOnly
         } else {
-            let (level, _) = crate::verifier::delegated_access(home, workspace)?.snapshot()?;
             if level == peer_protocol::LocalAccessLevel::RestrictedLocal {
                 return Err(ProjectError::code("write_not_authorized"));
             }
@@ -379,6 +378,7 @@ impl SessionSupervisor {
         read_only: bool,
     ) -> Result<WorkerSelection, ProjectError> {
         self.resolve_worker_selection_for_isolation(workspace, requested, read_only, true)
+            .map(|(selection, _)| selection)
     }
 
     pub(super) fn resolve_worker_selection_for_isolation(
@@ -387,16 +387,18 @@ impl SessionSupervisor {
         requested: Option<&WorkerRuntimeSpec>,
         read_only: bool,
         worktree: bool,
-    ) -> Result<WorkerSelection, ProjectError> {
+    ) -> Result<(WorkerSelection, peer_protocol::TaskPolicyRevision), ProjectError> {
         let profile = self.profiles.read_strict(workspace)?;
-        WorkerSelection::resolve(
+        let source = crate::verifier::capture_task_policy(&self.data_home, workspace)?;
+        let selection = WorkerSelection::resolve(
             &self.data_home,
-            workspace,
+            source.policy.access_level,
             requested,
             profile.as_ref(),
             read_only,
             worktree,
-        )
+        )?;
+        Ok((selection, source))
     }
 
     pub(super) async fn worker_runtime_identity(

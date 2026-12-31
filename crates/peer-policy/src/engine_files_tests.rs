@@ -251,6 +251,7 @@ fn source_search_distinguishes_the_pattern_from_targets() {
         r"rg -n '\.claude' src/lib.rs",
         r#"rg -ni "claude|\.claude|claude_code" src Cargo.toml"#,
         "grep -nF -- .claude src/lib.rs",
+        "rg '.claude' src | head",
     ] {
         assert!(
             matches!(run(&full, cmd), ApprovalVerdict::Allow { .. }),
@@ -266,7 +267,8 @@ fn source_search_distinguishes_the_pattern_from_targets() {
         "rg -nf .claude src",
         "rg 'other' .claude src",
         "rg '' .claude src",
-        "rg '.claude' src | head",
+        "rg '.claude' src | head .env",
+        "rg '.claude' src | sh",
         "rg '.claude' src\nls",
         "rg '.claude' ../other",
         "rg '.claude' src -e other",
@@ -275,7 +277,7 @@ fn source_search_distinguishes_the_pattern_from_targets() {
         "rg '.claude' --hidden src",
         "rg '.claude' $root",
         "rg '.claude'",
-        "ls ~/.claude",
+        "ls -R ~/.claude",
     ] {
         assert!(
             matches!(run(&full, cmd), ApprovalVerdict::Deny { .. }),
@@ -333,7 +335,20 @@ fn executable_lookup_and_private_directory_probes_have_distinct_policy() {
     let root = std::env::current_dir().unwrap().canonicalize().unwrap();
     for tier in [AccessTier::AskBeforeLocal, AccessTier::FullLocal] {
         let ctx = ApprovalContext::new(tier, false, root.clone());
-        for query in ["command -v claude", "which -a claude"] {
+        for query in [
+            "command -v claude",
+            "which -a claude",
+            "ls ~/.claude",
+            r#"[ -d "$HOME/.claude" ]"#,
+            r#"which -a claude; [ -d "$HOME/.claude/local" ]"#,
+            r#"command -v claude; ls -la "$HOME/.claude""#,
+            r#"echo "found: $(command -v tool 2>&1 || echo missing)"
+               if [ -d "$HOME/.claude" ]; then
+                 ls -la "$HOME/.claude" | awk '{print $1, $2, $3, $4, $5}'
+               fi
+               ps aux | grep -iE 'project|draft|Name\.app' | grep -v grep | head -n 5 || true"#,
+            r#"which -a app 2>/dev/null || echo absent; for d in "$HOME/.local/bin" /usr/bin "$HOME/.claude/local"; do [ -e "$d/app" ] && ls -la "$d/app"; done; for entry in "$HOME/.versions/runtime"/*/bin/app; do [ -e "$entry" ] && ls -la "$entry"; done; [ -d "$HOME/.claude" ] && echo "HOME/.claude exists" || echo "HOME/.claude missing""#,
+        ] {
             let result = run(&ctx, query);
             assert!(matches!(
                 (tier, result),
@@ -347,9 +362,20 @@ fn executable_lookup_and_private_directory_probes_have_distinct_policy() {
         // A shell request is atomic. An ordinary executable lookup cannot
         // grant access to engine-private state later in the same request.
         for query in [
-            r#"[ -d "$HOME/.claude" ]"#,
-            r#"which -a claude; [ -d "$HOME/.claude/local" ]"#,
-            r#"command -v claude; ls -la "$HOME/.claude""#,
+            "cat ~/.claude/settings.json",
+            "ls -la ~/.claude/.credentials.json",
+            "cat ~/.claude.json",
+            "ls -la ~/.claude/projects",
+            "cat ~/.claude/local/../.credentials.json",
+            r#"which -a claude; [ -d "$HOME/.claude/local" ]; cat ~/.ssh/config"#,
+            r#"command -v claude; ls -la "$HOME/.claude" | awk '{system("id")}'"#,
+            r#"echo "$(cat ~/.claude/settings.json)""#,
+            r#"echo "$(command -v app)"; ls -la ~/.claude > result"#,
+            r#"for d in ~/.claude ~/.peer-agent; do ls -la "$d"; done"#,
+            r#"ls -la ~/.claude; test -d "$unknown""#,
+            "grep -f ~/.claude/.credentials.json src",
+            "test -e ~/.claude; ls -la ~/.claude; cat ~/.env",
+            "[ -d ~/.claude ] && echo unfinished $(",
         ] {
             assert!(
                 matches!(
@@ -363,4 +389,61 @@ fn executable_lookup_and_private_directory_probes_have_distinct_policy() {
             );
         }
     }
+}
+
+#[test]
+fn profile_metadata_does_not_grant_recursive_access_or_reinterpret_an_ambiguous_read() {
+    let workspace = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let home = workspace.parent().unwrap().to_owned();
+    let dir = home.join(".claude");
+    let full = ApprovalContext::new(AccessTier::FullLocal, false, workspace.clone());
+    let verdict =
+        |ctx: &ApprovalContext, action| ApprovalKernel.evaluate(ctx, &ApprovalRequest::new(action));
+    let list = ActionKind::ListDirectory { path: dir.clone() };
+    assert!(matches!(
+        verdict(&full, list.clone()),
+        ApprovalVerdict::Allow { .. }
+    ));
+    for action in [
+        ActionKind::ReadFile { path: dir.clone() },
+        ActionKind::ListOrSearch { path: dir.clone() },
+        ActionKind::ListDirectory {
+            path: dir.join("projects"),
+        },
+        ActionKind::WriteFile {
+            path: dir.join("settings.json"),
+            is_delete: false,
+        },
+    ] {
+        assert!(matches!(
+            verdict(&full, action),
+            ApprovalVerdict::Deny { .. }
+        ));
+    }
+    let limited = ApprovalContext::new(AccessTier::AskBeforeLocal, false, workspace);
+    assert!(matches!(
+        verdict(&limited, list.clone()),
+        ApprovalVerdict::PromptUser { .. }
+    ));
+    assert!(matches!(
+        verdict(
+            &ApprovalContext {
+                is_read_only_worker: true,
+                ..full.clone()
+            },
+            list
+        ),
+        ApprovalVerdict::Deny { .. }
+    ));
+    let mut managed = full;
+    managed.data_home = Some(home.join(".peer-agent"));
+    managed.workspace_root = home.join(".peer-agent/goal-plans/worktrees/review");
+    assert!(matches!(
+        run(&managed, "cat src/example.rs"),
+        ApprovalVerdict::Allow { .. }
+    ));
+    assert!(matches!(
+        run(&managed, "cat src/.env"),
+        ApprovalVerdict::Deny { .. }
+    ));
 }

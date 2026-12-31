@@ -310,6 +310,7 @@ impl NativeConversationRuntime {
             providers.confine_writes(confined);
         } else if external_worker.is_none() {
             providers.mount_direct_reads(&self.direct_read_roots);
+            providers.mount_folders(&self.selected_folders);
         }
         if let Some(root) = self
             .delegated_contract
@@ -568,10 +569,12 @@ impl DirectTurnToolExecutor<'_> {
     }
 
     pub fn require_background_approval(&mut self) {
+        self.host.providers.mount_folders(&[]);
         self.host.direct_background = true;
     }
 
     pub fn restrict_remote(&mut self) {
+        self.host.providers.mount_folders(&[]);
         self.host.direct_remote = true;
         self.host.direct_writes_closed = true;
     }

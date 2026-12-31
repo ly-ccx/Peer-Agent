@@ -219,8 +219,18 @@ pub(super) fn list(path: &Path, workspace: &Path, run: &RunGuard) -> Result<Valu
     }
     let mut budget = Budget::default();
     let mut entries = Vec::new();
+    // Keep the full parent identity for entries under a profile, including
+    // absolute destinations outside the workspace. Classifying a basename
+    // alone cannot distinguish a private setting from a normal source file.
+    let shallow_only = !peer_policy::classify_path(path).is_allowed()
+        && peer_policy::PathAction::Metadata
+            .classify(path)
+            .is_allowed();
     visit_entries(path, run, |name, kind| {
         let target = path.join(&name);
+        if shallow_only && !peer_policy::classify_path(&target).is_allowed() {
+            return Ok(());
+        }
         if crate::harness::permissions::protected_runtime_path(
             target
                 .strip_prefix(workspace)

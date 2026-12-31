@@ -95,6 +95,7 @@ pub fn evaluate_with_secret_guard(
     if !req.has_secret_payload {
         req.has_secret_payload = match &req.action {
             ActionKind::ReadFile { path }
+            | ActionKind::ListDirectory { path }
             | ActionKind::ListOrSearch { path }
             | ActionKind::WriteFile { path, .. } => {
                 crate::manifest::contains_high_confidence_secret(&path.to_string_lossy())

@@ -362,6 +362,16 @@ impl WorkerExecutionPlan {
         })
     }
 
+    pub(super) fn require_current(
+        &self,
+        owns: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), ProjectError> {
+        if !owns() || self.access.snapshot()? != self.policy {
+            return Err(ProjectError::code("runtime_authority_changed"));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_authority(
         &self,
         supervisor: &SessionSupervisor,
@@ -377,15 +387,8 @@ impl WorkerExecutionPlan {
             return AuthorityCheck::DowngradedOrReplaced("host_lease_takeover");
         }
         match self.access.snapshot() {
-            Ok((current_level, _)) => {
-                if peer_runtime::conversation_host::access_level_rank(current_level)
-                    < peer_runtime::conversation_host::access_level_rank(self.policy.0)
-                {
-                    AuthorityCheck::DowngradedOrReplaced("policy_revoked")
-                } else {
-                    AuthorityCheck::Valid
-                }
-            }
+            Ok(current) if current == self.policy => AuthorityCheck::Valid,
+            Ok(_) => AuthorityCheck::DowngradedOrReplaced("policy_revoked"),
             Err(err) if err.0 == "access_identity_invalid" => {
                 AuthorityCheck::DowngradedOrReplaced("policy_revoked")
             }
@@ -514,13 +517,10 @@ impl SessionSupervisor {
         } else {
             None
         };
-        let access = delegated_access(&self.data_home, workspace_id)?;
-        let policy = access.snapshot()?;
         let read_only = read_only_override.unwrap_or_else(|| origin["readOnly"] == true);
-        if driver.is_external()
-            && !read_only
-            && policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal
-        {
+        let access = task_access::open(&self.data_home, plan, workspace_id, session_id, read_only)?;
+        let policy = access.snapshot()?;
+        if !read_only && policy.0 == peer_protocol::LocalAccessLevel::RestrictedLocal {
             return Err(ProjectError::code("write_not_authorized"));
         }
         let repair = plan["handoffRepair"]["targetTip"].is_string();

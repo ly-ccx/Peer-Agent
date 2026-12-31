@@ -1,20 +1,36 @@
-//! Engine outputs are ordinary files for an authorized local owner. Restricted
-//! callers keep the existing directory boundary. Sensitive state is denied in
-//! the common path / command classifiers independently of this access tier.
-use crate::{has_forbidden_dir_segment, path_parts};
+//! Use the same private-state boundary for structured targets and shell
+//! operands. A profile name in source text is not a file operation.
+use crate::path_parts;
 use std::path::Path;
 
+const PROFILE_DIRS: &[&str] = &[".claude", ".gemini"];
+
+pub(super) fn profile_reference(text: &str) -> bool {
+    PROFILE_DIRS.iter().any(|profile| text.contains(profile))
+}
+
+pub(super) fn has_profile(path: &Path) -> bool {
+    path.components().any(|part| {
+        PROFILE_DIRS.iter().any(|name| {
+            part.as_os_str()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(name))
+        })
+    })
+}
+
 pub fn restricted_engine_path(path: &Path, full_local: bool) -> bool {
-    !full_local && has_forbidden_dir_segment(path, ".gemini")
+    !full_local && has_profile(path)
 }
 
 pub fn restricted_engine_command(command: &str, full_local: bool) -> bool {
-    !full_local && command.to_ascii_lowercase().contains(".gemini")
+    !full_local
+        && profile_reference(&command.to_ascii_lowercase())
+        && !crate::command_resources::profile_observation(command)
 }
 
 fn profile_paths(parts: &[String]) -> impl Iterator<Item = &[String]> {
     parts.iter().enumerate().filter_map(|(index, part)| {
-        if part != ".gemini" {
+        if !PROFILE_DIRS.contains(&part.as_str()) {
             return None;
         }
         Some(match &parts[index + 1..] {
@@ -25,36 +41,49 @@ fn profile_paths(parts: &[String]) -> impl Iterator<Item = &[String]> {
 }
 
 pub(super) fn protected_engine_state(parts: &[String]) -> bool {
+    protected_for_action(parts, false)
+}
+
+pub(super) fn protected_for_action(parts: &[String], metadata: bool) -> bool {
     profile_paths(parts).any(|profile| {
-        // Match state at the profile root. A result called settings.json
-        // further down a working directory is an ordinary file.
-        profile.first().is_none_or(|name| {
-            matches!(
-                name.as_str(),
-                "oauth_creds.json"
-                    | "google_accounts.json"
-                    | "settings.json"
-                    | "antigravity-oauth-token"
-                    | "mcp_config.json"
-                    | "credentials"
-                    | "accounts.json"
-                    | "auth.json"
-                    | "tokens.json"
-                    | "mcp"
-                    | "secrets"
-            ) || name.starts_with("oauth_creds.")
-                || name.starts_with("antigravity-oauth-token.")
-        })
+        // Describing the directory cannot open any child. Neither a bulk
+        // operation on the root nor access to private state is a description.
+        let Some(name) = profile.first() else {
+            return !metadata;
+        };
+        let stem = name.trim_start_matches('.').split('.').next().unwrap_or("");
+        matches!(
+            stem,
+            "oauth_creds"
+                | "google_accounts"
+                | "settings"
+                | "antigravity-oauth-token"
+                | "mcp_config"
+                | "credentials"
+                | "accounts"
+                | "auth"
+                | "tokens"
+                | "mcp"
+                | "secrets"
+                | "config"
+                | "history"
+                | "session"
+                | "sessions"
+                | "projects"
+                | "debug"
+                | "shell-snapshots"
+                | "file-history"
+        ) || name.contains(['*', '?', '[', '{', '$'])
     })
 }
 
 pub(super) fn references_engine_state(lower: &str) -> bool {
-    if !lower.contains(".gemini") {
+    if !profile_reference(lower) {
         return false;
     }
     lower.split(crate::command_delimiter).any(|word| {
         // An escaped dot in a regex or a filename suffix is not a directory.
-        if !word.contains(".gemini") || !word.trim_start_matches('\\').contains(['/', '\\']) {
+        if !profile_reference(word) || !word.trim_start_matches('\\').contains(['/', '\\']) {
             return false;
         }
         let word = word.replace('\\', "/");

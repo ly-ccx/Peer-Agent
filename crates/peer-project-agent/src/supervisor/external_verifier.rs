@@ -2,7 +2,7 @@
 use super::*;
 use crate::verifier::{
     DenyEscalationPermission, VerifierOutcome, build_verifier_prompt,
-    collect_conversation_evidence_refs, decode_verifier_report, delegated_access,
+    collect_conversation_evidence_refs, decode_verifier_report, review_access,
 };
 use peer_protocol::runtime_harness::{
     DelegatedTaskContract, RuntimeBinding, RuntimeFrozenIdentity,
@@ -86,7 +86,7 @@ impl SessionSupervisor {
                     && crate::worktree::verify_target(&self.data_home, cwd, delivery)
             }
         };
-        let access = delegated_access(&self.data_home, workspace)?;
+        let access = review_access(&self.data_home, workspace, plan)?;
         let policy = access.snapshot()?;
         let permission = RuntimePermissionTranslator::ReadOnly;
         admit_worker_instance(&instance, &binding, permission)

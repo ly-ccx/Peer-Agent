@@ -7,8 +7,8 @@
 //! best-effort lexical/metadata checks without mutating state).
 
 use crate::{
-    classify_path, classify_readonly_command_with_roots, command_references_protected_path,
-    is_protected_runtime_path, readonly_denial_message_zh,
+    PathAction, classify_path, classify_readonly_command_with_roots, is_protected_runtime_path,
+    readonly_denial_message_zh,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -82,6 +82,10 @@ pub enum SandboxBackend {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActionKind {
     ReadFile {
+        path: PathBuf,
+    },
+    /// Only the immediate names and file types, never child contents.
+    ListDirectory {
         path: PathBuf,
     },
     ListOrSearch {
@@ -218,7 +222,10 @@ impl ApprovalKernel {
                 subpath,
             } => self.evaluate_git_query(ctx, op, repo_root, subpath.as_deref()),
             ActionKind::ReadFile { path } | ActionKind::ListOrSearch { path } => {
-                self.evaluate_read(ctx, req, path)
+                self.evaluate_read(ctx, req, path, PathAction::Contents)
+            }
+            ActionKind::ListDirectory { path } => {
+                self.evaluate_read(ctx, req, path, PathAction::Metadata)
             }
             ActionKind::WriteFile { path, .. } => self.evaluate_write(ctx, req, path),
             ActionKind::RunCommand { command, cwd, argv } => {
@@ -365,6 +372,7 @@ impl ApprovalKernel {
         ctx: &ApprovalContext,
         req: &ApprovalRequest,
         path: &Path,
+        action: PathAction,
     ) -> ApprovalVerdict {
         if req.is_control_schema_read {
             return allow("control_schema_read", false);
@@ -373,13 +381,15 @@ impl ApprovalKernel {
         if raw_str.is_empty() || raw_str.contains(['\r', '\n', '\0']) {
             return deny("protected_tool_target_denied", "路径为空或包含非法字符。");
         }
-        if crate::restricted_engine_path(path, ctx.full_local_owner()) {
+        if crate::restricted_engine_path(path, ctx.full_local_owner())
+            && (action != PathAction::Metadata || !can_inspect_profile(ctx))
+        {
             return deny(
                 "protected_tool_target_denied",
                 "已阻止访问受保护的 CLI 配置目录。",
             );
         }
-        let Some(scope) = resolve_scope(ctx, path, true) else {
+        let Some(scope) = resolve_target(ctx, path, true, action) else {
             return deny("protected_tool_target_denied", read_denial_message(path));
         };
         let inside = matches!(scope, ResolvedScope::InsideAuthorized);
@@ -505,14 +515,13 @@ impl ApprovalKernel {
             return deny("read_only_shell_denied", "命令为空，未执行任何操作。");
         };
         let cmd = effective.as_ref();
-        let protected = command_accesses_protected_with_roots(
+        let protected = inspect_command(
             cmd,
             ctx.attachment_root.as_deref(),
             &ctx.verified_read_roots,
+            Some((ctx, cwd)),
         );
-        if crate::restricted_engine_command(cmd, ctx.full_local_owner())
-            || (protected && (!argv.is_empty() || !workspace_pattern_search(ctx, cwd, cmd)))
-        {
+        if protected {
             return deny(
                 "protected_command_denied",
                 "已阻止访问受保护凭据、环境密钥（.env）或 .git 配置/钩子的命令。",
@@ -591,88 +600,6 @@ impl ApprovalKernel {
     }
 }
 
-/// Only a simple positional rg/grep pattern is data. Never reconstruct shell
-/// words by joining argv or stripping quotes. Unrecognized syntax retains the
-/// original protection, and all operands must pass the ordinary workspace checks.
-/// This is not a grant: the caller still evaluates the working directory and tier.
-fn workspace_pattern_search(ctx: &ApprovalContext, cwd: &Path, command: &str) -> bool {
-    if !cfg!(unix)
-        || ctx.is_read_only_worker
-        || ctx.is_remote
-        || ctx.managed_bot_sandbox
-        || ctx.access_level == AccessTier::RestrictedLocal
-        || !command.is_ascii()
-        || command.bytes().any(|b| b.is_ascii_control() && b != b'\t')
-    {
-        return false;
-    }
-    let mut words = command.split_ascii_whitespace();
-    if !matches!(words.next(), Some("rg" | "grep")) {
-        return false;
-    }
-    let Some(raw) = words.find(|word| {
-        !word
-            .strip_prefix('-')
-            .is_some_and(|flags| !flags.is_empty() && flags.chars().all(|c| "niFlHw".contains(c)))
-    }) else {
-        return false;
-    };
-    let Some(raw) = (if raw == "--" { words.next() } else { Some(raw) }) else {
-        return false;
-    };
-    let quoted = raw
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .or_else(|| raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')));
-    let pattern = quoted.unwrap_or(raw);
-    // Only simple words, escaped dots and quoted alternatives. No shell
-    // expansion, options, pattern files, additional patterns or pipelines.
-    if pattern.starts_with('-')
-        || pattern.is_empty()
-        || !pattern.replace("\\.", ".").bytes().all(|b| {
-            b.is_ascii_alphanumeric() || b"._-".contains(&b) || (quoted.is_some() && b == b'|')
-        })
-        || !command_references_protected_path(pattern)
-    {
-        return false;
-    }
-    // Bound filesystem work for this narrow exception. Larger searches keep
-    // the ordinary conservative decision, without probing each operand.
-    if !(1..=64).contains(&words.clone().take(65).count()) {
-        return false;
-    }
-    let Ok(root) = ctx.workspace_root.canonicalize() else {
-        return false;
-    };
-    let Ok(base) = root.join(cwd).canonicalize() else {
-        return false;
-    };
-    base.starts_with(&root)
-        && words.all(|word| {
-            let name = word.strip_prefix("./").unwrap_or(word);
-            if word.starts_with('-')
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
-                || name
-                    .trim_end_matches('/')
-                    .split('/')
-                    .any(|s| s.is_empty() || s.starts_with('.'))
-                || command_references_protected_path(word)
-            {
-                return false;
-            }
-            let path = base.join(word);
-            path.canonicalize().is_ok_and(|canonical| {
-                canonical == path
-                    && matches!(
-                        resolve_scope(ctx, &canonical, true),
-                        Some(ResolvedScope::InsideAuthorized)
-                    )
-            })
-        })
-}
-
 fn allow(reason: &'static str, requires_sandbox_kernel: bool) -> ApprovalVerdict {
     ApprovalVerdict::Allow {
         reason,
@@ -731,7 +658,7 @@ fn local_path(path: &Path) -> PathBuf {
     path.to_owned()
 }
 
-fn best_effort_canonical(path: &Path) -> PathBuf {
+pub(super) fn best_effort_canonical(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -784,7 +711,37 @@ fn is_inside_write_roots(ctx: &ApprovalContext, path: &Path) -> bool {
     roots.iter().any(|r| canon_target.starts_with(r))
 }
 
+/// Compare a shell operand against the same verified mount boundary as
+/// typed file access. A managed checkout can itself sit under data_home.
+pub(super) fn command_target(ctx: &ApprovalContext, target: &Path, action: PathAction) -> bool {
+    resolve_target(ctx, target, true, action).is_some()
+}
+
+pub(super) fn workspace_search_target(ctx: &ApprovalContext, target: &Path) -> bool {
+    target.starts_with(best_effort_canonical(&ctx.workspace_root))
+        && matches!(
+            resolve_scope(ctx, target, true),
+            Some(ResolvedScope::InsideAuthorized)
+        )
+}
+
+pub(super) fn can_inspect_profile(ctx: &ApprovalContext) -> bool {
+    !ctx.is_remote
+        && !ctx.managed_bot_sandbox
+        && !ctx.is_read_only_worker
+        && ctx.access_level != AccessTier::RestrictedLocal
+}
+
 fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<ResolvedScope> {
+    resolve_target(ctx, raw, for_read, PathAction::Contents)
+}
+
+fn resolve_target(
+    ctx: &ApprovalContext,
+    raw: &Path,
+    for_read: bool,
+    action: PathAction,
+) -> Option<ResolvedScope> {
     if raw.to_string_lossy().contains('\\') || raw.to_string_lossy().starts_with("//") {
         return None;
     }
@@ -798,8 +755,9 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
         .components()
         .any(|c| matches!(c, Component::ParentDir));
     let canon_target = best_effort_canonical(&joined);
-    if crate::restricted_engine_path(&canon_target, ctx.full_local_owner())
-        || crate::engine_files::protected_engine_state(&crate::path_parts(&canon_target))
+    let metadata = action == PathAction::Metadata && can_inspect_profile(ctx);
+    if (!metadata && crate::restricted_engine_path(&canon_target, ctx.full_local_owner()))
+        || crate::engine_files::protected_for_action(&crate::path_parts(&canon_target), metadata)
     {
         return None;
     }
@@ -816,7 +774,7 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
     };
     if let Some(root) = write_roots.iter().find(|r| canon_target.starts_with(r)) {
         let rel = canon_target.strip_prefix(root).unwrap_or(&canon_target);
-        if !rel.as_os_str().is_empty() && !classify_path(rel).is_allowed() {
+        if !rel.as_os_str().is_empty() && !action.classify(rel).is_allowed() {
             return None;
         }
         if let Some(home) = canon_home.as_deref()
@@ -839,7 +797,7 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
             let rel = canon_target
                 .strip_prefix(&att_root)
                 .unwrap_or(&canon_target);
-            return (rel.as_os_str().is_empty() || classify_path(rel).is_allowed())
+            return (rel.as_os_str().is_empty() || action.classify(rel).is_allowed())
                 .then_some(ResolvedScope::InsideAuthorized);
         }
         if crate::verified_read_relative(&ctx.verified_read_roots, &canon_target).is_some() {
@@ -865,7 +823,7 @@ fn resolve_scope(ctx: &ApprovalContext, raw: &Path, for_read: bool) -> Option<Re
     {
         return None;
     }
-    if !classify_path(&canon_target).is_allowed() {
+    if !action.classify(&canon_target).is_allowed() {
         return None;
     }
     Some(ResolvedScope::Outside)
@@ -1107,6 +1065,15 @@ pub fn command_accesses_protected_with_roots(
     attachment_root: Option<&Path>,
     read_roots: &[PathBuf],
 ) -> bool {
+    inspect_command(command, attachment_root, read_roots, None)
+}
+
+fn inspect_command(
+    command: &str,
+    attachment_root: Option<&Path>,
+    read_roots: &[PathBuf],
+    context: Option<(&ApprovalContext, &Path)>,
+) -> bool {
     let mut inspected = Cow::Borrowed(command);
     if let Some(att_root) = attachment_root {
         if command_mutates_root(command, att_root) {
@@ -1127,5 +1094,5 @@ pub fn command_accesses_protected_with_roots(
             inspected = Cow::Owned(masked);
         }
     }
-    command_references_protected_path(&inspected)
+    crate::command_resources::blocked(&inspected, context)
 }

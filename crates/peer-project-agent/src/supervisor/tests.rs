@@ -973,15 +973,19 @@ async fn missing_target_workspace_fails_session_cleanly_instead_of_hanging() {
     let dir = tempdir().unwrap();
     let ws = dir.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
-    let sup = SessionSupervisor::new(dir.path(), Some(1));
+    let host = crate::NativeProjectHost::new(dir.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(&ws, Some("Recovery")).unwrap();
+    let scope = entry.workspace_id;
+    host.ensure_lease(&scope).unwrap();
+    let sup = host.supervisor();
     let missing_ws = dir.path().join("deleted-workspace");
 
     let spawned = sup
         .spawn_session(
             SpawnSessionRequest {
-                workspace_id: "ws-miss".into(),
+                workspace_id: scope.clone(),
                 workspace_path: ws.clone(),
-                parent_conversation_id: "conv-parent".into(),
+                parent_conversation_id: profile.agent_conversation_id.unwrap(),
                 anchor_message_ids: vec!["input-1".into()],
                 input_id: "1".into(),
                 surface: "desktop".into(),
@@ -1012,7 +1016,7 @@ async fn missing_target_workspace_fails_session_cleanly_instead_of_hanging() {
             true,
         )
         .unwrap();
-    sup.promote_queued("ws-miss", true).unwrap();
+    sup.promote_queued(&scope, true).unwrap();
 
     let mut plan = sup.read_plan(&spawned.plan_id).unwrap();
     plan["targetWorkspacePath"] = json!(missing_ws);
@@ -1035,7 +1039,7 @@ async fn missing_target_workspace_fails_session_cleanly_instead_of_hanging() {
     let cancel = CancellationToken::new();
     let err = sup
         .run_session_episode_with_verifier(
-            "ws-miss",
+            &scope,
             &spawned.session_id,
             &dummy_model,
             None,
@@ -1054,7 +1058,7 @@ async fn missing_target_workspace_fails_session_cleanly_instead_of_hanging() {
     assert_eq!(updated["delegationOrigin"]["phase"], "failed");
     assert_eq!(updated["failure"]["code"], "WORKSPACE_NOT_FOUND");
     assert_eq!(updated["tasks"][0]["status"], "failed");
-    let events = sup.inbox.list_recent("ws-miss", 50);
+    let events = sup.inbox.list_recent(&scope, 50);
     assert!(events.iter().any(|e| {
         e["kind"] == "session_ended"
             && e["sessionId"] == spawned.session_id
@@ -1068,13 +1072,17 @@ async fn recover_workspace_requeues_orphaned_non_legacy_executing_session() {
     let dir = tempdir().unwrap();
     let ws = dir.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
-    let sup = SessionSupervisor::new(dir.path(), Some(1));
+    let host = crate::NativeProjectHost::new(dir.path(), "test", Some(1)).unwrap();
+    let (entry, profile) = host.bind_workspace(&ws, Some("Recovery")).unwrap();
+    let scope = entry.workspace_id;
+    host.ensure_lease(&scope).unwrap();
+    let sup = host.supervisor();
     let spawned = sup
         .spawn_session(
             SpawnSessionRequest {
-                workspace_id: "ws-rec".into(),
+                workspace_id: scope.clone(),
                 workspace_path: ws.clone(),
-                parent_conversation_id: "conv-parent".into(),
+                parent_conversation_id: profile.agent_conversation_id.unwrap(),
                 anchor_message_ids: vec!["input-1".into()],
                 input_id: "1".into(),
                 surface: "desktop".into(),
@@ -1105,23 +1113,20 @@ async fn recover_workspace_requeues_orphaned_non_legacy_executing_session() {
             true,
         )
         .unwrap();
-    sup.promote_queued("ws-rec", true).unwrap();
+    sup.promote_queued(&scope, true).unwrap();
     let running = sup.read_plan(&spawned.plan_id).unwrap();
     assert_eq!(running["status"], "executing");
     assert_eq!(running["delegationOrigin"]["phase"], "running");
 
     let cancel = CancellationToken::new();
-    let recovered = sup
-        .recover_workspace("ws-rec", &cancel, true)
-        .await
-        .unwrap();
+    let recovered = sup.recover_workspace(&scope, &cancel, true).await.unwrap();
     assert_eq!(recovered, 1);
 
     let requeued = sup.read_plan(&spawned.plan_id).unwrap();
     assert_eq!(requeued["status"], "accepted");
     assert_eq!(requeued["delegationOrigin"]["phase"], "queued");
 
-    let promoted = sup.promote_queued("ws-rec", true).unwrap();
+    let promoted = sup.promote_queued(&scope, true).unwrap();
     assert_eq!(promoted.start, vec![spawned.session_id]);
 }
 

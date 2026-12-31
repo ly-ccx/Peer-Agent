@@ -496,6 +496,17 @@ impl InputQueue {
         if text.len() > MAX_TEXT_BYTES {
             return Err(ProjectError::code("INPUT_TOO_LARGE"));
         }
+        if request.attachments.iter().any(|a| a["kind"] == "folder") {
+            if request.surface != "desktop" || !matches!(target, ConversationThreadTarget::MainChat)
+            {
+                return Err(ProjectError::code("FOLDER_MAIN_CHAT_ONLY"));
+            }
+            let home = self
+                .runtime_root
+                .parent()
+                .ok_or_else(|| ProjectError::code("FOLDER_REFERENCE_UNAVAILABLE"))?;
+            crate::attachments::folders::mounts(home, ws, request.attachments.iter())?;
+        }
         let mut staged = (!request.attachments.is_empty())
             .then(|| {
                 crate::attachments::StagedUploads::prepare(

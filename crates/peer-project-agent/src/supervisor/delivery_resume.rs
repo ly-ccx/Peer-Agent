@@ -208,6 +208,8 @@ pub(crate) fn prepare_in_place_resume(
     {
         return Err(ProjectError::code("session_state_changed"));
     }
+    let task = supervisor.next_task_access(&latest, new_epoch)?;
+    latest["delegationOrigin"]["taskAccess"] = json!(task);
     latest["delegationOrigin"]["followUpEpoch"] = json!(new_epoch);
     latest["delegationOrigin"]["phase"] = json!("queued");
     latest["delegationOrigin"]["continueWorkerConversation"] = json!(true);

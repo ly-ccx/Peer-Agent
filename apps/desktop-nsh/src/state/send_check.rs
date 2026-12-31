@@ -429,10 +429,21 @@ pub(super) async fn publish(
 ) -> Option<bool> {
     let id = input.input_id.as_str();
     let ws = &source.origin.workspace;
-    // Busy is conclusive only for this exact scoped handoff. In particular, a
+    // A pre-admission refusal is conclusive only for this exact scoped handoff. In particular, a
     // stale client, a different input, or an ambiguous failure keeps custody.
+    let folder_refused = matches!(
+        reply.code.as_deref(),
+        Some(
+            peer_contract::delivery_receipt::FOLDER_UNAVAILABLE
+                | peer_contract::delivery_receipt::FOLDER_MAIN_ONLY
+        )
+    ) && input
+        .attachments
+        .iter()
+        .any(|a| a.kind == AttachmentKind::Folder);
     if !reply.ok
-        && reply.code.as_deref() == Some(peer_contract::delivery_receipt::DIRECT_BUSY)
+        && (reply.code.as_deref() == Some(peer_contract::delivery_receipt::DIRECT_BUSY)
+            || folder_refused)
         && reply.input_id.as_deref() == Some(id)
         && reply.status.is_none()
         && reply.turn_id.is_none()
@@ -452,6 +463,8 @@ pub(super) async fn publish(
                 remove_local_echo(conv, id);
             }
             let message = match (!input.quote_refs.is_empty(), s.locale.starts_with("zh")) {
+                (_, true) if folder_refused=>"未发送，草稿已保留。请在本机主聊移除失效的文件夹并重新选择。",
+                (_, false) if folder_refused=>"Not sent. Your draft is saved. Remove and reselect unavailable folders in the local main chat.",
                 (true, true) => "引用回复没有发出，草稿已保留。",
                 (true, false) => "Quoted reply not sent. Your draft is saved.",
                 (false, true) => "这条消息没有发出，草稿已保留。",

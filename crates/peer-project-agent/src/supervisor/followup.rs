@@ -483,6 +483,7 @@ impl SessionSupervisor {
             let next_epoch = epoch
                 .checked_add(1)
                 .ok_or_else(|| ProjectError::code("session_message_limit"))?;
+            let next_access = self.next_task_access(&plan, next_epoch)?;
             let conv_id = &checkpoint.identity.conversation_id;
             let id = format!("worker-followup-{}-{next_epoch}", req.session_id);
             let publish_input = || {
@@ -530,6 +531,7 @@ impl SessionSupervisor {
                 binding.apply(origin);
             }
             origin["followUpEpoch"] = json!(next_epoch);
+            origin["taskAccess"] = json!(next_access);
             origin["initialAttemptId"] = json!(uuid::Uuid::new_v4().to_string());
             origin["parentCoordinationMaxRounds"] =
                 json!(self.parent_question_round_limit(req.workspace_id));

@@ -442,7 +442,7 @@ impl UiStrings {
                 code_copy_label: "复制代码",
 
                 composer_placeholder_suffix: "发消息，Enter 发送，Shift+Enter 换行…",
-                composer_add_attachment: "添加文件或图片",
+                composer_add_attachment: "添加文件、图片或文件夹",
                 composer_send: "发送消息",
                 composer_stop: "停止生成",
                 composer_prediction_hint: "Tab 采纳 · Esc 清除",
@@ -697,7 +697,7 @@ impl UiStrings {
                 code_copy_label: "Copy code",
 
                 composer_placeholder_suffix: "Message, Enter to send, Shift+Enter for newline…",
-                composer_add_attachment: "Attach files or images",
+                composer_add_attachment: "Attach files, images or folders",
                 composer_send: "Send message",
                 composer_stop: "Stop generation",
                 composer_prediction_hint: "Tab accept · Esc clear",

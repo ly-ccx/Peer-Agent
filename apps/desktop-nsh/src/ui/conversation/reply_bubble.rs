@@ -303,10 +303,8 @@ pub(super) fn user_message_bubble(
                     continue;
                 }
                 let icon = crate::ui::composer::attachments::attachment_icon(att);
-                let size_str = match att.size_bytes.0 {
-                    Some(n) if n > 0 => crate::ui::composer::attachments::format_attachment_size(n),
-                    _ => String::new(),
-                };
+                let size_str =
+                    crate::ui::composer::attachments::history_caption(att, strings.locale.is_zh());
                 att_row = att_row.child(
                     view()
                         .px(px(8.0))

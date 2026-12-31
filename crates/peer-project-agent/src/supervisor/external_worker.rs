@@ -119,9 +119,7 @@ impl SessionSupervisor {
             result = admit_worker_instance(&instance, &selection.binding, permissions) =>
                 result.map_err(|error| ProjectError::new(error.code, json!(error).to_string()))?,
         }
-        if !owns() || exec.access.snapshot()? != exec.policy {
-            return Err(ProjectError::code("runtime_authority_changed"));
-        }
+        exec.require_current(owns)?;
         let mut frozen = RuntimeFrozenIdentity {
             control_fingerprint: None,
             run_runtime_kind: instance.kind(),
@@ -167,7 +165,7 @@ impl SessionSupervisor {
                 ..Default::default()
             });
         let runtime = exec.apply_scope_and_read_roots(runtime, binding)?;
-        let check_bot_authority = || {
+        let check_task_authority = || {
             let verdict = exec.check_authority(self, Some(host_epoch.as_str()), owns);
             if matches!(verdict, peer_runtime::harness::AuthorityCheck::Valid)
                 && let Err(error) = self.recheck_worker_start(
@@ -188,7 +186,7 @@ impl SessionSupervisor {
         };
         let authority = || {
             !matches!(
-                check_bot_authority(),
+                check_task_authority(),
                 peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced(_)
             )
         };
@@ -532,7 +530,7 @@ impl SessionSupervisor {
                 return Err("CANCELLED");
             }
             if matches!(
-                check_bot_authority(),
+                check_task_authority(),
                 peer_runtime::harness::AuthorityCheck::DowngradedOrReplaced(_)
             ) || latest["delegationOrigin"]["phase"] != "running"
                 || latest["deliveryBinding"] != *binding
@@ -910,7 +908,7 @@ impl SessionSupervisor {
                             }),
                             cancel: &local_cancel,
                             authority: &authority,
-                            authority_check: Some(&check_bot_authority),
+                            authority_check: Some(&check_task_authority),
                             freeze: &mut freeze,
                             observe: &mut observe,
                         },

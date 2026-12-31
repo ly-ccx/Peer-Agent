@@ -135,6 +135,20 @@ pub fn attachment_icon(att: &ComposerAttachmentPayload) -> PeerIconName {
 
 pub(crate) fn attachment_error_message(code: &str, strings: UiStrings) -> &'static str {
     match code {
+        "FOLDER_MAIN_CHAT_ONLY" => {
+            if strings.locale.is_zh() {
+                "请在本机主聊中选择文件夹。"
+            } else {
+                "Select folders in a local main chat."
+            }
+        }
+        "FOLDER_REFERENCE_UNAVAILABLE" => {
+            if strings.locale.is_zh() {
+                "无法引用此文件夹。请移除后重新选择可读的原目录。"
+            } else {
+                "Couldn’t reference this folder. Remove it and select a readable original directory."
+            }
+        }
         "ATTACHMENT_TOO_LARGE" => strings.composer_attachment_too_large,
         "ATTACHMENT_EMPTY" => strings.composer_attachment_empty,
         _ => strings.composer_attachment_stage_failed,
@@ -317,7 +331,11 @@ pub fn attachments_from_local_paths(
         };
         let meta = selected_file_metadata(path);
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        let size_bytes = meta.as_ref().map_or(0, |m| m.len());
+        let size_bytes = if is_dir {
+            0
+        } else {
+            meta.as_ref().map_or(0, |m| m.len())
+        };
         if !is_dir {
             if meta.is_some() && size_bytes == 0 {
                 err.get_or_insert("ATTACHMENT_EMPTY");
@@ -377,15 +395,20 @@ pub(super) fn stage_local_attachments(
     let Some(before) = attachments.try_get() else {
         return;
     };
-    let start = before.len();
     let stages = owner.and_then(|o| o.bridge.append_files(o.point()?, &before, added));
     // Even an offline selection remains editable. It cannot be sent by path.
     attachments.update(|items| items.extend_from_slice(added));
     let (Some(owner), Some(stages)) = (owner, stages) else {
+        if added.iter().any(|f| f.kind == AttachmentKind::Folder) {
+            notice.set(Some(attachment_error_message(
+                "FOLDER_MAIN_CHAT_ONLY",
+                strings,
+            )));
+        }
         return;
     };
     let bridge = &owner.bridge;
-    for (offset, (item, stage)) in added.iter().zip(stages).enumerate() {
+    for (item, stage) in added.iter().zip(stages) {
         let Some(stage) = stage else { continue };
         let Some(path) = item
             .local_path
@@ -402,12 +425,10 @@ pub(super) fn stage_local_attachments(
         let mime = item.mime_type.clone();
         let _stage = spawn(async move {
             let stage = std::sync::Arc::new(stage);
-            let Some(result) = bridge
+            let result = bridge
                 .ingest_attachment_path(stage.clone(), ws, path, Some(id), Some(name), Some(mime))
                 .await
-            else {
-                return;
-            };
+                .unwrap_or_else(|| Err("ATTACHMENT_UNAVAILABLE".into()));
             #[cfg(feature = "local-selftest")]
             let sample = match &result {
                 Ok(file) => bridge.sample_upload(&stage, file).await,
@@ -425,12 +446,26 @@ pub(super) fn stage_local_attachments(
                     // the last read before publishing any verified bytes.
                     #[cfg(feature = "local-selftest")]
                     let staged = sample.unwrap_or(staged);
-                    list[start + offset] = staged;
-                    let _ = attachments.try_set(list);
+                    if let Some(slot) = staging_slot(&mut list, &original) {
+                        *slot = staged;
+                        if !crate::state::drafts::needs_staging(&list)
+                            && notice.try_get().flatten() == Some(not_ready(strings))
+                        {
+                            let _ = notice.try_set(None);
+                        }
+                        let _ = attachments.try_set(list);
+                    }
                 }
                 result => {
                     let code = result.err().unwrap_or_default();
-                    let _ = notice.try_set(Some(attachment_error_message(&code, strings)));
+                    let code = if original.kind == AttachmentKind::Folder
+                        && code != "FOLDER_MAIN_CHAT_ONLY"
+                    {
+                        "FOLDER_REFERENCE_UNAVAILABLE"
+                    } else {
+                        &code
+                    };
+                    let _ = notice.try_set(Some(attachment_error_message(code, strings)));
                 }
             }
         });
@@ -766,10 +801,71 @@ pub fn composer_quote_bar(
         )
 }
 
+pub(super) fn not_ready(strings: UiStrings) -> &'static str {
+    if strings.locale.is_zh() {
+        "附件尚未就绪。请稍候或移除未就绪的附件后重新选择。"
+    } else {
+        "An attachment isn’t ready. Wait or remove it and select it again."
+    }
+}
+
+fn legacy_folder(att: &ComposerAttachmentPayload) -> bool {
+    att.kind == AttachmentKind::Folder && att.size_bytes.0 != Some(0)
+}
+
+pub(super) fn staging_notice(
+    files: &[ComposerAttachmentPayload],
+    strings: UiStrings,
+) -> &'static str {
+    if files.iter().any(legacy_folder) {
+        if strings.locale.is_zh() {
+            "未发送。请移除旧版文件夹卡片，重新选择文件夹。已保留输入内容。"
+        } else {
+            "Not sent. Remove the old folder references and select the folders again. Your draft is unchanged."
+        }
+    } else {
+        not_ready(strings)
+    }
+}
+
+// History retains the selection label, not the draft receipt or a live grant.
+pub(crate) fn history_caption(att: &ComposerAttachmentPayload, zh: bool) -> String {
+    if att.kind == AttachmentKind::Folder {
+        return if zh {
+            "文件夹引用"
+        } else {
+            "Folder reference"
+        }
+        .into();
+    }
+    chip_caption(att, zh)
+}
+
+fn chip_caption(att: &ComposerAttachmentPayload, zh: bool) -> String {
+    if att.kind == AttachmentKind::Folder {
+        let pending = crate::state::drafts::needs_staging(std::slice::from_ref(att));
+        return match (pending, zh) {
+            (true, true) if legacy_folder(att) => "请重新选择",
+            (true, false) if legacy_folder(att) => "Select again",
+            (true, true) => "未就绪",
+            (true, false) => "Not ready",
+            (false, true) => "按需只读",
+            (false, false) => "Read on demand",
+        }
+        .into();
+    }
+    att.size_bytes
+        .0
+        .filter(|n| *n > 0)
+        .map(format_attachment_size)
+        .unwrap_or_default()
+}
+
 /// Renders the Composer attachment preview strip with borderless crafted chips,
 /// human-readable sizes, and per-item remove buttons.
 pub fn composer_attachments_strip(
     theme: Signal<FrostTheme>,
+    zh: bool,
     attachments: &[ComposerAttachmentPayload],
     on_remove: Rc<dyn Fn(usize, &ComposerAttachmentPayload)>,
 ) -> View {
@@ -788,11 +884,7 @@ pub fn composer_attachments_strip(
         }
         let icon = attachment_icon(att);
         let aid = att.id.clone();
-        let size_str = if let Some(bytes) = att.size_bytes.0 {
-            format_attachment_size(bytes)
-        } else {
-            String::new()
-        };
+        let size_str = chip_caption(att, zh);
         row = row.child(
             view()
                 .px(px(9.0))
@@ -818,15 +910,22 @@ pub fn composer_attachments_strip(
                             .text_color(p.graphite_mute),
                     )
                 })
-                .child(icon_button(
-                    theme,
-                    PeerIconName::Close,
-                    11.0,
-                    18.0,
-                    format!("移除 {}", att.name),
-                    || false,
-                    move || remove_cb(aid.clone()),
-                )),
+                .child(
+                    icon_button(
+                        theme,
+                        PeerIconName::Close,
+                        11.0,
+                        18.0,
+                        if zh {
+                            format!("移除 {}", att.name)
+                        } else {
+                            format!("Remove {}", att.name)
+                        },
+                        || false,
+                        move || remove_cb(aid.clone()),
+                    )
+                    .test_id(&format!("composer-remove-attachment-{index}")),
+                ),
         );
     }
     row
@@ -1021,5 +1120,39 @@ mod draftguard {
             staging_slot(&mut files, &changed).as_deref(),
             Some(&changed)
         );
+    }
+}
+
+#[test]
+fn selected_folders_actual_drop_replaces_directory_inode_size_with_a_read_only_label() {
+    let tmp = std::env::temp_dir().join(format!("folder-drop-{}", attachment_id("case")));
+    let paths = [tmp.join("actorcore"), tmp.join("actorcore_motions")];
+    for p in &paths {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let (mut items, err) = attachments_from_drop_uris_checked(
+        &paths
+            .iter()
+            .map(|p| format!("file://{}", p.display()))
+            .collect::<Vec<_>>(),
+        "drop",
+    );
+    std::fs::remove_dir_all(&tmp).unwrap();
+    assert_eq!(err, None);
+    assert_eq!(items.len(), 2);
+    assert_ne!(items[0].id, items[1].id);
+    for f in &mut items {
+        assert_eq!(f.kind, AttachmentKind::Folder);
+        assert_eq!(f.size_bytes.0, Some(0));
+        assert_eq!(chip_caption(f, true), "未就绪");
+        f.size_bytes.0 = Some(192);
+        assert_eq!(chip_caption(f, true), "请重新选择");
+        f.size_bytes.0 = Some(0);
+        f.blob_digest = Some("a".repeat(64));
+        f.local_path = None;
+        assert_eq!(chip_caption(f, true), "未就绪");
+        assert_eq!(history_caption(f, true), "文件夹引用");
+        f.draft_blob_digest = Some("b".repeat(64));
+        assert_eq!(chip_caption(f, true), "按需只读");
     }
 }

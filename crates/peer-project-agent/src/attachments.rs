@@ -318,6 +318,7 @@ fn normalize_user_upload_with_bytes(
                 None,
             ))
         }
+        Some("folder") => Ok((folders::normalize(item)?, None)),
         Some("file") => {
             if size_u64 == 0 || size_u64 > MAX_FILE_ATTACHMENT_BYTES {
                 return Err(ProjectError::new(
@@ -783,6 +784,12 @@ pub(crate) fn validate_external_input_attachments(
                     .text_blocks
                     .push(format!("[Attached file: {name}]\n{text}"));
             }
+            Some("folder") => {
+                let folder = folders::resolve(data_home, workspace_id, item)?;
+                prepared
+                    .text_blocks
+                    .push(folders::hint(item, &folder, true));
+            }
             Some("file") => {
                 let resolved_path =
                     resolve_workspace_file_attachment_path(data_home, workspace_id, item)
@@ -1033,7 +1040,7 @@ fn format_attachment_size(bytes: f64) -> String {
 /// Project a canonical persisted `user_input` message (with optional text/image/unsupported
 /// attachments) into a model-ready message matching `peer_runtime::canonical_history::user`.
 pub fn project_user_message_for_model(msg: &Value) -> Option<Value> {
-    project_user_message_for_model_inner(None, msg)
+    project_user_message_for_turn(None, msg, &[])
 }
 
 /// Project a canonical persisted `user_input` message into a model-ready message, hydrating
@@ -1043,12 +1050,13 @@ pub fn project_user_message_for_model_in_workspace(
     workspace_id: &str,
     msg: &Value,
 ) -> Option<Value> {
-    project_user_message_for_model_inner(Some((data_home, workspace_id)), msg)
+    project_user_message_for_turn(Some((data_home, workspace_id)), msg, &[])
 }
 
-fn project_user_message_for_model_inner(
+pub(crate) fn project_user_message_for_turn(
     workspace_ctx: Option<(&Path, &str)>,
     msg: &Value,
+    active: &[peer_runtime::providers::SelectedFolder],
 ) -> Option<Value> {
     if msg["role"].as_str() != Some("user") {
         return None;
@@ -1088,6 +1096,20 @@ fn project_user_message_for_model_inner(
                 blocks.push(format!(
                     "Attached file: {name}\nMIME: {mime}\nSize: {size_str}\n{tail}"
                 ));
+            } else if kind == "folder" {
+                // History describes a past selection. Only the current direct
+                // input can install its read handle in the tool projection.
+                if let Some(folder) = a["blobDigest"]
+                    .as_str()
+                    .and_then(|key| active.iter().find(|f| f.matches_digest(key)))
+                {
+                    blocks.push(folders::hint(a, folder, false));
+                } else {
+                    let name = sanitize_attachment_label(a["name"].as_str(), "folder");
+                    blocks.push(format!(
+                        "[Earlier folder selection {name}, no longer attached]"
+                    ));
+                }
             } else if kind == "file" {
                 let name = sanitize_attachment_filename(a["name"].as_str().unwrap_or(""));
                 let mime = a["mimeType"]
@@ -1812,4 +1834,5 @@ mod tests {
     }
 }
 
+pub mod folders;
 pub(crate) mod original;

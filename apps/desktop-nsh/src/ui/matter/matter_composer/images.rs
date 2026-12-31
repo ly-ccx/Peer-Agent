@@ -73,6 +73,7 @@ impl WorkerEditor {
             let owner = remove.clone();
             composer_attachments_strip(
                 theme,
+                zh,
                 &row.files,
                 Rc::new(move |index, expected| {
                     if readable.get_untracked() {

@@ -825,6 +825,8 @@ fn submit_input_error_code(code: &'static str) -> &'static str {
         | "ATTACHMENT_LIMIT"
         | "ATTACHMENT_EMPTY"
         | "ATTACHMENT_TOO_LARGE"
+        | peer_contract::delivery_receipt::FOLDER_UNAVAILABLE
+        | peer_contract::delivery_receipt::FOLDER_MAIN_ONLY
         | "PATH_DENIED"
         | "INVALID_ATTACHMENT"
         | "INVALID_RESOURCE_FEEDBACK"
@@ -1010,6 +1012,12 @@ pub fn handle_submit_input(ctx: &ServerContext, params: Value) -> Result<Value, 
             item,
         ) {
             Ok(hydrated) => attachments.push(hydrated),
+            Err(
+                code @ (peer_contract::delivery_receipt::FOLDER_UNAVAILABLE
+                | peer_contract::delivery_receipt::FOLDER_MAIN_ONLY),
+            ) => {
+                return Ok(json!({"ok":false,"inputId":input_id,"code":code}));
+            }
             Err(code) => {
                 return Ok(json!({
                     "ok": false,
